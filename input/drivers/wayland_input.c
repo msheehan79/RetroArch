@@ -73,7 +73,11 @@ static void input_wl_poll(void *data)
    int id;
    unsigned touch_x             = 0;
    unsigned touch_y             = 0;
+#ifdef HAVE_VIDEO_WINDOWS
+   input_video_window_t *touch_windows = input_driver_touch_windows_lend();
+#else
    input_video_window_t touch_windows[MAX_TOUCHES];
+#endif
    input_ctx_wayland_data_t *wl = (input_ctx_wayland_data_t*)data;
    if (!wl)
       return;
@@ -154,13 +158,13 @@ static void input_wl_poll(void *data)
       for (id = 0; id < MAX_TOUCHES; id++)
       {
          touch_pos[id] = VIDEO_POS_PACK(wl->touches[id].x, wl->touches[id].y);
-         /* A place at 0,0 is not a touch here: a mouse button is
-          * reported on the desktop as one there, and the mouse answers
-          * for it. A touch that has lifted keeps its place. */
-         if (wl->touches[id].x || wl->touches[id].y)
-            present   |= (1 << id);
+         /* A touch that lifts is cleared, place and all: one is there
+          * while it is down, at 0,0 too */
          if (wl->touches[id].active)
+         {
+            present   |= (1 << id);
             down      |= (1 << id);
+         }
       }
       /* the one mouse is every port's; it stands for three touches */
 #ifdef HAVE_VIDEO_WINDOWS
@@ -282,6 +286,8 @@ static void input_wl_grab_mouse(void *data, bool state)
    {
       if (state && !gfx->locked_pointer)
       {
+         wl->mouse.locked_frac[0] = 0.0f;
+         wl->mouse.locked_frac[1] = 0.0f;
          gfx->locked_pointer = zwp_pointer_constraints_v1_lock_pointer(gfx->pointer_constraints,
             gfx->surface, gfx->wl_pointer, NULL, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
          zwp_locked_pointer_v1_add_listener(gfx->locked_pointer,

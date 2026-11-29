@@ -18,22 +18,28 @@
 #include <QInputDialog>
 #include <QKeyEvent>
 #include <QLayout>
+#include <QListWidget>
 #include <QListWidgetItem>
+#include <QTabWidget>
 #include <QMenu>
 #include <QMessageBox>
 #include <QMimeData>
 #include <QPaintEvent>
 #include <QProgressDialog>
 #include <QResizeEvent>
+#include <QMoveEvent>
+#include <QShowEvent>
 #include <QScreen>
 #include <QScrollBar>
 #include <QSlider>
 #include <QSpinBox>
 #include <QStackedLayout>
+#include <QAbstractItemView>
 #include <QStyle>
 #include <QStyleOption>
 #include <QTimer>
 #include <QWhatsThis>
+#include <QWindow>
 
 #include "ui_qt_widgets.h"
 #include "ui_qt.h"
@@ -68,6 +74,8 @@
 #include "../../menu/menu_driver.h"
 #include "../../menu/menu_entries.h"
 #include "../../menu/menu_displaylist.h"
+#include "../../menu/menu_cbs.h"
+#include "../../menu/menu_setting.h"
 #if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
 #include "../../menu/menu_shader.h"
 #endif
@@ -90,6 +98,41 @@ extern "C" {
 #ifndef CXX_BUILD
 }
 #endif
+
+/* Utility window geometry, the shared desktop_menu_*_window rows;
+ * honoured when Remember Window Geometry is on. */
+static bool qt_dialog_restore_geometry(QDialog *dialog, enum companion_window id)
+{
+   settings_t *settings = config_get_ptr();
+   companion_rect_t r;
+   size_t len;
+   const char *row = companion_window_row(settings, id, &len);
+   if (     !settings->bools.desktop_menu_save_geometry
+         || !companion_window_row_parse(row, &r))
+      return false;
+   dialog->setGeometry(VIDEO_POS_X(r.pos), VIDEO_POS_Y(r.pos),
+         (int)VIDEO_SCALE_W(r.dims), (int)VIDEO_SCALE_H(r.dims));
+   return true;
+}
+
+static void qt_dialog_persist_geometry(QDialog *dialog, enum companion_window id)
+{
+   settings_t *settings = config_get_ptr();
+   companion_rect_t r;
+   QRect g;
+   size_t len;
+   char *row;
+   if (     !settings->bools.desktop_menu_save_geometry
+         || !dialog->isVisible() || dialog->isMinimized()
+         || !(row = companion_window_row(settings, id, &len)))
+      return;
+   g = dialog->geometry();
+   if (g.width() <= 0 || g.height() <= 0)
+      return;
+   r.pos  = VIDEO_POS_PACK(g.x(), g.y());
+   r.dims = VIDEO_SCALE_PACK(g.width(), g.height());
+   companion_window_row_format(row, len, &r);
+}
 
 /* Replace characters unsafe in URLs / file names with '_' */
 
@@ -1048,10 +1091,12 @@ void RefreshRateControl::syncValue()
 {
    float value = *m_setting->value.target.fraction;
 
-   QSignalBlocker sliderBlock(m_slider);
-   QSignalBlocker spinBlock(m_spinBox);
+   bool sliderBlocked = m_slider->blockSignals(true);
+   bool spinBlocked   = m_spinBox->blockSignals(true);
    m_spinBox->setValue(value);
    m_slider->setValue((int)(value * m_scale + 0.5));
+   m_spinBox->blockSignals(spinBlocked);
+   m_slider->blockSignals(sliderBlocked);
 }
 
 void RefreshRateControl::paintEvent(QPaintEvent *event)
@@ -1368,7 +1413,8 @@ static const struct bind_qt_key bind_qt_keys[] = {
    { Qt::Key_SysReq,       RETROK_SYSREQ },
    { Qt::Key_Menu,         RETROK_MENU },
    { Qt::Key_PowerOff,     RETROK_POWER },
-   { Qt::Key_Undo,         RETROK_UNDO }
+   /* Qt::Key_Undo, by value: older Qt has no name for it */
+   { 0x01000123,           RETROK_UNDO }
 };
 
 /* the keypad's, numbers or what they do with Num Lock off */
@@ -2932,24 +2978,42 @@ void CoreInfoDialog::showCoreInfo()
    show();
 }
 
-#ifdef HAVE_MENU
-QPixmap getColorizedPixmap(const QPixmap& oldPixmap, const QColor& color)
+QIcon qt_settings_category_icon(const QString &iconName)
 {
-   QPixmap pixmap = oldPixmap;
-   QBitmap   mask = pixmap.createMaskFromColor(Qt::transparent,
-         Qt::MaskInColor);
-   pixmap.fill(color);
-   pixmap.setMask(mask);
-   return pixmap;
+   settings_t *settings = config_get_ptr();
+   return qt_monochrome_icon(QString(settings->paths.directory_assets)
+         + "/xmb/monochrome/png/" + iconName + ".png");
 }
 
-QColor getLabelColor(const QString& objectName)
+QIcon qt_monochrome_icon(const QString &path)
 {
+   QPixmap pixmap       = QPixmap(path);
    QLabel dummyColor;
-   dummyColor.setObjectName(objectName);
+   QColor color;
+
+   /* Keep the same fixed artwork inset for Settings and dock shortcuts. */
+   if (!pixmap.isNull() && pixmap.width() > 48 && pixmap.height() > 48)
+      pixmap = pixmap.copy(24, 24, pixmap.width() - 48, pixmap.height() - 48);
+   if (pixmap.isNull())
+      return QIcon();
+
+   dummyColor.setObjectName("iconColor");
    dummyColor.ensurePolished();
-   return dummyColor.palette().color(QPalette::WindowText);
+   color = dummyColor.palette().color(QPalette::WindowText);
+
+   {
+      QPixmap colored(pixmap.size());
+      colored.fill(Qt::transparent);
+      QPainter painter(&colored);
+      painter.drawPixmap(0, 0, pixmap);
+      painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
+      painter.fillRect(colored.rect(), color);
+      painter.end();
+      return QIcon(colored);
+   }
 }
+
+#ifdef HAVE_MENU
 
 /* stolen from Qt Creator */
 class SmartScrollArea : public QScrollArea
@@ -3143,6 +3207,9 @@ ViewOptionsDialog::ViewOptionsDialog(MainWindow *mainwindow,
          this, SLOT(loadCategory(int)));
    connect(m_optionsList, SIGNAL(currentTextChanged(const QString&)),
          m_headerLabel, SLOT(setText(const QString&)));
+   m_optionsList->setContextMenuPolicy(Qt::CustomContextMenu);
+   connect(m_optionsList, SIGNAL(customContextMenuRequested(QPoint)), this,
+         SLOT(onCategoryContextMenuRequested(QPoint)));
 
    connect(this, SIGNAL(rejected()), this, SLOT(onRejected()));
    if (m_optionsList->count() > 0)
@@ -3178,17 +3245,155 @@ void ViewOptionsDialog::applyCurrentCategory()
          && m_currentCategoryIndex < m_categoryList.size())
       m_categoryList.at(m_currentCategoryIndex)->apply();
 }
+
+QString ViewOptionsDialog::shortcutId(int categoryIndex, int pageIndex) const
+{
+   QString iconName;
+   int duplicate = 0;
+   int i;
+
+   if (categoryIndex < 0 || categoryIndex >= m_categoryList.size())
+      return QString();
+
+   iconName = m_categoryList.at(categoryIndex)->categoryIconName();
+   for (i = 0; i < categoryIndex; i++)
+      if (m_categoryList.at(i)->categoryIconName() == iconName)
+         duplicate++;
+
+   if (pageIndex < 0 || pageIndex >= m_categoryList.at(categoryIndex)->pages().size())
+      pageIndex = 0;
+
+   return iconName + QLatin1Char('.') + QString::number(duplicate)
+      + QLatin1Char('.') + QString::number(pageIndex);
+}
+
+static bool qt_settings_shortcut_parse_id(const QString &id,
+      QString *iconName, int *duplicate, int *pageIndex)
+{
+   QStringList parts = id.split(QLatin1Char('.'));
+   bool okDuplicate = false;
+   bool okPage = false;
+
+   if (parts.size() != 3)
+      return false;
+
+   *duplicate = parts.at(1).toInt(&okDuplicate);
+   *pageIndex = parts.at(2).toInt(&okPage);
+   *iconName = parts.at(0);
+   return okDuplicate && okPage && !iconName->isEmpty()
+      && *duplicate >= 0 && *pageIndex >= 0;
+}
+
+static int qt_settings_shortcut_category_index(
+      const QVector<OptionsCategory*> &categories, const QString &iconName,
+      int duplicate)
+{
+   int seen = 0;
+   int i;
+   for (i = 0; i < categories.size(); i++)
+      if (categories.at(i)->categoryIconName() == iconName)
+      {
+         if (seen == duplicate)
+            return i;
+         seen++;
+      }
+   return -1;
+}
+
+QString ViewOptionsDialog::shortcutLabel(const QString &id) const
+{
+   QString iconName;
+   int duplicate;
+   int pageIndex;
+   int categoryIndex;
+   OptionsCategory *category;
+   QVector<OptionsPage*> pages;
+
+   if (!qt_settings_shortcut_parse_id(id, &iconName, &duplicate, &pageIndex))
+      return QString();
+   categoryIndex = qt_settings_shortcut_category_index(
+         m_categoryList, iconName, duplicate);
+   if (categoryIndex < 0)
+      return QString();
+   category = m_categoryList.at(categoryIndex);
+   pages = category->pages();
+   if (pageIndex >= pages.size())
+      return QString();
+   if (pages.size() > 1)
+      return category->displayName() + QStringLiteral(": ")
+         + pages.at(pageIndex)->displayName();
+   return category->displayName();
+}
+
+QIcon ViewOptionsDialog::shortcutIcon(const QString &id) const
+{
+   QString iconName;
+   int duplicate;
+   int pageIndex;
+   int categoryIndex;
+   if (!qt_settings_shortcut_parse_id(id, &iconName, &duplicate, &pageIndex))
+      return QIcon();
+   categoryIndex = qt_settings_shortcut_category_index(
+         m_categoryList, iconName, duplicate);
+   if (categoryIndex < 0 || !m_optionsList->item(categoryIndex))
+      return QIcon();
+   {
+      QIcon source = m_optionsList->item(categoryIndex)->icon();
+      QPixmap pixmap = source.pixmap(QSize(32, 32));
+      return pixmap.isNull() ? source : QIcon(pixmap);
+   }
+}
+
+void ViewOptionsDialog::activateShortcut(const QString &id)
+{
+   QString iconName;
+   int duplicate;
+   int pageIndex;
+   int categoryIndex;
+   QTabWidget *tabs;
+
+   if (!qt_settings_shortcut_parse_id(id, &iconName, &duplicate, &pageIndex))
+      return;
+   categoryIndex = qt_settings_shortcut_category_index(
+         m_categoryList, iconName, duplicate);
+   if (categoryIndex < 0)
+      return;
+
+   if (m_optionsList->currentRow() != categoryIndex)
+      m_optionsList->setCurrentRow(categoryIndex);
+   else
+      loadCategory(categoryIndex);
+   tabs = qobject_cast<QTabWidget*>(m_optionsStack->widget(categoryIndex));
+   if (tabs && pageIndex < tabs->count())
+      tabs->setCurrentIndex(pageIndex);
+}
+
+void ViewOptionsDialog::onCategoryContextMenuRequested(const QPoint &pos)
+{
+   QListWidgetItem *item = m_optionsList->itemAt(pos);
+   int row;
+   QTabWidget *tabs;
+   int pageIndex = 0;
+   QMenu menu(this);
+   QAction *pinAction;
+
+   if (!item)
+      return;
+   row = m_optionsList->row(item);
+   m_optionsList->setCurrentRow(row);
+   tabs = qobject_cast<QTabWidget*>(m_optionsStack->widget(row));
+   if (tabs)
+      pageIndex = tabs->currentIndex();
+
+   pinAction = menu.addAction(msg_hash_to_str(MENU_ENUM_LABEL_VALUE_QT_SHORTCUTS_PIN));
+   if (menu.exec(m_optionsList->mapToGlobal(pos)) == pinAction)
+      emit pinShortcutRequested(shortcutId(row, pageIndex));
+}
 #endif
 
 QIcon getIcon(OptionsCategory *category)
 {
-   settings_t *settings        = config_get_ptr();
-   const char *path_dir_assets = settings->paths.directory_assets;
-   QPixmap pixmap              = QPixmap(QString(path_dir_assets)
-         + "/xmb/monochrome/png/"
-         + category->categoryIconName()
-         + ".png");
-   return QIcon(getColorizedPixmap(pixmap, getLabelColor("iconColor")));
+   return qt_settings_category_icon(category->categoryIconName());
 }
 
 void ViewOptionsDialog::addCategory(OptionsCategory *category)
@@ -3583,6 +3788,831 @@ void ViewOptionsWidget::saveViewOptions()
 void ViewOptionsWidget::onAccepted() { saveViewOptions(); }
 void ViewOptionsWidget::onRejected() { loadViewOptions(); }
 
+#ifdef HAVE_MENU
+static void qt_settings_group_add_displaylist(SettingsGroup *group,
+      enum menu_displaylist_ctl_state state,
+      const enum msg_hash_enums *skip_entries, size_t skip_count,
+      const enum msg_hash_enums *only_entries, size_t only_count);
+#endif
+
+/* the window whose capture of a controller button is under way */
+ControlsDialog *ControlsDialog::s_detect = NULL;
+
+ControlsDialog::ControlsDialog(QWidget *parent) :
+   QDialog(parent)
+   ,m_scrollArea(new QScrollArea(this))
+   ,m_remapLabel()
+   ,m_builtCore(NULL)
+   ,m_builtPort(MAX_USERS)
+   ,m_builtDevice(RETRO_DEVICE_NONE)
+   ,m_detectButton()
+   ,m_selectedUser(0)
+   ,m_detectDescriptor(RARCH_UNMAPPED)
+   ,m_detectUser(0)
+   ,m_detectFound(-1)
+   ,m_settingsPage(false)
+   ,m_detectReleased(false)
+   ,m_detectKeyboard(false)
+   ,m_sized(false)
+{
+   QVBoxLayout *dialogLayout = new QVBoxLayout(this);
+
+   setWindowTitle(msg_hash_to_str(
+            MENU_ENUM_LABEL_VALUE_CORE_INPUT_REMAPPING_OPTIONS));
+   setObjectName("controlsDialog");
+   resize(760, 560);
+   m_scrollArea->setWidgetResizable(true);
+   dialogLayout->addWidget(m_scrollArea);
+   buildLayout();
+}
+
+ControlsDialog::~ControlsDialog()
+{
+   if (s_detect == this)
+      s_detect = NULL;
+}
+
+void ControlsDialog::hideEvent(QHideEvent *event)
+{
+   stopDetection();
+   QDialog::hideEvent(event);
+}
+
+void ControlsDialog::showEvent(QShowEvent *event)
+{
+   if (qt_dialog_restore_geometry(this, COMPANION_WINDOW_CONTROLS))
+      m_sized = true;
+   QDialog::showEvent(event);
+}
+
+void ControlsDialog::resizeEvent(QResizeEvent *event)
+{
+   QDialog::resizeEvent(event);
+   qt_dialog_persist_geometry(this, COMPANION_WINDOW_CONTROLS);
+}
+
+void ControlsDialog::moveEvent(QMoveEvent *event)
+{
+   QDialog::moveEvent(event);
+   qt_dialog_persist_geometry(this, COMPANION_WINDOW_CONTROLS);
+}
+
+/* Coming back from RetroArch's own menu, which may have changed them,
+ * shows the remaps as they are, in place: the click that brings the
+ * window back lands on the row it was aimed at. */
+void ControlsDialog::changeEvent(QEvent *event)
+{
+   if (     event->type() == QEvent::ActivationChange
+         && isActiveWindow()
+         && isVisible()
+         && s_detect != this)
+      refreshRows();
+   QDialog::changeEvent(event);
+}
+
+/* The first time it is opened it is made as big as what it shows,
+ * within the screen it is on. */
+void ControlsDialog::reload()
+{
+   buildLayout();
+   if (!m_sized && isVisible() && m_scrollArea->widget())
+   {
+      QScreen *screen = windowHandle() ? windowHandle()->screen()
+         : QGuiApplication::primaryScreen();
+      QSize want      = m_scrollArea->widget()->sizeHint()
+         + (size() - m_scrollArea->viewport()->size());
+      m_sized         = true;
+      if (screen)
+      {
+         QRect room = screen->availableGeometry();
+         want       = want.boundedTo(QSize(room.width()  * 9 / 10,
+                  room.height() * 9 / 10));
+      }
+      resize(want.expandedTo(size()));
+   }
+}
+
+void ControlsDialog::stopDetection()
+{
+   if (s_detect == this)
+      s_detect = NULL;
+   if (m_detectButton)
+      m_detectButton->setText(m_detectButton->property("idle").toString());
+   m_detectButton     = NULL;
+   m_detectDescriptor = RARCH_UNMAPPED;
+   m_detectFound      = -1;
+}
+
+/* Once a frame, as the menu's own "find" reads it: everything let go,
+ * then the first button pressed, set once it is let go again so that
+ * it acts on nothing else. A button before a stick, when both answer. */
+void ControlsDialog::detectIterate(void)
+{
+   ControlsDialog *dialog = s_detect;
+   uint32_t held;
+
+   if (!dialog)
+      return;
+   held = input_driver_user_controls_bound(dialog->m_detectUser);
+   if (dialog->m_detectFound >= 0)
+   {
+      if (held)
+         return;
+      if (dialog->m_detectKeyboard)
+         config_get_ptr()->uints.input_keymapper_ids[dialog->m_detectUser]
+            [dialog->m_detectFound] = dialog->m_detectDescriptor;
+      else
+         input_config_set_remap_id(dialog->m_detectUser,
+               (unsigned)dialog->m_detectFound, dialog->m_detectDescriptor);
+      dialog->stopDetection();
+      dialog->refreshRows();
+   }
+   else if (!dialog->m_detectReleased)
+   {
+      if (!held)
+         dialog->m_detectReleased = true;
+   }
+   else if (held)
+   {
+      unsigned id;
+      for (id = 0; id < RARCH_ANALOG_BIND_LIST_END; id++)
+         if (held & (1U << id))
+            break;
+      dialog->m_detectFound = (int)id;
+   }
+}
+
+void ControlsDialog::onPortChanged(int index)
+{
+   if (index < 0 || index >= MAX_USERS)
+      return;
+   m_selectedUser = (unsigned)index;
+   buildLayout();
+}
+
+/* as the menu's Mapped Port does */
+void ControlsDialog::onMappedPortChanged(int index)
+{
+   QComboBox *combo     = qobject_cast<QComboBox*>(sender());
+   settings_t *settings = config_get_ptr();
+   unsigned port;
+
+   if (!combo || index < 0)
+      return;
+   port = combo->itemData(index).toUInt();
+   if (port > MAX_USERS)
+      return;
+   settings->uints.input_remap_ports[m_selectedUser] = port;
+   input_first_press_set_by_hand(m_selectedUser);
+   input_remapping_update_port_map();
+   /* a core port left unused is set to no device */
+   command_event(CMD_EVENT_CONTROLLER_INIT, NULL);
+   buildLayout();
+}
+
+void ControlsDialog::onDeviceChanged(int index)
+{
+#ifdef HAVE_MENU
+   QComboBox *combo = qobject_cast<QComboBox*>(sender());
+   unsigned port    = input_remapping_user_port(m_selectedUser);
+
+   if (!combo || index < 0 || port >= MAX_USERS)
+      return;
+   menu_setting_libretro_device_set(port, combo->itemData(index).toUInt());
+   buildLayout();
+#else
+   (void)index;
+#endif
+}
+
+void ControlsDialog::onDetectClicked()
+{
+   QPushButton *button = qobject_cast<QPushButton*>(sender());
+
+   if (!button)
+      return;
+   stopDetection();
+   m_detectButton     = button;
+   m_detectDescriptor = button->property("descriptor").toUInt();
+   m_detectKeyboard   = button->property("keyboard").toBool();
+   m_detectUser       = m_selectedUser;
+   m_detectReleased   = false;
+   s_detect           = this;
+   button->setText(msg_hash_to_str(MENU_ENUM_LABEL_VALUE_QT_CONTROLS_DETECT));
+}
+
+/* no controller button gives the core input */
+void ControlsDialog::onClearClicked()
+{
+   QPushButton *button = qobject_cast<QPushButton*>(sender());
+   settings_t *settings = config_get_ptr();
+   unsigned descriptor, i;
+
+   if (!button)
+      return;
+   descriptor = button->property("descriptor").toUInt();
+   for (i = 0; i < RARCH_ANALOG_BIND_LIST_END; i++)
+      if (settings->uints.input_remap_ids[m_selectedUser][i] == descriptor)
+         input_config_set_remap_id(m_selectedUser, i, RARCH_UNMAPPED);
+   refreshRows();
+}
+
+/* the RetroPad's own input of the same number gives it, and no other */
+void ControlsDialog::onDefaultClicked()
+{
+   QPushButton *button = qobject_cast<QPushButton*>(sender());
+   settings_t *settings = config_get_ptr();
+   unsigned descriptor, i;
+
+   if (!button)
+      return;
+   descriptor = button->property("descriptor").toUInt();
+   if (descriptor >= RARCH_ANALOG_BIND_LIST_END)
+      return;
+   for (i = 0; i < RARCH_ANALOG_BIND_LIST_END; i++)
+      if (settings->uints.input_remap_ids[m_selectedUser][i] == descriptor)
+         input_config_set_remap_id(m_selectedUser, i, RARCH_UNMAPPED);
+   input_config_set_remap_id(m_selectedUser, descriptor, descriptor);
+   refreshRows();
+}
+
+/* a keyboard device's: no controller button gives the key */
+void ControlsDialog::onKeyClearClicked()
+{
+   QPushButton *button  = qobject_cast<QPushButton*>(sender());
+   settings_t *settings = config_get_ptr();
+   unsigned key, i;
+
+   if (!button)
+      return;
+   key = button->property("descriptor").toUInt();
+   for (i = 0; i < RARCH_ANALOG_BIND_LIST_END; i++)
+      if (settings->uints.input_keymapper_ids[m_selectedUser][i] == key)
+         settings->uints.input_keymapper_ids[m_selectedUser][i] = RETROK_FIRST;
+   refreshRows();
+}
+
+void ControlsDialog::onSettingsClicked()
+{
+   m_settingsPage = !m_settingsPage;
+   buildLayout();
+}
+
+/* The menu's Manage Remap Files list, each entry running the menu's
+ * own action; loading and naming a file are asked for here. */
+void ControlsDialog::onManageClicked()
+{
+#ifdef HAVE_MENU
+   size_t i;
+   QAction *chosen;
+   QMenu menu(this);
+   QPushButton *anchor  = qobject_cast<QPushButton*>(sender());
+   settings_t *settings = config_get_ptr();
+   file_list_t *list    = (file_list_t*)calloc(1, sizeof(*list));
+
+   if (!anchor || !list)
+   {
+      free(list);
+      return;
+   }
+   menu_displaylist_parse_remap_file_manager_list(list,
+         settings->bools.remap_save_on_exit);
+   for (i = 0; i < list->size; i++)
+   {
+      const menu_file_list_cbs_t *cbs = (const menu_file_list_cbs_t*)
+         list->list[i].actiondata;
+      QString text;
+      if (!cbs || cbs->enum_idx == MENU_ENUM_LABEL_REMAP_FILE_INFO)
+         continue;
+      text = QString::fromUtf8(list->list[i].path);
+      if (     cbs->enum_idx == MENU_ENUM_LABEL_REMAP_FILE_LOAD
+            || cbs->enum_idx == MENU_ENUM_LABEL_REMAP_FILE_SAVE_AS)
+         text += QStringLiteral("...");
+      menu.addAction(text)->setData((qulonglong)i);
+   }
+
+   if ((chosen = menu.exec(anchor->mapToGlobal(QPoint(0, anchor->height())))))
+   {
+      const menu_file_list_cbs_t *cbs;
+      i   = (size_t)chosen->data().toULongLong();
+      cbs = (const menu_file_list_cbs_t*)list->list[i].actiondata;
+      if (cbs->enum_idx == MENU_ENUM_LABEL_REMAP_FILE_LOAD)
+      {
+         char dir[PATH_MAX_LENGTH];
+         const char *core_name = runloop_state_get_ptr()->system.info.library_name;
+         QString path;
+         /* the core's own remap folder, where the menu's saves go */
+         fill_pathname_join_special(dir,
+               settings->paths.directory_input_remapping,
+               core_name ? core_name : "", sizeof(dir));
+         if (!path_is_directory(dir))
+            strlcpy(dir, settings->paths.directory_input_remapping,
+                  sizeof(dir));
+         path = QFileDialog::getOpenFileName(this,
+               msg_hash_to_str(MENU_ENUM_LABEL_VALUE_REMAP_FILE_LOAD),
+               QString::fromUtf8(dir),
+               QStringLiteral("*") + QLatin1String(FILE_PATH_REMAP_EXTENSION));
+         if (!path.isEmpty())
+            menu_remap_file_load(path.toUtf8().constData());
+      }
+      else if (cbs->enum_idx == MENU_ENUM_LABEL_REMAP_FILE_SAVE_AS)
+      {
+         bool ok      = false;
+         QString name = QInputDialog::getText(this,
+               msg_hash_to_str(MENU_ENUM_LABEL_VALUE_REMAP_FILE_SAVE_AS),
+               msg_hash_to_str(MSG_INPUT_REMAP_FILENAME),
+               QLineEdit::Normal, QString(), &ok);
+         if (ok && !name.isEmpty())
+            menu_remap_file_save_as(name.toUtf8().constData());
+      }
+      else if (cbs->action_ok)
+         cbs->action_ok(list->list[i].path, list->list[i].label,
+               list->list[i].type, i, i);
+   }
+   file_list_free(list);
+   buildLayout();
+#endif
+}
+
+void ControlsDialog::buildSettingsPage(QVBoxLayout *outer)
+{
+#ifdef HAVE_MENU
+   QHBoxLayout *columns = new QHBoxLayout;
+   QVBoxLayout *left = new QVBoxLayout;
+   QVBoxLayout *right = new QVBoxLayout;
+   SettingsGroup *turboGroup = new SettingsGroup(
+         msg_hash_to_str(MENU_ENUM_LABEL_VALUE_INPUT_TURBO_FIRE_SETTINGS));
+   SettingsGroup *hapticGroup = new SettingsGroup(
+         msg_hash_to_str(MENU_ENUM_LABEL_VALUE_INPUT_HAPTIC_FEEDBACK_SETTINGS));
+   SettingsGroup *analogGroup = new SettingsGroup(
+         msg_hash_to_str(MENU_ENUM_LABEL_VALUE_QT_CONTROLS_ANALOG));
+   static const enum msg_hash_enums analogEntries[] = {
+      MENU_ENUM_LABEL_INPUT_BUTTON_AXIS_THRESHOLD,
+      MENU_ENUM_LABEL_INPUT_ANALOG_DEADZONE,
+      MENU_ENUM_LABEL_INPUT_ANALOG_TRIGGER_DEADZONE,
+      MENU_ENUM_LABEL_INPUT_ANALOG_OUTER_DEADZONE,
+      MENU_ENUM_LABEL_INPUT_ANALOG_ANTI_DEADZONE,
+      MENU_ENUM_LABEL_INPUT_ANALOG_RESPONSE_CURVE,
+      MENU_ENUM_LABEL_INPUT_ANALOG_SENSITIVITY
+   };
+
+   qt_settings_group_add_displaylist(turboGroup,
+         DISPLAYLIST_INPUT_TURBO_FIRE_SETTINGS_LIST,
+         NULL, 0, NULL, 0);
+   qt_settings_group_add_displaylist(hapticGroup,
+         DISPLAYLIST_INPUT_HAPTIC_FEEDBACK_SETTINGS_LIST,
+         NULL, 0, NULL, 0);
+   qt_settings_group_add_displaylist(analogGroup,
+         DISPLAYLIST_INPUT_SETTINGS_LIST,
+         NULL, 0, analogEntries, ARRAY_SIZE(analogEntries));
+
+   left->addWidget(turboGroup);
+   left->addWidget(hapticGroup);
+   right->addWidget(analogGroup);
+   left->addStretch();
+   right->addStretch();
+   columns->addLayout(left, 1);
+   columns->addLayout(right, 1);
+   outer->addLayout(columns);
+#else
+   outer->addWidget(new QLabel(msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NO_ITEMS)));
+#endif
+   outer->addStretch();
+}
+
+#ifdef HAVE_MENU
+/* A list as wide as its widest entry, rather than cut to its box's. */
+static void controls_combo_fit(QComboBox *combo)
+{
+   QAbstractItemView *view = combo->view();
+   combo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+   view->setTextElideMode(Qt::ElideNone);
+   view->setMinimumWidth(view->sizeHintForColumn(0)
+         + 2 * view->frameWidth()
+         + combo->style()->pixelMetric(QStyle::PM_ScrollBarExtent));
+}
+
+/* the controller input bound to @retro_id, after those in @mapped */
+static void controls_append_bind(QString *mapped, settings_t *settings,
+      unsigned user, unsigned retro_id)
+{
+   char bind[300];
+   bind[0] = '\0';
+   /* which controller input, not where its bind came from: a remap
+    * leaves an autoconfigured bind autoconfigured */
+   input_config_get_bind_string(settings, bind,
+         input_config_bind(user, retro_id),
+         input_config_get_bind_auto(user, retro_id),
+         input_config_bind_names(user, retro_id),
+         input_autoconf_bind_names(user, retro_id),
+         false, sizeof(bind));
+   if (!*bind)
+      return;
+   if (!mapped->isEmpty())
+      *mapped += QStringLiteral(", ");
+   *mapped += QString::fromUtf8(bind);
+}
+
+/* The controller inputs giving core input @d (a keyboard device's key
+ * @d), or the unbound mark. */
+static QString controls_mapped_text(settings_t *settings, unsigned user,
+      unsigned d, bool keyboard)
+{
+   unsigned retro_id;
+   QString mapped;
+   for (retro_id = 0; retro_id < RARCH_ANALOG_BIND_LIST_END; retro_id++)
+      if ((keyboard
+               ? settings->uints.input_keymapper_ids[user][retro_id]
+               : settings->uints.input_remap_ids[user][retro_id]) == d)
+         controls_append_bind(&mapped, settings, user, retro_id);
+   if (mapped.isEmpty())
+      mapped = QStringLiteral(RARCH_NO_BIND);
+   return mapped;
+}
+
+/* The port's row: which port it is, the core port it is mapped to,
+ * that port's device type and the analog to digital mode, all as the
+ * menu's Port Controls has them. */
+static void controls_port_row(ControlsDialog *dialog, QVBoxLayout *outer,
+      QWidget *contents, unsigned user, unsigned mapped_port)
+{
+   char s[NAME_MAX_LENGTH];
+   unsigned i;
+   settings_t *settings     = config_get_ptr();
+   QHBoxLayout *row         = new QHBoxLayout();
+   QComboBox *portCombo     = new QComboBox(contents);
+   QComboBox *mappedCombo   = new QComboBox(contents);
+   QComboBox *deviceCombo   = new QComboBox(contents);
+   rarch_setting_t *adc     = menu_setting_find_enum((enum msg_hash_enums)
+         (MENU_ENUM_LABEL_INPUT_PLAYER_ANALOG_DPAD_MODE + user));
+   const char *port_lbl     = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_PORT);
+   QFont font               = portCombo->font();
+
+   mappedCombo->addItem(msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NONE),
+         (uint)MAX_USERS);
+   for (i = 0; i < MAX_USERS; i++)
+   {
+      QString port;
+      snprintf(s, sizeof(s), "%s %u", port_lbl, i + 1);
+      port = QString::fromUtf8(s);
+      portCombo->addItem(port);
+      mappedCombo->addItem(port, (uint)i);
+   }
+   portCombo->setCurrentIndex((int)user);
+   font.setBold(true);
+   portCombo->setFont(font);
+   mappedCombo->setCurrentIndex(mappedCombo->findData(
+            (uint)settings->uints.input_remap_ports[user]));
+   snprintf(s, sizeof(s), msg_hash_to_str(MENU_ENUM_SUBLABEL_INPUT_REMAP_PORT),
+         user + 1);
+   mappedCombo->setToolTip(QString::fromUtf8(s));
+
+   if (mapped_port < MAX_USERS)
+   {
+      unsigned devices[128];
+      unsigned types   = libretro_device_get_size(devices,
+            ARRAY_SIZE(devices), mapped_port);
+      unsigned current = input_config_get_device(mapped_port);
+      for (i = 0; i < types; i++)
+      {
+         deviceCombo->addItem(QString::fromUtf8(
+                  menu_setting_libretro_device_name(mapped_port, devices[i])),
+               (uint)devices[i]);
+         if (devices[i] == current)
+            deviceCombo->setCurrentIndex((int)i);
+      }
+   }
+   else
+   {
+      deviceCombo->addItem(msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NONE));
+      deviceCombo->setEnabled(false);
+   }
+   deviceCombo->setToolTip(msg_hash_to_str(
+            MENU_ENUM_SUBLABEL_INPUT_DEVICE_TYPE));
+
+   controls_combo_fit(portCombo);
+   controls_combo_fit(mappedCombo);
+   controls_combo_fit(deviceCombo);
+   row->addWidget(portCombo);
+   row->addWidget(new QLabel(msg_hash_to_str(
+               MENU_ENUM_LABEL_VALUE_INPUT_REMAP_PORT), contents));
+   row->addWidget(mappedCombo);
+   row->addWidget(new QLabel(msg_hash_to_str(
+               MENU_ENUM_LABEL_VALUE_INPUT_DEVICE_TYPE), contents));
+   row->addWidget(deviceCombo);
+   if (adc)
+   {
+      row->addWidget(new QLabel(msg_hash_to_str(
+                  MENU_ENUM_LABEL_VALUE_INPUT_ADC_TYPE), contents));
+      UIntComboBox *adcCombo = new UIntComboBox(adc, contents);
+      controls_combo_fit(adcCombo);
+      row->addWidget(adcCombo);
+   }
+   row->addStretch();
+   outer->addLayout(row);
+
+   QObject::connect(portCombo, SIGNAL(currentIndexChanged(int)),
+         dialog, SLOT(onPortChanged(int)));
+   QObject::connect(mappedCombo, SIGNAL(currentIndexChanged(int)),
+         dialog, SLOT(onMappedPortChanged(int)));
+   QObject::connect(deviceCombo, SIGNAL(currentIndexChanged(int)),
+         dialog, SLOT(onDeviceChanged(int)));
+}
+
+/* the core's name and the controller the port's input comes from */
+static void controls_title_row(QFormLayout *form, QWidget *contents,
+      unsigned mapped_port)
+{
+   char name[NAME_MAX_LENGTH];
+   char s[NAME_MAX_LENGTH + 64];
+   const char *core_name  = runloop_state_get_ptr()->system.info.library_name;
+   const char *device     = input_config_get_device_display_name(mapped_port);
+   QWidget *titleWidget   = new QWidget(contents);
+   QHBoxLayout *title     = new QHBoxLayout(titleWidget);
+   QLabel *coreTitle      = new QLabel(QString::fromUtf8(
+            core_name ? core_name : ""), contents);
+   QLabel *controller;
+   QFont font             = coreTitle->font();
+   size_t _len            = 0;
+
+   if (!device || !*device)
+      device = input_config_get_device_name(mapped_port);
+   name[0] = '\0';
+   if (device && *device)
+   {
+      _len  = strlcpy(name, device, sizeof(name));
+      if (_len < sizeof(name))
+         _len += input_config_get_device_tag(mapped_port, true,
+               name + _len, sizeof(name) - _len);
+      if (     !input_config_get_device_autoconfigured(mapped_port)
+            && _len < sizeof(name))
+         snprintf(name + _len, sizeof(name) - _len, " (%s)",
+               msg_hash_to_str(MENU_ENUM_LABEL_VALUE_PORT_DEVICE_NO_PROFILE));
+      snprintf(s, sizeof(s), msg_hash_to_str(
+               MENU_ENUM_LABEL_VALUE_QT_CONTROLS_DEVICE_ON_PORT),
+            name, mapped_port + 1);
+   }
+   else
+      snprintf(s, sizeof(s), msg_hash_to_str(
+               MENU_ENUM_LABEL_VALUE_QT_CONTROLS_NO_DEVICE_ON_PORT),
+            mapped_port + 1);
+
+   controller = new QLabel(QString::fromUtf8(s), titleWidget);
+   font.setBold(true);
+   controller->setFont(font);
+   controller->setAlignment(Qt::AlignCenter);
+   font.setPointSize(font.pointSize() + 1);
+   coreTitle->setFont(font);
+   title->setContentsMargins(0, 0, 0, 0);
+   title->addWidget(controller, 1);
+   /* centred over the input buttons, the Clear and Default columns
+    * aside */
+   title->addSpacing(180);
+   form->addRow(coreTitle, titleWidget);
+}
+
+/* A joypad's: a row per input the core describes, with the controller
+ * buttons that give it. */
+static bool controls_joypad_rows(ControlsDialog *dialog, QFormLayout *form,
+      QWidget *contents, unsigned user, unsigned mapped_port)
+{
+   unsigned j;
+   bool any                 = false;
+   settings_t *settings     = config_get_ptr();
+   rarch_system_info_t *sys = &runloop_state_get_ptr()->system;
+
+   for (j = 0; j < RARCH_CUSTOM_BIND_LIST_END; j++)
+   {
+      QString label, mapped;
+      QHBoxLayout *row;
+      QPushButton *button, *clear;
+      unsigned d       = (j < RARCH_ANALOG_BIND_LIST_END)
+         ? input_config_bind_order[j] : j;
+      const char *desc = sys->input_desc_btn[mapped_port][d];
+
+      if (!desc || !*desc)
+         continue;
+      any   = true;
+      label = QString::fromUtf8(desc);
+      /* the sticks' and the rest past the buttons, by direction */
+      if (d >= RARCH_FIRST_CUSTOM_BIND)
+         label += QLatin1Char((d % 2) == 0 ? '+' : '-');
+
+      mapped = controls_mapped_text(settings, user, d, false);
+
+      row    = new QHBoxLayout();
+      button = new QPushButton(mapped, contents);
+      clear  = new QPushButton(msg_hash_to_str(
+               MENU_ENUM_LABEL_VALUE_CLEAR_SETTING), contents);
+      button->setProperty("descriptor", d);
+      button->setProperty("idle", mapped);
+      button->setToolTip(msg_hash_to_str(
+               MENU_ENUM_LABEL_VALUE_QT_CONTROLS_DETECT_TIP));
+      clear->setProperty("descriptor", d);
+      QObject::connect(button, SIGNAL(clicked()), dialog,
+            SLOT(onDetectClicked()));
+      QObject::connect(clear, SIGNAL(clicked()), dialog,
+            SLOT(onClearClicked()));
+      row->addWidget(button, 1);
+      row->addWidget(clear);
+      if (d < RARCH_ANALOG_BIND_LIST_END)
+      {
+         QPushButton *reset = new QPushButton(msg_hash_to_str(
+                  MENU_ENUM_LABEL_VALUE_QT_BIND_DEFAULT), contents);
+         reset->setProperty("descriptor", d);
+         QObject::connect(reset, SIGNAL(clicked()), dialog,
+               SLOT(onDefaultClicked()));
+         row->addWidget(reset);
+      }
+      form->addRow(label, row);
+   }
+   return any;
+}
+
+/* A keyboard device's: a row per key, with the controller buttons that
+ * give it, set as a joypad's are. There is no default: unmapped is the
+ * menu's. */
+static void controls_keyboard_rows(ControlsDialog *dialog,
+      QFormLayout *form, QWidget *contents, unsigned user)
+{
+   unsigned k;
+   settings_t *settings = config_get_ptr();
+
+   for (k = 0; k < RARCH_MAX_KEYS; k++)
+   {
+      QString mapped;
+      QHBoxLayout *row;
+      QPushButton *button, *clear;
+      unsigned key     = key_descriptors[k].key;
+      const char *name = key_descriptors[k].desc;
+
+      if (!name || !*name || key == RETROK_FIRST)
+         continue;
+      mapped = controls_mapped_text(settings, user, key, true);
+
+      row    = new QHBoxLayout();
+      button = new QPushButton(mapped, contents);
+      clear  = new QPushButton(msg_hash_to_str(
+               MENU_ENUM_LABEL_VALUE_CLEAR_SETTING), contents);
+      button->setProperty("descriptor", key);
+      button->setProperty("keyboard", true);
+      button->setProperty("idle", mapped);
+      button->setToolTip(msg_hash_to_str(
+               MENU_ENUM_LABEL_VALUE_QT_CONTROLS_DETECT_TIP));
+      clear->setProperty("descriptor", key);
+      QObject::connect(button, SIGNAL(clicked()), dialog,
+            SLOT(onDetectClicked()));
+      QObject::connect(clear, SIGNAL(clicked()), dialog,
+            SLOT(onKeyClearClicked()));
+      row->addWidget(button, 1);
+      row->addWidget(clear);
+      form->addRow(QString::fromUtf8(name), row);
+   }
+}
+#endif
+
+void ControlsDialog::buildLayout()
+{
+   QWidget *contents           = new QWidget();
+   QVBoxLayout *outer          = new QVBoxLayout(contents);
+   QHBoxLayout *top            = new QHBoxLayout();
+   QPushButton *settingsButton = new QPushButton(msg_hash_to_str(
+            m_settingsPage
+            ? MENU_ENUM_LABEL_VALUE_BASIC_MENU_CONTROLS_BACK
+            : MENU_ENUM_LABEL_VALUE_SETTINGS_TAB), contents);
+
+   stopDetection();
+   if (m_selectedUser >= MAX_USERS)
+      m_selectedUser = 0;
+   settingsButton->setAutoDefault(false);
+   connect(settingsButton, SIGNAL(clicked()), this, SLOT(onSettingsClicked()));
+
+   if (m_settingsPage)
+   {
+      top->addStretch();
+      top->addWidget(settingsButton);
+      outer->addLayout(top);
+      buildSettingsPage(outer);
+   }
+   else
+   {
+#ifdef HAVE_MENU
+      char s[PATH_MAX_LENGTH];
+      unsigned device;
+      unsigned user               = m_selectedUser;
+      unsigned mapped_port        = input_remapping_user_port(user);
+      settings_t *settings        = config_get_ptr();
+      runloop_state_t *runloop_st = runloop_state_get_ptr();
+      const char *remapfile       = runloop_st->name.remapfile;
+      QPushButton *manage         = new QPushButton(msg_hash_to_str(
+               MENU_ENUM_LABEL_VALUE_REMAP_FILE_MANAGER_LIST), contents);
+      QFormLayout *form           = new QFormLayout();
+
+      snprintf(s, sizeof(s), "%s: %s",
+            msg_hash_to_str(MENU_ENUM_LABEL_VALUE_REMAP_FILE_INFO),
+            (remapfile && *remapfile)
+            ? path_basename_nocompression(remapfile)
+            : msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NONE));
+      m_remapLabel = new QLabel(QString::fromUtf8(s), contents);
+      top->addWidget(m_remapLabel, 1);
+      manage->setAutoDefault(false);
+      top->addWidget(manage);
+      top->addWidget(settingsButton);
+      outer->addLayout(top);
+      connect(manage, SIGNAL(clicked()), this, SLOT(onManageClicked()));
+
+      controls_port_row(this, outer, contents, user, mapped_port);
+
+      m_builtCore   = runloop_st->system.info.library_name;
+      m_builtPort   = mapped_port;
+      m_builtDevice = (mapped_port < MAX_USERS)
+         ? settings->uints.input_libretro_device[mapped_port]
+         : RETRO_DEVICE_NONE;
+      device        = m_builtDevice & RETRO_DEVICE_MASK;
+      if (mapped_port < MAX_USERS)
+         controls_title_row(form, contents, mapped_port);
+      if (device == RETRO_DEVICE_KEYBOARD)
+         controls_keyboard_rows(this, form, contents, user);
+      else if (   (device != RETRO_DEVICE_JOYPAD && device != RETRO_DEVICE_ANALOG)
+               || !controls_joypad_rows(this, form, contents, user, mapped_port))
+         form->addRow(new QLabel(msg_hash_to_str(
+                     MENU_ENUM_LABEL_VALUE_QT_CONTROLS_NO_MAPPING), contents));
+      outer->addLayout(form);
+#else
+      top->addStretch();
+      top->addWidget(settingsButton);
+      outer->addLayout(top);
+      outer->addWidget(new QLabel(msg_hash_to_str(
+                  MENU_ENUM_LABEL_VALUE_NO_ITEMS), contents));
+#endif
+      outer->addStretch();
+   }
+
+   /* in the same place in the list as before */
+   {
+      int x = m_scrollArea->horizontalScrollBar()->value();
+      int y = m_scrollArea->verticalScrollBar()->value();
+      if (m_scrollArea->widget())
+         m_scrollArea->takeWidget()->deleteLater();
+      m_scrollArea->setWidget(contents);
+      m_scrollArea->horizontalScrollBar()->setValue(x);
+      m_scrollArea->verticalScrollBar()->setValue(y);
+   }
+}
+
+/* The rows' controller inputs and the active remap file as they are
+ * now, without building the rows again; built again only for another
+ * core, mapped port or device type. */
+void ControlsDialog::refreshRows()
+{
+#ifdef HAVE_MENU
+   int i;
+   char s[PATH_MAX_LENGTH];
+   QList<QPushButton*> buttons;
+   settings_t *settings        = config_get_ptr();
+   runloop_state_t *runloop_st = runloop_state_get_ptr();
+   const char *remapfile       = runloop_st->name.remapfile;
+   unsigned mapped_port        = input_remapping_user_port(m_selectedUser);
+   unsigned device             = (mapped_port < MAX_USERS)
+      ? settings->uints.input_libretro_device[mapped_port]
+      : RETRO_DEVICE_NONE;
+
+   if (     m_settingsPage
+         || !m_scrollArea->widget()
+         || m_builtCore   != runloop_st->system.info.library_name
+         || m_builtPort   != mapped_port
+         || m_builtDevice != device)
+   {
+      buildLayout();
+      return;
+   }
+   if (m_remapLabel)
+   {
+      snprintf(s, sizeof(s), "%s: %s",
+            msg_hash_to_str(MENU_ENUM_LABEL_VALUE_REMAP_FILE_INFO),
+            (remapfile && *remapfile)
+            ? path_basename_nocompression(remapfile)
+            : msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NONE));
+      m_remapLabel->setText(QString::fromUtf8(s));
+   }
+   buttons = m_scrollArea->widget()->findChildren<QPushButton*>();
+   for (i = 0; i < buttons.size(); i++)
+   {
+      QPushButton *button = buttons.at(i);
+      QString mapped;
+      if (!button->property("idle").isValid() || button == m_detectButton)
+         continue;
+      mapped = controls_mapped_text(settings, m_selectedUser,
+            button->property("descriptor").toUInt(),
+            button->property("keyboard").toBool());
+      button->setProperty("idle", mapped);
+      button->setText(mapped);
+   }
+#else
+   buildLayout();
+#endif
+}
+
 CoreOptionsDialog::CoreOptionsDialog(QWidget *parent) :
    QDialog(parent)
    ,m_layout()
@@ -3598,9 +4628,23 @@ CoreOptionsDialog::CoreOptionsDialog(QWidget *parent) :
 
 CoreOptionsDialog::~CoreOptionsDialog() { }
 
+void CoreOptionsDialog::showEvent(QShowEvent *event)
+{
+   qt_dialog_restore_geometry(this, COMPANION_WINDOW_CORE_OPTIONS);
+   QDialog::showEvent(event);
+}
+
+void CoreOptionsDialog::moveEvent(QMoveEvent *event)
+{
+   QDialog::moveEvent(event);
+   qt_dialog_persist_geometry(this, COMPANION_WINDOW_CORE_OPTIONS);
+}
+
 void CoreOptionsDialog::resizeEvent(QResizeEvent *event)
 {
    QDialog::resizeEvent(event);
+
+   qt_dialog_persist_geometry(this, COMPANION_WINDOW_CORE_OPTIONS);
 
    if (!m_scrollArea)
       return;
@@ -4010,9 +5054,23 @@ ShaderParamsDialog::~ShaderParamsDialog()
 {
 }
 
+void ShaderParamsDialog::showEvent(QShowEvent *event)
+{
+   qt_dialog_restore_geometry(this, COMPANION_WINDOW_SHADER_PARAMS);
+   QDialog::showEvent(event);
+}
+
+void ShaderParamsDialog::moveEvent(QMoveEvent *event)
+{
+   QDialog::moveEvent(event);
+   qt_dialog_persist_geometry(this, COMPANION_WINDOW_SHADER_PARAMS);
+}
+
 void ShaderParamsDialog::resizeEvent(QResizeEvent *event)
 {
    QDialog::resizeEvent(event);
+
+   qt_dialog_persist_geometry(this, COMPANION_WINDOW_SHADER_PARAMS);
 
    if (!m_scrollArea)
       return;
@@ -6366,10 +7424,11 @@ QWidget *AudioPage::widget()
                static_cast<void (QSpinBox::*)(int)>(&QSpinBox::valueChanged),
                [midiVolume, slider](int value)
                {
-                  QSignalBlocker block(slider);
+                  bool blocked = slider->blockSignals(true);
                   *midiVolume->value.target.unsigned_integer = (unsigned)value;
                   setting_generic_handle_change(midiVolume);
                   slider->setValue(value);
+                  slider->blockSignals(blocked);
                });
          midiVolumeLayout->addWidget(slider, 1);
          midiVolumeLayout->addWidget(spinBox);
@@ -6555,7 +7614,7 @@ QWidget *UserBindsPage::widget()
             keybind, auto_bind,
             input_config_bind_names(p, retro_id),
             input_autoconf_bind_names(p, retro_id),
-            sizeof(descriptor));
+            true, sizeof(descriptor));
 
          QString label = msg_hash_to_str(input_config_bind_label(retro_id));
 
@@ -8026,6 +9085,9 @@ QWidget *VideoPage::widget()
    CheckableSettingsGroup *windowCustomSizeGroup =
       new CheckableSettingsGroup(MENU_ENUM_LABEL_VIDEO_WINDOW_CUSTOM_SIZE_ENABLE);
 #endif
+   CheckableSettingsGroup *windowFitDisplayGroup =
+      new CheckableSettingsGroup(MENU_ENUM_LABEL_VIDEO_WINDOW_FIT_DISPLAY);
+   FormLayout *windowFitDisplayForm = new FormLayout;
    QHBoxLayout *fullscreenSizeLayout = new QHBoxLayout;
    FormLayout *leftFullscreenSizeForm = new FormLayout;
    FormLayout *rightFullscreenSizeForm = new FormLayout;
@@ -8067,6 +9129,9 @@ QWidget *VideoPage::widget()
 #else
       MENU_ENUM_LABEL_VIDEO_WINDOW_CUSTOM_SIZE_ENABLE,
 #endif
+      MENU_ENUM_LABEL_VIDEO_WINDOW_FIT_DISPLAY,
+      MENU_ENUM_LABEL_VIDEO_WINDOW_FIT_ASPECT_RATIO_INDEX,
+      MENU_ENUM_LABEL_VIDEO_WINDOW_FIT_MARGIN,
       MENU_ENUM_LABEL_VIDEO_SCALE,
       MENU_ENUM_LABEL_VIDEO_WINDOW_WIDTH,
       MENU_ENUM_LABEL_VIDEO_WINDOW_HEIGHT,
@@ -8137,10 +9202,10 @@ QWidget *VideoPage::widget()
       {
          /* Format straight into the QString the combo keeps, instead of
           * a stack buffer that addItem() then copies and converts. */
-         m_resolutionCombo->addItem(QString::asprintf("%dx%d (%d Hz)",
-               VIDEO_SCALE_W(resolutionList[i].dims),
-               VIDEO_SCALE_H(resolutionList[i].dims),
-               resolutionList[i].refreshrate));
+         m_resolutionCombo->addItem(QString("%1x%2 (%3 Hz)")
+               .arg((int)VIDEO_SCALE_W(resolutionList[i].dims))
+               .arg((int)VIDEO_SCALE_H(resolutionList[i].dims))
+               .arg((int)resolutionList[i].refreshrate));
          if (resolutionList[i].current)
             m_resolutionCombo->setCurrentIndex((int)i);
       }
@@ -8216,6 +9281,11 @@ QWidget *VideoPage::widget()
    windowedCustomSizeLayout->addLayout(rightWindowedCustomSizeForm);
    windowCustomSizeGroup->addRow(windowedCustomSizeLayout);
    windowedGroup->addRow(windowCustomSizeGroup);
+   windowFitDisplayGroup->add(MENU_ENUM_LABEL_VIDEO_WINDOW_FIT_ASPECT_RATIO_INDEX);
+   windowFitDisplayForm->addRow("Margin:",
+         new UIntSpinBox(MENU_ENUM_LABEL_VIDEO_WINDOW_FIT_MARGIN));
+   windowFitDisplayGroup->addRow(windowFitDisplayForm);
+   windowedGroup->addRow(windowFitDisplayGroup);
 
    /* Keep the dependent VSync and hard-sync controls grouped with their
     * master switches. The remaining synchronization settings come from the

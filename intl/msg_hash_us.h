@@ -6290,6 +6290,12 @@ MSG_HASH(MENU_ENUM_LABEL_VALUE_##T, us) \
 MSG_HASH(MENU_ENUM_SUBLABEL_##T, sub)
 #define S_UINT_NS(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, us) \
 MSG_HASH(MENU_ENUM_LABEL_VALUE_##T, us)
+#define S_BOOL_EX(f, T, n, d, sd, df, c, ok, rp, sta, sel, lf, rt, ui, us, sub) \
+MSG_HASH(MENU_ENUM_LABEL_VALUE_##T, us) \
+MSG_HASH(MENU_ENUM_SUBLABEL_##T, sub)
+#define S_UINT_EX(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, sta, sel, lf, rt, ui, us, sub) \
+MSG_HASH(MENU_ENUM_LABEL_VALUE_##T, us) \
+MSG_HASH(MENU_ENUM_SUBLABEL_##T, sub)
 #define S_INT(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, us, sub) \
 MSG_HASH(MENU_ENUM_LABEL_VALUE_##T, us) \
 MSG_HASH(MENU_ENUM_SUBLABEL_##T, sub)
@@ -6306,6 +6312,8 @@ MSG_HASH(MENU_ENUM_LABEL_VALUE_##T, us)
 #undef S_UINT
 #undef S_UINT_AT_EX
 #undef S_UINT_NS
+#undef S_BOOL_EX
+#undef S_UINT_EX
 #undef S_INT
 #undef S_INT_NS
 #undef S_FLOAT
@@ -7392,7 +7400,7 @@ MSG_HASH(
    )
 MSG_HASH(
    MENU_ENUM_SUBLABEL_VIDEO_SWAPCHAIN_BIT_DEPTH,
-   "Bit depth of the final output surface when HDR is off. 10-bit removes banding introduced by shaders that darken the image heavily, such as CRT beam profiles and aperture grille masks. Falls back to 8-bit if the display or compositor does not offer it. Ignored while HDR is enabled, which selects its own format."
+   "Bit depth of the final output surface when HDR is off. 10-bit removes banding introduced by shaders that darken the image heavily, such as CRT beam profiles and aperture grille masks. Falls back to 8-bit if the display or compositor does not offer it. Ignored while HDR is enabled, which selects its own format. Screens on other displays that cannot show HDR still use it."
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_VIDEO_SWAPCHAIN_BIT_DEPTH_AUTO,
@@ -7987,7 +7995,7 @@ MSG_HASH(
    )
 MSG_HASH(
    MENU_ENUM_SUBLABEL_VIDEO_WINDOWS_ENABLE_ANDROID,
-   "Let game screens and the menu use other displays. Off keeps everything in one window."
+   "Let game screens and the menu use other displays. Off keeps everything in one window. With HDR on, Android may leave a second screen dimmer; raise its brightness to match."
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_SETTINGS,
@@ -25954,6 +25962,17 @@ MSG_HASH(
    "Cheat File (Append)"
    )
 
+/* Quick Menu > Cheats > Load Cheat File (Replace) and (Append) */
+
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_CHEAT_FILES_USER,
+   "User Cheats"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_CHEAT_FILES_DOWNLOADED,
+   "Downloaded Cheats"
+   )
+
 /* Quick Menu > Cheats > Cheat Details */
 
 MSG_HASH(
@@ -26089,7 +26108,7 @@ MSG_HASH(
    )
 MSG_HASH(
    MENU_ENUM_SUBLABEL_DISK_INDEX,
-   "Choose current disc from list of available images. Virtual disc tray can stay closed."
+   "Choose a disc from the available images. With the tray open, insert it after selecting. With Auto Insert Selected Disc disabled, eject the disc first."
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_DISK_TRAY_EJECT,
@@ -26106,6 +26125,14 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_SUBLABEL_DISK_TRAY_INSERT,
    "Close virtual disc tray."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_DISK_INSERT_PENDING,
+   "Resume to Insert Disc"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_DISK_INSERT_PENDING,
+   "Resume content to complete the automatic disc change."
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_DISK_IMAGE_APPEND,
@@ -31216,6 +31243,10 @@ MSG_HASH(
    "Evergarden"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_COLOR_THEME_OMARCHY,
+   "Omarchy"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_VALUE_OZONE_COLOR_THEME_SOLARIZED_DARK,
    "Solarized Dark"
    )
@@ -31833,6 +31864,22 @@ MSG_HASH(
    "Log"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_SHORTCUTS,
+   "Shortcuts"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_SHORTCUTS_REMOVE,
+   "Remove from Shortcuts"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_SHORTCUTS_ADD,
+   "Add to Shortcuts"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_SHORTCUTS_PIN,
+   "Pin to Shortcuts"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_VALUE_QT_ITEMS_COUNT,
    "%1 items"
    )
@@ -32287,6 +32334,30 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_QT_BIND_DEFAULT,
    "Default"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_CONTROLS_ANALOG,
+   "Analog"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_CONTROLS_DETECT,
+   "Press a controller button"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_CONTROLS_DETECT_TIP,
+   "Click, then press the controller button that gives this input."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_CONTROLS_NO_MAPPING,
+   "No inputs to map for this device type."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_CONTROLS_DEVICE_ON_PORT,
+   "%s on port %u"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_CONTROLS_NO_DEVICE_ON_PORT,
+   "No controller on port %u"
    )
 
 /* Unsorted */
@@ -34683,6 +34754,10 @@ MSG_HASH(
 MSG_HASH(
    MSG_DISK_CLOSED,
    "Closed virtual disc tray."
+   )
+MSG_HASH(
+   MSG_DISK_EJECT_BEFORE_SELECTING,
+   "Eject the disc before selecting another one."
    )
 MSG_HASH(
    MSG_VIRTUAL_DISK_TRAY_CLOSE,

@@ -46,6 +46,7 @@
 #include <QList>
 #include <QInputDialog>
 #include <QMimeData>
+#include <QDrag>
 #include <QProgressDialog>
 #include <QDragEnterEvent>
 #include <QDropEvent>
@@ -56,6 +57,7 @@
 #include <QAtomicInt>
 #include <QSharedPointer>
 #include <algorithm>
+#include <limits.h>
 
 #include "ui_qt.h"
 
@@ -87,6 +89,7 @@ extern "C" {
 #include "../../command.h"
 #include "../ui_companion_driver.h"
 #include "../companion/companion_core.h"
+#include "../companion/companion_dock.h"
 
 /* The shared companion core owned by the running Qt companion (see
  * ui_companion_qt_init); MainWindow and LoadCoreWindow issue their
@@ -131,6 +134,10 @@ companion_core_t *ui_companion_qt_core(void)
 #ifdef HAVE_WAYLAND
 #include "../../gfx/common/wayland_common.h"
 #include <compat/strl.h>
+#endif
+
+#if defined(_WIN32) && !defined(_XBOX) && !defined(__WINRT__)
+#include "../../gfx/common/win32_common.h"
 #endif
 
 #ifndef CXX_BUILD
@@ -230,12 +237,10 @@ static void qt_dock_configure(QDockWidget *dock,
  * dock list and its keys are companion_dock_id / companion_dock_key.)
  * Every dock has its own row, the four thumbnail docks included, so
  * pulling Screenshots out of the thumbnail tabs into its own dock is
- * remembered. Docks are re-added to their saved side in slot order
- * (order field, then list order), which is what stacks them the way
- * they were, then tabbed as saved, then sized. This replaces the
- * QMainWindow::saveState() byte-array blob the old retroarch_qt.cfg
- * carried: readable, survives docks being added or renamed, and the
- * native companions honour the same rows. */
+ * remembered. companion_dock_from_rows() and companion_dock_to_rows()
+ * turn the rows into the layout and back, for every companion. This
+ * replaces the QMainWindow::saveState() blob the old retroarch_qt.cfg
+ * carried: readable, and survives docks being added or renamed. */
 #define QT_DOCK_COUNT COMPANION_DOCK_COUNT
 
 /* The Load Core picker never opens smaller than this (logical px);
@@ -253,25 +258,14 @@ static const char * const qt_dock_object_names[QT_DOCK_COUNT] = {
    "thumbnail3Dock",
    "thumbnail4Dock",
    "coreInfoDock",
-   "logDock"
+   "logDock",
+   "shortcutsDock"
 };
 
 /* settings_t row for dock @i. */
 static char *qt_dock_row(settings_t *settings, int i, size_t *len)
 {
    return companion_dock_row(settings, (enum companion_dock_id)i, len);
-}
-
-static enum companion_dock_area qt_dock_area_to_core(Qt::DockWidgetArea area)
-{
-   switch (area)
-   {
-      case Qt::RightDockWidgetArea:  return COMPANION_DOCK_RIGHT;
-      case Qt::TopDockWidgetArea:    return COMPANION_DOCK_TOP;
-      case Qt::BottomDockWidgetArea: return COMPANION_DOCK_BOTTOM;
-      default:                       break;
-   }
-   return COMPANION_DOCK_LEFT;
 }
 
 static Qt::DockWidgetArea qt_dock_area_from_core(enum companion_dock_area area)
@@ -284,15 +278,6 @@ static Qt::DockWidgetArea qt_dock_area_from_core(enum companion_dock_area area)
       default:                    break;
    }
    return Qt::LeftDockWidgetArea;
-}
-
-static int qt_dock_index_of(const char *key)
-{
-   int i;
-   for (i = 0; i < QT_DOCK_COUNT; i++)
-      if (string_is_equal(key, companion_dock_key((enum companion_dock_id)i)))
-         return i;
-   return -1;
 }
 
 /* Where along its side a docked dock sits: the top edge on the left and
@@ -321,137 +306,141 @@ static bool qt_dock_laid_out(QDockWidget *dock)
       && !dock->visibleRegion().isEmpty();
 }
 
-/* The slot of @self on its side: how many distinct positions of laid-out
- * docks on that side lie before it. A tab that is not raised, or a
- * hidden dock, has no position of its own: it takes its group's when a
- * tab of the group is laid out, else the slot after the last (where it
- * would land if shown). */
-static int qt_dock_slot(QMainWindow *win, QDockWidget * const *docks,
-      int self)
+#if (QT_VERSION >= QT_VERSION_CHECK(5, 6, 0))
+/* The height of the tab bar of @dock's group: resizeDocks() sizes the
+ * whole slot, tab bar included, while height() is the dock alone. The
+ * dock tab bars are direct QTabBar children of the main window, flush
+ * against the group (below by default). */
+static int qt_dock_tab_bar_height(QMainWindow *win, QDockWidget *dock)
 {
-   QDockWidget *dock       = docks[self];
-   Qt::DockWidgetArea area = win->dockWidgetArea(dock);
-   int pos                 = 0;
-   int order               = 0;
-   bool have_pos           = qt_dock_laid_out(dock);
-   int i, j;
+   int i;
+   QList<QTabBar*> bars = win->findChildren<QTabBar*>();
+   QRect dg             = dock->geometry();
 
-   if (have_pos)
-      pos = qt_dock_along_side(win, dock);
+   for (i = 0; i < bars.count(); i++)
+   {
+      QTabBar *tb = bars.at(i);
+      QRect    tg;
+      if (tb->parentWidget() != win || !tb->isVisible())
+         continue;
+      tg = tb->geometry();
+      if (tg.left() > dg.right() || tg.right() < dg.left())
+         continue;
+      if (     (tg.top() >= dg.bottom() && tg.top() <= dg.bottom() + 4)
+            || (tg.bottom() <= dg.top() && tg.bottom() >= dg.top() - 4))
+         return tb->height();
+   }
+   return 0;
+}
+#endif
+
+/* Add @head's slot to side @side of @l: @head and the docks tabbed with
+ * it. A laid-out @head is the raised tab and gives the slot its size; a
+ * hidden slot keeps the size its row already has. */
+static void qt_dock_add_slot(QMainWindow *win, QDockWidget * const *docks,
+      companion_dock_layout_t *l, bool *placed, int side, int head,
+      bool laid_out)
+{
+   companion_dock_slot_t *slot = &l->slot[side][l->nslots[side]++];
+   QList<QDockWidget*> tabs    = win->tabifiedDockWidgets(docks[head]);
+   bool vertical               = (   side == COMPANION_DOCK_LEFT
+                                  || side == COMPANION_DOCK_RIGHT);
+   int along, across, i;
+
+   slot->members[slot->n++] = (unsigned char)head;
+   placed[head]             = true;
+   l->area[head]            = (unsigned char)side;
+   for (i = 0; i < QT_DOCK_COUNT; i++)
+      if (!placed[i] && docks[i] && tabs.contains(docks[i]))
+      {
+         slot->members[slot->n++] = (unsigned char)i;
+         placed[i]                = true;
+         l->area[i]               = (unsigned char)side;
+      }
+
+   if (laid_out)
+   {
+      along  = vertical ? docks[head]->height() : docks[head]->width();
+      across = vertical ? docks[head]->width()  : docks[head]->height();
+#if (QT_VERSION >= QT_VERSION_CHECK(5, 6, 0))
+      /* sizeDocks() hands a tab group's size to resizeDocks(). */
+      if (slot->n > 1)
+      {
+         if (vertical)
+            along  += qt_dock_tab_bar_height(win, docks[head]);
+         else
+            across += qt_dock_tab_bar_height(win, docks[head]);
+      }
+#endif
+      slot->size = along;
+      if (across > l->side_size[side])
+         l->side_size[side] = across;
+   }
    else
    {
-      QList<QDockWidget*> tabs = win->tabifiedDockWidgets(dock);
-      for (i = 0; i < tabs.count(); i++)
-         if (qt_dock_laid_out(tabs.at(i)))
-         {
-            pos      = qt_dock_along_side(win, tabs.at(i));
-            have_pos = true;
-            break;
-         }
+      size_t len;
+      companion_dock_state_t old;
+      if (     companion_dock_row_parse(qt_dock_row(config_get_ptr(), head, &len), &old)
+            && (int)old.area == side)
+         slot->size = vertical ? (int)VIDEO_SCALE_H(old.dims)
+                               : (int)VIDEO_SCALE_W(old.dims);
    }
-   /* Count the distinct positions before ours (all of them when we
-    * have none); tabs of one group share one. */
-   for (i = 0; i < QT_DOCK_COUNT; i++)
-   {
-      int p;
-      if (     !docks[i] || i == self || !qt_dock_laid_out(docks[i])
-            || win->dockWidgetArea(docks[i]) != area)
-         continue;
-      p = qt_dock_along_side(win, docks[i]);
-      if (have_pos && p >= pos)
-         continue;
-      for (j = 0; j < i; j++)
-         if (     docks[j] && j != self && qt_dock_laid_out(docks[j])
-               && win->dockWidgetArea(docks[j]) == area
-               && qt_dock_along_side(win, docks[j]) == p)
-            break;
-      if (j == i)
-         order++;
-   }
-   return order;
 }
 
-/* Format @dock's placement into @s (companion_dock_row_format). @docks
- * is the full list so the tabbed_with partner can be looked up. */
-static void qt_dock_state_write(QMainWindow *win, QDockWidget * const *docks,
-      int self, char *s, size_t len)
+/* The window's docks as the shared layout: each side's laid-out docks in
+ * their order on screen with their tab groups, then the ones hidden
+ * there; floating docks at their client rects (geometry(), which the
+ * restore's setGeometry() takes back: pos() is the frame corner). */
+static void qt_dock_read_layout(QMainWindow *win, QDockWidget * const *docks,
+      companion_dock_layout_t *l)
 {
-   companion_dock_state_t st;
-   QDockWidget *dock = docks[self];
-   int i;
+   bool placed[QT_DOCK_COUNT];
+   int i, j, side;
 
-   memset(&st, 0, sizeof(st));
-   st.area   = dock->isFloating() ? COMPANION_DOCK_FLOAT
-      : qt_dock_area_to_core(win->dockWidgetArea(dock));
-   st.shown  = dock->isVisible();
-   st.dims   = VIDEO_SCALE_PACK(dock->width(), dock->height());
-   if (!dock->isFloating())
-      st.order = qt_dock_slot(win, docks, self);
-   if (dock->isFloating())
+   memset(l, 0, sizeof(*l));
+   for (i = 0; i < QT_DOCK_COUNT; i++)
    {
-      /* Client-area position, to match the setGeometry() that restores
-       * it (pos() is the frame corner: saving that walked the dock by
-       * one frame width per launch). */
-      QRect g = dock->geometry();
-      st.pos  = VIDEO_POS_PACK(g.x(), g.y());
-   }
-
-   if (!dock->isFloating())
-   {
-      /* Tab partner: the earliest dock in our order that shares the
-       * tab bar, so chains always hang off an earlier row. */
-      QList<QDockWidget*> tabs = win->tabifiedDockWidgets(dock);
-      for (i = 0; i < self; i++)
-         if (docks[i] && tabs.contains(docks[i]))
-         {
-            strlcpy(st.tabbed_with, companion_dock_key((enum companion_dock_id)i),
-                  sizeof(st.tabbed_with));
-            break;
-         }
-      st.raised = !tabs.isEmpty() && qt_dock_laid_out(dock);
-      /* Only a laid-out dock has a size worth keeping: a tab that is
-       * not raised keeps a stale geometry, and its group's size is the
-       * raised tab's anyway. Store 0 so the restore does not ask
-       * resizeDocks() for several conflicting sizes of one slot (which
-       * made the layout drift on every launch). */
-      if (!qt_dock_laid_out(dock))
+      placed[i] = !docks[i];
+      if (placed[i])
+         continue;
+      l->shown[i] = docks[i]->isVisible();
+      if (docks[i]->isFloating())
       {
-         /* A hidden dock keeps the size its row already has, so the
-          * size it was last shown at survives a spell hidden. */
-         companion_dock_state_t old;
-         st.dims = 0;
-         if (!dock->isVisible() && companion_dock_row_parse(s, &old))
-            st.dims = old.dims;
-      }
-      else if (!tabs.isEmpty())
-      {
-         /* The raised tab: resizeDocks() sizes the whole slot, tab bar
-          * included, while height() is the dock alone - saving the bare
-          * height shrank the group by one tab bar per launch. The dock
-          * tab bars are direct QTabBar children of the main window,
-          * sitting flush against the group (below by default). */
-         QList<QTabBar*> bars = win->findChildren<QTabBar*>();
-         QRect dg             = dock->geometry();
-         for (i = 0; i < bars.count(); i++)
-         {
-            QTabBar *tb = bars.at(i);
-            QRect   tg;
-            if (tb->parentWidget() != win || !tb->isVisible())
-               continue;
-            tg = tb->geometry();
-            if (tg.left() > dg.right() || tg.right() < dg.left())
-               continue;
-            if (     (tg.top() >= dg.bottom() && tg.top() <= dg.bottom() + 4)
-                  || (tg.bottom() <= dg.top() && tg.bottom() >= dg.top() - 4))
-            {
-               VIDEO_SCALE_PUT_H(st.dims,
-                     VIDEO_SCALE_H(st.dims) + tb->height());
-               break;
-            }
-         }
+         QRect g          = docks[i]->geometry();
+         l->area[i]       = COMPANION_DOCK_FLOAT;
+         l->floats[i].pos  = VIDEO_POS_PACK(g.x(), g.y());
+         l->floats[i].dims = VIDEO_SCALE_PACK(g.width(), g.height());
+         placed[i]        = true;
       }
    }
-   companion_dock_row_format(s, len, &st);
+   for (side = 0; side < COMPANION_DOCK_SIDES; side++)
+   {
+      Qt::DockWidgetArea area = qt_dock_area_from_core(
+            (enum companion_dock_area)side);
+      int heads[QT_DOCK_COUNT];
+      int n = 0;
+      for (i = 0; i < QT_DOCK_COUNT; i++)
+      {
+         if (     placed[i] || win->dockWidgetArea(docks[i]) != area
+               || !qt_dock_laid_out(docks[i]))
+            continue;
+         for (j = n; j > 0 && qt_dock_along_side(win, docks[heads[j - 1]])
+               > qt_dock_along_side(win, docks[i]); j--)
+            heads[j] = heads[j - 1];
+         heads[j] = i;
+         n++;
+      }
+      for (j = 0; j < n; j++)
+         if (!placed[heads[j]])
+            qt_dock_add_slot(win, docks, l, placed, side, heads[j], true);
+      for (i = 0; i < QT_DOCK_COUNT; i++)
+         if (!placed[i] && win->dockWidgetArea(docks[i]) == area)
+            qt_dock_add_slot(win, docks, l, placed, side, i, false);
+   }
+   /* A dock in no area at all goes back hidden on the left. */
+   for (i = 0; i < QT_DOCK_COUNT; i++)
+      if (!placed[i])
+         qt_dock_add_slot(win, docks, l, placed, COMPANION_DOCK_LEFT, i, false);
 }
 
 /* %1 is a placeholder for palette(highlight) or the equivalent chosen by the user */
@@ -486,6 +475,9 @@ static const QString qt_theme_default_stylesheet = QString(R"(
 )");
 
 static const QString qt_theme_dark_stylesheet = QString(R"(
+   *{
+      outline: none;
+   }
    QWidget {
       color:white;
       background-color:rgb(53,53,53);
@@ -1708,6 +1700,17 @@ MainWindow::MainWindow(QWidget *parent) :
    ,m_searchLineEdit(new QLineEdit(this))
    ,m_searchDebounceTimer(new QTimer(this))
    ,m_searchDock(new QDockWidget(msg_hash_to_str(MENU_ENUM_LABEL_VALUE_SEARCH), this))
+   ,m_shortcutsDock(new QDockWidget(msg_hash_to_str(MENU_ENUM_LABEL_VALUE_QT_SHORTCUTS), this))
+   ,m_shortcutsWidget(new QWidget(this))
+   ,m_shortcutsScrollArea(new QScrollArea(this))
+   ,m_shortcutsContainer(new QWidget(this))
+   ,m_shortcutsScrollLeft(new QToolButton(this))
+   ,m_shortcutsScrollRight(new QToolButton(this))
+   ,m_shortcutsContainerLayout(new QHBoxLayout())
+   ,m_shortcutsLayout(new QGridLayout())
+   ,m_shortcutButtons()
+   ,m_shortcutsDefaultOneRow(false)
+   ,m_shortcutDragStart()
    ,m_playlistFiles()
    ,m_launchWithComboBox(new QComboBox(this))
    ,m_startCorePushButton(new QToolButton(this))
@@ -1757,6 +1760,7 @@ MainWindow::MainWindow(QWidget *parent) :
 #endif
 #endif
    ,m_coreOptionsDialog(new CoreOptionsDialog(this))
+   ,m_controlsDialog(new ControlsDialog(this))
    ,m_downloadingPlaylistThumbnails(false)
    ,m_thumbnailDownloadProgressDialog(new QProgressDialog(this))
    ,m_pendingThumbnailDownloadTypes()
@@ -1861,10 +1865,8 @@ MainWindow::MainWindow(QWidget *parent) :
 
    m_statusMessageElapsedTimer.start();
 
-#if (QT_VERSION >= QT_VERSION_CHECK(5, 6, 0))
-   resizeDocks(QList<QDockWidget*>() << m_searchDock,
+   sizeDocks(QList<QDockWidget*>() << m_searchDock,
          QList<int>() << 1, Qt::Vertical);
-#endif
 }
 
 /* Build the footer toolbar - zoom slider, view-type and thumbnail-
@@ -2057,6 +2059,13 @@ void MainWindow::setupFileSystemBrowser()
 #if QT_VERSION >= QT_VERSION_CHECK(5, 14, 0)
    m_dirModel->setOption(QFileSystemModel::DontUseCustomDirectoryIcons, true);
    m_dirModel->setOption(QFileSystemModel::DontWatchForChanges, true);
+#else
+   /* The icon half through the model's icon provider (Qt 5.2); the
+    * watcher has no switch before 5.14. */
+   if (m_dirModel->iconProvider())
+      m_dirModel->iconProvider()->setOptions(
+            m_dirModel->iconProvider()->options()
+            | QFileIconProvider::DontUseCustomDirectoryIcons);
 #endif
 
 #if defined(Q_OS_WIN)
@@ -2094,12 +2103,31 @@ void MainWindow::relistFileSystemFolder(const QString &path)
    m_dirModel->fetchMore(m_dirModel->index(path));
 }
 
+/* MIME type of a Shortcuts button being dragged, so a drop of some
+ * other text onto the strip is not taken for one. */
+#define QT_SHORTCUT_MIME "application/x-retroarch-shortcut"
+
+/* The token a Shortcuts button has in desktop_menu_shortcuts_order. */
+static QString qt_shortcut_key(const QToolButton *button)
+{
+   return button->property("shortcut_key").toString();
+}
+
+static int qt_shortcut_order_index(const QString &key)
+{
+   int i = companion_list_index(
+         config_get_ptr()->arrays.desktop_menu_shortcuts_order,
+         key.toUtf8().constData());
+   return i < 0 ? INT_MAX : i;
+}
+
 /* Build the search / core-info / log dock widgets and their
  * contents, register them with the main window, and hide the log
  * dock so it stays out of the way until the user opens it. Pulled
  * out of the constructor for readability. */
 void MainWindow::setupDockWidgets()
 {
+   settings_t *settings = config_get_ptr();
    QToolButton *searchResetButton = new QToolButton(m_searchWidget);
    qt_button_set_action_label(searchResetButton,
          MENU_ENUM_LABEL_VALUE_QT_MENU_SEARCH_CLEAR);
@@ -2138,7 +2166,162 @@ void MainWindow::setupDockWidgets()
    /* Hide the log by default; qt_dock_layout_restore() shows it again
     * when the user saved their dock positions with it visible. */
    m_logDock->hide();
+
+   /* Shortcuts shares the left dock column with Search/Core. Split it
+    * vertically with Search so its contents never claim a new column
+    * from the central workspace. */
+   m_shortcutsDock->setObjectName("shortcutsDock");
+   m_shortcutsDock->setProperty("default_area", Qt::LeftDockWidgetArea);
+   m_shortcutsDock->setProperty("menu_text",
+         msg_hash_to_str(MENU_ENUM_LABEL_VALUE_QT_SHORTCUTS));
+   /* No vertical margins: one 36 px button row should be as compact as
+    * the existing Search dock. Keep only the small horizontal inset. */
+   m_shortcutsLayout->setContentsMargins(2, 2, 2, 2);
+   m_shortcutsLayout->setSpacing(2);
+   m_shortcutsWidget->setLayout(m_shortcutsLayout);
+   m_shortcutsScrollArea->setWidget(m_shortcutsWidget);
+   m_shortcutsScrollArea->setWidgetResizable(false);
+   m_shortcutsScrollArea->setSizeAdjustPolicy(QAbstractScrollArea::AdjustIgnored);
+   m_shortcutsScrollArea->setMinimumHeight(40);
+   m_shortcutsScrollArea->setFrameShape(QFrame::NoFrame);
+   m_shortcutsScrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+   m_shortcutsScrollArea->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+   m_shortcutsScrollArea->setMinimumWidth(0);
+   m_shortcutsScrollArea->setSizePolicy(QSizePolicy::Ignored,
+         QSizePolicy::Preferred);
+   m_shortcutsScrollLeft->setArrowType(Qt::LeftArrow);
+   m_shortcutsScrollRight->setArrowType(Qt::RightArrow);
+   /* Match the complete one-row content height: 36 px buttons plus the
+    * 2 px top and bottom layout margins. */
+   m_shortcutsScrollLeft->setFixedSize(16, 40);
+   m_shortcutsScrollRight->setFixedSize(16, 40);
+   m_shortcutsScrollLeft->setAutoRaise(true);
+   m_shortcutsScrollRight->setAutoRaise(true);
+   m_shortcutsScrollLeft->setFocusPolicy(Qt::NoFocus);
+   m_shortcutsScrollRight->setFocusPolicy(Qt::NoFocus);
+   m_shortcutsScrollLeft->hide();
+   m_shortcutsScrollRight->hide();
+   m_shortcutsContainerLayout->setContentsMargins(0, 0, 0, 0);
+   m_shortcutsContainerLayout->setSpacing(0);
+   m_shortcutsContainerLayout->addWidget(m_shortcutsScrollLeft);
+   m_shortcutsContainerLayout->addWidget(m_shortcutsScrollArea, 1);
+   m_shortcutsContainerLayout->addWidget(m_shortcutsScrollRight);
+   m_shortcutsContainer->setLayout(m_shortcutsContainerLayout);
+   m_shortcutsContainer->setMinimumHeight(40);
+   m_shortcutsDock->setMinimumWidth(0);
+   m_shortcutsDock->setWidget(m_shortcutsContainer);
+   /* Allow restoring removed dock shortcuts from unused space as well as
+    * from an existing shortcut button. The viewport is a separate widget
+    * owned by QScrollArea, so it needs its own context-menu policy. */
+   m_shortcutsContainer->setContextMenuPolicy(Qt::CustomContextMenu);
+   m_shortcutsScrollArea->viewport()->setContextMenuPolicy(Qt::CustomContextMenu);
+   m_shortcutsWidget->setContextMenuPolicy(Qt::CustomContextMenu);
+   connect(m_shortcutsContainer, SIGNAL(customContextMenuRequested(QPoint)), this,
+         SLOT(onDockShortcutContextMenu(QPoint)));
+   connect(m_shortcutsScrollArea->viewport(), SIGNAL(customContextMenuRequested(QPoint)), this,
+         SLOT(onDockShortcutContextMenu(QPoint)));
+   connect(m_shortcutsWidget, SIGNAL(customContextMenuRequested(QPoint)), this,
+         SLOT(onDockShortcutContextMenu(QPoint)));
+   connect(m_shortcutsScrollLeft, SIGNAL(clicked()), this, SLOT(onShortcutScrollLeft()));
+   connect(m_shortcutsScrollRight, SIGNAL(clicked()), this, SLOT(onShortcutScrollRight()));
+   /* A row is 36 px buttons, 2 px inter-button spacing and 2 px top/bottom
+    * margins. The dock is sized after the complete dock layout is built. */
+   m_shortcutsDock->setMinimumHeight(0);
+   qt_dock_add_to(this, m_shortcutsDock);
+   splitDockWidget(m_searchDock, m_shortcutsDock, Qt::Vertical);
+
+   /* The built-ins come from the shared table every companion uses;
+    * Qt adds its pinned Settings pages. One order row holds both. */
+   {
+      unsigned char order[COMPANION_SHORTCUT_COUNT];
+      size_t i;
+      companion_shortcuts_order(settings, order);
+      for (i = 0; i < COMPANION_SHORTCUT_COUNT; i++)
+         addBuiltinShortcutButton(order[i]);
+   }
+#ifdef HAVE_MENU
+   {
+      QStringList pins = QString::fromUtf8(
+            settings->arrays.desktop_menu_shortcuts_pins).split(QLatin1Char(','));
+      int i;
+      for (i = 0; i < pins.count(); i++)
+         if (!pins.at(i).isEmpty())
+            addPinnedShortcutButton(pins.at(i));
+   }
+#endif
+   std::stable_sort(m_shortcutButtons.begin(), m_shortcutButtons.end(),
+         [](const QToolButton *a, const QToolButton *b)
+         {
+            return qt_shortcut_order_index(qt_shortcut_key(a))
+                 < qt_shortcut_order_index(qt_shortcut_key(b));
+         });
+   layoutShortcutButtons();
+   refreshShortcutButtons();
 }
+
+/* A 36 px icon button on the strip, draggable to reorder; @key is its
+ * token in desktop_menu_shortcuts_order. */
+QToolButton *MainWindow::addShortcutButton(const QString &key,
+      const QIcon &icon, const QString &tip)
+{
+   QToolButton *button = new QToolButton(m_shortcutsWidget);
+   button->setObjectName(QStringLiteral("shortcut_") + key);
+   button->setProperty("shortcut_key", key);
+   button->setToolButtonStyle(Qt::ToolButtonIconOnly);
+   button->setAutoRaise(true);
+   button->setFocusPolicy(Qt::NoFocus);
+   button->setIcon(icon);
+   button->setIconSize(QSize(32, 32));
+   button->setFixedSize(36, 36);
+   button->setToolTip(tip);
+   button->setContextMenuPolicy(Qt::CustomContextMenu);
+   button->setAcceptDrops(true);
+   button->installEventFilter(this);
+   connect(button, SIGNAL(customContextMenuRequested(QPoint)), this,
+         SLOT(onDockShortcutContextMenu(QPoint)));
+   connect(button, SIGNAL(clicked()), this, SLOT(onShortcutButtonClicked()));
+   m_shortcutButtons.append(button);
+   return button;
+}
+
+/* Built-in shortcut @i of the shared table, unless the user removed
+ * it or this build has nothing behind it. */
+QToolButton *MainWindow::addBuiltinShortcutButton(size_t i)
+{
+   const companion_shortcut_t *sc = companion_shortcut_get(i);
+   settings_t *settings           = config_get_ptr();
+   char icon[PATH_MAX_LENGTH];
+   QToolButton *button;
+   if (!sc || companion_shortcut_removed(settings, i))
+      return NULL;
+#if !(defined(HAVE_MENU) && (defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)))
+   /* No Shader Parameters window in this build: no button for it. */
+   if (     sc->kind == COMPANION_SHORTCUT_WINDOW
+         && sc->target == COMPANION_WINDOW_SHADER_PARAMS)
+      return NULL;
+#endif
+   icon[0] = '\0';
+   companion_shortcut_icon_path(settings, i, icon, sizeof(icon));
+   button = addShortcutButton(QString::fromUtf8(sc->key),
+         qt_monochrome_icon(QString::fromUtf8(icon)),
+         msg_hash_to_str((enum msg_hash_enums)sc->label));
+   button->setProperty("shortcut_index", (int)i);
+   return button;
+}
+
+#ifdef HAVE_MENU
+QToolButton *MainWindow::addPinnedShortcutButton(const QString &id)
+{
+   QString label = m_viewOptionsDialog->shortcutLabel(id);
+   QToolButton *button;
+   if (label.isEmpty())
+      return NULL;
+   button = addShortcutButton(QStringLiteral("settings:") + id,
+         m_viewOptionsDialog->shortcutIcon(id), label);
+   button->setProperty("settings_shortcut_id", id);
+   return button;
+}
+#endif
 
 /* Wire up signal/slot connections for the main window's child
  * widgets and self-emitted signals. Pulled out of the constructor
@@ -2149,6 +2332,10 @@ void MainWindow::setupSignalConnections()
    settings_t *settings              = config_get_ptr();
    const char *path_dir_menu_content = settings->paths.directory_menu_content;
 
+#ifdef HAVE_MENU
+   connect(m_viewOptionsDialog, SIGNAL(pinShortcutRequested(QString)), this,
+         SLOT(onPinSettingsShortcut(QString)));
+#endif
    connect(m_searchLineEdit, SIGNAL(returnPressed()), this,
          SLOT(onSearchEnterPressed()));
    connect(m_searchLineEdit, SIGNAL(textEdited(const QString&)), this,
@@ -2869,6 +3056,29 @@ void MainWindow::onGotReloadShaderParams()
 #endif
 }
 
+void MainWindow::onViewMenuAboutToShow()
+{
+   QAction *action = findChild<QAction*>("controlsViewAction");
+   const char *core_path = path_get(RARCH_PATH_CORE);
+
+   if (action)
+      action->setEnabled(core_path && *core_path
+            && retroarch_ctl(RARCH_CTL_IS_CORE_LOADED, (void*)core_path));
+}
+
+void MainWindow::onControlsClicked()
+{
+   const char *core_path = path_get(RARCH_PATH_CORE);
+
+   if (!core_path || !*core_path
+       || !retroarch_ctl(RARCH_CTL_IS_CORE_LOADED, (void*)core_path)
+       || !m_controlsDialog)
+      return;
+
+   m_controlsDialog->show();
+   m_controlsDialog->reload();
+}
+
 void MainWindow::onCoreOptionsClicked()
 {
    if (!m_coreOptionsDialog)
@@ -3032,6 +3242,36 @@ void MainWindow::setTheme(Theme theme)
 #ifdef HAVE_MENU
    m_viewOptionsDialog->repaintIcons();
 #endif
+   repaintShortcutIcons();
+}
+
+/* The icons take the theme's text colour when built, so a theme
+ * change (including the first, after the buttons exist) redoes them. */
+void MainWindow::repaintShortcutIcons()
+{
+   settings_t *settings = config_get_ptr();
+   int i;
+   for (i = 0; i < m_shortcutButtons.count(); i++)
+   {
+      QToolButton *button = m_shortcutButtons.at(i);
+      QVariant index      = button->property("shortcut_index");
+#ifdef HAVE_MENU
+      QString pin         = button->property("settings_shortcut_id").toString();
+      if (!pin.isEmpty())
+      {
+         button->setIcon(m_viewOptionsDialog->shortcutIcon(pin));
+         continue;
+      }
+#endif
+      if (index.isValid())
+      {
+         char icon[PATH_MAX_LENGTH];
+         icon[0] = '\0';
+         companion_shortcut_icon_path(settings, (size_t)index.toInt(),
+               icon, sizeof(icon));
+         button->setIcon(qt_monochrome_icon(QString::fromUtf8(icon)));
+      }
+   }
 }
 
 void MainWindow::setDefaultCustomProperties()
@@ -3647,53 +3887,37 @@ static QRegularExpression qt_search_expression(const QString &text)
    for (i = 0; i < terms.size(); i++)
    {
       const QString &term = terms.at(i);
-      QVector<char32_t> hiraToKata;
-      QVector<char32_t> kataToHira;
-      QVector<unsigned> unicode = term.toUcs4();
+      /* Kana are all in the BMP: swap them unit by unit in copies of
+       * the term, leaving everything else (surrogates included) as is. */
+      QString hiraToKata = term;
+      QString kataToHira = term;
       QStringList alternatives;
       bool foundHiragana = false;
       bool foundKatakana = false;
       int j;
 
-      for (j = 0; j < unicode.size(); j++)
+      for (j = 0; j < term.size(); j++)
       {
-         unsigned code = unicode.at(j);
+         unsigned code = term.at(j).unicode();
 
          if (code >= HIRAGANA_START && code <= HIRAGANA_END)
          {
             foundHiragana = true;
-            hiraToKata.append(code + HIRA_KATA_OFFSET);
-            kataToHira.append(code);
+            hiraToKata[j] = QChar((ushort)(code + HIRA_KATA_OFFSET));
          }
          else if (code >= KATAKANA_START && code <= KATAKANA_END)
          {
             foundKatakana = true;
-            hiraToKata.append(code);
-            kataToHira.append(code - HIRA_KATA_OFFSET);
-         }
-         else
-         {
-            hiraToKata.append(code);
-            kataToHira.append(code);
+            kataToHira[j] = QChar((ushort)(code - HIRA_KATA_OFFSET));
          }
       }
 
       alternatives.append(QRegularExpression::escape(term));
-      if (foundHiragana)
-      {
-         QString converted = QString::fromUcs4(
-               hiraToKata.constData(), hiraToKata.size());
-         if (converted != term)
-            alternatives.append(QRegularExpression::escape(converted));
-      }
-      if (foundKatakana)
-      {
-         QString converted = QString::fromUcs4(
-               kataToHira.constData(), kataToHira.size());
-         if (converted != term && !alternatives.contains(
-                  QRegularExpression::escape(converted)))
-            alternatives.append(QRegularExpression::escape(converted));
-      }
+      if (foundHiragana && hiraToKata != term)
+         alternatives.append(QRegularExpression::escape(hiraToKata));
+      if (foundKatakana && kataToHira != term && !alternatives.contains(
+               QRegularExpression::escape(kataToHira)))
+         alternatives.append(QRegularExpression::escape(kataToHira));
 
       pattern += "(?=.*(?:" + alternatives.join("|") + "))";
    }
@@ -3779,6 +4003,510 @@ void MainWindow::applySearch()
       case BROWSER_TYPE_SETTINGS:
          break;
    }
+}
+
+void MainWindow::layoutShortcutButtons()
+{
+   QList<QToolButton*> buttons = m_shortcutButtons;
+   const int buttonSize = 36;
+   const int spacing = 2;
+   const int buttonStep = buttonSize + spacing;
+   const int margins = 4;
+   int scrollAreaHeight = m_shortcutsScrollArea->height();
+   int availableRows = m_shortcutsDefaultOneRow ? 1 : qMax(1,
+         (scrollAreaHeight - margins + spacing) / buttonStep);
+   int visibleCount = 0;
+   int columns;
+   int rows;
+   int i;
+
+   while (QLayoutItem *item = m_shortcutsLayout->takeAt(0))
+      delete item;
+
+   for (i = 0; i < buttons.count(); i++)
+      if (!buttons.at(i)->isHidden())
+         visibleCount++;
+
+   /* A one-row dock keeps all buttons on that row and scrolls horizontally.
+    * Additional rows are used only when the dock is tall enough for them. */
+   if (availableRows == 1)
+      columns = qMax(1, visibleCount);
+   else
+      columns = qMax(1, (m_shortcutsScrollArea->viewport()->width() - margins)
+            / buttonStep);
+
+   rows = qMax(1, qMin(availableRows,
+         (visibleCount + columns - 1) / columns));
+
+   visibleCount = 0;
+   for (i = 0; i < buttons.count(); i++)
+   {
+      QToolButton *button = buttons.at(i);
+      if (!button->isHidden())
+      {
+         int row = visibleCount / columns;
+         int column = visibleCount % columns;
+         m_shortcutsLayout->addWidget(button, row, column);
+         visibleCount++;
+      }
+   }
+
+   /* QGridLayout has no trailing spacing after its last item. Account for
+    * that explicitly so a dock saved at the exact one-row width does not
+    * acquire a spurious 2 px overflow (and therefore two scroll arrows). */
+   m_shortcutsWidget->setFixedSize(
+         qMax(1, qMin(columns, qMax(1, visibleCount))) * buttonSize
+            + qMax(0, qMin(columns, qMax(1, visibleCount)) - 1) * spacing
+            + margins,
+         rows * buttonSize + qMax(0, rows - 1) * spacing + margins);
+
+   /* Decide overflow against the full dock content width, not the scroll
+    * area's current viewport. The latter changes when the arrows appear and
+    * can make the decision depend on the order of startup layout events. */
+   {
+      bool overflow = m_shortcutsWidget->width()
+         > m_shortcutsContainer->contentsRect().width();
+      m_shortcutsScrollLeft->setVisible(overflow);
+      m_shortcutsScrollRight->setVisible(overflow);
+      m_shortcutsContainerLayout->activate();
+      if (!overflow)
+         m_shortcutsScrollArea->horizontalScrollBar()->setValue(0);
+      m_shortcutsScrollLeft->setEnabled(
+            m_shortcutsScrollArea->horizontalScrollBar()->value() > 0);
+      m_shortcutsScrollRight->setEnabled(
+            m_shortcutsScrollArea->horizontalScrollBar()->value()
+            < m_shortcutsScrollArea->horizontalScrollBar()->maximum());
+      m_shortcutsDock->setMinimumHeight(0);
+   }
+}
+
+/* Sizes docks in their slots. From Qt 5.6 resizeDocks() keeps the sizes
+ * in the dock layout itself, which holds them through the resizes a
+ * window manager makes around the first show. Older Qt has no such
+ * call: each dock's own limits are pinned to the wanted size, so the
+ * dock splitter lays the slot out at it, and released on the next turn
+ * of the event loop. A size below the dock's minimum size hint ends at
+ * that minimum, as in a drag. */
+#define QT_DOCK_SAVED_MIN_W "ra_dock_saved_min_w"
+#define QT_DOCK_SAVED_MAX_W "ra_dock_saved_max_w"
+#define QT_DOCK_SAVED_MIN_H "ra_dock_saved_min_h"
+#define QT_DOCK_SAVED_MAX_H "ra_dock_saved_max_h"
+#define QT_DOCK_WANT_W "ra_dock_want_width"
+#define QT_DOCK_WANT_H "ra_dock_want_height"
+
+void MainWindow::sizeDocks(const QList<QDockWidget*> &docks,
+      const QList<int> &sizes, Qt::Orientation orientation)
+{
+   int i;
+   bool pinned   = false;
+   bool vertical = (orientation == Qt::Vertical);
+#if (QT_VERSION >= QT_VERSION_CHECK(5, 6, 0))
+   QList<QDockWidget*> sized;
+   QList<int>          sized_to;
+#endif
+
+   for (i = 0; i < docks.count() && i < sizes.count(); i++)
+   {
+      QDockWidget *dock = docks.at(i);
+      int size          = sizes.at(i);
+
+      if (!dock || dock->isFloating() || size <= 0)
+         continue;
+      /* Before the first show the layout is not at the window's real
+       * geometry: sizes given now would be fitted to the wrong window.
+       * Keep them for showEvent. */
+      if (!m_hasBeenShown)
+      {
+         dock->setProperty(vertical ? QT_DOCK_WANT_H : QT_DOCK_WANT_W, size);
+         continue;
+      }
+#if (QT_VERSION >= QT_VERSION_CHECK(5, 6, 0))
+      sized    << dock;
+      sized_to << size;
+      continue;
+#endif
+      /* Each direction keeps its own limits from before its first pin:
+       * a dock sized both ways in one turn gets both back. */
+      if (vertical)
+      {
+         if (!dock->property(QT_DOCK_SAVED_MIN_H).isValid())
+         {
+            dock->setProperty(QT_DOCK_SAVED_MIN_H, dock->minimumHeight());
+            dock->setProperty(QT_DOCK_SAVED_MAX_H, dock->maximumHeight());
+         }
+         dock->setMinimumHeight(size);
+         dock->setMaximumHeight(size);
+      }
+      else
+      {
+         if (!dock->property(QT_DOCK_SAVED_MIN_W).isValid())
+         {
+            dock->setProperty(QT_DOCK_SAVED_MIN_W, dock->minimumWidth());
+            dock->setProperty(QT_DOCK_SAVED_MAX_W, dock->maximumWidth());
+         }
+         dock->setMinimumWidth(size);
+         dock->setMaximumWidth(size);
+      }
+      pinned = true;
+   }
+
+#if (QT_VERSION >= QT_VERSION_CHECK(5, 6, 0))
+   if (!sized.isEmpty())
+      resizeDocks(sized, sized_to, orientation);
+#endif
+   if (pinned)
+      QTimer::singleShot(0, this, SLOT(releaseDockSizes()));
+}
+
+void MainWindow::applyPendingDockSizes()
+{
+   int i;
+   QList<QDockWidget*> docks = findChildren<QDockWidget*>();
+   QList<QDockWidget*> hdocks, vdocks;
+   QList<int> hsizes, vsizes;
+
+   for (i = 0; i < docks.count(); i++)
+   {
+      QDockWidget *dock = docks.at(i);
+      QVariant w        = dock->property(QT_DOCK_WANT_W);
+      QVariant h        = dock->property(QT_DOCK_WANT_H);
+      if (w.isValid())
+      {
+         hdocks << dock;
+         hsizes << w.toInt();
+         dock->setProperty(QT_DOCK_WANT_W, QVariant());
+      }
+      if (h.isValid())
+      {
+         vdocks << dock;
+         vsizes << h.toInt();
+         dock->setProperty(QT_DOCK_WANT_H, QVariant());
+      }
+   }
+   if (!hdocks.isEmpty())
+      sizeDocks(hdocks, hsizes, Qt::Horizontal);
+   if (!vdocks.isEmpty())
+      sizeDocks(vdocks, vsizes, Qt::Vertical);
+}
+
+void MainWindow::releaseDockSizes()
+{
+   int i;
+   QList<QDockWidget*> docks = findChildren<QDockWidget*>();
+
+   for (i = 0; i < docks.count(); i++)
+   {
+      QDockWidget *dock = docks.at(i);
+      QVariant w        = dock->property(QT_DOCK_SAVED_MIN_W);
+      QVariant h        = dock->property(QT_DOCK_SAVED_MIN_H);
+
+      if (w.isValid())
+      {
+         dock->setMinimumWidth(w.toInt());
+         dock->setMaximumWidth(dock->property(QT_DOCK_SAVED_MAX_W).toInt());
+         dock->setProperty(QT_DOCK_SAVED_MIN_W, QVariant());
+         dock->setProperty(QT_DOCK_SAVED_MAX_W, QVariant());
+      }
+      if (h.isValid())
+      {
+         dock->setMinimumHeight(h.toInt());
+         dock->setMaximumHeight(dock->property(QT_DOCK_SAVED_MAX_H).toInt());
+         dock->setProperty(QT_DOCK_SAVED_MIN_H, QVariant());
+         dock->setProperty(QT_DOCK_SAVED_MAX_H, QVariant());
+      }
+   }
+}
+
+void MainWindow::snapShortcutDockHeight()
+{
+   int height;
+   int scrollAreaHeight;
+   int chromeHeight;
+   int rows;
+   int snapped;
+
+   if (!m_shortcutsDock || !m_shortcutsScrollArea
+         || m_shortcutsDock->isFloating())
+      return;
+
+   height = m_shortcutsDock->height();
+   scrollAreaHeight = m_shortcutsScrollArea->height();
+   chromeHeight = height - scrollAreaHeight;
+   rows = qMax(1, qRound((scrollAreaHeight - 2) / 38.0));
+   snapped = chromeHeight + rows * 38 + 2;
+   /* Let QMainWindow's dock splitter perform the resize. Calling
+    * QWidget::resize() here changes the dock geometry behind the splitter
+    * and lets the neighbouring dock overlap its separator/margin. */
+   if (qAbs(height - snapped) > 2)
+      sizeDocks(QList<QDockWidget*>() << m_shortcutsDock,
+            QList<int>() << snapped, Qt::Vertical);
+   layoutShortcutButtons();
+}
+
+void MainWindow::resetShortcutDockSize()
+{
+   int targetHeight;
+
+   if (!m_shortcutsDock || m_shortcutsDock->isFloating())
+      return;
+
+   /* restoreDockLayout() runs before the main window is shown. Wait until
+    * the dock splitter has its real on-screen geometry before applying the
+    * default, just as the other docks derive their default from
+    * minimumSizeHint() rather than from a pre-show, splitter-assigned size. */
+   if (!m_hasBeenShown)
+   {
+      QTimer::singleShot(0, this, SLOT(resetShortcutDockSize()));
+      return;
+   }
+
+   m_shortcutsDefaultOneRow = true;
+   layoutShortcutButtons();
+   m_shortcutsDock->updateGeometry();
+   targetHeight = m_shortcutsDock->minimumSizeHint().height();
+   m_shortcutsDock->setMinimumHeight(targetHeight);
+   sizeDocks(QList<QDockWidget*>() << m_shortcutsDock,
+         QList<int>() << targetHeight, Qt::Vertical);
+   QTimer::singleShot(0, this, SLOT(finishShortcutDockDefaultSize()));
+}
+
+void MainWindow::finishShortcutDockDefaultSize()
+{
+   m_shortcutsDefaultOneRow = false;
+   layoutShortcutButtons();
+}
+
+void MainWindow::onShortcutScrollLeft()
+{
+   QScrollBar *bar = m_shortcutsScrollArea->horizontalScrollBar();
+   bar->setValue(bar->value() - m_shortcutsScrollArea->viewport()->width() / 2);
+   layoutShortcutButtons();
+}
+
+void MainWindow::onShortcutScrollRight()
+{
+   QScrollBar *bar = m_shortcutsScrollArea->horizontalScrollBar();
+   bar->setValue(bar->value() + m_shortcutsScrollArea->viewport()->width() / 2);
+   layoutShortcutButtons();
+}
+
+/* Rebuild the strip's geometry after a button came or went. */
+void MainWindow::relayoutShortcutButtons()
+{
+   refreshShortcutButtons();
+   m_shortcutsLayout->invalidate();
+   m_shortcutsLayout->activate();
+   m_shortcutsWidget->updateGeometry();
+   m_shortcutsScrollArea->updateGeometry();
+   m_shortcutsDock->updateGeometry();
+   /* Again once Qt has placed the new button, so the scroll range and
+    * the arrows are current. */
+   QTimer::singleShot(0, this, SLOT(refreshShortcutButtons()));
+   saveShortcutButtonOrder();
+}
+
+void MainWindow::onDockShortcutContextMenu(const QPoint &pos)
+{
+   settings_t *settings  = config_get_ptr();
+   QToolButton *button   = qobject_cast<QToolButton*>(sender());
+   QWidget *context      = qobject_cast<QWidget*>(sender());
+   QMenu menu(this);
+   QMenu *addMenu        = NULL;
+   QAction *removeAction = NULL;
+   QAction *selected;
+   size_t i;
+
+   if (!context)
+      return;
+   if (button && !m_shortcutButtons.contains(button))
+      button = NULL;
+   if (button)
+      removeAction = menu.addAction(msg_hash_to_str(
+               MENU_ENUM_LABEL_VALUE_QT_SHORTCUTS_REMOVE));
+   for (i = 0; i < COMPANION_SHORTCUT_COUNT; i++)
+   {
+      const companion_shortcut_t *sc = companion_shortcut_get(i);
+      QAction *action;
+      if (!companion_shortcut_removed(settings, i))
+         continue;
+      if (!addMenu)
+         addMenu = menu.addMenu(msg_hash_to_str(
+                  MENU_ENUM_LABEL_VALUE_QT_SHORTCUTS_ADD));
+      action = addMenu->addAction(msg_hash_to_str((enum msg_hash_enums)sc->label));
+      action->setData((int)i);
+   }
+   if (menu.isEmpty())
+      return;
+
+   selected = menu.exec(context->mapToGlobal(pos));
+   if (!selected)
+      return;
+   if (selected == removeAction)
+   {
+      QByteArray key = qt_shortcut_key(button).toUtf8();
+#ifdef HAVE_MENU
+      if (!button->property("settings_shortcut_id").toString().isEmpty())
+         companion_list_remove(settings->arrays.desktop_menu_shortcuts_pins,
+               button->property("settings_shortcut_id").toString().toUtf8().constData());
+      else
+#endif
+         companion_list_add(settings->arrays.desktop_menu_shortcuts_removed,
+               sizeof(settings->arrays.desktop_menu_shortcuts_removed),
+               key.constData());
+      m_shortcutButtons.removeAll(button);
+      button->deleteLater();
+      relayoutShortcutButtons();
+   }
+   else if (selected->data().isValid())
+   {
+      size_t idx = (size_t)selected->data().toInt();
+      QToolButton *added;
+      companion_list_remove(settings->arrays.desktop_menu_shortcuts_removed,
+            companion_shortcut_get(idx)->key);
+      if ((added = addBuiltinShortcutButton(idx)))
+      {
+         /* A new child of a shown dock stays hidden until shown. */
+         added->show();
+         relayoutShortcutButtons();
+      }
+   }
+}
+
+void MainWindow::saveShortcutButtonOrder()
+{
+   settings_t *settings = config_get_ptr();
+   QList<QByteArray> keys;
+   QVector<const char*> ptrs;
+   int i;
+   for (i = 0; i < m_shortcutButtons.count(); i++)
+      keys.append(qt_shortcut_key(m_shortcutButtons.at(i)).toUtf8());
+   for (i = 0; i < keys.count(); i++)
+      ptrs.append(keys.at(i).constData());
+   companion_list_merge_order(settings->arrays.desktop_menu_shortcuts_order,
+         sizeof(settings->arrays.desktop_menu_shortcuts_order),
+         ptrs.constData(), (size_t)ptrs.count());
+   schedulePersistSettings();
+}
+
+#ifdef HAVE_MENU
+void MainWindow::onPinSettingsShortcut(const QString &id)
+{
+   settings_t *settings = config_get_ptr();
+   QByteArray utf8      = id.toUtf8();
+   QToolButton *button;
+
+   if (     id.isEmpty()
+         || companion_list_index(settings->arrays.desktop_menu_shortcuts_pins,
+               utf8.constData()) >= 0
+         || m_viewOptionsDialog->shortcutLabel(id).isEmpty()
+         || !companion_list_add(settings->arrays.desktop_menu_shortcuts_pins,
+               sizeof(settings->arrays.desktop_menu_shortcuts_pins),
+               utf8.constData()))
+      return;
+   if ((button = addPinnedShortcutButton(id)))
+   {
+      button->show();
+      relayoutShortcutButtons();
+   }
+}
+#endif
+
+void MainWindow::refreshShortcutButtons()
+{
+   int i;
+   for (i = 0; i < m_shortcutButtons.count(); i++)
+   {
+      QToolButton *button = m_shortcutButtons.at(i);
+      QVariant index      = button->property("shortcut_index");
+      const companion_shortcut_t *sc = index.isValid()
+         ? companion_shortcut_get((size_t)index.toInt()) : NULL;
+      QDockWidget *dock;
+      bool displayed;
+      /* Windows and pinned pages are always offered; a dock's button
+       * only while the dock is closed. */
+      if (!sc || sc->kind != COMPANION_SHORTCUT_DOCK)
+         continue;
+      dock      = findChild<QDockWidget*>(qt_dock_object_names[sc->target]);
+      displayed = dock && !dock->isHidden();
+      if (dock && !displayed)
+      {
+         /* Qt reports an inactive tab as invisible. Some Qt versions also
+          * mark that page hidden, so check whether its tab still exists in
+          * the main window's dock tab bar before offering a reopen button. */
+         QList<QDockWidget*> tabified = tabifiedDockWidgets(dock);
+         if (!tabified.isEmpty())
+         {
+            QList<QTabBar*> bars = findChildren<QTabBar*>();
+            int barIndex;
+            for (barIndex = 0; !displayed && barIndex < bars.count(); barIndex++)
+            {
+               QTabBar *bar = bars.at(barIndex);
+               int tabIndex;
+               if (bar->parentWidget() != this)
+                  continue;
+               for (tabIndex = 0; tabIndex < bar->count(); tabIndex++)
+                  if (bar->tabText(tabIndex) == dock->windowTitle())
+                  {
+                     displayed = true;
+                     break;
+                  }
+            }
+         }
+      }
+      button->setVisible(dock && !displayed);
+   }
+   layoutShortcutButtons();
+}
+
+void MainWindow::onShortcutButtonClicked()
+{
+   QToolButton *button = qobject_cast<QToolButton*>(sender());
+   QVariant index;
+   const companion_shortcut_t *sc;
+
+   if (!button)
+      return;
+#ifdef HAVE_MENU
+   if (!button->property("settings_shortcut_id").toString().isEmpty())
+   {
+      int i;
+      for (i = 0; i < m_browserAndPlaylistTabWidget->count(); i++)
+         if (m_browserAndPlaylistTabWidget->tabText(i) ==
+               msg_hash_to_str(MENU_ENUM_LABEL_VALUE_SETTINGS))
+         {
+            m_browserAndPlaylistTabWidget->setCurrentIndex(i);
+            break;
+         }
+      m_viewOptionsDialog->activateShortcut(
+            button->property("settings_shortcut_id").toString());
+      return;
+   }
+#endif
+   index = button->property("shortcut_index");
+   if (!index.isValid() || !(sc = companion_shortcut_get((size_t)index.toInt())))
+      return;
+   if (sc->kind == COMPANION_SHORTCUT_WINDOW)
+   {
+      switch (sc->target)
+      {
+         case COMPANION_WINDOW_CORE_OPTIONS:  onCoreOptionsClicked();  break;
+         case COMPANION_WINDOW_CONTROLS:      onControlsClicked();     break;
+         case COMPANION_WINDOW_SHADER_PARAMS: onShaderParamsClicked(); break;
+         default:                                                      break;
+      }
+      return;
+   }
+   {
+      QDockWidget *dock = findChild<QDockWidget*>(qt_dock_object_names[sc->target]);
+      if (dock)
+      {
+         qt_dock_add_to(this, dock);
+         dock->setFloating(false);
+         dock->show();
+         dock->raise();
+      }
+   }
+   refreshShortcutButtons();
 }
 
 void MainWindow::onViewClosedDocksAboutToShow()
@@ -5224,6 +5952,30 @@ ThumbnailType MainWindow::getThumbnailTypeFromString(QString thumbnailType)
    return THUMBNAIL_TYPE_BOXART;
 }
 
+/* For tools/companion_qt_persist_test.sh: each dock's side, whether it
+ * floats, and its size limits, which a restore must leave as it found
+ * them. */
+static void qt_dock_report(QMainWindow *win)
+{
+   int i;
+   FILE *f;
+   const char *path = getenv("RETROARCH_QT_DOCK_REPORT");
+
+   if (!path || !*path || !(f = fopen(path, "w")))
+      return;
+   for (i = 0; i < QT_DOCK_COUNT; i++)
+   {
+      QDockWidget *d = win->findChild<QDockWidget*>(qt_dock_object_names[i]);
+      if (d)
+         fprintf(f, "%s area=%d float=%d w=%d..%d h=%d..%d\n",
+               qt_dock_object_names[i], (int)win->dockWidgetArea(d),
+               d->isFloating() ? 1 : 0,
+               d->minimumWidth(), d->maximumWidth(),
+               d->minimumHeight(), d->maximumHeight());
+   }
+   fclose(f);
+}
+
 void MainWindow::persistSettings()
 {
    /* Persistent state goes into retroarch.cfg (settings_t), shared with
@@ -5256,6 +6008,7 @@ void MainWindow::persistSettings()
    if (     settings->bools.desktop_menu_save_dock_positions
          && isVisible() && !isMinimized())
       saveDockLayout();
+   qt_dock_report(this);
 
    settings->uints.desktop_menu_view_type      =
       (getCurrentViewType() == VIEW_TYPE_ICONS) ? 1 : 0;
@@ -5269,29 +6022,19 @@ void MainWindow::persistSettings()
    }
 }
 
-/* One row per dock (see qt_dock_state_write). */
+/* One row per dock (companion_dock_to_rows). */
 void MainWindow::saveDockLayout()
 {
-   settings_t *settings = config_get_ptr();
+   companion_dock_layout_t l;
    QDockWidget *docks[QT_DOCK_COUNT];
    int i;
 
    for (i = 0; i < QT_DOCK_COUNT; i++)
       docks[i] = findChild<QDockWidget*>(qt_dock_object_names[i]);
-   for (i = 0; i < QT_DOCK_COUNT; i++)
-   {
-      size_t len;
-      char  *row = qt_dock_row(settings, i, &len);
-      if (docks[i])
-         qt_dock_state_write(this, docks, i, row, len);
-   }
+   qt_dock_read_layout(this, docks, &l);
+   companion_dock_to_rows(config_get_ptr(), &l);
 }
 
-/* Inverse of saveDockLayout(); runs once at startup from
- * qt_companion_restore_settings() after every dock has been built.
- * Docks with a row are re-added to their saved side in list order (so
- * the default tabbing / splits are undone and rebuilt from the rows),
- * tabbed onto their saved partner, sized, and the saved tab raised. */
 /* The usable area of the screen a point falls on, for placing windows
  * and docks. QGuiApplication::screenAt is Qt 5.10 and later; older Qt
  * asks QDesktopWidget, which is deprecated from 5.10 and gone in Qt 6.
@@ -5312,148 +6055,144 @@ static QRect ui_qt_available_geometry_at(const QPoint &p)
 #endif
 }
 
+/* Applies the layout companion_dock_from_rows() makes of the rows, once
+ * at startup after every dock has been built. */
 void MainWindow::restoreDockLayout()
 {
    settings_t *settings = config_get_ptr();
+   companion_dock_layout_t l;
+   companion_dock_state_t st;
    QDockWidget *docks[QT_DOCK_COUNT];
-   companion_dock_state_t st[QT_DOCK_COUNT];
-   bool have[QT_DOCK_COUNT];
-   int order[QT_DOCK_COUNT];
+   bool row[QT_DOCK_COUNT];
    QList<QDockWidget*> hdocks, vdocks;
    QList<int>          hsizes, vsizes;
-   int i, p;
+   int i, side, j, m;
 
+   if (!companion_dock_from_rows(settings, &l))
+      return;
+   /* A dock without a row is already where the layout keeps it, ahead
+    * of the placed ones on its side: rebuilding it would only hide and
+    * re-show it. */
    for (i = 0; i < QT_DOCK_COUNT; i++)
    {
       size_t len;
       docks[i] = findChild<QDockWidget*>(qt_dock_object_names[i]);
-      have[i]  = docks[i]
-         && companion_dock_row_parse(qt_dock_row(settings, i, &len), &st[i]);
+      row[i]   = docks[i]
+         && companion_dock_row_parse(qt_dock_row(settings, i, &len), &st);
    }
+
    /* Qt 6 can keep a dock's old tab grouping alive across a re-add, and
-    * tabifying it again from its row duplicates its tab titles. Detach
-    * each dock pass 1 re-adds to a side first; a dock without a row
-    * keeps its default place, and a floating one stays in the layout
-    * so it can be docked again. */
+    * tabifying it again duplicates its tab titles: detach the docked
+    * ones first. */
    for (i = 0; i < QT_DOCK_COUNT; i++)
-   {
-      if (     have[i]
-            && st[i].area != COMPANION_DOCK_FLOAT
+      if (     row[i] && l.area[i] != COMPANION_DOCK_FLOAT
             && dockWidgetArea(docks[i]) != Qt::NoDockWidgetArea)
          removeDockWidget(docks[i]);
-   }
-   /* Pass 1: placement, in slot order. addDockWidget() appends to the
-    * end of a side, so adding the docks of a side from its first slot
-    * to its last stacks them the way they were saved; two docks on one
-    * side whose rows say otherwise would come back in list order. */
+
+   /* addDockWidget() appends to the end of a side, so adding each side's
+    * slots in order stacks them as the layout has them. */
+   for (side = 0; side < COMPANION_DOCK_SIDES; side++)
    {
-      int seq[QT_DOCK_COUNT];
-      int n = 0;
-      for (i = 0; i < QT_DOCK_COUNT; i++)
+      Qt::DockWidgetArea area = qt_dock_area_from_core(
+            (enum companion_dock_area)side);
+      for (j = 0; j < l.nslots[side]; j++)
       {
-         int j;
-         if (!have[i])
+         const companion_dock_slot_t *slot = &l.slot[side][j];
+         for (m = 0; m < slot->n; m++)
+         {
+            if (!row[slot->members[m]])
+               continue;
+            addDockWidget(area, docks[slot->members[m]]);
+            docks[slot->members[m]]->setFloating(false);
+         }
+      }
+   }
+   for (side = 0; side < COMPANION_DOCK_SIDES; side++)
+      for (j = 0; j < l.nslots[side]; j++)
+      {
+         const companion_dock_slot_t *slot = &l.slot[side][j];
+         QDockWidget *head = docks[slot->members[0]];
+         for (m = 1; m < slot->n; m++)
+            if (head && row[slot->members[m]])
+               tabifyDockWidget(head, docks[slot->members[m]]);
+      }
+
+   for (i = 0; i < QT_DOCK_COUNT; i++)
+   {
+      if (!row[i] || l.area[i] != COMPANION_DOCK_FLOAT)
+         continue;
+      docks[i]->setFloating(true);
+      /* Clamped so a position saved on a monitor that is gone stays
+       * reachable. */
+      if (     VIDEO_SCALE_W(l.floats[i].dims) > 0
+            && VIDEO_SCALE_H(l.floats[i].dims) > 0)
+      {
+         QRect r(VIDEO_POS_X(l.floats[i].pos), VIDEO_POS_Y(l.floats[i].pos),
+               (int)VIDEO_SCALE_W(l.floats[i].dims),
+               (int)VIDEO_SCALE_H(l.floats[i].dims));
+         QRect avail = ui_qt_available_geometry_at(r.topLeft());
+         if (avail.isValid())
+         {
+            if (r.right()  > avail.right())  r.moveRight(avail.right());
+            if (r.bottom() > avail.bottom()) r.moveBottom(avail.bottom());
+            if (r.left()   < avail.left())   r.moveLeft(avail.left());
+            if (r.top()    < avail.top())    r.moveTop(avail.top());
+         }
+         docks[i]->setGeometry(r);
+      }
+   }
+
+   for (i = 0; i < QT_DOCK_COUNT; i++)
+      if (row[i])
+         docks[i]->setVisible(l.shown[i]);
+
+   /* Each slot's size goes to the tab it shows. */
+   for (side = 0; side < COMPANION_DOCK_SIDES; side++)
+   {
+      bool vertical = (   side == COMPANION_DOCK_LEFT
+                       || side == COMPANION_DOCK_RIGHT);
+      for (j = 0; j < l.nslots[side]; j++)
+      {
+         const companion_dock_slot_t *slot = &l.slot[side][j];
+         QDockWidget *shown                = NULL;
+         int w, h;
+         if (slot->raised >= 0 && slot->raised < slot->n
+               && l.shown[slot->members[slot->raised]])
+            shown = docks[slot->members[slot->raised]];
+         for (m = 0; !shown && m < slot->n; m++)
+            if (l.shown[slot->members[m]])
+               shown = docks[slot->members[m]];
+         if (!shown)
             continue;
-         /* Insertion by (area, order), list order breaking ties. */
-         for (j = n; j > 0; j--)
+         w = vertical ? l.side_size[side] : slot->size;
+         h = vertical ? slot->size        : l.side_size[side];
+         if (w > 0)
          {
-            int k = seq[j - 1];
-            if (     st[k].area < st[i].area
-                  || (st[k].area == st[i].area && st[k].order <= st[i].order))
-               break;
-            seq[j] = k;
+            hdocks << shown;
+            hsizes << w;
          }
-         seq[j] = i;
-         n++;
-      }
-      for (i = 0; i < n; i++)
-         order[i] = seq[i];
-      for (; i < QT_DOCK_COUNT; i++)
-         order[i] = -1;
-   }
-   for (p = 0; p < QT_DOCK_COUNT; p++)
-   {
-      i = order[p];
-      if (i < 0)
-         break;
-      if (st[i].area == COMPANION_DOCK_FLOAT)
-      {
-         docks[i]->setFloating(true);
-         /* Its own window: put it back where it was, clamped so a
-          * position saved on a monitor that is gone stays reachable. */
-         if (VIDEO_SCALE_W(st[i].dims) > 0 && VIDEO_SCALE_H(st[i].dims) > 0)
+         if (h > 0)
          {
-            QRect r(VIDEO_POS_X(st[i].pos), VIDEO_POS_Y(st[i].pos),
-                  (int)VIDEO_SCALE_W(st[i].dims), (int)VIDEO_SCALE_H(st[i].dims));
-            QRect avail = ui_qt_available_geometry_at(r.topLeft());
-            if (avail.isValid())
-            {
-               if (r.right()  > avail.right())  r.moveRight(avail.right());
-               if (r.bottom() > avail.bottom()) r.moveBottom(avail.bottom());
-               if (r.left()   < avail.left())   r.moveLeft(avail.left());
-               if (r.top()    < avail.top())    r.moveTop(avail.top());
-            }
-            docks[i]->setGeometry(r);
+            vdocks << shown;
+            vsizes << h;
          }
       }
-      else
-      {
-         /* Re-adding an already-docked widget moves it: this is what
-          * takes a thumbnail dock out of the default tab group. */
-         addDockWidget(qt_dock_area_from_core(st[i].area), docks[i]);
-         docks[i]->setFloating(false);
-      }
    }
-
-   /* Pass 2: tabs, only onto an earlier dock that is (now) docked on
-    * the same side - whether that partner got there from its own row
-    * or from the default layout. */
-   for (i = 0; i < QT_DOCK_COUNT; i++)
-   {
-      int t;
-      if (!have[i] || st[i].area == COMPANION_DOCK_FLOAT)
-         continue;
-      t = qt_dock_index_of(st[i].tabbed_with);
-      if (     t >= 0 && t < i && docks[t]
-            && !docks[t]->isFloating()
-            && dockWidgetArea(docks[t]) == qt_dock_area_from_core(st[i].area))
-         tabifyDockWidget(docks[t], docks[i]);
-   }
-
-   /* Pass 3: visibility and sizes. */
-   for (i = 0; i < QT_DOCK_COUNT; i++)
-   {
-      if (!have[i])
-         continue;
-      docks[i]->setVisible(st[i].shown);
-      /* A size of 0 follows the slot (the raised tab of the group
-       * carries the group's size, whichever row it is). */
-      if (st[i].area == COMPANION_DOCK_FLOAT || !st[i].shown)
-         continue;
-      if (VIDEO_SCALE_W(st[i].dims) > 0)
-      {
-         hdocks << docks[i];
-         hsizes << (int)VIDEO_SCALE_W(st[i].dims);
-      }
-      if (VIDEO_SCALE_H(st[i].dims) > 0)
-      {
-         vdocks << docks[i];
-         vsizes << (int)VIDEO_SCALE_H(st[i].dims);
-      }
-   }
-#if (QT_VERSION >= QT_VERSION_CHECK(5, 6, 0))
    if (!hdocks.isEmpty())
-      resizeDocks(hdocks, hsizes, Qt::Horizontal);
+      sizeDocks(hdocks, hsizes, Qt::Horizontal);
    if (!vdocks.isEmpty())
-      resizeDocks(vdocks, vsizes, Qt::Vertical);
-#endif
+      sizeDocks(vdocks, vsizes, Qt::Vertical);
 
-   /* Pass 4: raise the saved tab of each group (after visibility, so
-    * a raise is not undone by a later show). */
-   for (i = 0; i < QT_DOCK_COUNT; i++)
-      if (     have[i] && st[i].area != COMPANION_DOCK_FLOAT
-            && st[i].shown && st[i].raised)
-         docks[i]->raise();
+   /* The saved tab of each group, last, so no later show undoes it. */
+   for (side = 0; side < COMPANION_DOCK_SIDES; side++)
+      for (j = 0; j < l.nslots[side]; j++)
+      {
+         const companion_dock_slot_t *slot = &l.slot[side][j];
+         if (     slot->n > 1 && slot->raised >= 0 && slot->raised < slot->n
+               && l.shown[slot->members[slot->raised]]
+               && docks[slot->members[slot->raised]])
+            docks[slot->members[slot->raised]]->raise();
+      }
 }
 
 void MainWindow::closeEvent(QCloseEvent *event)
@@ -5496,16 +6235,121 @@ void MainWindow::showEvent(QShowEvent *event)
 {
    QMainWindow::showEvent(event);
    m_hasBeenShown = true;
+   applyPendingDockSizes();
+   refreshShortcutButtons();
    schedulePersistSettings();
 }
 
 bool MainWindow::eventFilter(QObject *obj, QEvent *event)
 {
+   QToolButton *shortcutButton = qobject_cast<QToolButton*>(obj);
+   if (shortcutButton && m_shortcutButtons.contains(shortcutButton))
+   {
+      switch (event->type())
+      {
+         case QEvent::MouseButtonPress:
+         {
+            QMouseEvent *mouseEvent = static_cast<QMouseEvent*>(event);
+            if (mouseEvent->button() == Qt::LeftButton)
+               m_shortcutDragStart = mouseEvent->pos();
+            break;
+         }
+         case QEvent::MouseMove:
+         {
+            QMouseEvent *mouseEvent = static_cast<QMouseEvent*>(event);
+            if ((mouseEvent->buttons() & Qt::LeftButton)
+                  && (mouseEvent->pos() - m_shortcutDragStart).manhattanLength()
+                     >= QApplication::startDragDistance())
+            {
+               QDrag *drag = new QDrag(shortcutButton);
+               QMimeData *mime = new QMimeData();
+               mime->setData(QStringLiteral(QT_SHORTCUT_MIME),
+                     qt_shortcut_key(shortcutButton).toUtf8());
+               drag->setMimeData(mime);
+               drag->exec(Qt::MoveAction);
+               /* QDrag's nested event loop can leave the source button in
+                * its pressed/hover state on some platform styles. */
+               shortcutButton->setDown(false);
+               shortcutButton->update();
+               for (int buttonIndex = 0;
+                     buttonIndex < m_shortcutButtons.count(); buttonIndex++)
+               {
+                  QToolButton *button = m_shortcutButtons.at(buttonIndex);
+                  QEvent leaveEvent(QEvent::Leave);
+                  button->setDown(false);
+                  QApplication::sendEvent(button, &leaveEvent);
+                  button->update();
+               }
+               return true;
+            }
+            break;
+         }
+         case QEvent::DragEnter:
+         case QEvent::DragMove:
+         {
+            QDropEvent *dragEvent = static_cast<QDropEvent*>(event);
+            if (dragEvent->mimeData()->hasFormat(QStringLiteral(QT_SHORTCUT_MIME)))
+            {
+               dragEvent->acceptProposedAction();
+               return true;
+            }
+            break;
+         }
+         case QEvent::Drop:
+         {
+            QDropEvent *dropEvent = static_cast<QDropEvent*>(event);
+            QString sourceKey = QString::fromUtf8(dropEvent->mimeData()->data(
+                     QStringLiteral(QT_SHORTCUT_MIME)));
+            QToolButton *sourceButton = NULL;
+            int sourceIndex = -1;
+            int targetIndex = m_shortcutButtons.indexOf(shortcutButton);
+            int dropX;
+            int i;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+            dropX = dropEvent->position().toPoint().x();
+#else
+            dropX = dropEvent->pos().x();
+#endif
+            for (i = 0; i < m_shortcutButtons.count(); i++)
+               if (qt_shortcut_key(m_shortcutButtons.at(i)) == sourceKey)
+               {
+                  sourceButton = m_shortcutButtons.at(i);
+                  sourceIndex = i;
+                  break;
+               }
+            if (sourceButton && sourceButton != shortcutButton
+                  && sourceIndex >= 0 && targetIndex >= 0)
+            {
+               m_shortcutButtons.removeAt(sourceIndex);
+               if (sourceIndex < targetIndex)
+                  targetIndex--;
+               /* Dropping on the right half places the dragged button after
+                * the target; the left half places it before the target. */
+               if (dropX >= shortcutButton->width() / 2)
+                  targetIndex++;
+               targetIndex = qBound(0, targetIndex, m_shortcutButtons.count());
+               m_shortcutButtons.insert(targetIndex, sourceButton);
+               saveShortcutButtonOrder();
+               refreshShortcutButtons();
+               dropEvent->acceptProposedAction();
+               return true;
+            }
+            break;
+         }
+         default:
+            break;
+      }
+   }
+
    if (qobject_cast<QDockWidget*>(obj))
    {
       switch (event->type())
       {
          case QEvent::Resize:
+            schedulePersistSettings();
+            if (obj == m_shortcutsDock)
+               QTimer::singleShot(0, this, SLOT(snapShortcutDockHeight()));
+            break;
          case QEvent::Move:
          case QEvent::Show:
          case QEvent::Hide:
@@ -5559,7 +6403,7 @@ static void ui_window_qt_set_visible(void *data,
    /* TODO/FIXME - implement */
 }
 
-static void ui_window_qt_set_title(void *data, char *buf)
+static void ui_window_qt_set_title(void *data, const char *buf)
 {
    /* TODO/FIXME - implement? */
 }
@@ -5821,13 +6665,24 @@ static void* ui_application_qt_initialize(void)
    return &ui_application;
 }
 
-static void ui_application_qt_process_events(void)
+static bool ui_application_qt_next_message(void)
 {
 #if (QT_VERSION < QT_VERSION_CHECK(6, 0, 0))
    QAbstractEventDispatcher *dispatcher = QApplication::eventDispatcher();
    if (dispatcher && dispatcher->hasPendingEvents())
 #endif
    QApplication::processEvents();
+   /* Qt drains a batch rather than one native message. */
+   return false;
+}
+
+static void ui_application_qt_process_events(void)
+{
+#if defined(_WIN32) && !defined(_XBOX) && !defined(__WINRT__)
+   if (win32_message_pump(ui_application_qt_next_message))
+      return;
+#endif
+   ui_application_qt_next_message();
 }
 
 static void ui_application_qt_quit(void)
@@ -5842,7 +6697,11 @@ extern "C"
 #endif
 int main(int argc, char *argv[])
 {
+#if defined(_WIN32) && !defined(_XBOX) && !defined(__WINRT__)
+   return frontend_win32_main(argc, argv, rarch_main);
+#else
    return rarch_main(argc, argv, NULL);
+#endif
 }
 #endif
 
@@ -6184,6 +7043,8 @@ static void qt_companion_build_menubar(MainWindow *mainwindow)
 
    viewMenu = menu->addMenu(msg_hash_to_str(
             MENU_ENUM_LABEL_VALUE_QT_MENU_VIEW));
+   QObject::connect(viewMenu, SIGNAL(aboutToShow()), mainwindow,
+         SLOT(onViewMenuAboutToShow()));
    viewClosedDocksMenu = viewMenu->addMenu(msg_hash_to_str(
             MENU_ENUM_LABEL_VALUE_QT_MENU_VIEW_CLOSED_DOCKS));
    viewClosedDocksMenu->setObjectName("viewClosedDocksMenu");
@@ -6193,6 +7054,13 @@ static void qt_companion_build_menubar(MainWindow *mainwindow)
 
    viewMenu->addAction(msg_hash_to_str(MENU_ENUM_LABEL_VALUE_QT_CORE_OPTIONS),
          mainwindow, SLOT(onCoreOptionsClicked()));
+   {
+      QAction *controlsAction = viewMenu->addAction(msg_hash_to_str(
+               MENU_ENUM_LABEL_VALUE_CORE_INPUT_REMAPPING_OPTIONS),
+            mainwindow, SLOT(onControlsClicked()));
+      controlsAction->setObjectName("controlsViewAction");
+      controlsAction->setEnabled(false);
+   }
 #if defined(HAVE_MENU)
 #if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
    viewMenu->addAction(msg_hash_to_str(MENU_ENUM_LABEL_VALUE_SHADER_OPTIONS),
@@ -6453,10 +7321,8 @@ static void qt_companion_build_core_selection_dock(MainWindow *mainwindow,
 
    mainwindow->splitDockWidget(browserAndPlaylistTabDock, coreSelectionDock, Qt::Vertical);
 
-#if (QT_VERSION >= QT_VERSION_CHECK(5, 6, 0))
-   mainwindow->resizeDocks(QList<QDockWidget*>() << coreSelectionDock,
+   mainwindow->sizeDocks(QList<QDockWidget*>() << coreSelectionDock,
          QList<int>() << 1, Qt::Vertical);
-#endif
 }
 
 /* Restore persistent state (limits, geometry, theme, view type) from
@@ -6487,11 +7353,34 @@ static void qt_companion_restore_settings(MainWindow *mainwindow)
       mainwindow->restoreDockLayout();
 
    {
+      size_t shortcutRowLength;
+      companion_dock_state_t shortcutState;
+      bool haveSavedShortcutHeight = settings->bools.desktop_menu_save_dock_positions
+         && companion_dock_row_parse(
+               qt_dock_row(settings, COMPANION_DOCK_SHORTCUTS, &shortcutRowLength),
+               &shortcutState)
+         && VIDEO_SCALE_H(shortcutState.dims) > 0;
+
+      /* This runs after all docks have been constructed and the main window
+       * has had a chance to show. A resize in setupDockWidgets() is too early:
+       * later docks can redistribute the left column and leave Shortcuts tall. */
+      if (!haveSavedShortcutHeight)
+         QTimer::singleShot(0, mainwindow, SLOT(resetShortcutDockSize()));
+      QTimer::singleShot(0, mainwindow, SLOT(layoutShortcutButtons()));
+   }
+
+   {
       /* Watch every dock so a later move / resize / hide re-snapshots. */
       QList<QDockWidget*> docks = mainwindow->findChildren<QDockWidget*>();
       int i;
       for (i = 0; i < docks.count(); i++)
+      {
          docks.at(i)->installEventFilter(mainwindow);
+         if (docks.at(i)->objectName() != QLatin1String("shortcutsDock"))
+            QObject::connect(docks.at(i), SIGNAL(visibilityChanged(bool)),
+                  mainwindow, SLOT(refreshShortcutButtons()));
+      }
+      mainwindow->refreshShortcutButtons();
    }
 
    mainwindow->setIconViewZoom((int)settings->uints.desktop_menu_icon_view_zoom);
@@ -6729,7 +7618,10 @@ static void ui_companion_qt_iterate(void *data)
    ui_companion_qt_t *handle = (ui_companion_qt_t*)data;
    if (handle)
       companion_core_iterate(handle->core, 2000);
+#ifdef HAVE_MENU
    BindButton::captureIterate();
+#endif
+   ControlsDialog::detectIterate();
 }
 
 static void ui_companion_qt_event_command(void *data, enum event_command cmd)

@@ -6,6 +6,7 @@
 #include <QColorDialog>
 #include <QComboBox>
 #include <QDialog>
+#include <QIcon>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -47,6 +48,8 @@ class QLabel;
 class QLayout;
 class QPaintEvent;
 class QResizeEvent;
+class QMoveEvent;
+class QShowEvent;
 class QVBoxLayout;
 class QDoubleSpinBox;
 /* Forward decls kept unconditional so that callers holding bare
@@ -56,6 +59,11 @@ class QDoubleSpinBox;
  * already gated as well. */
 class ShaderPass;
 class ShaderParamsDialog;
+
+/* A monochrome XMB asset tinted to the theme's text colour, as the
+ * Settings list and the Shortcuts dock draw them. */
+QIcon qt_monochrome_icon(const QString &path);
+QIcon qt_settings_category_icon(const QString &iconName);
 
 #ifdef HAVE_MENU
 class QWidget;
@@ -795,6 +803,63 @@ private:
    QLineEdit *m_edit;
 };
 
+/* The loaded core's controls, as the Quick Menu's Port Controls has
+ * them: a port's mapped port, device type and analog to digital mode,
+ * then the inputs, each set by pressing the controller button for it
+ * (a keyboard device's by picking its key), and the remap files. */
+class ControlsDialog : public QDialog
+{
+   Q_OBJECT
+public:
+   ControlsDialog(QWidget *parent = 0);
+   ~ControlsDialog();
+   /* Once a frame: the capture of a controller button under way. */
+   static void detectIterate(void);
+public slots:
+   void reload();
+   void onPortChanged(int index);
+   void onMappedPortChanged(int index);
+   void onDeviceChanged(int index);
+   void onDetectClicked();
+   void onClearClicked();
+   void onDefaultClicked();
+   void onKeyClearClicked();
+   void onSettingsClicked();
+   void onManageClicked();
+protected:
+   void hideEvent(QHideEvent *event);
+   void changeEvent(QEvent *event);
+   void showEvent(QShowEvent *event);
+   void resizeEvent(QResizeEvent *event);
+   void moveEvent(QMoveEvent *event);
+private:
+   void buildLayout();
+   void refreshRows();
+   void buildSettingsPage(QVBoxLayout *layout);
+   void stopDetection();
+   static ControlsDialog *s_detect;
+   QScrollArea *m_scrollArea;
+   /* the active remap file's line; what the rows were built for: the
+    * core, the port's mapped port and that port's device type */
+   QPointer<QLabel> m_remapLabel;
+   const char *m_builtCore;
+   unsigned m_builtPort;
+   unsigned m_builtDevice;
+   /* the input being set (a core input, or a keyboard device's key),
+    * by whose button, from which user; the button found and whether
+    * all had been let go first */
+   QPointer<QPushButton> m_detectButton;
+   unsigned m_selectedUser;
+   unsigned m_detectDescriptor;
+   unsigned m_detectUser;
+   int m_detectFound;
+   bool m_settingsPage;
+   bool m_detectReleased;
+   bool m_detectKeyboard;
+   /* sized to what it shows once, the first time it is opened */
+   bool m_sized;
+};
+
 class CoreOptionsDialog : public QDialog
 {
    Q_OBJECT
@@ -819,6 +884,8 @@ private:
    QPointer<QScrollArea> m_scrollArea;
 protected:
    void closeEvent(QCloseEvent *event);
+   void showEvent(QShowEvent *event);
+   void moveEvent(QMoveEvent *event);
    void resizeEvent(QResizeEvent *event);
    void paintEvent(QPaintEvent *event);
 };
@@ -903,6 +970,8 @@ private:
    QAction *removeGamePresetAction;
 protected:
    void closeEvent(QCloseEvent *event);
+   void showEvent(QShowEvent *event);
+   void moveEvent(QMoveEvent *event);
    void resizeEvent(QResizeEvent *event);
    void paintEvent(QPaintEvent *event);
 };
@@ -959,6 +1028,14 @@ public slots:
    QWidget *categoryPagesWidget() const;
    void loadCategory(int index);
    void applyCurrentCategory();
+   QString shortcutId(int categoryIndex, int pageIndex) const;
+   QString shortcutLabel(const QString &id) const;
+   QIcon shortcutIcon(const QString &id) const;
+   void activateShortcut(const QString &id);
+signals:
+   void pinShortcutRequested(const QString &id);
+private slots:
+   void onCategoryContextMenuRequested(const QPoint &pos);
 #endif
 private slots:
    void onRejected();

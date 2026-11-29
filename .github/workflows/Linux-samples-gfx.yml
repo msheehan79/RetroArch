@@ -1418,6 +1418,14 @@ jobs:
           EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 "$T/gles_lend"
           rm -rf "$T"
 
+      - name: GL2 and GL3 persistent menu uploads (desktop GL and GLES3)
+        run: |
+          set -eu
+          EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 \
+          CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
+            python3 samples/gfx/gles_texture_lend/menu_memory.py
+
       - name: GLSL presets reading a view in place, pixel oracle (Mesa EGL, ASan + UBSan)
         shell: bash
         working-directory: samples/gfx/glsl_rect
@@ -2424,7 +2432,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      APT_PKGS: build-essential libx11-dev libxrandr-dev libdrm-dev xserver-xorg-core xserver-xorg-video-dummy x11-xserver-utils libsdl2-dev libxinerama-dev libwayland-dev libegl-dev libgles-dev libgbm-dev gcc-mingw-w64-x86-64 wine64 openbox cmake ninja-build ccache libgl-dev xvfb libdbus-1-dev dbus python3-dbus python3-gi weston xwayland mutter libvkd3d1 mesa-vulkan-drivers fonts-dejavu-core fonts-dejavu-mono libfreetype-dev libvulkan-dev vulkan-validationlayers
+      APT_PKGS: build-essential libx11-dev libxrandr-dev libdrm-dev xserver-xorg-core xserver-xorg-video-dummy x11-xserver-utils libsdl2-dev libxinerama-dev libwayland-dev libegl-dev libgles-dev libgbm-dev gcc-mingw-w64-x86-64 wine64 openbox cmake ninja-build ccache libgl-dev xvfb libdbus-1-dev dbus python3-dbus python3-gi weston xwayland mutter libvkd3d1 mesa-vulkan-drivers fonts-dejavu-core fonts-dejavu-mono libfreetype-dev libvulkan-dev vulkan-validationlayers glslang-tools
 
     steps:
       - name: Checkout
@@ -2611,6 +2619,13 @@ jobs:
           CFLAGS="-O1 -g -std=c89 -Wall -Wextra -Werror=declaration-after-statement -fsanitize=address,undefined -fno-omit-frame-pointer" python3 samples/gfx/font_atlas_upload/run.py
           CC=x86_64-w64-mingw32-gcc RUNNER=wine python3 samples/gfx/font_atlas_upload/run.py
 
+      - name: D3D10 texture loans and source formats (Linux and mingw + Wine)
+        run: |
+          set -eu
+          . "$GITHUB_WORKSPACE/.github/workflows/scripts/wine-server.sh"
+          CFLAGS="-O1 -g -std=c89 -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer" python3 samples/gfx/d3d_texture_update_formats/run.py
+          CC=x86_64-w64-mingw32-gcc RUNNER=wine python3 samples/gfx/d3d_texture_update_formats/run.py
+
       - name: D3D10/11 failed maps and swapchain recovery (Linux and mingw + Wine)
         run: |
           set -eu
@@ -2629,6 +2644,36 @@ jobs:
           python3 samples/gfx/d3d_failure_paths/sw_lend_sdl3.py
           python3 samples/gfx/d3d_failure_paths/sw_lend_dingux.py
           python3 samples/gfx/d3d_failure_paths/sw_lend_ctr.py
+          CFLAGS="-O1 -g -std=c89 -Wall -Wextra -Werror=declaration-after-statement -fsanitize=address,undefined -fno-omit-frame-pointer" python3 samples/gfx/d3d_failure_paths/upload_ctr.py
+          CC=x86_64-w64-mingw32-gcc RUNNER=wine python3 samples/gfx/d3d_failure_paths/upload_ctr.py
+
+      - name: SDL2 cached and direct menu loans (ASan and UBSan)
+        run: |
+          set -eu
+          SDL_VIDEODRIVER=dummy ASAN_OPTIONS=detect_leaks=1 \
+          UBSAN_OPTIONS=halt_on_error=1 \
+          CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            python3 samples/gfx/d3d_failure_paths/menu_mem_sdl2.py
+
+      - name: Legacy cached menu ownership (ASan and Wine)
+        run: |
+          set -eu
+          . "$GITHUB_WORKSPACE/.github/workflows/scripts/wine-server.sh"
+          CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+            python3 samples/gfx/d3d_failure_paths/legacy_menu_memory.py
+          CC=x86_64-w64-mingw32-gcc RUNNER=wine WINEDEBUG=-all \
+            python3 samples/gfx/d3d_failure_paths/legacy_menu_memory.py
+
+      - name: GDI retained menu loans and DIB pixels (ASan and Wine)
+        run: |
+          set -eu
+          . "$GITHUB_WORKSPACE/.github/workflows/scripts/wine-server.sh"
+          CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+            python3 samples/gfx/d3d_failure_paths/gdi_menu.py
+          CC=x86_64-w64-mingw32-gcc RUNNER=wine WINEDEBUG=-all \
+            xvfb-run -a python3 samples/gfx/d3d_failure_paths/gdi_menu.py
 
       - name: D3D9 HLSL failed locks (Linux and mingw + Wine)
         run: |
@@ -2840,6 +2885,8 @@ jobs:
           # fails.
           samples/gfx/win32_window_proc/run.sh
           python3 samples/gfx/win32_window_proc/modal_frame_run.py
+          python3 samples/gfx/win32_window_proc/opacity_run.py
+          CC=x86_64-w64-mingw32-gcc RUNNER=wine python3 samples/gfx/win32_window_proc/argv_run.py
 
       - name: D3DKMT binding and vblank clock (mingw + Wine, headless)
         shell: bash
@@ -3703,6 +3750,27 @@ jobs:
 
       - name: Vulkan synchronous readback slot
         run: python3 samples/gfx/vulkan_readback_slot/run.py
+
+      - name: Vulkan HDR passes keep their own uniform values
+        shell: bash
+        run: |
+          set -eu
+          python3 samples/gfx/vulkan_hdr_ubo/run.py
+          CC=x86_64-w64-mingw32-gcc RUNNER=wine WINEDEBUG=-all python3 samples/gfx/vulkan_hdr_ubo/run.py
+
+      - name: Vulkan descriptor sets come fresh to each frame
+        shell: bash
+        run: |
+          set -eu
+          python3 samples/gfx/vulkan_descriptor_manager/run.py
+          CC=x86_64-w64-mingw32-gcc RUNNER=wine WINEDEBUG=-all python3 samples/gfx/vulkan_descriptor_manager/run.py
+
+      - name: Vulkan stock views encoded straight into an HDR swapchain
+        shell: bash
+        run: |
+          set -eu
+          python3 samples/gfx/vulkan_stock_hdr/run.py
+          CC=x86_64-w64-mingw32-gcc RUNNER=wine WINEDEBUG=-all python3 samples/gfx/vulkan_stock_hdr/run.py
 
       - name: Vulkan views in place from a mipmapped core image
         run: python3 samples/gfx/vulkan_hw_level_view/run.py

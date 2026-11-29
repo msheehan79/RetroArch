@@ -34,6 +34,7 @@
 #include <string/stdstring.h>
 #include <encodings/utf.h>
 #include <clamping.h>
+#include <retro_endianness.h>
 #include <compat/intrinsics.h>
 
 #ifdef HAVE_CONFIG_H
@@ -189,21 +190,20 @@ static INLINE void input_core_read_gate_set(input_driver_state_t *st)
 #define IS_COMPOSITION_KR(c)    ( (c & 0x01000000) ? 1 : 0)
 #define IS_END_COMPOSITION(c)   ( (c & 0xF0000000) ? 1 : 0)
 
+#if defined(HAVE_NETWORKING) && defined(HAVE_NETWORKGAMEPAD)
 struct input_remote
 {
-#if defined(HAVE_NETWORKING) && defined(HAVE_NETWORKGAMEPAD)
    int net_fd[MAX_USERS];
    /* "First Sender Only": the address each user listens to, once a
     * first message has come */
    uint32_t sender[MAX_USERS];
-   bool     sender_known[MAX_USERS];
    /* the device last heard, and the port listened on, for the menu */
    uint32_t last[MAX_USERS];
-   bool     heard[MAX_USERS];
    uint16_t port[MAX_USERS];
-#endif
-   bool state[RARCH_BIND_LIST_END];
+   bool     sender_known[MAX_USERS];
+   bool     heard[MAX_USERS];
 };
+#endif
 
 
 /**
@@ -2315,6 +2315,11 @@ void input_driver_publish_window_pointers(
 {
    input_pointer_frames_set(frames, windows, count, flags);
 }
+
+input_video_window_t *input_driver_pointer_windows_lend(void)
+{
+   return input_pointers.window;
+}
 #endif
 
 unsigned input_driver_pointer_read_as(unsigned i)
@@ -2360,6 +2365,11 @@ void input_driver_publish_window_touches(const uint32_t *pos,
       unsigned present, unsigned down)
 {
    input_pointer_touches_set(pos, windows, count, present, down);
+}
+
+input_video_window_t *input_driver_touch_windows_lend(void)
+{
+   return input_pointers.touch_window;
 }
 
 bool input_driver_window_touch(unsigned window, unsigned idx,
@@ -4277,11 +4287,21 @@ static void input_remote_parse_packet(
       input_remote_state_t *input_state,
       struct remote_message *msg, unsigned user)
 {
-   /* Parse message */
+   /* A sender writes the message in its own byte order. Every device
+    * fits in 16 bits, so one from a sender of the other order has its
+    * high bytes set. */
+   if ((uint32_t)msg->device > 0xffff)
+   {
+      msg->device = (int)SWAP32((uint32_t)msg->device);
+      msg->index  = (int)SWAP32((uint32_t)msg->index);
+      msg->id     = (int)SWAP32((uint32_t)msg->id);
+      msg->state  = SWAP16(msg->state);
+   }
+
    switch (msg->device)
    {
       case RETRO_DEVICE_JOYPAD:
-         if (msg->id < 16)
+         if ((unsigned)msg->id < 16)
          {
             input_state->buttons[user] &= ~(1 << msg->id);
             if (msg->state)
@@ -4289,7 +4309,7 @@ static void input_remote_parse_packet(
          }
          break;
       case RETRO_DEVICE_ANALOG:
-         if (msg->id<2 && msg->index<2)
+         if ((unsigned)msg->id < 2 && (unsigned)msg->index < 2)
             input_state->analog[msg->index * 2 + msg->id][user] = msg->state;
          break;
    }
@@ -4715,19 +4735,14 @@ static int16_t input_state_device(
       case RETRO_DEVICE_ANALOG:
          {
 #if defined(HAVE_NETWORKGAMEPAD) || defined(HAVE_OVERLAY)
-#ifdef HAVE_NETWORKGAMEPAD
-            input_remote_state_t
-               *input_state         = &input_st->remote_st_ptr;
-
-#endif
             unsigned base           = (idx == RETRO_DEVICE_INDEX_ANALOG_RIGHT)
                ? 2 : 0;
             if (id == RETRO_DEVICE_ID_ANALOG_Y)
                base += 1;
 #ifdef HAVE_NETWORKGAMEPAD
             if (     input_st->remote && idx < RETRO_DEVICE_INDEX_ANALOG_BUTTON
-                  && input_state && input_state->analog[base][port])
-               res          = input_state->analog[base][port];
+                  && input_st->remote_st_ptr.analog[base][port])
+               res          = input_st->remote_st_ptr.analog[base][port];
             else
 #endif
 #endif
@@ -7950,9 +7965,11 @@ size_t input_config_get_bind_string(
       const struct retro_keybind *auto_bind,
       const struct input_bind_label *label,
       const struct input_bind_label *auto_label,
+      bool show_auto,
       size_t len)
 {
    settings_t *settings                 = (settings_t*)settings_data;
+   const char *auto_suffix              = show_auto ? "(Auto)" : "";
    size_t _len                          = 0;
    int delim                            = 0;
    bool  input_descriptor_label_show    =
@@ -7973,11 +7990,11 @@ size_t input_config_get_bind_string(
    else if (auto_bind && auto_bind->joykey != NO_BTN)
       _len = input_config_get_bind_string_joykey(
             input_descriptor_label_show,
-            s, "(Auto)", auto_bind, auto_label, len);
+            s, auto_suffix, auto_bind, auto_label, len);
    else if (auto_bind && auto_bind->joyaxis != AXIS_NONE)
       _len = input_config_get_bind_string_joyaxis(
             input_descriptor_label_show,
-            s, "(Auto)", auto_bind, auto_label, len);
+            s, auto_suffix, auto_bind, auto_label, len);
    _len = BIND_STR_CLAMP(_len, len);
 
    if (*s)
@@ -18180,6 +18197,7 @@ const input_pointer_view_t *input_driver_pointer_view(void)
 {
    static input_pointer_view_t view;
    static unsigned             compiled;
+   unsigned idx = 0;
 #ifdef HAVE_VIDEO_WINDOWS
    /* the menu's window's touch, and the main window's mouse: their
     * last places */
@@ -18217,19 +18235,23 @@ const input_pointer_view_t *input_driver_pointer_view(void)
             RETRO_DEVICE_ID_MOUSE_HORIZ_WHEELDOWN))
       view.flags |= INPUT_PTR_VIEW_HWHEEL_DOWN;
 
-   view.ptr_pos   = input_driver_device_pos(0, RETRO_DEVICE_POINTER, 0);
-   if (input_driver_device_state(0, RETRO_DEVICE_POINTER, 0,
+#ifdef HAVE_VIDEO_WINDOWS
+   idx            = input_pointer_main_window_touch();
+#endif
+   view.ptr_pos   = input_driver_device_pos(0, RETRO_DEVICE_POINTER, idx);
+   if (input_driver_device_state(0, RETRO_DEVICE_POINTER, idx,
             RETRO_DEVICE_ID_POINTER_PRESSED))
       view.flags |= INPUT_PTR_VIEW_PTR_PRESSED;
-   if (input_driver_device_state(0, RETRO_DEVICE_POINTER, 0,
+   if (input_driver_device_state(0, RETRO_DEVICE_POINTER, idx,
             RARCH_DEVICE_ID_POINTER_BACK))
       view.flags |= INPUT_PTR_VIEW_PTR_BACK;
 
-   view.scr_pos   = input_driver_device_pos(0, RARCH_DEVICE_POINTER_SCREEN, 0);
-   if (input_driver_device_state(0, RARCH_DEVICE_POINTER_SCREEN, 0,
+   view.scr_pos   = input_driver_device_pos(0, RARCH_DEVICE_POINTER_SCREEN,
+         idx);
+   if (input_driver_device_state(0, RARCH_DEVICE_POINTER_SCREEN, idx,
             RETRO_DEVICE_ID_POINTER_PRESSED))
       view.flags |= INPUT_PTR_VIEW_SCR_PRESSED;
-   if (input_driver_device_state(0, RARCH_DEVICE_POINTER_SCREEN, 0,
+   if (input_driver_device_state(0, RARCH_DEVICE_POINTER_SCREEN, idx,
             RARCH_DEVICE_ID_POINTER_BACK))
       view.flags |= INPUT_PTR_VIEW_SCR_BACK;
 #ifdef HAVE_VIDEO_WINDOWS

@@ -860,9 +860,9 @@ ifeq ($(HAVE_OSS_LIB), 1)
 endif
 
 ifeq ($(HAVE_RSOUND), 1)
-   OBJ += audio/drivers/rsound.o
+   OBJ += audio/librsound.o \
+          audio/drivers/rsound.o
    DEF_FLAGS += $(RSOUND_CFLAGS)
-   LIBS += $(RSOUND_LIBS)
 endif
 
 ifeq ($(HAVE_DSOUND), 1)
@@ -1322,6 +1322,7 @@ ifeq ($(HAVE_WAYLAND), 1)
         gfx/common/wayland/pointer-constraints-unstable-v1.o \
         gfx/common/wayland/presentation-time.o \
         gfx/common/wayland/relative-pointer-unstable-v1.o \
+        gfx/common/wayland/xdg-output-unstable-v1.o \
         gfx/common/wayland/cursor-shape-v1.o \
         gfx/common/wayland/tablet-unstable-v2.o \
         gfx/common/wayland/content-type-v1.o \
@@ -3193,7 +3194,8 @@ endif
 
 ifeq ($(HAVE_COMPRESSION), 1)
    DEFINES += -DHAVE_COMPRESSION
-   OBJ     += tasks/task_decompress.o
+   OBJ     += tasks/task_decompress_manifest.o \
+              tasks/task_decompress.o
 endif
 
 ifeq ($(HAVE_COCOA), 1)

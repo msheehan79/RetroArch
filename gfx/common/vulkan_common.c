@@ -140,6 +140,12 @@ static bool                          cached_prime_import_vk;
 #endif
 
 static VkDevice                      cached_device_vk;
+#ifdef HAVE_THREADS
+/* Every context's queue_lock, made once and never freed: a core that
+ * keeps its context is not told of a restart, nor of one that refused
+ * to keep it, and its threads go on taking the lock it was handed. */
+static slock_t                      *queue_lock_vk;
+#endif
 static VkPhysicalDevice              cached_gpu_vk;
 static int                           cached_gpu_index_vk;
 static retro_vulkan_destroy_device_t cached_destroy_device_vk;
@@ -311,6 +317,18 @@ static bool trigger_spurious_error(void)
 #endif
 
 #ifdef VULKAN_DEBUG
+static bool vulkan_debug_msg_has_id(const char *msg, const char *id)
+{
+   size_t      len = strlen(id);
+   const char *s   = strstr(msg, id);
+   for (; s; s = strstr(s + 1, id))
+      if (     s - msg >= 2
+            && s[-2] == '[' && s[-1] == ' '
+            && s[len] == ' ' && s[len + 1] == ']')
+         return true;
+   return false;
+}
+
 static VKAPI_ATTR VkBool32 VKAPI_CALL vulkan_debug_cb(
       VkDebugUtilsMessageSeverityFlagBitsEXT msg_severity,
       VkDebugUtilsMessageTypeFlagsEXT msg_type,
@@ -352,14 +370,15 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL vulkan_debug_cb(
          break;
    }
 
-   /* Validation layers before 1.4 began each message with its ID,
-    * "Validation Error: [ VUID-... ] ..."; later ones hand the ID over
-    * only as pMessageIdName. It is put back in front, in the old shape,
-    * so a log names what fired either way. */
+   /* Validation layers before 1.4 began each message with
+    * "Validation Error: [ VUID-... ]"; later ones name the ID only in
+    * pMessageIdName and the spec link. Put it back in front, in the old
+    * shape, so a log names what fired either way. */
    if (     pCallbackData->pMessageIdName
          && *pCallbackData->pMessageIdName
          && pCallbackData->pMessage
-         && !strstr(pCallbackData->pMessage, pCallbackData->pMessageIdName))
+         && !vulkan_debug_msg_has_id(pCallbackData->pMessage,
+               pCallbackData->pMessageIdName))
    {
       prefix = (msg_severity == VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT
             && msg_type == VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT)
@@ -467,17 +486,17 @@ static VkResult vulkan_emulated_mailbox_acquire_next_image_blocking(
       unsigned *index)
 {
    VkResult res = VK_SUCCESS;
-   retro_time_t deadline;
+   cpu_features_bound_t bound;
 
    vulkan_emulated_mailbox_request(mailbox);
 
-   /* One deadline for the whole wait, not one per iteration: a wake
+   /* One bound for the whole wait, not one per iteration: a wake
     * that is not the answer would otherwise re-arm the full timeout,
     * and enough of them would be a bound on nothing. */
-   deadline = cpu_features_get_time_usec() + mailbox->timeout_us;
+   cpu_features_bound_begin(&bound, mailbox->timeout_us);
    for (;;)
    {
-      retro_time_t now;
+      retro_time_t left;
       int key = retro_eventcount_prepare_wait(&mailbox->answered);
 
       if (retro_atomic_load_acquire_int(&mailbox->acquired))
@@ -487,14 +506,12 @@ static VkResult vulkan_emulated_mailbox_acquire_next_image_blocking(
       }
       /* A finite wait also covers a background thread still
        * waiting on its acquire or its fence. */
-      now = cpu_features_get_time_usec();
-      if (now >= deadline)
+      if ((left = cpu_features_bound_left(&bound)) <= 0)
       {
          retro_eventcount_cancel_wait(&mailbox->answered);
          return VK_TIMEOUT;
       }
-      retro_eventcount_commit_wait_timeout(&mailbox->answered, key,
-            (int64_t)(deadline - now));
+      retro_eventcount_commit_wait_timeout(&mailbox->answered, key, left);
    }
 
    if ((res = mailbox->result) == VK_SUCCESS)
@@ -2696,7 +2713,9 @@ static bool vulkan_context_init_device(gfx_ctx_vulkan_data_t *vk)
    }
 
 #ifdef HAVE_THREADS
-   vk->context.queue_lock = slock_new();
+   if (!queue_lock_vk)
+      queue_lock_vk = slock_new();
+   vk->context.queue_lock = queue_lock_vk;
    if (!vk->context.queue_lock)
    {
       RARCH_ERR("[Vulkan] Failed to create queue lock.\n");
@@ -3329,16 +3348,18 @@ end:
  * work that references the swapchain images from this side. This is
  * what a swapchain teardown or rebuild has to outlive; the rest of the
  * device's work is a hardware core's, has nothing to do with the
- * swapchain, and is not drained for it. Needs no queue lock. */
-static void vulkan_context_wait_frames(gfx_ctx_vulkan_data_t *vk)
+ * swapchain, and is not drained for it. Takes the queue lock itself,
+ * for the empty submission below. */
+static VkResult vulkan_context_wait_frames(gfx_ctx_vulkan_data_t *vk)
 {
    VkFence fences[VULKAN_MAX_SWAPCHAIN_IMAGES + 1];
    unsigned count     = 0;
    bool reset_present = false;
+   VkResult res       = VK_SUCCESS;
    unsigned i;
 
    if (vk->context.device == VK_NULL_HANDLE)
-      return;
+      return VK_SUCCESS;
    for (i = 0; i < VULKAN_MAX_SWAPCHAIN_IMAGES; i++)
    {
       if (     vk->context.swapchain_fences_signalled[i]
@@ -3374,7 +3395,6 @@ static void vulkan_context_wait_frames(gfx_ctx_vulkan_data_t *vk)
 
       if (present_fence != VK_NULL_HANDLE)
       {
-         VkResult res;
 #ifdef HAVE_THREADS
          slock_lock(vk->context.queue_lock);
 #endif
@@ -3392,10 +3412,11 @@ static void vulkan_context_wait_frames(gfx_ctx_vulkan_data_t *vk)
    }
 
    if (count)
-      vkWaitForFences(vk->context.device, count, fences, VK_TRUE,
+      res = vkWaitForFences(vk->context.device, count, fences, VK_TRUE,
             UINT64_MAX);
    if (reset_present)
       vkResetFences(vk->context.device, 1, &vk->context.present_fence);
+   return res;
 }
 
 #ifdef __SWITCH2__
@@ -3452,8 +3473,8 @@ static void vulkan_destroy_swapchain(gfx_ctx_vulkan_data_t *vk)
    if (vk->swapchain != VK_NULL_HANDLE)
    {
       /* Our frames are the only submissions that touch its images.
-       * The context teardown drains the device before it gets here;
-       * a rebuild after an out-of-date acquire, or a resize, does
+       * The context teardown has waited them before it gets here;
+       * a rebuild after an out-of-date acquire, or a resize, has
        * not, and a threaded hardware core's work goes on. */
       vulkan_context_wait_frames(vk);
 #ifdef __SWITCH2__
@@ -4221,6 +4242,82 @@ static bool vulkan_output_release(vulkan_output_t *output)
    return true;
 }
 
+/* The pair a second output is made in: the owner's format in sRGB, so
+ * its render pass and the chains' pipelines draw there too; with HDR
+ * output, the owner's own pair where the surface lists it, else SDR by
+ * the main window's own rule. */
+static bool vulkan_output_pick(const vulkan_output_t *output,
+      const VkSurfaceFormatKHR *formats, uint32_t count,
+      VkSurfaceFormatKHR *picked)
+{
+   uint32_t i;
+   int sdr8;
+   const vulkan_context_t *ctx = output->owner;
+   /* The surface takes any format */
+   bool any                    =    count == 1
+                                 && formats[0].format == VK_FORMAT_UNDEFINED;
+
+   picked->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+   if (!(ctx->flags & VK_CTX_FLAG_HDR_ENABLE))
+   {
+      picked->format = ctx->swapchain_format;
+      if (any)
+         return true;
+      for (i = 0; i < count; i++)
+         if (     formats[i].format     == ctx->swapchain_format
+               && formats[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
+            return true;
+      return false;
+   }
+
+#ifdef VULKAN_HDR_SWAPCHAIN
+   for (i = 0; i < count; i++)
+      if (     formats[i].format     == ctx->swapchain_format
+            && formats[i].colorSpace == ctx->swapchain_colour_space)
+      {
+         *picked = formats[i];
+         return true;
+      }
+#endif
+
+   if (output->sdr_10bit)
+      for (i = 0; i < count; i++)
+         if (     (   formats[i].format == VK_FORMAT_A2B10G10R10_UNORM_PACK32
+                   || formats[i].format == VK_FORMAT_A2R10G10B10_UNORM_PACK32)
+               && formats[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
+         {
+            *picked = formats[i];
+            return true;
+         }
+   if (any)
+   {
+      picked->format = VK_FORMAT_B8G8R8A8_UNORM;
+      return true;
+   }
+   sdr8 = vulkan_sdr8_surface_format(formats, count);
+   if (sdr8 >= 0 && formats[sdr8].colorSpace
+         == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
+   {
+      *picked = formats[sdr8];
+      return true;
+   }
+   /* As the main window, the first format listed, but only in sRGB and
+    * never an *_SRGB format: its views are made in the format picked,
+    * and the values drawn are encoded already */
+   for (i = 0; i < count; i++)
+      if (     formats[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR
+            && formats[i].format != VK_FORMAT_B8G8R8A8_SRGB
+            && formats[i].format != VK_FORMAT_R8G8B8A8_SRGB
+            && formats[i].format != VK_FORMAT_A8B8G8R8_SRGB_PACK32
+            && formats[i].format != VK_FORMAT_B8G8R8_SRGB
+            && formats[i].format != VK_FORMAT_R8G8B8_SRGB)
+      {
+         *picked = formats[i];
+         return true;
+      }
+   return false;
+}
+
 bool vulkan_output_resize(vulkan_output_t *output, unsigned dims)
 {
    unsigned i;
@@ -4234,10 +4331,11 @@ bool vulkan_output_resize(vulkan_output_t *output, unsigned dims)
    VkSwapchainCreateInfoKHR info;
    VkSurfaceCapabilitiesKHR caps;
    VkSurfaceFormatKHR formats[64];
+   VkSurfaceFormatKHR picked;
    VkPresentModeKHR modes[16];
+   VkRenderPass render_pass;
    VkSwapchainKHR swapchain       = VK_NULL_HANDLE;
    VkPresentModeKHR present_mode  = VK_PRESENT_MODE_FIFO_KHR;
-   bool format_ok                 = false;
    bool use_requested_extent      = false;
    vulkan_context_t *ctx          = output->owner;
 
@@ -4275,21 +4373,21 @@ bool vulkan_output_resize(vulkan_output_t *output, unsigned dims)
       return false;
    }
 
-   /* The main output's format, so its render pass and the chains'
-    * pipelines draw here too */
    count = sizeof(formats) / sizeof(formats[0]);
    vkGetPhysicalDeviceSurfaceFormatsKHR(ctx->gpu, output->surface,
          &count, formats);
-   if (count == 1 && formats[0].format == VK_FORMAT_UNDEFINED)
-      format_ok = true;
-   for (i = 0; i < count; i++)
-      if (     formats[i].format     == ctx->swapchain_format
-            && formats[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
-         format_ok = true;
-   if (!format_ok)
+   if (!vulkan_output_pick(output, formats, count, &picked))
    {
-      RARCH_ERR("[Vulkan] A second output's surface has no format %d.\n",
-            (int)ctx->swapchain_format);
+      RARCH_ERR("[Vulkan] A second output's surface has no SDR format "
+            "(main window: format %d).\n", (int)ctx->swapchain_format);
+      output->flags |= VK_OUTPUT_FLAG_LOST;
+      return false;
+   }
+   render_pass = output->pass_for(output->pass_data, picked.format);
+   if (render_pass == VK_NULL_HANDLE)
+   {
+      RARCH_ERR("[Vulkan] No render pass for a second output in "
+            "format %d.\n", (int)picked.format);
       output->flags |= VK_OUTPUT_FLAG_LOST;
       return false;
    }
@@ -4313,8 +4411,8 @@ bool vulkan_output_resize(vulkan_output_t *output, unsigned dims)
    info.flags                 = 0;
    info.surface               = output->surface;
    info.minImageCount         = num_images;
-   info.imageFormat           = ctx->swapchain_format;
-   info.imageColorSpace       = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+   info.imageFormat           = picked.format;
+   info.imageColorSpace       = picked.colorSpace;
    info.imageExtent           = extent;
    info.imageArrayLayers      = 1;
    info.imageUsage            = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
@@ -4365,7 +4463,7 @@ bool vulkan_output_resize(vulkan_output_t *output, unsigned dims)
    view.flags                           = 0;
    view.image                           = VK_NULL_HANDLE;
    view.viewType                        = VK_IMAGE_VIEW_TYPE_2D;
-   view.format                          = ctx->swapchain_format;
+   view.format                          = picked.format;
    view.components.r                    = VK_COMPONENT_SWIZZLE_R;
    view.components.g                    = VK_COMPONENT_SWIZZLE_G;
    view.components.b                    = VK_COMPONENT_SWIZZLE_B;
@@ -4378,7 +4476,7 @@ bool vulkan_output_resize(vulkan_output_t *output, unsigned dims)
    fb.sType                             = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
    fb.pNext                             = NULL;
    fb.flags                             = 0;
-   fb.renderPass                        = output->render_pass;
+   fb.renderPass                        = render_pass;
    fb.attachmentCount                   = 1;
    fb.pAttachments                      = NULL;
    fb.width                             = extent.width;
@@ -4408,7 +4506,22 @@ bool vulkan_output_resize(vulkan_output_t *output, unsigned dims)
       return false;
    }
 
-   output->format       = ctx->swapchain_format;
+   if (     picked.format     != output->format
+         || picked.colorSpace != output->color_space)
+      RARCH_LOG("[Vulkan] Second output: %s, format %d.\n",
+              picked.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT ? "HDR10"
+            : picked.colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT
+            ? "scRGB" : "SDR",
+            (int)picked.format);
+#ifdef VULKAN_HDR_SWAPCHAIN
+   if (     picked.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT
+         && output->set_hdr_metadata)
+      vulkan_hdr_metadata_send(output->set_hdr_metadata, ctx->device,
+            swapchain, output->peak_nits);
+#endif
+   output->render_pass  = render_pass;
+   output->format       = picked.format;
+   output->color_space  = picked.colorSpace;
    output->present_mode = present_mode;
    output->dims         = VIDEO_SCALE_PACK(extent.width, extent.height);
    output->flags       &= ~VK_OUTPUT_FLAG_RECREATE;
@@ -5004,6 +5117,52 @@ bool vulkan_is_hdr10_format(VkFormat format)
          format == VK_FORMAT_A2B10G10R10_UNORM_PACK32
       || format == VK_FORMAT_A2R10G10B10_UNORM_PACK32
    );
+}
+
+PFN_vkSetHdrMetadataEXT vulkan_hdr_metadata_entry(
+      const gfx_ctx_vulkan_data_t *vk)
+{
+   /* MoltenVK before 1.3.0 over-releases the autoreleased CAEDRMetadata
+    * and NSData objects it creates inside MVKSwapchain::setHDRMetadataEXT()
+    * (upstream commits 3b77dea and 8caa1d5, first shipped in 1.3.0); the
+    * pending autoreleases then crash the main-thread pool drain shortly
+    * after the call.  MoltenVK encodes driverVersion as
+    * major * 10000 + minor * 100 + patch, so 1.3.0 is 10300.  Skipping
+    * the call on affected versions only omits the SMPTE-2086 mastering
+    * hint; the layer colour space and EDR flag are still derived from
+    * the swapchain colour space by MoltenVK itself. */
+   if (     vk->set_hdr_metadata
+         && (vk->context.flags & VK_CTX_FLAG_HDR_ENABLE)
+         && vulkan_is_hdr10_format(vk->context.swapchain_format)
+         && !(   vk->wsi_type == VULKAN_WSI_MVK_MACOS
+              && vk->context.gpu_properties.driverVersion < 10300))
+      return vk->set_hdr_metadata;
+   return NULL;
+}
+
+/* The metadata the D3D path sends. Touches no formats or pipelines, so
+ * a wrong or ignored value at worst affects display tone mapping. */
+void vulkan_hdr_metadata_send(PFN_vkSetHdrMetadataEXT set_hdr_metadata,
+      VkDevice device, VkSwapchainKHR swapchain, float peak_nits)
+{
+   VkHdrMetadataEXT meta;
+   meta.sType                     = VK_STRUCTURE_TYPE_HDR_METADATA_EXT;
+   meta.pNext                     = NULL;
+   /* Rec.2020 display primaries and D65 white point. */
+   meta.displayPrimaryRed.x       = 0.708f;
+   meta.displayPrimaryRed.y       = 0.292f;
+   meta.displayPrimaryGreen.x     = 0.170f;
+   meta.displayPrimaryGreen.y     = 0.797f;
+   meta.displayPrimaryBlue.x      = 0.131f;
+   meta.displayPrimaryBlue.y      = 0.046f;
+   meta.whitePoint.x              = 0.3127f;
+   meta.whitePoint.y              = 0.3290f;
+   /* 1000 nits unless Use Display Peak supplies the display's */
+   meta.maxLuminance              = peak_nits > 0.0f ? peak_nits : 1000.0f;
+   meta.minLuminance              = 0.001f;
+   meta.maxContentLightLevel      = meta.maxLuminance;
+   meta.maxFrameAverageLightLevel = meta.maxLuminance;
+   set_hdr_metadata(device, 1, &swapchain, &meta);
 }
 #endif /* VULKAN_HDR_SWAPCHAIN */
 
@@ -5981,46 +6140,12 @@ dxgi_unavailable:
    vk->flags &= ~VK_DATA_FLAG_CREATED_NEW_SWAPCHAIN;
 
 #ifdef VULKAN_HDR_SWAPCHAIN
-   /* Signal SMPTE-2086 mastering-display metadata to the compositor for an
-    * HDR10 swapchain. Best-effort: only when VK_EXT_hdr_metadata was enabled
-    * (set_hdr_metadata non-NULL) and the swapchain is an HDR10 surface.
-    * Uses Rec.2020 primaries (matching the D3D path) and RetroArch's
-    * configured output-luminance range. Touches no formats or pipelines, so
-    * a wrong or ignored value at worst affects display tone mapping. */
-   /* MoltenVK before 1.3.0 over-releases the autoreleased CAEDRMetadata
-    * and NSData objects it creates inside MVKSwapchain::setHDRMetadataEXT()
-    * (upstream commits 3b77dea and 8caa1d5, first shipped in 1.3.0); the
-    * pending autoreleases then crash the main-thread pool drain shortly
-    * after the call.  MoltenVK encodes driverVersion as
-    * major * 10000 + minor * 100 + patch, so 1.3.0 is 10300.  Skipping
-    * the call on affected versions only omits the SMPTE-2086 mastering
-    * hint; the layer colour space and EDR flag are still derived from
-    * the swapchain colour space by MoltenVK itself. */
-   if (     vk->set_hdr_metadata
-         && (vk->context.flags & VK_CTX_FLAG_HDR_ENABLE)
-         && vulkan_is_hdr10_format(vk->context.swapchain_format)
-         && !(   vk->wsi_type == VULKAN_WSI_MVK_MACOS
-              && vk->context.gpu_properties.driverVersion < 10300))
    {
-      VkHdrMetadataEXT meta;
-      meta.sType                     = VK_STRUCTURE_TYPE_HDR_METADATA_EXT;
-      meta.pNext                     = NULL;
-      /* Rec.2020 display primaries and D65 white point. */
-      meta.displayPrimaryRed.x       = 0.708f;
-      meta.displayPrimaryRed.y       = 0.292f;
-      meta.displayPrimaryGreen.x     = 0.170f;
-      meta.displayPrimaryGreen.y     = 0.797f;
-      meta.displayPrimaryBlue.x      = 0.131f;
-      meta.displayPrimaryBlue.y      = 0.046f;
-      meta.whitePoint.x              = 0.3127f;
-      meta.whitePoint.y              = 0.3290f;
-      /* 1000 nits unless Use Display Peak supplies the display's */
-      meta.maxLuminance              = ss->display_peak > 0.0f
-            ? ss->display_peak : 1000.0f;
-      meta.minLuminance              = 0.001f;
-      meta.maxContentLightLevel      = meta.maxLuminance;
-      meta.maxFrameAverageLightLevel = meta.maxLuminance;
-      vk->set_hdr_metadata(vk->context.device, 1, &vk->swapchain, &meta);
+      PFN_vkSetHdrMetadataEXT set_hdr_metadata =
+         vulkan_hdr_metadata_entry(vk);
+      if (set_hdr_metadata)
+         vulkan_hdr_metadata_send(set_hdr_metadata, vk->context.device,
+               vk->swapchain, ss->display_peak);
    }
 #endif
 
@@ -6601,6 +6726,7 @@ void vulkan_context_destroy(gfx_ctx_vulkan_data_t *vk,
 {
    video_driver_state_t *video_st = video_state_get_ptr();
    uint32_t video_st_flags        = 0;
+   bool kept_untold               = false;
 #ifdef __SWITCH2__
    bool sw2_keep                  = false;
 #endif
@@ -6631,21 +6757,56 @@ void vulkan_context_destroy(gfx_ctx_vulkan_data_t *vk,
       return;
    }
 
-   if (vk->context.device)
-   {
-#ifdef __APPLE__
-      /* MoltenVK before 1.2.11 idles without what is still on its
-       * asynchronous submission queue; a fence behind that is not. */
-      vk->context.present_pending = true;
-      vulkan_context_wait_frames(vk);
+   video_st_flags              = (uint32_t)retro_atomic_load_relaxed_int(&video_st->flags);
+
+#if defined(ANDROID) \
+      && (defined(HAVE_RMP4) || defined(HAVE_RVP9) || defined(HAVE_RAV1) \
+            || defined(HAVE_RECORD_MEDIACODEC))
+   if (vulkan_android_cache_device_pending(vk->context.device))
+      video_st_flags &= ~VIDEO_FLAG_CACHE_CONTEXT;
+#endif
+#ifdef HAVE_VAAPI
+   if (vaapi_hevc_vulkan_cache_device_pending(vk->context.device))
+      video_st_flags &= ~VIDEO_FLAG_CACHE_CONTEXT;
 #endif
 #if defined(ANDROID) && defined(HAVE_THREADS)
-      recording_idle =
+   if (record_android_capture_device_pending(vk->context.device))
+      video_st_flags &= ~VIDEO_FLAG_CACHE_CONTEXT;
+#endif
+   if (vk->flags & VK_DATA_FLAG_DROP_CONTEXT)
+      video_st_flags &= ~VIDEO_FLAG_CACHE_CONTEXT;
+   kept_untold = (video_st_flags & VIDEO_FLAG_CACHE_CONTEXT) != 0;
+
+   if (vk->context.device)
+   {
+      /* Not drained under a core that keeps its context: it is not
+       * told of this, and its threads go on submitting under
+       * queue_lock, which a device-wide idle does not take. Everything
+       * queued so far is waited by fence instead. */
+      if (kept_untold)
+      {
+         vk->context.present_pending = vk->context.queue != VK_NULL_HANDLE;
+#ifdef VULKAN_SESSION_CACHE
+         session_idle =
+#endif
+            vulkan_context_wait_frames(vk);
+      }
+      else
+      {
+#ifdef __APPLE__
+         /* MoltenVK before 1.2.11 idles without what is still on its
+          * asynchronous submission queue; a fence behind that is not. */
+         vk->context.present_pending = true;
+         vulkan_context_wait_frames(vk);
+#endif
+#if defined(ANDROID) && defined(HAVE_THREADS)
+         recording_idle =
 #endif
 #ifdef VULKAN_SESSION_CACHE
-      session_idle =
+         session_idle =
 #endif
-         vkDeviceWaitIdle(vk->context.device);
+            vkDeviceWaitIdle(vk->context.device);
+      }
    }
 #if defined(ANDROID) && defined(HAVE_THREADS)
    /* Retire capture children before their device, including failed drains. */
@@ -6669,6 +6830,8 @@ void vulkan_context_destroy(gfx_ctx_vulkan_data_t *vk,
       && !(vk->flags & VK_DATA_FLAG_DROP_CONTEXT)
       && string_is_equal(config_get_ptr()->arrays.video_driver, "vulkan");
    sw2_keep_swapchain_now = sw2_keep;
+   if (sw2_keep)
+      video_st_flags |= VIDEO_FLAG_CACHE_CONTEXT;
 #endif
    vulkan_destroy_swapchain(vk);
 #ifdef __SWITCH2__
@@ -6709,28 +6872,6 @@ void vulkan_context_destroy(gfx_ctx_vulkan_data_t *vk,
       vkDestroyDebugUtilsMessengerEXT(vk->context.instance, vk->context.debug_callback, NULL);
 #endif
 
-   video_st_flags              = (uint32_t)retro_atomic_load_relaxed_int(&video_st->flags);
-
-#if defined(ANDROID) \
-      && (defined(HAVE_RMP4) || defined(HAVE_RVP9) || defined(HAVE_RAV1) \
-            || defined(HAVE_RECORD_MEDIACODEC))
-   if (vulkan_android_cache_device_pending(vk->context.device))
-      video_st_flags &= ~VIDEO_FLAG_CACHE_CONTEXT;
-#endif
-#ifdef HAVE_VAAPI
-   if (vaapi_hevc_vulkan_cache_device_pending(vk->context.device))
-      video_st_flags &= ~VIDEO_FLAG_CACHE_CONTEXT;
-#endif
-#if defined(ANDROID) && defined(HAVE_THREADS)
-   if (record_android_capture_device_pending(vk->context.device))
-      video_st_flags &= ~VIDEO_FLAG_CACHE_CONTEXT;
-#endif
-   if (vk->flags & VK_DATA_FLAG_DROP_CONTEXT)
-      video_st_flags &= ~VIDEO_FLAG_CACHE_CONTEXT;
-#ifdef __SWITCH2__
-   if (sw2_keep)
-      video_st_flags |= VIDEO_FLAG_CACHE_CONTEXT;
-#endif
 #ifdef VULKAN_SESSION_CACHE
    if (kept_dlss_borrowed_instance == vk->context.instance
          || !(video_st_flags & VIDEO_FLAG_KEEP_VULKAN_SESSION)
@@ -6913,20 +7054,7 @@ void vulkan_context_destroy(gfx_ctx_vulkan_data_t *vk,
    }
 
 #ifdef HAVE_THREADS
-   /* vulkan_context_init_device() creates a fresh queue_lock on
-    * every bring-up -- including the cached-context path, which
-    * restores the device and then falls through to slock_new() like
-    * any other init -- so the lock's lifetime ends here regardless
-    * of whether the device itself is being cached.  Everything that
-    * takes it (vulkan_present, the frame submission paths) is done
-    * by this point: vkDeviceWaitIdle() ran at the top of this
-    * function.  Freeing it here stops one slock leaking per driver
-    * reinit -- every resolution change and fullscreen toggle. */
-   if (vk->context.queue_lock)
-   {
-      slock_free(vk->context.queue_lock);
-      vk->context.queue_lock = NULL;
-   }
+   vk->context.queue_lock = NULL;
 #endif
 }
 
@@ -7138,8 +7266,8 @@ static void vulkan_low_latency_device_deinit(gfx_ctx_vulkan_data_t *vk)
 #ifdef VULKAN_DXGI_PACING
    vulkan_dxgi_pacing_deinit(vk);
 #endif
-   /* The device is idle and the frame loop is this thread: whatever
-    * was kept for a marker in flight can go. */
+   /* Our frames and presents are done and the frame loop is this
+    * thread: whatever was kept for a marker in flight can go. */
    for (i = 0; i < ll->num_retired; i++)
       vkDestroySwapchainKHR(vk->context.device, ll->retired[i], NULL);
    ll->num_retired = 0;

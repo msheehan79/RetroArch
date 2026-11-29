@@ -2807,14 +2807,28 @@ void menu_driver_get_last_shader_pass_path(
          directory, file_name);
 }
 
+static void menu_shader_manager_refresh(void)
+{
+   const char *label = NULL;
+   menu_entries_get_last_stack(NULL, &label, NULL, NULL, NULL);
+   /* External preset changes do not change a browser's entries or media. */
+   if (label && (
+            string_is_equal(label, MENU_ENUM_LABEL_SHADER_OPTIONS_STR)
+         || string_is_equal(label, MENU_ENUM_LABEL_VIDEO_SHADER_PARAMETERS_STR)
+         || string_is_equal(label, MENU_ENUM_LABEL_VIDEO_SHADER_PRESET_PARAMETERS_STR)
+         || string_is_equal(label, MENU_ENUM_LABEL_DEFERRED_DROPDOWN_BOX_LIST_VIDEO_SHADER_PARAMETER_STR)
+         || string_is_equal(label, MENU_ENUM_LABEL_DEFERRED_DROPDOWN_BOX_LIST_VIDEO_SHADER_PRESET_PARAMETER_STR)
+         || string_is_equal(label, MENU_ENUM_LABEL_DEFERRED_DROPDOWN_BOX_LIST_VIDEO_SHADER_NUM_PASSES_STR)))
+      menu_driver_state.flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
+}
+
 static int menu_shader_manager_clear_num_passes_internal(
       struct video_shader *shader, bool apply_changes)
 {
    if (shader)
    {
-      struct menu_state *menu_st  = &menu_driver_state;
       shader->passes              = 0;
-      menu_st->flags             |=  MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
+      menu_shader_manager_refresh();
       video_shader_resolve_parameters(shader);
       shader->flags              |= SHDR_FLAG_MODIFIED;
       if (apply_changes)
@@ -3509,6 +3523,19 @@ static enum action_iterate_type action_iterate_type(const char *label, struct me
 
 /* Returns true if search filter is enabled
  * for the specified menu list */
+bool menu_driver_disk_index_selectable(void)
+{
+   const char *_msg;
+   if (   config_get_ptr()->bools.menu_auto_insert_disk
+       || disk_control_get_eject_state(
+            &runloop_state_get_ptr()->system.disk_control))
+      return true;
+   _msg = msg_hash_to_str(MSG_DISK_EJECT_BEFORE_SELECTING);
+   runloop_msg_queue_push(_msg, strlen(_msg), 1, 120, true, NULL,
+         MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
+   return false;
+}
+
 bool menu_driver_search_filter_enabled(const char *label, unsigned type)
 {
    bool filter_enabled = false;
@@ -4107,10 +4134,11 @@ static enum menu_driver_id_type menu_driver_set_id(
    return MENU_DRIVER_ID_UNKNOWN;
 }
 
-static bool menu_entries_search_push(const char *search_term)
+static bool menu_entries_search_push(const char *search_term,
+      size_t selection)
 {
    size_t i;
-   char search_term_clipped[MENU_SEARCH_FILTER_MAX_LENGTH];
+   char *slot;
    menu_search_terms_t *search = menu_entries_search_get_terms_alloc();
 
    /* Sanity check + verify whether we have reached
@@ -4120,29 +4148,29 @@ static bool menu_entries_search_push(const char *search_term)
        || (search->size >= MENU_SEARCH_FILTER_MAX_TERMS))
       return false;
 
-   /* Check whether search term already exists
-    * > Note that we clip the input search term
-    *   to MENU_SEARCH_FILTER_MAX_LENGTH characters
-    *   *before* comparing existing entries */
-   strlcpy(search_term_clipped, search_term,
-         sizeof(search_term_clipped));
+   /* The term is clipped straight into the next free slot, and only
+    * counted if no existing term matches it as clipped */
+   slot = search->terms[search->size];
+   strlcpy(slot, search_term, sizeof(search->terms[search->size]));
 
    for (i = 0; i < search->size; i++)
    {
-      if (string_is_equal(search_term_clipped,
-            search->terms[i]))
+      if (string_is_equal(slot, search->terms[i]))
+      {
+         slot[0] = '\0';
          return false;
+      }
    }
 
-   /* Add search term */
-   strlcpy(search->terms[search->size], search_term_clipped,
-         sizeof(search->terms[search->size]));
+   search->selection[search->size] = selection;
    search->size++;
 
    return true;
 }
 
-bool menu_entries_search_pop(void)
+/* Removes the last search term; @selection receives the
+ * selection the list had when that term was entered */
+bool menu_entries_search_pop(size_t *selection)
 {
    menu_search_terms_t *search = menu_entries_search_get_terms_internal();
 
@@ -4154,6 +4182,7 @@ bool menu_entries_search_pop(void)
    /* Remove last item from the list */
    search->size--;
    search->terms[search->size][0] = '\0';
+   *selection                     = search->selection[search->size];
 
    return true;
 }
@@ -4205,7 +4234,8 @@ void menu_entries_search_append_terms_string(char *s, size_t len)
             break;
          }
 
-         _len += strlcpy(s + _len, search->terms[i], len - _len);
+         memcpy(s + _len, search->terms[i], tlen + 1);
+         _len += tlen;
       }
    }
 }
@@ -4347,7 +4377,7 @@ static void menu_input_search_cb(void *userdata, const char *str)
        && menu_driver_search_filter_enabled(label, type))
    {
       /* Add search term */
-      if (menu_entries_search_push(str))
+      if (menu_entries_search_push(str, menu_st->selection_ptr))
       {
          /* Reset navigation pointer */
          menu_st->selection_ptr     = 0;
@@ -5073,6 +5103,11 @@ bool menu_driver_init(bool video_is_threaded)
       {
          menu_st->driver_ctx->context_reset(menu_st->userdata,
                video_is_threaded);
+#if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_HLSL) || defined(HAVE_SLANG)
+         /* Built-in media can use shaders without loading a content core. */
+         if (!video_state_get_ptr()->menu_driver_shader)
+            menu_shader_manager_init();
+#endif
          return true;
       }
    }
@@ -5435,7 +5470,8 @@ MENU_NOINLINE static bool menu_input_key_bind_iterate(
             /* Transient bind under capture: it lives on the stack and has
              * no entry in the label arrays, so it carries no labels. */
             input_config_get_bind_string(settings, hold_label,
-                  &_binds->buffer, NULL, NULL, NULL, sizeof(hold_label));
+                  &_binds->buffer, NULL, NULL, NULL, true,
+                  sizeof(hold_label));
 
             snprintf(bind->s, bind->len,
                   "%s..\n(%s %1.1f %s)\n \n%s\n   %s%s",
@@ -6330,7 +6366,8 @@ unsigned menu_event(
             ok_trigger = ok_trigger_release;
 
          /* Resume */
-         if (     ok_enum_idx == MENU_ENUM_LABEL_RESUME_CONTENT
+         if (    (ok_enum_idx == MENU_ENUM_LABEL_RESUME_CONTENT
+               || ok_enum_idx == MENU_ENUM_LABEL_DISK_INSERT_PENDING)
                && ok_enum_idx == entry.enum_idx)
             ok_trigger = ok_trigger_release;
 
@@ -8111,14 +8148,12 @@ bool menu_shader_manager_set_preset_from_live(
       struct video_shader *menu_shader,
       const struct video_shader *live_shader)
 {
-   struct menu_state *menu_st = &menu_driver_state;
-
    if (!menu_shader || !live_shader)
       return false;
 
    video_shader_copy_for_menu(menu_shader, live_shader);
 
-   menu_st->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
+   menu_shader_manager_refresh();
    command_event(CMD_EVENT_SHADER_PRESET_LOADED, NULL);
    return true;
 }
@@ -8127,7 +8162,6 @@ bool menu_shader_manager_set_preset(struct video_shader *menu_shader,
       enum rarch_shader_type type, const char *preset_path, bool apply)
 {
    bool ret                      = false;
-   struct menu_state *menu_st    = &menu_driver_state;
    settings_t *settings          = config_get_ptr();
 
    if (apply && !video_shader_apply_shader(settings, type, preset_path, true))
@@ -8163,7 +8197,7 @@ bool menu_shader_manager_set_preset(struct video_shader *menu_shader,
    ret = true;
 
 end:
-   menu_st->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
+   menu_shader_manager_refresh();
    command_event(CMD_EVENT_SHADER_PRESET_LOADED, NULL);
    return ret;
 
@@ -8194,7 +8228,6 @@ bool menu_shader_manager_append_preset(struct video_shader *shader,
    bool ret                      = false;
    const char *dir_video_shader  = config_get_ptr()->paths.directory_video_shader;
    enum rarch_shader_type type   = menu_shader_manager_get_type(shader);
-   struct menu_state *menu_st    = &menu_driver_state;
 
    if (!preset_path || !*preset_path)
    {
@@ -8208,7 +8241,7 @@ bool menu_shader_manager_append_preset(struct video_shader *shader,
 
    ret = true;
 
-   menu_st->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
+   menu_shader_manager_refresh();
    command_event(CMD_EVENT_SHADER_PRESET_LOADED, NULL);
    return ret;
 
@@ -8890,6 +8923,20 @@ static int generic_menu_iterate(
    if (ret)
       return -1;
    return 0;
+}
+
+bool menu_driver_dismiss_fullscreen(void)
+{
+   struct menu_state *menu_st = &menu_driver_state;
+   menu_entry_t entry;
+   if (!menu_st->driver_ctx || !menu_st->driver_ctx->environ_cb
+         || menu_st->driver_ctx->environ_cb(
+            MENU_ENVIRON_QUERY_FULLSCREEN_THUMBNAILS, NULL, menu_st->userdata) != 0)
+      return false;
+   MENU_ENTRY_INITIALIZE(entry);
+   menu_entry_get(&entry, 0, menu_st->selection_ptr, NULL, true);
+   menu_entry_action(&entry, menu_st->selection_ptr, MENU_ACTION_CANCEL);
+   return true;
 }
 
 int generic_menu_entry_action(

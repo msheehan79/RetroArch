@@ -305,7 +305,6 @@ static const struct
    char s_8c7495e3[17];
    char s_ad7c73f6[16];
    char s_30acd6fb[16];
-   char s_35dcde4f[27];
    char s_ce7da552[38];
    char s_6b5e88c4[46];
    char s_79fff0ec[47];
@@ -2831,8 +2830,6 @@ static const struct
    char s_f0838a35_1[57];
    char s_95821d83[41];
    char s_bdeebb68[33];
-   char s_84b03e36_0[500];
-   char s_84b03e36_1[58];
    char s_f9005edc[174];
    char s_6ade80dd[38];
    char s_ec7aa7a0[451];
@@ -2845,7 +2842,6 @@ static const struct
    char s_cb67f2a4[35];
    char s_3c3598a9[41];
    char s_3bac47bd[410];
-   char s_90e7db40[423];
    char s_b07cd572_0[500];
    char s_b07cd572_1[54];
    char s_1b3f0b9a[370];
@@ -3054,7 +3050,6 @@ static const struct
    char s_d11127dc[114];
    char s_7b51019e[48];
    char s_ebf9affa[74];
-   char s_f743a358[109];
    char s_aa6534cc[24];
    char s_51d334ea[38];
    char s_95de8c94[39];
@@ -4097,7 +4092,6 @@ static const struct
    char s_87ca7bc6[170];
    char s_cfa51e8c[423];
    char s_b62c2f7e[288];
-   char s_456fcbc9[305];
    char s_ba8ff8ce[242];
    char s_82fab47a[28];
    char s_72e21512[200];
@@ -4214,7 +4208,6 @@ static const struct
    char s_36033606[169];
    char s_5d342d82[229];
    char s_3ba8b64d[127];
-   char s_d62ed5dc[347];
    char s_2e69508b[316];
    char s_7e96b5ce[40];
    char s_1c796a6e_0[500];
@@ -4249,7 +4242,6 @@ static const struct
    char s_3c13e61f[121];
    char s_d96182c1[33];
    char s_d740017d[86];
-   char s_675acf1d[104];
    char s_93bbb839[108];
    char s_4d0b4ce0[108];
    char s_f99a7d5e[186];
@@ -5501,7 +5493,6 @@ static const struct
    "Stav: Zastaven\303\251",
    "Synchroniz\303\241cia",
    "Synchroniz\303\241cia",
-   "Viacvl\303\241knov\303\251 spracovanie",
    "Zv\303\275\305\241i\305\245 prioritu zvukov\303\251ho vl\303\241kna",
    "Zmeny r\303\275chlosti so zachovan\303\255m v\303\275\305\241ky t\303\263nu",
    "Dolnopriepustn\303\275 filter viazan\303\275 na r\303\275chlos\305\245",
@@ -8134,15 +8125,6 @@ static const struct
    "\303\251 nevedia otvori\305\245 viac ako stereo, ostan\303\272 pri sterei.",
    "V\303\275stupn\303\241 vzorkovacia frekvencia zvuku.",
    "Zmena nastaven\303\255 audio v\303\275stupu.",
-   "Udr\305\276\303\255 rad vl\303\241knov\303\251ho spracovania na tom, \304\215o dr\305\276\303"
-   "\255 cesta synchr\303\263nna so sn\303\255mkami, pre najni\305\276\305\241ie oneskorenie: riaden"
-   "ie r\303\275chlosti dr\305\276\303\255 v rade polovicu Oneskorenia zvuku namiesto takmer cel\303"
-   "\251ho a sn\303\255mky navy\305\241e. Pri zapnutej Synchroniz\303\241cii, ke\304\217 jadro \304"
-   "\215asuje zvuk, napr\303\255klad pri vypnutej Vertik\303\241lnej synchroniz\303\241cii, je jadro"
-   " zadr\305\276an\303\251 tam, kde by ho zadr\305\276al z\303\241pis synchr\303\263nny so sn\303"
-   "\255mkami, nie pri plnom rade. Pri vypnutej Synchroniz\303\241cii u\305\276 rad nedr\305\276\303"
-   "\255 zvuk v d\304\272\305\276ke \304\217al\305\241ieho O",
-   "neskorenia zvuku ako rezervu proti oneskoren\303\275m sn\303\255mkam.",
    "Pom\303\241ha odstr\303\241ni\305\245 nedokonalosti v na\304\215asovan\303\255 pri synchroniz"
    "\303\241cii zvuku a videa. Uvedomte si, \305\276e ak je vypnut\303\241, spr\303\241vnu synchroni"
    "z\303\241ciu je takmer nemo\305\276n\303\251 dosiahnu\305\245.",
@@ -8180,13 +8162,6 @@ static const struct
    "ade spracovania dr\305\276\303\255 pred zariaden\303\255m viac zvuku ne\305\276 cesta synchr\303"
    "\263nna so sn\303\255mkami. Ovl\303\241da\304\215e zvuku, ktor\303\251 sa nevedia zobudi\305\245"
    " pod\304\276a zariadenia, ost\303\241vaj\303\272 na ceste synchr\303\263nnej so sn\303\255mkami.",
-   "Po\305\276iada opera\304\215n\303\275 syst\303\251m, aby pl\303\241noval zvukov\303\251 vl\303"
-   "\241kno pred zvy\305\241kom frontendu, aby n\303\241ro\304\215n\303\241 sn\303\255mka menej prav"
-   "depodobne vyhladovala zvukov\303\251 zariadenie. Umo\305\276n\303\255 zn\303\255\305\276i\305"
-   "\245 Oneskorenie zvuku v syst\303\251moch, ktor\303\251 to povolia; syst\303\251m, ktor\303\275 "
-   "to odmietne, ponech\303\241 predvolen\303\272 prioritu a ni\304\215 in\303\251 sa nezmen\303\255"
-   ". T\303\275ka sa zvukov\303\251ho vl\303\241kna, na ktorom be\305\276\303\255 Viacvl\303\241knov"
-   "\303\251 spracovanie a zvukov\303\251 sp\303\244tn\303\251 volania jadra.",
    "Zachov\303\241 v\303\275\305\241ku t\303\263nu pri spomalen\303\255 a r\303\275chlom pret\303"
    "\241\304\215an\303\255. Podporuje vl\303\241knov\303\251 aj so sn\303\255mkami synchronizovan"
    "\303\251 prehr\303\241vanie vr\303\241tane dohodnut\303\251ho viackan\303\241lov\303\251ho zvuku"
@@ -8552,8 +8527,6 @@ static const struct
    "Zobrazi\305\245 inform\303\241cie vlo\305\276en\303\251ho CD/DVD disku.",
    "Vyber nov\303\275 disk zo s\303\272borov\303\251ho syst\303\251mu a pridaj ho do zoznamu indexov"
    ".",
-   "Vyberte aktu\303\241lny disk zo zoznamu dostupn\303\275ch obrazov. Virtu\303\241lny z\303\241sob"
-   "n\303\255k disku m\303\264\305\276e osta\305\245 zatvoren\303\275.",
    "Spr\303\241va obrazov diskov.",
    "Otvori\305\245 virtu\303\241lny z\303\241sobn\303\255k disku.",
    "Zatvori\305\245 virtu\303\241lny z\303\241sobn\303\255k disku.",
@@ -10555,11 +10528,6 @@ static const struct
    "nastavte na 80 a jas displeja na maximum. Alternat\303\255vne nastavte na max nity v\303\241\305"
    "\241ho displeja a zn\303\255\305\276te jas displeja, k\303\275m nebude obraz vyzera\305\245 spr"
    "\303\241vne.",
-   "Povol\303\255 HDR scanlines. Scanlines s\303\272 hlavn\303\275m d\303\264vodom pre pou\305\276it"
-   "ie HDR v RetroArchu, ke\304\217\305\276e presn\303\241 implement\303\241cia scanline vyp\303\255"
-   "na v\303\244\304\215\305\241inu obrazovky a HDR obnovuje \304\215as\305\245 straten\303\251ho ja"
-   "su. Ak potrebujete v\303\244\304\215\305\241iu kontrolu nad scanlines, pozrite sa na vlastn\303"
-   "\251 shadery, ktor\303\251 RetroArch poskytuje.",
    "Ozn\303\241mi kompozitoru Wayland rozsah jasu, ktor\303\275 sn\303\255mka nesie, aby mapoval obs"
    "ah HDR pod\304\276a toho, \304\215o v sn\303\255mke je, a nie pod\304\276a predpokladu. Vypnut"
    "\303\251 popisuje sn\303\255mku ako Windows-scRGB ako doteraz. Prejav\303\255 sa po re\305\241ta"
@@ -10840,12 +10808,6 @@ static const struct
    "odia pre 3D telev\303\255zory.",
    "Vymeni\305\245 obraz \304\276av\303\251ho a prav\303\251ho oka. Pou\305\276ite pri pozeran\303"
    "\255 kr\303\255\305\276om alebo ke\304\217 displej zobrazuje o\304\215i alebo riadky naopak.",
-   "Bitov\303\241 h\304\272bka kone\304\215n\303\251ho v\303\275stupn\303\251ho povrchu, ke\304\217 "
-   "je HDR vypnut\303\251. 10-bitov\303\241 odstra\305\210uje farebn\303\251 p\303\241sy, ktor\303"
-   "\251 vn\303\241\305\241aj\303\272 shadery v\303\275razne stmavuj\303\272ce obraz, ako s\303\272 "
-   "profily CRT l\303\272\304\215a a masky aperture grille. Ak ju displej alebo kompozitor nepon\303"
-   "\272ka, pou\305\276ije sa 8-bitov\303\241. Pri zapnutom HDR sa ignoruje, preto\305\276e si vol"
-   "\303\255 vlastn\303\275 form\303\241t.",
    "Pou\305\276i\305\245 vlastn\303\275 interval v\303\275meny pre VSync. Efekt\303\255vne zn\303"
    "\255\305\276i obnovovaciu frekvenciu monitora o zadan\303\275 faktor. 'Auto' nastav\303\255 fakt"
    "or na z\303\241klade sn\303\255mkovej frekvencie hl\303\241senej core, \304\215o poskytuje lep"
@@ -10942,8 +10904,6 @@ static const struct
    "Zmena nastaven\303\255 re\305\276imu v okne.",
    "Umo\305\276ni\305\245 ved\304\276aj\305\241\303\255m obrazovk\303\241m pou\305\276\303\255va\305"
    "\245 samostatn\303\251 okn\303\241 na pracovnej ploche.",
-   "Umo\305\276n\303\255 hern\303\275m obrazovk\303\241m a menu pou\305\276\303\255va\305\245 in\303"
-   "\251 displeje. Vypnut\303\251 ponech\303\241 v\305\241etko v jednom okne.",
    "Nastav\303\255 maxim\303\241lnu v\303\275\305\241ku zobrazovacieho okna pri automatickej zmene v"
    "e\304\276kosti na z\303\241klade 'Mierka okna'.",
    "Nastav\303\255 maxim\303\241lnu \305\241\303\255rku zobrazovacieho okna pri automatickej zmene v"
@@ -11756,7 +11716,7 @@ static const struct
  * compiler that pads this struct fails here instead of
  * misindexing at runtime. */
 typedef char msg_hash_sk_blob_check[
-      (sizeof(msg_hash_sk_blob) == (234945u
+      (sizeof(msg_hash_sk_blob) == (233072u
 #ifdef ANDROID
        + 389u
 #endif
@@ -12623,7 +12583,6 @@ static const msg_hash_id_t msg_hash_sk_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_AUDIO_STREAM_STATE_STOPPED,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_AUDIO_SYNC,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_AUDIO_SYNCHRONIZATION_SETTINGS,
-   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_AUDIO_THREADED_PIPELINE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_AUDIO_THREAD_PRIORITY,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_AUDIO_TIME_STRETCH,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_AUDIO_TIME_STRETCH_LOWPASS,
@@ -15144,7 +15103,6 @@ static const msg_hash_id_t msg_hash_sk_ids[] =
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_AUDIO_OUTPUT_LAYOUT,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_AUDIO_OUTPUT_RATE,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_AUDIO_OUTPUT_SETTINGS,
-   (msg_hash_id_t)MENU_ENUM_SUBLABEL_AUDIO_PIPELINE_FILL_CAP,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_AUDIO_RATE_CONTROL_DELTA,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_AUDIO_RESAMPLER_DRIVER,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_AUDIO_RESAMPLER_HQ_OVERSAMPLING,
@@ -15156,7 +15114,6 @@ static const msg_hash_id_t msg_hash_sk_ids[] =
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_AUDIO_SYNC,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_AUDIO_SYNCHRONIZATION_SETTINGS,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_AUDIO_THREADED_PIPELINE,
-   (msg_hash_id_t)MENU_ENUM_SUBLABEL_AUDIO_THREAD_PRIORITY,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_AUDIO_TIME_STRETCH,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_AUDIO_TIME_STRETCH_LOWPASS,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_AUDIO_VOLUME,
@@ -15364,7 +15321,6 @@ static const msg_hash_id_t msg_hash_sk_ids[] =
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_DISCORD_ALLOW,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_DISC_INFORMATION,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_DISK_IMAGE_APPEND,
-   (msg_hash_id_t)MENU_ENUM_SUBLABEL_DISK_INDEX,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_DISK_OPTIONS,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_DISK_TRAY_EJECT,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_DISK_TRAY_INSERT,
@@ -16406,7 +16362,6 @@ static const msg_hash_id_t msg_hash_sk_ids[] =
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_HDR_EXPAND_GAMUT,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_HDR_MAX_NITS,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_HDR_PAPER_WHITE_NITS,
-   (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_HDR_SCANLINES,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_HDR_SEND_LUMINANCE,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_HDR_SETTINGS,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_HDR_SUBPIXEL_LAYOUT,
@@ -16523,7 +16478,6 @@ static const msg_hash_id_t msg_hash_sk_ids[] =
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_SMOOTH,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_STEREO_MODE,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_STEREO_SWAP_EYES,
-   (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_SWAPCHAIN_BIT_DEPTH,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_SWAP_INTERVAL,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_SYNCHRONIZATION_SETTINGS,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_TEMPORAL_UPSCALER,
@@ -16555,7 +16509,6 @@ static const msg_hash_id_t msg_hash_sk_ids[] =
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_WINDOWED_FULLSCREEN,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_WINDOWED_MODE_SETTINGS,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_WINDOWS_ENABLE,
-   (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_WINDOWS_ENABLE_ANDROID,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_WINDOW_AUTO_HEIGHT_MAX,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_WINDOW_AUTO_WIDTH_MAX,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_WINDOW_CUSTOM_SIZE_ENABLE,

@@ -107,6 +107,8 @@ class QSpinBox;
 class QFormLayout;
 class QStyle;
 class QScrollArea;
+class QGridLayout;
+class QHBoxLayout;
 class QSlider;
 class QDragEnterEvent;
 class QDropEvent;
@@ -582,6 +584,25 @@ public slots:
    void onUpdaterDirectoryClicked(QTreeWidgetItem *item, int column);
    void initContentTableWidget();
    void onViewClosedDocksAboutToShow();
+   void onShortcutButtonClicked();
+   void refreshShortcutButtons();
+   void layoutShortcutButtons();
+   void snapShortcutDockHeight();
+   void resetShortcutDockSize();
+   void finishShortcutDockDefaultSize();
+   void sizeDocks(const QList<QDockWidget*> &docks,
+         const QList<int> &sizes, Qt::Orientation orientation);
+   void releaseDockSizes();
+   void applyPendingDockSizes();
+   void saveShortcutButtonOrder();
+   void relayoutShortcutButtons();
+   void repaintShortcutIcons();
+   void onDockShortcutContextMenu(const QPoint &pos);
+   void onShortcutScrollLeft();
+   void onShortcutScrollRight();
+#ifdef HAVE_MENU
+   void onPinSettingsShortcut(const QString &id);
+#endif
    void onShowHiddenDockWidgetAction();
    void setCoreActions();
    void onRunClicked();
@@ -671,6 +692,8 @@ private slots:
    void onPlaylistFilesDropped(QStringList files);
    void onShaderParamsClicked();
    void onCoreOptionsClicked();
+   void onControlsClicked();
+   void onViewMenuAboutToShow();
    void onShowErrorMessage(QString msg);
    void onShowInfoMessage(QString msg);
    void onItemChanged();
@@ -729,6 +752,23 @@ private:
    QLineEdit *m_searchLineEdit;
    QTimer *m_searchDebounceTimer;
    QDockWidget *m_searchDock;
+   QToolButton *addShortcutButton(const QString &key, const QIcon &icon,
+         const QString &tip);
+   QToolButton *addBuiltinShortcutButton(size_t i);
+#ifdef HAVE_MENU
+   QToolButton *addPinnedShortcutButton(const QString &id);
+#endif
+   QDockWidget *m_shortcutsDock;
+   QWidget *m_shortcutsWidget;
+   QScrollArea *m_shortcutsScrollArea;
+   QWidget *m_shortcutsContainer;
+   QToolButton *m_shortcutsScrollLeft;
+   QToolButton *m_shortcutsScrollRight;
+   QHBoxLayout *m_shortcutsContainerLayout;
+   QGridLayout *m_shortcutsLayout;
+   QList<QToolButton*> m_shortcutButtons;
+   bool m_shortcutsDefaultOneRow;
+   QPoint m_shortcutDragStart;
    QStringList m_playlistFiles;
    QComboBox *m_launchWithComboBox;
    QToolButton *m_startCorePushButton;
@@ -786,6 +826,7 @@ private:
    QElapsedTimer m_statusMessageElapsedTimer;
    QPointer<ShaderParamsDialog> m_shaderParamsDialog;
    QPointer<CoreOptionsDialog> m_coreOptionsDialog;
+   QPointer<ControlsDialog> m_controlsDialog;
    bool m_downloadingPlaylistThumbnails;
 
 

@@ -1047,7 +1047,8 @@ static int disk_options_disk_idx_left(unsigned type, const char *label,
     * need to print info message to screen */
    bool print_log = false;
 
-   command_event(CMD_EVENT_DISK_PREV, &print_log);
+   if (menu_driver_disk_index_selectable())
+      command_event(CMD_EVENT_DISK_PREV, &print_log);
 
    return 0;
 }
@@ -1531,6 +1532,8 @@ static int menu_cbs_init_bind_left_compare_type(menu_file_list_cbs_t *cbs,
          case MENU_SETTING_ACTION_CORE_DISK_OPTIONS:
          case MENU_SETTING_ACTION_SCREENSHOT:
          case MENU_SETTING_ACTION_FAVORITES_DIR:
+         case MENU_SETTING_ACTION_CHEAT_USER_DIR:
+         case MENU_SETTING_ACTION_CHEAT_DOWNLOADED_DIR:
          case MENU_SETTING_ACTION_CORE_MANAGER_OPTIONS:
          case MENU_SETTING_DROPDOWN_ITEM_INPUT_DESCRIPTION:
          case MENU_SETTING_DROPDOWN_ITEM_INPUT_DESCRIPTION_KBD:

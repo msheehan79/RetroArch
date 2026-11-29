@@ -1617,6 +1617,10 @@ void input_driver_publish_window_pointers(
       const input_pointer_frame_t *frames,
       const input_video_window_t *windows,
       unsigned count, unsigned flags);
+
+/* The frontend's own MAX_USERS device windows, lent as the frames
+ * are: written at the poll and published, nothing is copied. */
+input_video_window_t *input_driver_pointer_windows_lend(void);
 #endif
 
 /* The viewport as of this poll: asked of the video driver the first
@@ -1665,6 +1669,10 @@ void input_driver_publish_touches(const uint32_t *pos, unsigned count,
 void input_driver_publish_window_touches(const uint32_t *pos,
       const input_video_window_t *windows, unsigned count,
       unsigned present, unsigned down);
+
+/* The frontend's own INPUT_TOUCHES_MAX touch windows, lent as the
+ * places are. */
+input_video_window_t *input_driver_touch_windows_lend(void);
 
 /* Touch @idx of those published in window @window (not 0) at this
  * poll: its place over that window's whole client area, as
@@ -2438,13 +2446,15 @@ void input_game_focus_free(void);
  * @param buf        A string which will be overwritten with the returned value
  * @param bind       A binding to convert to a string
  * @param auto_bind  A default binding which will be used after `bind`. Can be NULL.
+ * @param show_auto  Whether a binding taken from `auto_bind` is tagged "(Auto)".
  * @param size       The maximum length that will be written to `buf`
  */
 size_t input_config_get_bind_string(void *settings_data,
       char *s, const struct retro_keybind *bind,
       const struct retro_keybind *auto_bind,
       const struct input_bind_label *label,
-      const struct input_bind_label *auto_label, size_t len);
+      const struct input_bind_label *auto_label, bool show_auto,
+      size_t len);
 
 size_t input_config_get_bind_string_joyaxis(
       bool input_descriptor_label_show,

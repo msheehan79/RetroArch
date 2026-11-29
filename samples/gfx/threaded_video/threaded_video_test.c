@@ -5378,8 +5378,31 @@ static void lane_menu_texture(void)
          (struct video_thread_menu_texture*)retro_triple_buffer_back(&thr->texture.frames);
       struct video_thread_menu_mem *m = &thr->texture.mem[0];
       uint16_t *pixels;
-      CHECK(!m->ptr, "synthetic menu memory slot was already occupied");
-      if (!m->ptr)
+      if (m->ptr)
+      {
+         bool borrowed = false;
+         free(back->frame);
+         back->frame = NULL;
+         back->frame_cap = 0;
+         pixels = (uint16_t*)video_thread_get_menu_framebuffer(
+               VIDEO_SCALE_PACK(MENUTEX_W, MENUTEX_H), false, NULL);
+         for (i = 0; i < VIDEO_THREAD_MENU_MEM; i++)
+            if (pixels && pixels == thr->texture.mem[i].ptr)
+               borrowed = true;
+         CHECK(borrowed, "menu did not use the backend's existing loan");
+         if (borrowed)
+         {
+            for (i = 0; i < MENUTEX_W * MENUTEX_H; i++)
+               pixels[i] = MENUTEX_MARK | 0x40;
+            video_st->poke->set_texture_frame(video_st->data, pixels, false,
+                  VIDEO_SCALE_PACK(MENUTEX_W, MENUTEX_H), 1.0f);
+            CHECK(back->mem && !back->frame,
+                  "backend menu loan acquired host staging storage");
+            run_frames(1);
+            video_thread_wait_idle();
+         }
+      }
+      else
       {
          /* Only the producer can touch the back slot. */
          free(back->frame);
@@ -7650,7 +7673,13 @@ static double skiplane_fps(const void *pix, bool threaded)
       harness_clock_now += SKIPLANE_FPS_PERIOD;
       skiplane_push((i & 1) ? NULL : pix, threaded);
    }
+   /* The title last published, read on the thread that builds it */
+#if defined(HAVE_THREADS) && defined(RETRO_ATOMIC_HAS_PTR)
+   fps = strstr(video_st->window_title_slot_buf[
+         video_st->window_title_last_slot], "FPS:");
+#else
    fps = strstr(video_st->window_title, "FPS:");
+#endif
    return fps ? strtod(fps + 4, NULL) : -1.0;
 }
 #endif
@@ -8477,13 +8506,20 @@ extern void *__libc_realloc(void*, size_t);
 
 static unsigned long heap_calls;
 static bool          heap_counting;
+/* Counts only calls made from this binary - the frontend - and not
+ * the ICD's or a layer's, which allocate on their own submit paths. */
+static bool          heap_own_only;
+extern char          __executable_start, etext;
+#define HEAP_COUNTS(ra) (heap_counting && (!heap_own_only \
+      || ((const char*)(ra) >= &__executable_start \
+         && (const char*)(ra) < &etext)))
 /* Fault injection: the first realloc of nothing to exactly this many
  * bytes fails, once. 0 when unarmed. */
 static size_t        heap_fail_realloc_new;
 
 void *malloc(size_t n)
 {
-   if (heap_counting)
+   if (HEAP_COUNTS(__builtin_return_address(0)))
       heap_calls++;
    return __libc_malloc(n);
 }
@@ -8495,14 +8531,14 @@ void free(void *p)
 
 void *calloc(size_t a, size_t b)
 {
-   if (heap_counting)
+   if (HEAP_COUNTS(__builtin_return_address(0)))
       heap_calls++;
    return __libc_calloc(a, b);
 }
 
 void *realloc(void *p, size_t n)
 {
-   if (heap_counting)
+   if (HEAP_COUNTS(__builtin_return_address(0)))
       heap_calls++;
    if (!p && heap_fail_realloc_new && n == heap_fail_realloc_new)
    {
@@ -13812,34 +13848,147 @@ static void lane_hw_cached_context(void)
 #endif
 }
 
+#if defined(HAVE_VULKAN) && defined(HAVE_THREADS)
+/* A thread of the core's own that submits under lock_queue, as Eden's
+ * VulkanWorker and PPSSPP's render thread do: through the interface the
+ * core holds, with the handle copied out of it once (keep_handle, as Eden
+ * does) or read from it on every call. */
+static struct
+{
+   const struct retro_hw_render_interface_vulkan *iface;
+   void                                          *handle;
+   PFN_vkQueueSubmit                              submit;
+   bool                                           keep_handle;
+   retro_atomic_int_t                             stop;
+   retro_atomic_int_t                             pairs;
+} hwqlock;
+
+static void hwqlock_run(void *data)
+{
+   const struct retro_hw_render_interface_vulkan *vk = hwqlock.iface;
+   (void)data;
+   while (!retro_atomic_load_acquire_int(&hwqlock.stop))
+   {
+      vk->lock_queue(hwqlock.keep_handle ? hwqlock.handle : vk->handle);
+      hwqlock.submit(vk->queue, 0, NULL, VK_NULL_HANDLE);
+      vk->unlock_queue(hwqlock.keep_handle ? hwqlock.handle : vk->handle);
+      retro_atomic_fetch_add_int(&hwqlock.pairs, 1);
+      /* Paced, so the frontend's own queue use is not starved */
+      retro_sleep(1);
+   }
+}
+
+/* Frames until the core's thread has been through lock_queue again.
+ * A thread that never is cannot be joined: the run ends there. */
+static void hwqlock_moved(int since, const char *what, unsigned reinit)
+{
+   unsigned i;
+   for (i = 0; i < 1000; i++)
+   {
+      if (retro_atomic_load_acquire_int(&hwqlock.pairs) != since)
+         return;
+      hwlane_pump(1);
+   }
+   fprintf(stderr, "FAIL hw cached queue lock (%s): the core's thread is"
+         " stuck in lock_queue, %u reinit(s) in\n", what, reinit);
+   fflush(stderr);
+   abort();
+}
+#endif
+
+/* A core that keeps its context goes on submitting from its own threads
+ * through a video reinit it is not told of. Through either handle, and
+ * unthreaded or under the wrapper, lock_queue must reach a live lock -
+ * the same one before and after - and never the driver or the wrapper
+ * the reinit freed. */
+static void lane_hw_cached_queue_lock(void)
+{
+#if defined(HAVE_VULKAN) && defined(HAVE_THREADS)
+   unsigned had = failures;
+   unsigned pass;
+   const struct retro_hw_render_interface_vulkan *(*held)(void);
+   dylib_t lib = runloop_state_get_ptr()->lib_handle;
+
+   held = lib ? (const struct retro_hw_render_interface_vulkan *(*)(void))
+      dylib_proc(lib, "harness_core_hw_vk") : NULL;
+   if (!held || !hwlane_core_call("harness_core_hw_cached"))
+   {
+      CHECK(0, "hw cached queue lock: the harness core does not cache its context");
+      return;
+   }
+   for (pass = 0; pass < 4; pass++)
+   {
+      bool threaded         = pass >= 2;
+      const char *how       = threaded ? "threaded" : "unthreaded";
+      const char *handle    = (pass & 1) ? "read each call" : "copied";
+      char what[64];
+      slock_t *lock         = NULL;
+      vulkan_context_t *ctx;
+      sthread_t *t;
+      unsigned i;
+
+      if (video_state_get_ptr()->thread_wrapper_active != threaded)
+         set_threaded_via_setting(threaded);
+      if (menu_is_up())
+         command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+      hwlane_pump(5);
+      hwqlock.iface       = held();
+      hwqlock.keep_handle = !(pass & 1);
+      CHECK(hwqlock.iface != NULL, "hw cached queue lock (%s): the core holds no interface", how);
+      if (!hwqlock.iface)
+         break;
+      hwqlock.handle = hwqlock.iface->handle;
+      hwqlock.submit = (PFN_vkQueueSubmit)hwqlock.iface->get_device_proc_addr(
+            hwqlock.iface->device, "vkQueueSubmit");
+      ctx            = hwcached_context();
+      if (ctx)
+         lock = ctx->queue_lock;
+      CHECK(lock != NULL, "hw cached queue lock (%s): no queue lock", how);
+      retro_atomic_store_release_int(&hwqlock.stop, 0);
+      retro_atomic_store_release_int(&hwqlock.pairs, 0);
+      t = sthread_create(hwqlock_run, NULL);
+      CHECK(t != NULL, "hw cached queue lock: could not start the core's thread");
+      if (!t)
+         break;
+      snprintf(what, sizeof(what), "%s, handle %s", how, handle);
+      hwqlock_moved(0, what, 0);
+      for (i = 0; i < 3; i++)
+      {
+         int flags       = DRIVER_VIDEO_MASK | DRIVER_INPUT_MASK;
+         unsigned resets = hwlane_core_call("harness_core_hw_resets");
+         int since;
+         command_event(CMD_EVENT_REINIT, &flags);
+         since = retro_atomic_load_acquire_int(&hwqlock.pairs);
+         hwqlock_moved(since, what, i + 1);
+         CHECK(hwlane_core_call("harness_core_hw_resets") == resets,
+               "hw cached queue lock (%s): reinit %u reset the core", how, i + 1);
+         ctx = hwcached_context();
+         CHECK(ctx && ctx->queue_lock == lock, "hw cached queue lock (%s): reinit %u"
+               " changed the queue lock", how, i + 1);
+      }
+      retro_atomic_store_release_int(&hwqlock.stop, 1);
+      sthread_join(t);
+   }
+   set_threaded_via_setting(false);
+   hwlane_pump(5);
+   if (failures == had)
+      fprintf(stderr, "[pass] hw cached queue lock lane (a core thread under"
+            " lock_queue through 3 reinits, copied and live handle,"
+            " unthreaded and threaded)\n");
+#endif
+}
+
 #ifdef HAVE_VULKAN
-/* The heads of struct vk_texture and struct vk_media_pool, as
- * gfx/drivers/vulkan.c lays them out. A pool's versions begin with
- * their texture. */
-typedef struct planar_vk_texture_head planar_vk_texture_head_t;
-
-typedef struct
-{
-   void *versions;
-   planar_vk_texture_head_t *current;
-} planar_vk_media_pool_head_t;
-
-struct planar_vk_texture_head
-{
-   VkDeviceSize memory_size;
-   planar_vk_texture_head_t *media_owner;
-   planar_vk_media_pool_head_t *media_pool;
-   void *media_version;
-   void *mapped;
-   VkImage image;
-};
+/* Prefixes extracted by build.sh from the shipping driver's structures. */
+#include "vulkan_readback_types.h"
 
 /* What Vulkan texture @id holds, as R,G,B,A bytes; direct video only,
  * the queue taken under its lock and waited idle - a test's readback */
 static bool planar_vk_readback(uintptr_t id, unsigned w, unsigned h,
       uint32_t *out)
 {
-   const planar_vk_texture_head_t *tex = (const planar_vk_texture_head_t*)id;
+   const struct planar_vk_texture_head *tex =
+         (const struct planar_vk_texture_head*)id;
    vulkan_context_t *ctx = hwcached_context();
    VkBufferCreateInfo binfo;
    VkMemoryRequirements req;
@@ -13861,7 +14010,7 @@ static bool planar_vk_readback(uintptr_t id, unsigned w, unsigned h,
    if (tex && tex->media_owner)
       tex = tex->media_owner;
    if (tex && tex->media_pool)
-      tex = tex->media_pool->current;
+      tex = &tex->media_pool->current->texture;
    if (!ctx || !tex || !tex->image)
       return false;
    memset(&binfo, 0, sizeof(binfo));
@@ -14101,16 +14250,14 @@ static void lane_surface_planar(void)
          }
 #endif
 #if defined(HAVE_OPENGL) && defined(HAVE_GL_TEXTURE_LEND)
-         /* glcore reads back R,G,B,A bytes, gl the words as BGRA */
+         /* Draw through the display consumer; planar handles may defer RGB. */
          if (     !threaded && gpu && drv
                && (!strcmp(drv, "gl") || !strcmp(drv, "glcore")))
          {
             unsigned bad = PW * PH;
-            bool core    = !strcmp(drv, "glcore");
             image_yuv_420_to_rgb32(want, PW, y, PS, u, PS, v, PS, 1,
-                  PW, PH, flags | (core ? IMAGE_YUV_FLAG_RGBA : 0));
-            CHECK(core ? planar_gl_readback(PW, PH, s->handle, got)
-                  : lend_gl_readback(drv, s->handle, false, PW, PH, got),
+                  PW, PH, flags | IMAGE_YUV_FLAG_RGBA);
+            CHECK(planar_gl_readback(PW, PH, s->handle, got),
                   "surface planar lane: GL readback failed");
             for (i = 0; i < PW * PH && bad == PW * PH; i++)
                if (!planar_close(got[i], want[i], 2))
@@ -14784,6 +14931,74 @@ static void lane_hw_ring_sync(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* Lane: a hardware core's frames make no heap calls                  */
+/*   The core hands over an image and a semaphore every frame, as     */
+/*   ring mode 1 does, unthreaded and under the wrapper. Once settled */
+/*   the frontend's side of that - set_image, the slot, the install,  */
+/*   the submit - allocates nothing. Calls from the ICD and layers     */
+/*   are not counted.                                                 */
+/* ------------------------------------------------------------------ */
+
+static void lane_hw_frame_path_heap(void)
+{
+#ifdef HARNESS_COUNT_HEAP
+   unsigned had = failures;
+   dylib_t lib  = runloop_state_get_ptr()->lib_handle;
+   void (*ring)(int) = lib
+      ? (void (*)(int))dylib_proc(lib, "harness_core_hw_ring") : NULL;
+   unsigned long calls[2];
+   unsigned pass;
+
+   if (!ring || !hwlane_core_call("harness_core_hw_active"))
+   {
+      CHECK(0, "hw frame-path heap: the harness core is not a hardware"
+            " core with a ring mode");
+      return;
+   }
+   if (menu_is_up())
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   ring(1);
+   for (pass = 0; pass < 2; pass++)
+   {
+      unsigned s0;
+      set_threaded_via_setting(pass == 1);
+      if (menu_is_up())
+         command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+      /* Settle: the first frames after a driver change still build. */
+      hwlane_pump(30);
+      if (pass == 1)
+         video_thread_wait_idle();
+      s0            = hwlane_core_call("harness_core_hw_ring_sent");
+      heap_calls    = 0;
+      heap_own_only = true;
+      heap_counting = true;
+      hwlane_pump(300);
+      if (pass == 1)
+         video_thread_wait_idle();
+      heap_counting = false;
+      heap_own_only = false;
+      calls[pass]   = heap_calls;
+      CHECK(hwlane_core_call("harness_core_hw_ring_sent") - s0 >= 150,
+            "hw frame-path heap (%s): the core handed over too few images",
+            pass ? "threaded" : "unthreaded");
+   }
+   ring(0);
+   set_threaded_via_setting(false);
+   hwlane_pump(5);
+   CHECK(calls[0] == 0, "hw frame path, unthreaded, made %lu heap calls"
+         " over 300 frames", calls[0]);
+   CHECK(calls[1] == 0, "hw frame path, threaded, made %lu heap calls"
+         " over 300 frames", calls[1]);
+   if (failures == had)
+      fprintf(stderr, "[pass] hw frame-path heap lane (0 heap calls in 300"
+            " frames with a semaphore each, threaded and not)\n");
+#else
+   fprintf(stderr, "[skip] hw frame-path heap lane (needs glibc, no"
+         " allocator sanitizer)\n");
+#endif
+}
+
+/* ------------------------------------------------------------------ */
 /* Lane: a display element past the top                              */
 /*   The menu draws a quad whose top reaches above the screen through */
 /*   the display driver, unthreaded and under the wrapper. Its        */
@@ -15246,10 +15461,14 @@ int main(int argc, char *argv[])
    if (getenv("HARNESS_CORE_HW_VULKAN"))
    {
       if (hwlane_core_call("harness_core_hw_cached"))
+      {
          lane_hw_cached_context();
+         lane_hw_cached_queue_lock();
+      }
       else
       {
          lane_hw_ring_sync();
+         lane_hw_frame_path_heap();
 #ifdef HAVE_TEMPORAL_UPSCALER
          lane_hw_ring_upscaler();
 #endif

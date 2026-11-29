@@ -1105,13 +1105,13 @@ static gfx_surface_t *gfx_thumbnail_anim_surface(void *user,
    return s;
 }
 
-/* 2 ms of this vsync and no more: the frame guard for the adopted
- * read inside gfx_thumbnail_animate. */
+/* The frame guard for the adopted read inside gfx_thumbnail_animate:
+ * while its bound has time left. */
 static bool gfx_thumb_frame_budget(void *ud, size_t avail, size_t len)
 {
    (void)avail;
    (void)len;
-   return cpu_features_get_time_usec() - *(int64_t*)ud < 2000;
+   return cpu_features_bound_left((const cpu_features_bound_t*)ud) > 0;
 }
 
 /* 64-bit FNV-1a; never 0 for a non-empty path, so 0 means "none". */
@@ -1329,10 +1329,12 @@ void gfx_thumbnail_animate(gfx_thumbnail_t *thumbnail,
        * time budget per vsync, holding the static frame meanwhile.
        * Playback and the audio decode only start on a complete
        * buffer, so the decoders never see the partial-read wall.  The
-       * 2 ms cap is handed to the fill, so it lands between the fill's
-       * own reads rather than after a whole chunk. */
+       * fill gets 2 ms on marks, checked between its own reads rather
+       * than after a whole chunk. */
+      cpu_features_bound_t budget;
+      cpu_features_bound_begin(&budget, 2000);
       data_transfer_iterate_while(thumbnail->anim_dt, 0,
-            gfx_thumb_frame_budget, &now);
+            gfx_thumb_frame_budget, &budget);
       if (data_transfer_failed(thumbnail->anim_dt))
       {
          /* A read that ended short of the file (I/O error, the file
@@ -3003,6 +3005,7 @@ void gfx_thumbnail_path_reset(gfx_thumbnail_path_data_t *path_data)
    if (!path_data)
       return;
 
+   path_data->playlist_use_filename = false;
    path_data->system_len           = 0;
    path_data->system[0]            = '\0';
    path_data->content_path[0]      = '\0';
@@ -3217,6 +3220,7 @@ bool gfx_thumbnail_set_content(gfx_thumbnail_path_data_t *path_data, const char 
    path_data->playlist_right_mode  = PLAYLIST_THUMBNAIL_MODE_DEFAULT;
    path_data->playlist_left_mode   = PLAYLIST_THUMBNAIL_MODE_DEFAULT;
    path_data->playlist_index       = 0;
+   path_data->playlist_use_filename = false;
 
    if (!label || !*label)
       return false;
@@ -3268,6 +3272,7 @@ bool gfx_thumbnail_set_content_image(
    path_data->playlist_right_mode  = PLAYLIST_THUMBNAIL_MODE_DEFAULT;
    path_data->playlist_left_mode   = PLAYLIST_THUMBNAIL_MODE_DEFAULT;
    path_data->playlist_index       = 0;
+   path_data->playlist_use_filename = false;
 
    if ((!img_dir || !*img_dir) || (!img_name || !*img_name))
       return false;
@@ -3356,6 +3361,7 @@ bool gfx_thumbnail_set_content_playlist(
    path_data->playlist_right_mode     = PLAYLIST_THUMBNAIL_MODE_DEFAULT;
    path_data->playlist_left_mode      = PLAYLIST_THUMBNAIL_MODE_DEFAULT;
    path_data->playlist_index          = 0;
+   path_data->playlist_use_filename   = false;
 
    if (!playlist)
       return false;
@@ -3369,6 +3375,8 @@ bool gfx_thumbnail_set_content_playlist(
    if (!entry)
       return false;
 
+   path_data->playlist_use_filename =
+         playlist_thumbnail_match_with_filename(playlist);
    content_path  = entry->path;
    content_label = entry->label;
    core_name     = entry->core_name;
@@ -3459,6 +3467,7 @@ void gfx_thumbnail_dir_config_capture(gfx_thumbnail_dir_config_t *cfg)
    settings_t *settings        = config_get_ptr();
    strlcpy(cfg->dir_thumbnails, settings->paths.directory_thumbnails,
          sizeof(cfg->dir_thumbnails));
+   cfg->playlist_use_filename  = settings->bools.playlist_use_filename;
    cfg->playlist_allow_non_png = settings->bools.playlist_allow_non_png;
    cfg->playlist_thumbnail_other_regions =
          settings->bools.playlist_thumbnail_other_regions;
@@ -3649,6 +3658,40 @@ bool gfx_thumbnail_update_path_cfg(
                      gfx_thumbnail_image_exts[i], 6);
                thumbnail_found = path_is_valid(thumbnail_path);
             }
+         }
+      }
+
+      /* Explicit filename matching also accepts a title-only local image. */
+      if (!thumbnail_found && (cfg->playlist_use_filename
+               || path_data->playlist_use_filename))
+      {
+         const char *filename = *path_data->content_img_full
+            ? path_data->content_img_full : path_data->content_img;
+         const char *bracket = strstr(filename, " (");
+         if (bracket && bracket != filename)
+         {
+            size_t title_len = bracket - filename;
+            size_t dir_len = fill_pathname_join_special(thumbnail_path,
+                  tmp_buf, "", PATH_MAX_LENGTH);
+            if (dir_len < PATH_MAX_LENGTH
+                  && title_len + sizeof(".png") <= PATH_MAX_LENGTH - dir_len)
+            {
+               memcpy(thumbnail_path + dir_len, filename, title_len);
+               memcpy(thumbnail_path + dir_len + title_len, ".png", sizeof(".png"));
+               thumbnail_found = path_is_valid(thumbnail_path);
+               if (playlist_allow_non_png)
+                  for (i = 1; gfx_thumbnail_image_exts[i] && !thumbnail_found; i++)
+                  {
+                     char *extension = thumbnail_path + dir_len + title_len;
+                     size_t capacity = PATH_MAX_LENGTH - (extension - thumbnail_path);
+                     if (strlen(gfx_thumbnail_image_exts[i]) >= capacity)
+                        continue;
+                     strlcpy(extension, gfx_thumbnail_image_exts[i], capacity);
+                     thumbnail_found = path_is_valid(thumbnail_path);
+                  }
+            }
+            else
+               thumbnail_path[0] = '\0';
          }
       }
 

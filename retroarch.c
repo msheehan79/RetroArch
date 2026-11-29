@@ -3927,6 +3927,28 @@ bool command_event_later(enum event_command cmd, const int *arg)
    return true;
 }
 
+#ifdef HAVE_BSV_MOVIE
+struct replay_record_prune
+{
+   retro_task_callback_t cb;
+   void *user_data;
+   unsigned max_keep;
+   bool show_hidden_files;
+};
+
+static void replay_record_prune_cb(retro_task_t *task, void *task_data,
+      void *user_data, const char *error)
+{
+   struct replay_record_prune *prune = (struct replay_record_prune*)user_data;
+   if (!error && task_data)
+      command_event_replay_prune((const char*)task_data, prune->max_keep,
+            prune->show_hidden_files);
+   if (prune->cb)
+      prune->cb(task, task_data, prune->user_data, error);
+   free(prune);
+}
+#endif
+
 bool command_event(enum event_command cmd, void *data)
 {
    struct rarch_state *p_rarch     = &rarch_st;
@@ -3963,8 +3985,10 @@ bool command_event(enum event_command cmd, void *data)
                false,
 #endif
 #ifdef HAVE_CHEATS
-               settings->paths.path_cheat_database
+               settings->paths.path_cheat_database,
+               settings->paths.path_cheat_user
 #else
+               NULL,
                NULL
 #endif
          );
@@ -4313,9 +4337,8 @@ bool command_event(enum event_command cmd, void *data)
             enum runahead_copy_status status =
                secondary_core_ensure_exists(runloop_st, settings);
             if (status == RUNAHEAD_COPY_PENDING)
-               /* Copy task still running: not loaded yet, but do
-                * not tear down - the task completes in the
-                * background and a later attempt succeeds. */
+               /* Not loaded yet, but do not tear down: a later
+                * attempt succeeds. */
                return false;
             if (status == RUNAHEAD_COPY_UNAVAILABLE)
             {
@@ -4365,6 +4388,11 @@ bool command_event(enum event_command cmd, void *data)
       case CMD_EVENT_RAM_STATE_TO_FILE:
          if (!content_ram_state_to_file((char *) data))
             return false;
+         if (     settings->bools.savestate_auto_index
+               && settings->uints.savestate_max_keep > 0)
+            command_event_set_savestate_garbage_collect((const char*)data,
+                  settings->ints.state_slot, settings->uints.savestate_max_keep,
+                  settings->bools.show_hidden_files);
          break;
       case CMD_EVENT_APPLY_WINDOWED_SCALE:
       case CMD_EVENT_RESIZE_WINDOWED_SCALE:
@@ -4398,7 +4426,10 @@ bool command_event(enum event_command cmd, void *data)
       case CMD_EVENT_MENU_TOGGLE:
 #ifdef HAVE_MENU
          if (menu_st->flags & MENU_ST_FLAG_ALIVE)
-            retroarch_menu_running_finished(false);
+         {
+            if (!menu_driver_dismiss_fullscreen())
+               retroarch_menu_running_finished(false);
+         }
          else
             retroarch_menu_running();
 #endif
@@ -4499,8 +4530,26 @@ bool command_event(enum event_command cmd, void *data)
          if (res)
          {
             const task_notify_t *n = (const task_notify_t*)data;
-            res = movie_start_record_notify(input_st, replay_path,
-                  n ? n->cb : NULL, n ? n->user_data : NULL);
+            struct replay_record_prune *prune = NULL;
+            /* Past the limit, the oldest slot goes once the new one
+             * has started, by the policy of this request */
+            if (     settings->bools.replay_auto_index
+                  && settings->uints.replay_max_keep > 0
+                  && (prune = (struct replay_record_prune*)
+                     malloc(sizeof(*prune))))
+            {
+               prune->cb                = n ? n->cb : NULL;
+               prune->user_data         = n ? n->user_data : NULL;
+               prune->max_keep          = settings->uints.replay_max_keep;
+               prune->show_hidden_files = settings->bools.show_hidden_files;
+               res = movie_start_record_notify(input_st, replay_path,
+                     replay_record_prune_cb, prune);
+               if (!res)
+                  free(prune);
+            }
+            else
+               res = movie_start_record_notify(input_st, replay_path,
+                     n ? n->cb : NULL, n ? n->user_data : NULL);
          }
          if (res && settings->bools.replay_auto_index)
             configuration_set_int(settings, settings->ints.replay_slot, replay_slot);
@@ -4542,7 +4591,7 @@ bool command_event(enum event_command cmd, void *data)
             {
                /* Turned away, the save wrote nothing to the slot moved
                 * to: the next load would have found it empty */
-               if (advanced && cmd == CMD_EVENT_SAVE_STATE)
+               if (advanced)
                   configuration_set_int(settings, settings->ints.state_slot,
                      prev_slot);
                return false;
@@ -5347,8 +5396,9 @@ bool command_event(enum event_command cmd, void *data)
           * frame loop, so there is nothing left to wait for.  The
           * interactive close goes through retroarch_main_deinit_begin /
           * _pending / _finish instead. */
-         content_wait_for_save_state_task();
+         /* An overwrite's backup load can start its save. */
          content_wait_for_load_state_task();
+         content_wait_for_save_state_task();
          command_event_core_deinit_finish();
          break;
       case CMD_EVENT_CORE_INIT:
@@ -6291,6 +6341,7 @@ bool command_event(enum event_command cmd, void *data)
                bool eject                      = !disk_control_get_eject_state(
                                                   &sys_info->disk_control);
                bool verbose                    = true;
+               bool success;
 
                if (show_msg)
                   verbose                      = *show_msg;
@@ -6298,7 +6349,7 @@ bool command_event(enum event_command cmd, void *data)
                if (!settings->bools.notification_show_disk_control)
                   verbose                      = false;
 
-               disk_control_set_eject_state(
+               success = disk_control_set_eject_state(
                      &sys_info->disk_control, eject, verbose);
 
 #if defined(HAVE_MENU)
@@ -6307,6 +6358,7 @@ bool command_event(enum event_command cmd, void *data)
                menu_st->flags                 |=  MENU_ST_FLAG_ENTRIES_NEED_REFRESH
                                                |  MENU_ST_FLAG_PREVENT_POPULATE;
 #endif
+               return success;
             }
             else
             {
@@ -6335,6 +6387,10 @@ bool command_event(enum event_command cmd, void *data)
                   verbose     = false;
 
                disk_control_set_index_next(&sys_info->disk_control, verbose);
+#ifdef HAVE_MENU
+               menu_st->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH
+                               | MENU_ST_FLAG_PREVENT_POPULATE;
+#endif
             }
             else
             {
@@ -6363,6 +6419,10 @@ bool command_event(enum event_command cmd, void *data)
                   verbose     = false;
 
                disk_control_set_index_prev(&sys_info->disk_control, verbose);
+#ifdef HAVE_MENU
+               menu_st->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH
+                               | MENU_ST_FLAG_PREVENT_POPULATE;
+#endif
             }
             else
             {
@@ -6376,14 +6436,23 @@ bool command_event(enum event_command cmd, void *data)
          {
             rarch_system_info_t *sys_info = &runloop_st->system;
             unsigned *index               = (unsigned*)data;
+            bool success;
 
             if (!sys_info || !index)
                return false;
 
-            /* Note: Menu itself provides visual feedback - no
-             * need to print info message to screen */
             if (disk_control_enabled(&sys_info->disk_control))
-               disk_control_set_index(&sys_info->disk_control, *index, false);
+            {
+               /* Note: Menu itself provides visual feedback - no
+                * need to print info message to screen */
+               success = disk_control_set_index(&sys_info->disk_control,
+                     *index, false);
+#ifdef HAVE_MENU
+               menu_st->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH
+                               | MENU_ST_FLAG_PREVENT_POPULATE;
+#endif
+               return success;
+            }
             else
             {
                const char *_msg = msg_hash_to_str(MSG_CORE_DOES_NOT_SUPPORT_DISK_OPTIONS);
@@ -7072,7 +7141,10 @@ void retroarch_save_for_suspend(void)
     * CMD_EVENT_SAVE_FILES exists to persist SRAM and game-specific
     * cheats, both of which require loaded content. */
    if (runloop_content_loaded())
+   {
       command_event(CMD_EVENT_SAVE_FILES, NULL);
+      runloop_runtime_log_save_state_slot(runloop_state_get_ptr(), settings);
+   }
 
    /* Core options: written unconditionally on core unload, so not
     * gated on config_save_on_exit here either. Without this, option
@@ -7636,7 +7708,11 @@ int main(int argc, char *argv[])
    if (argc == 2 && winusb_bind_command(argv[1], &ret))
       return ret;
 #endif
+#if defined(_WIN32) && !defined(_XBOX) && !defined(__WINRT__)
+   return frontend_win32_main(argc, argv, rarch_main);
+#else
    return rarch_main(argc, argv, NULL);
+#endif
 }
 #endif
 
@@ -10353,6 +10429,7 @@ bool retroarch_main_init_core(int argc, char *argv[],
    command_event_init_cheats(
          settings->bools.apply_cheats_after_load,
          settings->paths.path_cheat_database,
+         settings->paths.path_cheat_user,
 #ifdef HAVE_BSV_MOVIE
          input_state_get_ptr()->bsv_movie_state_handle
 #else
@@ -10866,8 +10943,9 @@ bool retroarch_ctl(enum rarch_ctl_state state, void *data)
          /* In one go: reached on exit and from the load at startup,
           * before the first frame.  A load from the menu waits these
           * out a frame at a time (task_content.c). */
-         content_wait_for_save_state_task();
+         /* An overwrite's backup load can start its save. */
          content_wait_for_load_state_task();
+         content_wait_for_save_state_task();
          retroarch_main_deinit_finish();
          break;
 #ifdef HAVE_CONFIGFILE
