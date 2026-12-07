@@ -11035,7 +11035,7 @@ static void materialui_context_reset(void *data, bool is_threaded)
    if (path_is_valid(path_menu_wallpaper))
       task_push_image_load(path_menu_wallpaper,
             gfx_surface_wants_rgba(), 0,
-            0,
+            menu_display_wallpaper_cap(),
             menu_display_handle_wallpaper_upload, NULL);
 
    if (mui->textures.playlist.size >= 1)
@@ -12781,7 +12781,6 @@ static void materialui_list_insert(void *userdata,
                node->icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_CORE_INPUT_REMAPPING_OPTIONS_STR)
-                  || string_is_equal(label, MENU_ENUM_LABEL_INPUT_PORT_CONTROLLERS_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_INPUT_RETROPAD_BINDS_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_INPUT_CONTROLLERS_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_INPUT_PLAYS_AS_STR))
@@ -13041,6 +13040,7 @@ static void materialui_list_insert(void *userdata,
                      || string_is_equal(label, MENU_ENUM_LABEL_VIDEO_SHADER_PRESET_PREPEND_STR)
                      || string_is_equal(label, MENU_ENUM_LABEL_VIDEO_SHADER_PRESET_APPEND_STR)
                      || string_is_equal(label, MENU_ENUM_LABEL_DISK_IMAGE_APPEND_STR)
+                     || string_is_equal(label, MENU_ENUM_LABEL_INPUT_PLAYS_AS_ADD_STR)
                   )
             {
                node->icon_texture_index = MUI_TEXTURE_ADD;
@@ -13218,11 +13218,21 @@ static void materialui_list_insert(void *userdata,
                   }
                }
             }
-#if defined(HAVE_VIDEO_WINDOWS) && !defined(ANDROID)
+#if defined(HAVE_VIDEO_WINDOWS) && !defined(VIDEO_WINDOWS_PLACED)
             else if (string_starts_with_size(label, "video_screen",
                      STRLEN_CONST("video_screen"))
                   && menu_setting_video_screen_page(label)
                   < RETRO_VIDEO_VIEWS_MAX)
+            {
+               node->icon_texture_index = MUI_TEXTURE_SETTINGS;
+               node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+            }
+#endif
+#ifdef HAVE_VIDEO_WINDOWS
+            else if (string_starts_with_size(label, "video_hdr_display",
+                     STRLEN_CONST("video_hdr_display"))
+                  && string_ends_with_size(label, "_settings",
+                     strlen(label), STRLEN_CONST("_settings")))
             {
                node->icon_texture_index = MUI_TEXTURE_SETTINGS;
                node->icon_type          = MUI_ICON_TYPE_INTERNAL;

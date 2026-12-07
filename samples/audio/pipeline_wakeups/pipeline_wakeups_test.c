@@ -1318,6 +1318,7 @@ static void submit_frame(size_t per_frame, unsigned publishes)
    if (!chunk)
       chunk = 1;
 
+   retro_atomic_store_release_int(&audio_driver_st.pipe_first_publish, 1);
    t0 = cpu_features_get_time_usec();
    if (spread_publishes) clock_gettime(CLOCK_MONOTONIC, &spread_start);
    for (k = 0; k < publishes && done < per_frame; k++)
@@ -2038,9 +2039,7 @@ static unsigned pipe_line_separation(void)
       offsetof(audio_driver_state_t, pipe_stalled),
       offsetof(audio_driver_state_t, pipe_underruns_seen),
       offsetof(audio_driver_state_t, pipe_priming),
-      offsetof(audio_driver_state_t, pipe_menu_active),
-      offsetof(audio_driver_state_t, pipe_source_waits),
-      offsetof(audio_driver_state_t, pipe_held_min1) };
+      offsetof(audio_driver_state_t, pipe_menu_active) };
    static const size_t prod[] = {
       offsetof(audio_driver_state_t, pipe_data_gen),
       offsetof(audio_driver_state_t, pipe_data),

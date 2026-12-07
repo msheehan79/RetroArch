@@ -548,6 +548,8 @@ const char *companion_core_setting_get(companion_core_t *core, size_t i, char *s
 /* Set from text (a bool takes 0/1/true/false; a choice its label or
  * index); false when the text is not acceptable. */
 bool        companion_core_setting_set(companion_core_t *core, size_t i, const char *text);
+/* Row @i back to its default value (Qt's right-click Reset to Default) */
+bool        companion_core_setting_row_reset(companion_core_t *core, size_t i);
 size_t      companion_core_setting_choice_count(companion_core_t *core, size_t i);
 const char *companion_core_setting_choice(companion_core_t *core, size_t i, size_t c);
 
@@ -573,14 +575,34 @@ bool        companion_core_shortcut_set(companion_core_t *core, size_t i,
 const char *companion_core_shortcut_help(companion_core_t *core, bool macro,
       char *s, size_t len);
 
-/* --- Core Options (Qt's Core Options dialog) ---------------------------
- * The running core's options as a flat table: one row per visible
- * option with a description, its possible values (labels) and the
- * current one. Indices are into that table for this snapshot; refresh
- * after a core change. Nothing is toolkit-specific. */
-size_t      companion_core_option_count(companion_core_t *core);
-const char *companion_core_option_desc(companion_core_t *core, size_t i);
-const char *companion_core_option_info(companion_core_t *core, size_t i);
+/* --- Core Options (the Core Options windows) ---------------------------
+ * The running core's visible options in the menu's order: a category
+ * is a heading row followed by its options. Row strings are borrowed
+ * from the option manager, valid while the serial
+ * companion_core_option_rows() gives stays the same; a row asked for
+ * after the layout moved on is refused. Value indices are per option,
+ * as companion_core_option_set() takes them. */
+enum companion_option_row_kind
+{
+   COMPANION_OPTION_ROW_OPTION = 0,
+   COMPANION_OPTION_ROW_CATEGORY
+};
+
+typedef struct companion_option_row
+{
+   const char *desc;
+   const char *info;    /* "" when none */
+   const char *key;     /* the option's or the category's */
+   size_t option;       /* option index, OPTION rows */
+   size_t heading;      /* row of its category, (size_t)-1 at the top */
+   enum companion_option_row_kind kind;
+} companion_option_row_t;
+
+/* Lays the rows out again when the options changed; *@serial (may be
+ * NULL) names this layout. */
+size_t      companion_core_option_rows(companion_core_t *core, unsigned *serial);
+bool        companion_core_option_row(companion_core_t *core, size_t r,
+      companion_option_row_t *row);
 size_t      companion_core_option_value_count(companion_core_t *core, size_t i);
 const char *companion_core_option_value_label(companion_core_t *core, size_t i, size_t v);
 size_t      companion_core_option_current(companion_core_t *core, size_t i);   /* value index */
@@ -588,11 +610,63 @@ size_t      companion_core_option_current(companion_core_t *core, size_t i);   /
  * the menu does); reset to its default. */
 void        companion_core_option_set(companion_core_t *core, size_t i, size_t v);
 void        companion_core_option_reset(companion_core_t *core, size_t i);
-void        companion_core_option_reset_all(companion_core_t *core);
+/* ui_companion_driver_notify_core_options() glue, from any thread:
+ * true when this is the first mark since the last take, so the
+ * frontend posts itself one wake for any number of changes. */
+bool        companion_core_option_mark_changed(companion_core_t *core);
+/* On the UI thread, in that wake, before reading the rows again. */
+void        companion_core_option_take_changed(companion_core_t *core);
 
-/* --- Shader parameters (Qt's Shader Parameters dialog) -----------------
- * The menu shader's parameters: description, range, step, current.
- * Edits apply through CMD_EVENT_SHADERS_APPLY_CHANGES. */
+/* --- Menu action lists ---------------------------------------------------
+ * Manage Core Options, the Overrides list, the shader preset manager
+ * and Manage Remap Files, built as the menu builds them: the same entries show under
+ * the same conditions and run the menu's own actions. Settings rows
+ * the lists carry are left out. Labels are borrowed from the built
+ * list until the next build. */
+enum companion_action_list
+{
+   COMPANION_ACTIONS_CORE_OPTIONS = 0,
+   COMPANION_ACTIONS_OVERRIDES,
+   COMPANION_ACTIONS_SHADER_PRESETS,
+   COMPANION_ACTIONS_REMAPS
+};
+
+enum companion_action_kind
+{
+   COMPANION_ACTION_RUN = 0,
+   COMPANION_ACTION_INFO,       /* no action: the file in use */
+   COMPANION_ACTION_OPEN_FILE,  /* runs with a file the user picks */
+   COMPANION_ACTION_NAME        /* runs with a name the user types */
+};
+
+size_t      companion_core_actions_build(companion_core_t *core,
+      enum companion_action_list which);
+/* Entry @i's label and kind. An INFO entry's value goes to @s (when
+ * given); otherwise @s gets the entry's help text. */
+const char *companion_core_action(companion_core_t *core, size_t i,
+      enum companion_action_kind *kind, char *s, size_t len);
+/* For OPEN_FILE: the folder to start in; returns the file extension
+ * to pick, without the dot. */
+const char *companion_core_action_browse(companion_core_t *core, size_t i,
+      char *dir, size_t len);
+/* Runs entry @i, with the picked file or typed name as @arg. The list
+ * may no longer apply afterwards: build it again. */
+bool        companion_core_action_run(companion_core_t *core, size_t i,
+      const char *arg);
+
+/* Override file @i of those in effect, in the order they were applied:
+ * *@s points into RetroArch's own record of them (valid until the
+ * next override load or unload) and the length is returned; 0 past the
+ * last. */
+size_t      companion_core_override_layer(companion_core_t *core, size_t i,
+      const char **s);
+
+/* --- Shader parameters (the Shader Parameters windows) -----------------
+ * The menu shader's parameters: description, range, step, current. A
+ * parameter with an empty range (min == max) is a section heading:
+ * presets name a group of parameters with one; it has no value to
+ * show. A value set or reset takes effect at once, as the menu's do;
+ * apply (CMD_EVENT_SHADERS_APPLY_CHANGES) is for changes to passes. */
 size_t      companion_core_shader_param_count(companion_core_t *core);
 const char *companion_core_shader_param_desc(companion_core_t *core, size_t i);
 bool        companion_core_shader_param_range(companion_core_t *core, size_t i,
@@ -600,9 +674,69 @@ bool        companion_core_shader_param_range(companion_core_t *core, size_t i,
 float       companion_core_shader_param_current(companion_core_t *core, size_t i);
 void        companion_core_shader_param_set(companion_core_t *core, size_t i, float v);
 void        companion_core_shader_param_reset(companion_core_t *core, size_t i);
-/* The shader preset's own path ("" when none), for the dialog's title. */
+/* The preset in effect ("" when none), as the menu names it. */
 const char *companion_core_shader_path(companion_core_t *core);
 void        companion_core_shader_apply(companion_core_t *core);
+
+/* The simulated input resolution's width and height, packed
+ * (VIDEO_SCALE_PACK): the current one, its default, or the least and
+ * most it takes. Set applies both at once, held to that range; it
+ * applies nothing when they are as they were. */
+enum companion_sim_res
+{
+   COMPANION_SIM_RES_CURRENT = 0,
+   COMPANION_SIM_RES_DEFAULT,
+   COMPANION_SIM_RES_MIN,
+   COMPANION_SIM_RES_MAX
+};
+unsigned    companion_core_shader_sim_res(companion_core_t *core,
+      enum companion_sim_res which);
+void        companion_core_shader_sim_res_set(companion_core_t *core,
+      unsigned dims);
+
+enum companion_shader_load
+{
+   COMPANION_SHADER_LOAD = 0,
+   COMPANION_SHADER_PREPEND,  /* the preset's passes before the ones in use */
+   COMPANION_SHADER_APPEND    /* and after */
+};
+
+/* --- Shader passes -----------------------------------------------------
+ * The menu shader's passes. Every edit changes the menu copy, keeps
+ * each parameter's value, and is applied as the menu's Apply Changes. */
+typedef struct companion_shader_pass
+{
+   const char *path;   /* its source, borrowed from the shader */
+   unsigned filter;    /* see companion_core_shader_filter_label() */
+   unsigned scale;     /* 0: don't care, else times its input */
+} companion_shader_pass_t;
+
+#define COMPANION_SHADER_SCALE_MAX 6
+
+size_t      companion_core_shader_pass_count(companion_core_t *core);
+bool        companion_core_shader_pass(companion_core_t *core, size_t i,
+      companion_shader_pass_t *pass);
+/* The name of filter value @filter; NULL past the last */
+const char *companion_core_shader_filter_label(unsigned filter);
+bool        companion_core_shader_pass_set(companion_core_t *core, size_t i,
+      unsigned filter, unsigned scale);
+/* Pass @i one place earlier (@up) or later */
+bool        companion_core_shader_pass_move(companion_core_t *core,
+      size_t i, bool up);
+/* Removes pass @i, or every pass for (size_t)-1 */
+bool        companion_core_shader_pass_remove(companion_core_t *core,
+      size_t i);
+/* Adds shader file @path as the last pass, remembering its folder */
+bool        companion_core_shader_pass_add(companion_core_t *core,
+      const char *path);
+
+/* The folder to pick a preset in (the last one used, as the menu
+ * keeps it) and the extensions the video driver takes, space
+ * separated without dots; with @pass, the same for a pass's shader. */
+void        companion_core_shader_preset_browse(companion_core_t *core,
+      bool pass, char *dir, size_t dir_len, char *exts, size_t exts_len);
+bool        companion_core_shader_preset_load(companion_core_t *core,
+      const char *path, enum companion_shader_load mode);
 
 /* Replace entry @index of playlist file @path with @entry and write. */
 bool companion_core_playlist_update_entry(companion_core_t *core,
@@ -639,9 +773,74 @@ bool companion_core_playlist_push(companion_core_t *core,
  * the cursor and leave fullscreen so the window can be reached. Every
  * backend's toggle does exactly this. */
 void companion_core_prepare_show_window(companion_core_t *core);
+void companion_core_prepare_show_window_no_fullscreen(companion_core_t *core);
+enum companion_cycle_window
+{
+   COMPANION_CYCLE_INACTIVE = 0,
+   COMPANION_CYCLE_MAIN,
+   COMPANION_CYCLE_CORE_OPTIONS,
+   COMPANION_CYCLE_CONTROLS,
+   COMPANION_CYCLE_SHADERS
+};
+#define COMPANION_CYCLE_MASK(window) (1u << (window))
+/* The toggle hotkey's window cycle (desktop_menu_toggle_cycle), the same
+ * in every backend: main window, Core Options, Controls, Shaders, main
+ * window again. */
+void companion_core_cycle_reset(companion_core_t *core);
+enum companion_cycle_window companion_core_cycle_current(companion_core_t *core);
+enum companion_cycle_window companion_core_cycle_next(companion_core_t *core);
+/* A toggle press: from_retroarch when the video window had it, windows
+ * the COMPANION_CYCLE_MASKs of the windows this backend has. False with
+ * the cycle off (the backend shows its window as it always has); else
+ * *show is the window to bring forward and *hide the quick menu window
+ * to close once it is up (COMPANION_CYCLE_INACTIVE: none). Leaving
+ * fullscreen is not done: from RetroArch the video stays as it is. The
+ * backend calls companion_core_cycle_step_done once both are done. */
+bool companion_core_cycle_step(companion_core_t *core, bool from_retroarch,
+      unsigned windows, enum companion_cycle_window *show,
+      enum companion_cycle_window *hide);
+void companion_core_cycle_step_done(companion_core_t *core);
+/* A key pressed or let go in a companion window (auto-repeats left out),
+ * as a RETROK_*: true when it is the toggle hotkey (with the enable
+ * hotkey held, where one is bound) and the cycle is on. */
+bool companion_core_cycle_key(companion_core_t *core, unsigned key, bool down);
+/* The application lost the focus: the cycle starts over. */
+void companion_core_cycle_deactivate(companion_core_t *core);
+#define COMPANION_CYCLE_RETURN_FOCUS (1u << 0) /* to the video window */
+#define COMPANION_CYCLE_LOWER_MAIN   (1u << 1) /* main window behind video */
+/* A quick menu window was hidden or closed (was_active: it had the
+ * focus): what the backend does next, COMPANION_CYCLE_* flags. The
+ * cycle starts over. Nothing while a step is under way. */
+unsigned companion_core_cycle_window_hidden(companion_core_t *core,
+      enum companion_cycle_window window, bool was_active);
+/* Request video focus only if the foreground still belongs to this handoff. */
+void companion_core_cycle_focus_video(uintptr_t main_window, uintptr_t dialog_window);
 /* True when RetroArch started in fullscreen (a companion may prefer to
  * stay behind the video window then). */
 bool companion_core_video_started_fullscreen(companion_core_t *core);
+float companion_core_quick_menu_opacity(void);
+struct rarch_setting;
+bool companion_core_setting_reset(struct rarch_setting *setting);
+enum companion_desktop_option
+{
+   COMPANION_DESKTOP_SAVE_GEOMETRY,
+   COMPANION_DESKTOP_SAVE_DOCK_POSITIONS,
+   COMPANION_DESKTOP_SAVE_LAST_TAB,
+   COMPANION_DESKTOP_TOGGLE_CYCLE,
+   COMPANION_DESKTOP_QUICK_MENU_OPACITY,
+   COMPANION_DESKTOP_SHOW_HIDDEN_FILES,
+   COMPANION_DESKTOP_SUGGEST_CORE,
+   COMPANION_DESKTOP_INITIAL_PLAYLIST,
+   COMPANION_DESKTOP_THUMBNAIL_CACHE,
+   COMPANION_DESKTOP_THUMBNAIL_SIZE,
+   COMPANION_DESKTOP_THEME,
+   COMPANION_DESKTOP_HIGHLIGHT_COLOR,
+   COMPANION_DESKTOP_CUSTOM_THEME,
+   COMPANION_DESKTOP_ALL_PLAYLISTS_LIST_MAX,
+   COMPANION_DESKTOP_ALL_PLAYLISTS_GRID_MAX,
+   COMPANION_DESKTOP_SCAN_FINISH_CONFIRM
+};
+bool companion_core_desktop_option_reset(enum companion_desktop_option option);
 
 /* --- Dock layout rows ----------------------------------------------- */
 

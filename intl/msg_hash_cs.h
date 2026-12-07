@@ -1022,6 +1022,7 @@ static const struct
    char s_d3574e33[15];
    char s_9d0bdde1[19];
    char s_eded64b9[15];
+   char s_20999a54[22];
    char s_e22edcd8[7];
    char s_d86adca1[27];
    char s_a17f6a67[55];
@@ -1508,7 +1509,6 @@ static const struct
    char s_0e57428f[10];
    char s_167928a7[15];
    char s_acce6b35[29];
-   char s_b580a42f[19];
    char s_e5a649a5[20];
    char s_5633a523[46];
    char s_6d0ae29b[8];
@@ -2020,6 +2020,7 @@ static const struct
    char s_b45e4c28[29];
    char s_e9bca139[27];
    char s_59dc5d76[36];
+   char s_5003b375[10];
    char s_a12ce1bf[9];
    char s_5741c1d0[18];
    char s_a1a7717d[25];
@@ -2136,6 +2137,7 @@ static const struct
    char s_ebf10493[12];
    char s_a64b3a0b[25];
    char s_83e8dc72[26];
+   char s_a4524a62[7];
    char s_7cf985f0[32];
    char s_0f5266ce[13];
    char s_ea2674d3[31];
@@ -5072,6 +5074,7 @@ static const struct
    "Dvojit\303\241 ikona",
    "Seznam (st\305\231edn\303\255)",
    "Seznam (mal\303\275)",
+   "Vnit\305\231n\303\255 rozli\305\241en\303\255",
    "M\303\251dia",
    "Zobrazit vyu\305\276it\303\255 pam\304\233ti",
    "Interval aktualizace vyu\305\276it\303\255 pam\304\233ti (ve sn\303\255mc\303\255ch)",
@@ -5566,7 +5569,6 @@ static const struct
    "Resetovat",
    "Resetovat v\305\241e",
    "Resetovat v\305\241echny povolenky",
-   "Resetovat parametr",
    "Resetovat povolenky",
    "Aby se zm\304\233ny projevily, restartujte program.",
    "Ulo\305\276it",
@@ -6095,6 +6097,7 @@ static const struct
    "Pou\305\276\303\255t z\303\241znam pomoc\303\255 GPU",
    "T\304\233\305\276k\303\241 synchronizace GPU",
    "T\304\233\305\276k\303\241 synchronizace sn\303\255mk\305\257 GPU",
+   "V\303\275choz\303\255",
    "P\305\231esn\303\251",
    "Rozlo\305\276en\303\255 videa",
    "Max. zpo\305\276d\304\233n\303\255 sn\303\255mku",
@@ -6213,6 +6216,7 @@ static const struct
    "Re\305\276im okna",
    "Maxim\303\241ln\303\255 v\303\275\305\241ka okna",
    "Maxim\303\241ln\303\255 \305\241\303\255\305\231ka okna",
+   "Oboj\303\255",
    "Pou\305\276\303\255t vlastn\303\255 velikost okna",
    "V\303\275\305\241ka okna",
    "Horizont\303\241ln\303\255 posun obrazovky",
@@ -8792,7 +8796,7 @@ static const struct
  * compiler that pads this struct fails here instead of
  * misindexing at runtime. */
 typedef char msg_hash_cs_blob_check[
-      (sizeof(msg_hash_cs_blob) == (161126u
+      (sizeof(msg_hash_cs_blob) == (161146u
 #ifdef ANDROID
        + 390u
 #endif
@@ -10161,6 +10165,7 @@ static const msg_hash_id_t msg_hash_cs_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MATERIALUI_THUMBNAIL_VIEW_PORTRAIT_DUAL_ICON,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MATERIALUI_THUMBNAIL_VIEW_PORTRAIT_LIST_MEDIUM,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MATERIALUI_THUMBNAIL_VIEW_PORTRAIT_LIST_SMALL,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEDIA_PLAYER_VISUALIZER_RESOLUTION,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEDIA_SETTINGS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEMORY_SHOW,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEMORY_UPDATE_INTERVAL,
@@ -10647,7 +10652,6 @@ static const msg_hash_id_t msg_hash_cs_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_ALL,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_ALL_PASSES,
-   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_PARAMETER,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_PASS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESTART_TO_TAKE_EFFECT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_SAVE,
@@ -11158,6 +11162,7 @@ static const msg_hash_id_t msg_hash_cs_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_GPU_RECORD,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HARD_SYNC,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HARD_SYNC_FRAMES,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_DEFAULT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_EXPAND_GAMUT_ACCURATE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_LAYOUT_DIRECTORY,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_MAX_FRAME_LATENCY,
@@ -11274,6 +11279,7 @@ static const msg_hash_id_t msg_hash_cs_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOWED_MODE_SETTINGS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_AUTO_HEIGHT_MAX,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_AUTO_WIDTH_MAX,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_BOTH,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_CUSTOM_SIZE_ENABLE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_HEIGHT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_OFFSET_X,

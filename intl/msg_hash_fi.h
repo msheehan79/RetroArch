@@ -909,6 +909,8 @@ static const struct
    char s_d3574e33[14];
    char s_9d0bdde1[25];
    char s_eded64b9[17];
+   char s_20999a54[21];
+   char s_6d77600c[14];
    char s_d86adca1[25];
    char s_a17f6a67[42];
    char s_9da5609f[13];
@@ -1409,7 +1411,6 @@ static const struct
    char s_0e57428f[18];
    char s_167928a7[25];
    char s_acce6b35[22];
-   char s_b580a42f[17];
    char s_e5a649a5[13];
    char s_5633a523[64];
    char s_6d0ae29b[9];
@@ -1974,6 +1975,9 @@ static const struct
    char s_b45e4c28[24];
    char s_e9bca139[22];
    char s_59dc5d76[40];
+   char s_5003b375[7];
+   char s_8a697175[9];
+   char s_3def6a45[9];
    char s_78198818[17];
    char s_a12ce1bf[7];
    char s_8fc1e4da[15];
@@ -2041,6 +2045,7 @@ static const struct
    char s_4d7e9b13[23];
    char s_78585119[9];
    char s_69b801ef[9];
+   char s_6fc70113[14];
    char s_34a16f69[16];
    char s_7706edf0[15];
    char s_3253994e[7];
@@ -2094,6 +2099,7 @@ static const struct
    char s_ebf10493[15];
    char s_a64b3a0b[25];
    char s_83e8dc72[24];
+   char s_a4524a62[9];
    char s_7cf985f0[34];
    char s_0f5266ce[16];
    char s_ea2674d3[24];
@@ -4459,6 +4465,8 @@ static const struct
    "Kaksoiskuvake",
    "Luettelo (keskikokoinen)",
    "Luettelo (pieni)",
+   "Sis\303\244inen resoluutio",
+   "Automaattinen",
    "N\303\244yt\303\244 muistin k\303\244ytt\303\266",
    "Muistin k\303\244yt\303\266n p\303\244ivitysv\303\244li (kuvissa)",
    "P\303\244\303\244valikko",
@@ -4959,7 +4967,6 @@ static const struct
    "Palauta asetukset",
    "Palauta kaikki asetukset",
    "Nollaa kaikki vaiheet",
-   "Nollaa parametri",
    "Nollaa vaihe",
    "K\303\244ynnist\303\244 ohjelma uudelleen, jotta muutokset tulevat voimaan.",
    "Tallenna",
@@ -5534,6 +5541,9 @@ static const struct
    "K\303\244yt\303\244 GPU-nauhoitusta",
    "Kova GPU-synkronointi",
    "N\303\244ytonohjaimen kova-synkronoidut kuvat",
+   "Oletus",
+   "HDR-tila",
+   "Kirkkaus",
    "V\303\244rien tehostus",
    "Tarkka",
    "Ei k\303\244yt\303\266ss\303\244",
@@ -5601,6 +5611,7 @@ static const struct
    "Skaalaa kokonaisluvuin",
    "\303\204lyk\303\244s",
    "Skaalaus",
+   "Automaattinen",
    "Ikkunan korkeus",
    "Ikkunan leveys",
    "Skaala",
@@ -5654,6 +5665,7 @@ static const struct
    "Ikkunoitu tila",
    "Ikkunan enimm\303\244iskorkeus",
    "Ikkunan enimm\303\244isleveys",
+   "Molemmat",
    "K\303\244yt\303\244 mukautettua ikkunan kokoa",
    "Ikkunan korkeus",
    "N\303\244yt\303\266n vaakasiirtym\303\244",
@@ -7577,7 +7589,7 @@ static const struct
  * compiler that pads this struct fails here instead of
  * misindexing at runtime. */
 typedef char msg_hash_fi_blob_check[
-      (sizeof(msg_hash_fi_blob) == (123180u
+      (sizeof(msg_hash_fi_blob) == (123246u
 #ifdef HAVE_LAKKA
        + 257u
 #endif
@@ -8812,6 +8824,8 @@ static const msg_hash_id_t msg_hash_fi_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MATERIALUI_THUMBNAIL_VIEW_PORTRAIT_DUAL_ICON,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MATERIALUI_THUMBNAIL_VIEW_PORTRAIT_LIST_MEDIUM,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MATERIALUI_THUMBNAIL_VIEW_PORTRAIT_LIST_SMALL,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEDIA_PLAYER_VISUALIZER_RESOLUTION,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEDIA_PLAYER_VISUALIZER_RESOLUTION_AUTO,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEMORY_SHOW,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEMORY_UPDATE_INTERVAL,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MENU_ADD_CONTENT_ENTRY_DISPLAY_MAIN_TAB,
@@ -9312,7 +9326,6 @@ static const msg_hash_id_t msg_hash_fi_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_ALL,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_ALL_PASSES,
-   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_PARAMETER,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_PASS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESTART_TO_TAKE_EFFECT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_SAVE,
@@ -9876,6 +9889,9 @@ static const msg_hash_id_t msg_hash_fi_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_GPU_RECORD,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HARD_SYNC,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HARD_SYNC_FRAMES,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_DEFAULT,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_MODE,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_PAPER_WHITE_NITS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_EXPAND_GAMUT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_EXPAND_GAMUT_ACCURATE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_MODE_OFF,
@@ -9943,6 +9959,7 @@ static const msg_hash_id_t msg_hash_fi_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCALE_INTEGER,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCALE_INTEGER_SCALING_SMART,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCALING_SETTINGS,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_AUTO,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_WINDOW_HEIGHT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_WINDOW_WIDTH,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_XR_SCALE,
@@ -9996,6 +10013,7 @@ static const msg_hash_id_t msg_hash_fi_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOWED_MODE_SETTINGS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_AUTO_HEIGHT_MAX,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_AUTO_WIDTH_MAX,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_BOTH,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_CUSTOM_SIZE_ENABLE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_HEIGHT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_OFFSET_X,

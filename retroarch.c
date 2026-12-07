@@ -48,7 +48,6 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include "input/common/wayland_common_webos.h"
 #endif
 
 #include <setjmp.h>
@@ -472,11 +471,6 @@ struct rarch_state
    char dir_savefile[DIR_MAX_LENGTH];
    char dir_savestate[DIR_MAX_LENGTH];
 };
-
-/* Forward declarations */
-#ifdef HAVE_LIBNX
-void libnx_apply_overclock(void);
-#endif
 
 static struct rarch_state rarch_st;
 
@@ -1613,6 +1607,7 @@ static void driver_adjust_system_rates(
    bool video_adaptive_vsync              = settings->bools.video_adaptive_vsync;
    unsigned sync_plan                     = RUNLOOP_SYNC_VSYNC_HOLDS
          | (vrr_runloop_enable ? RUNLOOP_SYNC_EXACT_RATE : 0);
+   bool audio_exact                       = false;
 #ifdef HAVE_OPENXR
    unsigned headset_fit                   = video_timing_changed
       ? video_xr_pace_interval(video_st->headset_hz, (float)input_fps,
@@ -1660,6 +1655,8 @@ static void driver_adjust_system_rates(
       driver_headset_notice(runloop_st, video_st, headset_fit, input_fps);
 #endif
 
+   audio_exact = (sync_plan & RUNLOOP_SYNC_EXACT_RATE) != 0;
+
    if (input_fps > 0.0)
    {
       float timing_skew_hz          = video_refresh_rate;
@@ -1673,6 +1670,16 @@ static void driver_adjust_system_rates(
             ((float)black_frame_insertion + 1.0f)
             * (float)video_swap_interval * (float)shader_subframes,
             audio_max_timing_skew, vrr_runloop_enable);
+      /* The display pacing hold releases the core at the content's
+       * rate: audio is skewed only where the display holds it back */
+      audio_exact = runloop_sync_audio_exact(timing_skew_hz,
+            (float)input_fps,
+            ((float)black_frame_insertion + 1.0f)
+            * (float)video_swap_interval * (float)shader_subframes,
+            audio_max_timing_skew, vrr_runloop_enable,
+            video_driver_thread_wrapper_active()
+            && settings->bools.video_threaded_display_pacing,
+            settings->bools.video_vsync);
 
       if (video_timing_changed
             && !(sync_plan & RUNLOOP_SYNC_WITHIN_SKEW) && !vrr_runloop_enable)
@@ -1690,7 +1697,7 @@ static void driver_adjust_system_rates(
    {
       audio_driver_state_t *audio_st      = audio_state_get_ptr();
       double input                        = input_sample_rate;
-      if (!(sync_plan & RUNLOOP_SYNC_EXACT_RATE))
+      if (!audio_exact)
          input =
             audio_driver_monitor_adjust_system_rates(
                   input_sample_rate,
@@ -10022,6 +10029,67 @@ enum rarch_core_type retroarch_builtin_core_type(const char *fullpath)
    return CORE_TYPE_PLAIN;
 }
 
+#ifdef HAVE_DYNAMIC
+/* Content given without a core: the one installed core that supports
+ * it is used.  Otherwise the menu opens on the content and offers the
+ * cores that support it; with no menu, the log names the cores and the
+ * core init that follows fails. */
+static void retroarch_detect_cli_core(const char *content_path)
+{
+   core_info_list_t *list   = NULL;
+   const core_info_t *infos = NULL;
+   const core_info_t *found = NULL;
+   size_t count             = 0;
+   size_t installed         = 0;
+   size_t i;
+
+   command_event(CMD_EVENT_CORE_INFO_INIT, NULL);
+   if (core_info_get_list(&list) && list)
+      core_info_list_get_supported_cores(list, content_path,
+            &infos, &count);
+
+   /* An entry whose core file is gone keeps its info, not its path */
+   for (i = 0; i < count; i++)
+   {
+      if (!infos[i].path || !*infos[i].path)
+         continue;
+      if (!found)
+         found = &infos[i];
+      installed++;
+   }
+
+   if (installed == 1)
+   {
+      RARCH_LOG("[Core] \"%s\" is the one installed core supporting \"%s\".\n",
+            found->path, content_path);
+      path_set(RARCH_PATH_CORE, found->path);
+      retroarch_override_setting_set(RARCH_OVERRIDE_SETTING_LIBRETRO, NULL);
+      return;
+   }
+
+#ifdef HAVE_MENU
+   if (menu_driver_detect_core_open(content_path))
+   {
+      path_clear(RARCH_PATH_CONTENT);
+      path_clear(RARCH_PATH_BASENAME);
+      runloop_set_current_core_type(CORE_TYPE_DUMMY, false);
+      return;
+   }
+#endif
+
+   if (!installed)
+      RARCH_ERR("[Core] No installed core supports \"%s\".\n", content_path);
+   else
+   {
+      RARCH_ERR("[Core] %u installed cores support \"%s\"; name one with -L:\n",
+            (unsigned)installed, content_path);
+      for (i = 0; i < count; i++)
+         if (infos[i].path && *infos[i].path)
+            RARCH_ERR("\t%s\n", infos[i].path);
+   }
+}
+#endif
+
 bool retroarch_main_init_core(int argc, char *argv[],
       bool find_drivers, bool *verbosity)
 {
@@ -10228,6 +10296,24 @@ bool retroarch_main_init_core(int argc, char *argv[],
             }
          }
       }
+#elif defined(HAVE_LIBNX)
+      {
+         frontend_state_t *frontend_st = frontend_state_get_ptr();
+         frontend_ctx_driver_t *frontend = frontend_st
+            ? frontend_st->current_frontend_ctx : NULL;
+
+         if (frontend && frontend->get_name && frontend->get_os)
+         {
+            char name[64];
+            char osbuf[64];
+            int major = 0, minor = 0;
+            frontend->get_name(name, sizeof(name));
+            frontend->get_os(osbuf, sizeof(osbuf), &major, &minor);
+            RARCH_LOG_OUTPUT(FILE_PATH_LOG_INFO
+                  " Running on: %s (%s %d.%d)\n",
+                  name, osbuf, major, minor);
+         }
+      }
 #endif
 #ifdef HAVE_OPENXR
       {
@@ -10243,6 +10329,9 @@ bool retroarch_main_init_core(int argc, char *argv[],
             "===========================================================\n");
          RARCH_LOG_OUTPUT("%s", str_output);
       }
+#ifdef HAVE_LIBNX
+      libnx_log_boot_clocks();
+#endif
    }
 
 #if defined(DEBUG) && defined(HAVE_DRMINGW)
@@ -10306,6 +10395,13 @@ bool retroarch_main_init_core(int argc, char *argv[],
                retroarch_override_setting_set(RARCH_OVERRIDE_SETTING_LIBRETRO, NULL);
                runloop_set_current_core_type(builtin_type, false);
             }
+#ifdef HAVE_DYNAMIC
+            else if (   !(runloop_st->flags & RUNLOOP_FLAG_HAS_SET_CORE)
+                  && runloop_st->current_core_type == CORE_TYPE_PLAIN
+                  && path_is_empty(RARCH_PATH_CORE)
+                  && path_is_empty(RARCH_PATH_SUBSYSTEM))
+               retroarch_detect_cli_core(fullpath);
+#endif
          }
       }
    }
@@ -10965,6 +11061,8 @@ bool retroarch_ctl(enum rarch_ctl_state state, void *data)
          }
          break;
       case RARCH_CTL_CORE_OPTION_UPDATE_DISPLAY:
+         /* Asked after option value changes */
+         ui_companion_driver_notify_core_options();
          if (   runloop_st->core_options
              && runloop_st->core_options_callback.update_display)
          {
@@ -11460,9 +11558,6 @@ static void retroarch_main_quit_finish(bool first)
    game_ai_shutdown();
 #endif
 
-#if defined(WEBOS) && defined(HAVE_WAYLAND)
-   shutdown_webos_contexts();
-#endif
 }
 
 /* A state task the quit has to see through: a save still writing, or

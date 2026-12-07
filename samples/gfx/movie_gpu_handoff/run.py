@@ -56,12 +56,15 @@ with tempfile.TemporaryDirectory() as directory:
 
 with tempfile.TemporaryDirectory() as directory:
     tmp = Path(directory)
-    source = (root / 'gfx/gfx_surface_player.c').read_text(encoding='utf-8')
+    source = (root / 'gfx/gfx_surface.c').read_text(encoding='utf-8')
     (tmp / 'surface.inc').write_text('\n'.join(body(source, s) for s in
         ('static int gfx_surface_player_start(',
          'static int gfx_surface_player_start_hw(',
          'static enum video_player_present gfx_surface_player_present_hw(',
          'static unsigned gfx_surface_player_slot_stride(',
+         'static uint32_t *gfx_surface_player_slot_begin(',
+         'static void gfx_surface_player_slot_end(',
+         'static bool gfx_surface_player_scale(',
          'static enum video_player_present gfx_surface_player_present(',
          'bool gfx_surface_player_release(',
          'static int gfx_surface_player_restart_software(',

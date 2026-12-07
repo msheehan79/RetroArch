@@ -785,16 +785,18 @@ static float gfx_display_mesh_fs_positions[8] = {
 };
 static gfx_display_mesh_t gfx_display_mesh_fs = {
    gfx_display_mesh_fs_vertices, NULL, 4, 0, GFX_MESH_TRIANGLE_STRIP, 1,
-   gfx_display_mesh_fs_positions
+   gfx_display_mesh_fs_positions, NULL
 };
 /* Mesh ids: 1 is the full-screen quad's, and none is ever reused */
-static uint32_t gfx_display_mesh_next_id = 2;
+static retro_atomic_int_t gfx_display_mesh_next_id = RETRO_ATOMIC_INT_INITIALIZER(2);
 
 /* Where the plain programs are transformed into on drivers that do not
  * draw meshes themselves: positions, texture coordinates and colours,
  * grown when a mesh needs more, never per frame */
 static float  *gfx_display_mesh_scratch     = NULL;
 static size_t  gfx_display_mesh_scratch_cap = 0;
+static gfx_display_mesh_vertex_t *gfx_display_mesh_stream_scratch;
+static size_t gfx_display_mesh_stream_capacity;
 
 gfx_display_mesh_t *gfx_display_mesh_create(const gfx_display_mesh_desc_t *desc)
 {
@@ -803,7 +805,7 @@ gfx_display_mesh_t *gfx_display_mesh_create(const gfx_display_mesh_desc_t *desc)
    unsigned i;
 
    if (     !desc || !desc->vertex_count
-         || desc->vertex_count > 65536
+         || desc->vertex_count > (desc->indices ? 65536u : GFX_DISPLAY_MESH_STREAM_MAX_VERTICES)
          || (desc->indices && !desc->index_count))
       return NULL;
    if (desc->indices)
@@ -832,7 +834,8 @@ gfx_display_mesh_t *gfx_display_mesh_create(const gfx_display_mesh_desc_t *desc)
    mesh->vertex_count = desc->vertex_count;
    mesh->index_count  = desc->indices ? desc->index_count : 0;
    mesh->topology     = desc->topology;
-   mesh->id           = gfx_display_mesh_next_id++;
+   mesh->id           = (uint32_t)retro_atomic_fetch_add_int(&gfx_display_mesh_next_id, 1);
+   mesh->music        = NULL;
    if (desc->vertices)
       memcpy(mesh->vertices, desc->vertices, vbytes);
    else
@@ -1161,17 +1164,37 @@ static void gfx_display_mesh_draw_cpu(gfx_display_t *p_disp,
    unsigned n_out   = (mesh->topology == GFX_MESH_TRIANGLES)
       ? (count / 3) * 5 : count;
    unsigned i, out  = 0;
+   gfx_display_mesh_t local;
    float tint[4];
    float *xy, *uv, *col;
 
    if (!dispctx->handles_vertex_strip || !n_out)
       return;
+
+   if (!mesh->id)
+   {
+      const gfx_display_mesh_stream_t *stream = (const gfx_display_mesh_stream_t*)mesh->vertices;
+      if (count > gfx_display_mesh_stream_capacity)
+      {
+         gfx_display_mesh_vertex_t *grown = (gfx_display_mesh_vertex_t*)malloc(
+               (size_t)count * sizeof(*grown));
+         if (!grown) return;
+         free(gfx_display_mesh_stream_scratch);
+         gfx_display_mesh_stream_scratch = grown;
+         gfx_display_mesh_stream_capacity = count;
+      }
+      if (!stream || !stream->write
+            || stream->write(stream->user, gfx_display_mesh_stream_scratch) != count) return;
+      local = *mesh;
+      local.vertices = gfx_display_mesh_stream_scratch;
+      mesh = &local;
+   }
    if ((size_t)n_out * 8 > gfx_display_mesh_scratch_cap)
    {
-      float *grown = (float*)realloc(gfx_display_mesh_scratch,
-            (size_t)n_out * 8 * sizeof(float));
+      float *grown = (float*)malloc((size_t)n_out * 8 * sizeof(float));
       if (!grown)
          return;
+      free(gfx_display_mesh_scratch);
       gfx_display_mesh_scratch     = grown;
       gfx_display_mesh_scratch_cap = (size_t)n_out * 8;
    }
@@ -1263,23 +1286,27 @@ static void gfx_display_mesh_draw_cpu(gfx_display_t *p_disp,
    draw.vertex_count    = out;
    draw.backend_data    = NULL;
    draw.backend_data_size = 0;
-   gfx_display_draw(dispctx, &draw, userdata, video_dims);
+   /* A plain backend may have a fixed-size transient vertex ring. Each
+    * five-vertex triangle is independent, so no seam crosses a batch. */
+   for (i = 0; i < out; )
+   {
+      unsigned batch = out - i;
+      if (mesh->topology == GFX_MESH_TRIANGLES && batch > 8000) batch = 8000;
+      coords.vertices = batch;
+      coords.vertex = xy + 2 * i;
+      coords.tex_coord = uv + 2 * i;
+      coords.color = col + 4 * i;
+      draw.color = col + 4 * i;
+      draw.vertex_count = batch;
+      gfx_display_draw(dispctx, &draw, userdata, video_dims);
+      i += batch;
+   }
 }
 
-void gfx_display_mesh_draw(gfx_display_t *p_disp, void *userdata,
-      unsigned video_dims, const gfx_display_mesh_t *mesh,
-      const gfx_display_mesh_draw_t *md)
+static bool gfx_display_mesh_draw_native(gfx_display_t *p_disp,
+      gfx_display_ctx_driver_t *dispctx, void *userdata, unsigned video_dims,
+      const gfx_display_mesh_t *mesh, const gfx_display_mesh_draw_t *md)
 {
-   gfx_display_ctx_driver_t *dispctx;
-
-   if (!p_disp || !mesh || !md || !(dispctx = p_disp->dispctx))
-      return;
-   if (md->program == GFX_MESH_PROGRAM_EFFECT)
-   {
-      gfx_display_mesh_draw_effect(p_disp, dispctx, userdata, video_dims,
-            mesh, md);
-      return;
-   }
    if (dispctx->mesh_draw)
    {
       /* Clip space to the display's 0..1, before the perspective
@@ -1312,10 +1339,52 @@ void gfx_display_mesh_draw(gfx_display_t *p_disp, void *userdata,
          memcpy(mvp, to_display, sizeof(mvp));
       gfx_display_flush_as(p_disp, GFX_DISPLAY_FLUSH_DRAW);
       if (dispctx->mesh_draw(userdata, video_dims, mesh, mvp, texture, tint))
-         return;
+         return true;
    }
+   return false;
+}
+
+bool gfx_display_music_mesh_draw(gfx_display_t *p_disp, void *userdata,
+      unsigned video_dims, const gfx_display_mesh_t *mesh,
+      const gfx_display_mesh_draw_t *md)
+{
+   return p_disp && p_disp->dispctx && p_disp->dispctx->music_upload_row
+      && mesh && mesh->music && md && gfx_display_mesh_draw_native(p_disp,
+            p_disp->dispctx, userdata, video_dims, mesh, md);
+}
+
+void gfx_display_mesh_draw(gfx_display_t *p_disp, void *userdata,
+      unsigned video_dims, const gfx_display_mesh_t *mesh,
+      const gfx_display_mesh_draw_t *md)
+{
+   gfx_display_ctx_driver_t *dispctx;
+
+   if (!p_disp || !mesh || !md || !(dispctx = p_disp->dispctx))
+      return;
+   if (md->program == GFX_MESH_PROGRAM_EFFECT)
+   {
+      gfx_display_mesh_draw_effect(p_disp, dispctx, userdata, video_dims,
+            mesh, md);
+      return;
+   }
+   if (gfx_display_mesh_draw_native(p_disp, dispctx, userdata, video_dims, mesh, md)) return;
    gfx_display_mesh_draw_cpu(p_disp, dispctx, userdata, video_dims,
          mesh, md);
+}
+
+void gfx_display_mesh_stream_draw(gfx_display_t *p_disp, void *userdata,
+      unsigned video_dims, const gfx_display_mesh_stream_t *stream,
+      const gfx_display_mesh_draw_t *draw)
+{
+   gfx_display_mesh_t mesh;
+   if (!stream || !stream->write || !stream->vertex_count
+         || stream->vertex_count > GFX_DISPLAY_MESH_STREAM_MAX_VERTICES
+         || stream->vertex_count % 3) return;
+   memset(&mesh, 0, sizeof(mesh));
+   mesh.vertices = (gfx_display_mesh_vertex_t*)stream;
+   mesh.vertex_count = stream->vertex_count;
+   mesh.topology = GFX_MESH_TRIANGLES;
+   gfx_display_mesh_draw(p_disp, userdata, video_dims, &mesh, draw);
 }
 
 void gfx_display_flush_batch(gfx_display_t *p_disp)
@@ -1886,10 +1955,10 @@ void gfx_display_draw_keyboard(
       1.00f, 1.00f, 1.00f, 1.00f,
    };
    static const float osk_dark[16] =  {
-      0.00f, 0.00f, 0.00f, 0.85f,
-      0.00f, 0.00f, 0.00f, 0.85f,
-      0.00f, 0.00f, 0.00f, 0.85f,
-      0.00f, 0.00f, 0.00f, 0.85f,
+      0.00f, 0.00f, 0.00f, 1.00f,
+      0.00f, 0.00f, 0.00f, 1.00f,
+      0.00f, 0.00f, 0.00f, 1.00f,
+      0.00f, 0.00f, 0.00f, 1.00f,
    };
 
    /* A native keyboard panel is already covering the screen; drawing
@@ -1990,6 +2059,9 @@ void gfx_display_free(void)
    p_disp->bloom_wanted = false;
    p_disp->bloom_ready  = false;
    p_disp->ribbon_fresh = false;
+   free(gfx_display_mesh_stream_scratch);
+   gfx_display_mesh_stream_scratch = NULL;
+   gfx_display_mesh_stream_capacity = 0;
    free(gfx_display_mesh_scratch);
    gfx_display_mesh_scratch     = NULL;
    gfx_display_mesh_scratch_cap = 0;

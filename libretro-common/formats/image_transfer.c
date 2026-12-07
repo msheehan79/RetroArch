@@ -288,6 +288,106 @@ void *image_transfer_new(enum image_type_enum type)
    return NULL;
 }
 
+void *image_transfer_set_rows(void *data, enum image_type_enum type,
+      bool (*size)(void *user, unsigned width, unsigned height),
+      void (*done)(void *user, unsigned y, const uint8_t *px),
+      void *user)
+{
+   (void)size;
+   (void)done;
+   (void)user;
+   if (!data)
+      return NULL;
+   switch (type)
+   {
+      case IMAGE_TYPE_PNG:
+#ifdef HAVE_RPNG
+         {
+            struct rpng_out_rows *rows = (struct rpng_out_rows*)
+               malloc(sizeof(*rows));
+            if (!rows)
+               return NULL;
+            rows->size = size;
+            rows->done = done;
+            rows->user = user;
+            rpng_set_rows((rpng_t*)data, rows);
+            return rows;
+         }
+#else
+         break;
+#endif
+      case IMAGE_TYPE_WEBP:
+#ifdef HAVE_RWEBP
+         {
+            struct rwebp_rows *rows = (struct rwebp_rows*)
+               malloc(sizeof(*rows));
+            if (!rows)
+               return NULL;
+            rows->size = size;
+            rows->done = done;
+            rows->user = user;
+            rwebp_set_rows((rwebp_t*)data, rows);
+            return rows;
+         }
+#else
+         break;
+#endif
+      case IMAGE_TYPE_BMP:
+#ifdef HAVE_RBMP
+         {
+            struct rbmp_rows *rows = (struct rbmp_rows*)
+               malloc(sizeof(*rows));
+            if (!rows)
+               return NULL;
+            rows->size = size;
+            rows->done = done;
+            rows->user = user;
+            rbmp_set_rows((rbmp_t*)data, rows);
+            return rows;
+         }
+#else
+         break;
+#endif
+      case IMAGE_TYPE_JPEG:
+#ifdef HAVE_RJPEG
+         {
+            struct rjpeg_rows *rows = (struct rjpeg_rows*)
+               malloc(sizeof(*rows));
+            if (!rows)
+               return NULL;
+            rows->size = size;
+            rows->row  = NULL;
+            rows->done = done;
+            rows->user = user;
+            rjpeg_set_rows((rjpeg_t*)data, rows);
+            return rows;
+         }
+#else
+         break;
+#endif
+      case IMAGE_TYPE_TGA:
+#ifdef HAVE_RTGA
+         {
+            struct rtga_rows *rows = (struct rtga_rows*)
+               malloc(sizeof(*rows));
+            if (!rows)
+               return NULL;
+            rows->size = size;
+            rows->row  = NULL;
+            rows->done = done;
+            rows->user = user;
+            rtga_set_rows((rtga_t*)data, rows);
+            return rows;
+         }
+#else
+         break;
+#endif
+      default:
+         break;
+   }
+   return NULL;
+}
+
 bool image_transfer_start(void *data, enum image_type_enum type)
 {
 

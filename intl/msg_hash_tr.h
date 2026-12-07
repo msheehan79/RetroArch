@@ -1057,6 +1057,8 @@ static const struct
    char s_d3574e33[12];
    char s_9d0bdde1[13];
    char s_eded64b9[17];
+   char s_20999a54[23];
+   char s_6d77600c[9];
    char s_e22edcd8[6];
    char s_d86adca1[30];
    char s_a17f6a67[54];
@@ -1566,7 +1568,6 @@ static const struct
    char s_0e57428f[10];
    char s_167928a7[20];
    char s_acce6b35[27];
-   char s_b580a42f[24];
    char s_e5a649a5[19];
    char s_5633a523[77];
    char s_6d0ae29b[7];
@@ -2100,6 +2101,8 @@ static const struct
    char s_b45e4c28[23];
    char s_e9bca139[26];
    char s_59dc5d76[33];
+   char s_5003b375[12];
+   char s_3def6a45[11];
    char s_a12ce1bf[6];
    char s_14ed14d0[11];
    char s_5741c1d0[17];
@@ -2166,6 +2169,7 @@ static const struct
    char s_f57f6158[17];
    char s_69b801ef[12];
    char s_52e3d6ea[31];
+   char s_6fc70113[9];
    char s_2c868ae4[6];
    char s_9c535394[6];
    char s_34a16f69[21];
@@ -2230,6 +2234,7 @@ static const struct
    char s_ebf10493[13];
    char s_a64b3a0b[27];
    char s_83e8dc72[26];
+   char s_a4524a62[9];
    char s_7cf985f0[28];
    char s_0f5266ce[21];
    char s_ea2674d3[24];
@@ -5291,6 +5296,8 @@ static const struct
    "\303\207ift Simge",
    "Liste (Orta)",
    "Liste (K\303\274\303\247\303\274k)",
+   "Dahili \303\207\303\266z\303\274n\303\274rl\303\274k",
+   "Otomatik",
    "Medya",
    "Bellek Kullan\304\261m\304\261n\304\261 G\303\266ster",
    "Bellek Kullan\304\261m\304\261 G\303\274ncelleme Aral\304\261\304\237\304\261 (Karelerde)",
@@ -5811,7 +5818,6 @@ static const struct
    "S\304\261f\304\261rla",
    "T\303\274m\303\274n\303\274 S\304\261f\304\261rla",
    "T\303\274m Ge\303\247i\305\237leri S\304\261f\304\261rla",
-   "Parametreleri S\304\261f\304\261rla",
    "Ge\303\247i\305\237i S\304\261f\304\261rla",
    "De\304\237i\305\237ikliklerin etkili olmas\304\261 i\303\247in l\303\274tfen program\304\261 yen"
    "iden ba\305\237lat\304\261n.",
@@ -6363,6 +6369,8 @@ static const struct
    "Kay\304\261tlarda GPU Kullan",
    "Kat\304\261 GPU Dikey E\305\237itleme",
    "Kat\304\261 GPU Dikey Kare E\305\237itlemesi",
+   "Varsay\304\261lan",
+   "Parlakl\304\261k",
    "Kesin",
    "Parlakl\304\261k",
    "Video D\303\274zenleri",
@@ -6429,6 +6437,7 @@ static const struct
    "D\303\274\305\237\303\274k \303\226l\303\247ek",
    "\303\226l\303\247ekleme",
    "D\303\266nen tarama \303\247izgisi taklidi",
+   "Otomatik",
    "Yatay",
    "Dikey",
    "Pencere Y\303\274ksekli\304\237i",
@@ -6493,6 +6502,7 @@ static const struct
    "Pencere Kipi",
    "Azami Pencere Y\303\274ksekli\304\237i",
    "Azami Pencere Geni\305\237li\304\237i",
+   "\304\260kiside",
    "\303\226zel Pencere Boyutu Kullan",
    "Pencere Y\303\274ksekli\304\237i",
    "Yatay Ekran Dengeleyici",
@@ -9175,7 +9185,7 @@ static const struct
  * compiler that pads this struct fails here instead of
  * misindexing at runtime. */
 typedef char msg_hash_tr_blob_check[
-      (sizeof(msg_hash_tr_blob) == (168890u
+      (sizeof(msg_hash_tr_blob) == (168939u
 #ifdef ANDROID
        + 340u
 #endif
@@ -10588,6 +10598,8 @@ static const msg_hash_id_t msg_hash_tr_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MATERIALUI_THUMBNAIL_VIEW_PORTRAIT_DUAL_ICON,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MATERIALUI_THUMBNAIL_VIEW_PORTRAIT_LIST_MEDIUM,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MATERIALUI_THUMBNAIL_VIEW_PORTRAIT_LIST_SMALL,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEDIA_PLAYER_VISUALIZER_RESOLUTION,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEDIA_PLAYER_VISUALIZER_RESOLUTION_AUTO,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEDIA_SETTINGS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEMORY_SHOW,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEMORY_UPDATE_INTERVAL,
@@ -11097,7 +11109,6 @@ static const msg_hash_id_t msg_hash_tr_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_ALL,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_ALL_PASSES,
-   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_PARAMETER,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_PASS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESTART_TO_TAKE_EFFECT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_SAVE,
@@ -11630,6 +11641,8 @@ static const msg_hash_id_t msg_hash_tr_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_GPU_RECORD,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HARD_SYNC,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HARD_SYNC_FRAMES,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_DEFAULT,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_PAPER_WHITE_NITS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_EXPAND_GAMUT_ACCURATE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_PAPER_WHITE_NITS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_LAYOUT_DIRECTORY,
@@ -11696,6 +11709,7 @@ static const msg_hash_id_t msg_hash_tr_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCALE_INTEGER_SCALING_UNDERSCALE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCALING_SETTINGS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCAN_SUBFRAMES,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_AUTO,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_HORIZONTAL,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_VERTICAL,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_WINDOW_HEIGHT,
@@ -11760,6 +11774,7 @@ static const msg_hash_id_t msg_hash_tr_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOWED_MODE_SETTINGS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_AUTO_HEIGHT_MAX,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_AUTO_WIDTH_MAX,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_BOTH,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_CUSTOM_SIZE_ENABLE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_HEIGHT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_OFFSET_X,

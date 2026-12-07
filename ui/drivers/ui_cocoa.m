@@ -696,7 +696,7 @@ static ui_application_t ui_application_cocoa = {
 /* Another window of this app took the keyboard - the desktop companion,
  * a panel. Every key that is down right now will be released into that
  * window, so this window never sees the key-up: the key stays "held" in
- * apple_key_state, and a held key is exactly what the menu's flush-and-
+ * the input driver's key state, and a held key is exactly what the menu's flush-and-
  * wait-for-release (input_driver_hold_held_input()) waits on -
  * for ever, since the release never arrives. That was the desktop
  * companion's "keyboard does not come back after closing it": the hotkey
@@ -2025,6 +2025,7 @@ ui_companion_driver_t ui_companion_cocoa = {
    NULL, /* notify_refresh */
    NULL, /* notify_thumbnails */
    NULL, /* notify_core_updater_list */
+   NULL, /* notify_core_options */
    NULL, /* msg_queue_push */
    NULL, /* render_messagebox */
    ui_companion_cocoa_get_main_window,

@@ -129,6 +129,7 @@ enum
    ACTION_OK_DL_VIDEO_GAME_SCREENS_SETTINGS_LIST,
    ACTION_OK_DL_VIDEO_HEADSET_SETTINGS_LIST,
    ACTION_OK_DL_VIDEO_SCREEN_SETTINGS_LIST,
+   ACTION_OK_DL_VIDEO_HDR_DISPLAY_SETTINGS_LIST,
    ACTION_OK_DL_VIDEO_DLSS_NR_SETTINGS_LIST,
    ACTION_OK_DL_CRT_SWITCHRES_SETTINGS_LIST,
    ACTION_OK_DL_AUDIO_SETTINGS_LIST,
@@ -328,6 +329,17 @@ bool menu_remap_file_load(const char *path);
 
 /* Saves the remaps as @name in the core's remap folder. */
 int menu_remap_file_save_as(const char *name);
+
+/* Loads override file @path in place of the overrides in effect,
+ * keeping which pad plays as which player. */
+bool menu_override_file_load(const char *path);
+
+/* Saves the settings that differ from the config as override @name,
+ * telling the outcome as the menu does: 1 saved, 0 or -1 not. */
+int menu_override_file_save_as(const char *name);
+
+/* Saves the menu shader as preset @name, telling the outcome. */
+bool menu_shader_preset_save_as(const char *name);
 
 /* End of function callbacks */
 

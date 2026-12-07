@@ -60,6 +60,12 @@ void win32_sizemove_enter(HWND h) { (void)h; }
 void win32_sizemove_exit(HWND h) { (void)h; }
 bool win32_message_paint(HWND h) { (void)h; return false; }
 void win32_sizemove_abort(HWND h) { (void)h; }
+/* input/input_keymaps.c's table: the window cycle's hotkey lookup */
+#include "../../../input/input_keymaps.h"
+const struct rarch_key_map rarch_key_map_win32[] = {
+   { 0x40, RETROK_F6 },   /* F6's scancode */
+   { 0, RETROK_UNKNOWN }
+};
 
 extern settings_t test_settings;
 extern runloop_state_t test_runloop;
@@ -418,7 +424,7 @@ int main(void)
       ow = find_class_window("RetroArchCompanionOptions");
       CHECK(ow && IsWindowVisible(ow), "Options window shown");
       ol = ow ? FindWindowExA(ow, NULL, "SysListView32", NULL) : NULL;
-      CHECK(ol && SendMessageA(ol, LVM_GETITEMCOUNT, 0, 0) == 13, "13 settings listed");
+      CHECK(ol && SendMessageA(ol, LVM_GETITEMCOUNT, 0, 0) == 15, "15 settings listed");
       if (ow) ShowWindow(ow, SW_HIDE);
       /* Controller Shortcuts: an empty row of each kind; a combination
        * typed on the first and applied is set, and its row follows */

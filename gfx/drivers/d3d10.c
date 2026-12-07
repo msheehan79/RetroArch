@@ -47,6 +47,7 @@
 #ifdef HAVE_REWIND
 #include "../../state_manager.h"
 #endif
+#include "../../input/input_driver.h"
 
 #include "../common/menu_bloom.h"
 #include "../font_driver.h"
@@ -259,6 +260,8 @@ typedef struct d3d10_chain
    /* The format a view's history was made for, which the textures may
     * hold as another */
    DXGI_FORMAT          frame_format;
+   /* The frame its passes read sensors for */
+   uint64_t             sensor_frame;
 } d3d10_chain_t;
 
 typedef struct
@@ -329,6 +332,7 @@ typedef struct
    } effects[16];
    unsigned              effect_count;
    d3d10_shader_t        mesh_shader;
+   d3d10_shader_t        music_shader;
    D3D10Buffer           mesh_ubo;
    struct
    {
@@ -338,6 +342,8 @@ typedef struct
       uint32_t    id;
    } meshes[8];
    uint64_t              mesh_draws;
+   D3D10Buffer           mesh_stream;
+   unsigned              mesh_stream_capacity;
    math_matrix_4x4       mvp, mvp_no_rot;
    struct video_viewport vp;
    D3D10_VIEWPORT        viewport;
@@ -492,6 +498,8 @@ typedef struct
    struct string_list *gpu_list;
    IDXGIAdapter1 *adapters[D3D10_MAX_GPU_COUNT];
    IDXGIAdapter1 *current_adapter;
+   /* The chain's passes reading sensors, counted */
+   unsigned sensor_readers;
    uint16_t flags;
 } d3d10_video_t;
 
@@ -1987,17 +1995,50 @@ static int d3d10_mesh_slot(d3d10_video_t *d3d10,
    return slot;
 }
 
-static bool gfx_display_d3d10_mesh_draw(void *data, unsigned video_dims,
+/* Discard renames the upload store; no vertex expansion or staging copy. */
+static bool d3d10_mesh_stream_fill(d3d10_video_t *d3d10,
+      const gfx_display_mesh_t *mesh)
+{
+   const gfx_display_mesh_stream_t *stream = (const gfx_display_mesh_stream_t*)mesh->vertices;
+   D3D10_BUFFER_DESC desc;
+   unsigned capacity = gfx_display_mesh_stream_capacity_for(mesh->vertex_count);
+   bool written;
+   void *mapped = NULL;
+   if (!capacity) return false;
+   if (d3d10->mesh_stream_capacity < mesh->vertex_count)
+   {
+      D3D10Buffer buffer = NULL;
+      memset(&desc, 0, sizeof(desc));
+      desc.Usage = D3D10_USAGE_DYNAMIC;
+      desc.ByteWidth = capacity * sizeof(gfx_display_mesh_vertex_t);
+      desc.BindFlags = D3D10_BIND_VERTEX_BUFFER;
+      desc.CPUAccessFlags = D3D10_CPU_ACCESS_WRITE;
+      if (FAILED(d3d10->device->lpVtbl->CreateBuffer(d3d10->device, &desc, NULL, &buffer))) return false;
+      Release(d3d10->mesh_stream);
+      d3d10->mesh_stream = buffer;
+      d3d10->mesh_stream_capacity = capacity;
+   }
+   if (FAILED(d3d10->mesh_stream->lpVtbl->Map(d3d10->mesh_stream,
+               D3D10_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped) return false;
+   written = gfx_display_mesh_stream_fill(stream, mesh->vertex_count,
+         (gfx_display_mesh_vertex_t*)mapped);
+   d3d10->mesh_stream->lpVtbl->Unmap(d3d10->mesh_stream);
+   return written;
+}
+
+static bool gfx_display_d3d10_mesh_draw_static(void *data, unsigned video_dims,
       const gfx_display_mesh_t *mesh, const float *mvp,
       uintptr_t texture, const float *tint)
 {
-   /* The vertex stage's constant buffer: a float4x4, then a float4 */
-   struct
+   /* The vertex stage's constant buffer, written where it is mapped */
+   struct mesh_ubo
    {
       math_matrix_4x4 mvp;
       float tint[4];
-   } ubo;
-   math_matrix_4x4 user;
+      float music[8];
+   } *ubo;
+   /* The caller's MVP, read in place */
+   struct { const float *data; } user;
    void *mapped             = NULL;
    D3D10BlendState blend    = NULL;
    FLOAT blend_factor[4];
@@ -2007,27 +2048,43 @@ static bool gfx_display_d3d10_mesh_draw(void *data, unsigned video_dims,
    d3d10_video_t *d3d10     = (d3d10_video_t*)data;
    d3d10_texture_t *tex;
    D3D10Device dev;
-   int slot;
+   int slot = -1;
+   D3D10Buffer vbo;
+   d3d10_shader_t *shader;
 
    (void)video_dims;
-   if (     !d3d10 || !mesh || !d3d10->mesh_ubo
-         || !d3d10->mesh_shader.vs || !d3d10->mesh_shader.ps)
-      return false;
+   if (!d3d10 || !mesh || !d3d10->mesh_ubo) return false;
+   shader = mesh->music ? &d3d10->music_shader : &d3d10->mesh_shader;
+   if (!shader->vs || !shader->ps) return false;
    tex = texture ? (d3d10_texture_t*)texture : &d3d10->sprites.white;
-   if ((slot = d3d10_mesh_slot(d3d10, mesh)) < 0)
-      return false;
-   d3d10->meshes[slot].last_draw = ++d3d10->mesh_draws;
+   if (!mesh->id)
+   {
+      if (!d3d10_mesh_stream_fill(d3d10, mesh)) return false;
+      vbo = d3d10->mesh_stream;
+   }
+   else
+   {
+      if ((slot = d3d10_mesh_slot(d3d10, mesh)) < 0) return false;
+      d3d10->meshes[slot].last_draw = ++d3d10->mesh_draws;
+      vbo = d3d10->meshes[slot].vbo;
+   }
    dev = d3d10->device;
 
    /* Through the same MVP the quads go through, so the display's 0..1
     * space lands where theirs does */
-   memcpy(user.data, mvp, sizeof(user.data));
-   matrix_4x4_multiply(ubo.mvp, d3d10->ubo_values.mvp, user);
-   memcpy(ubo.tint, tint, sizeof(ubo.tint));
    if (FAILED(d3d10->mesh_ubo->lpVtbl->Map(d3d10->mesh_ubo,
                D3D10_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped)
       return false;
-   memcpy(mapped, &ubo, sizeof(ubo));
+   ubo = (struct mesh_ubo*)mapped;
+   user.data = mvp;
+   matrix_4x4_multiply(ubo->mvp, d3d10->ubo_values.mvp, user);
+   memcpy(ubo->tint, tint, sizeof(ubo->tint));
+   memset(ubo->music, 0, sizeof(ubo->music));
+   if (mesh->music)
+   {
+      memcpy(ubo->music, mesh->music, sizeof(ubo->music));
+      ubo->music[7] = tex->desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ? 1.0f : 0.0f;
+   }
    d3d10->mesh_ubo->lpVtbl->Unmap(d3d10->mesh_ubo);
 
    /* Meshes are drawn blended, as every driver draws them */
@@ -2035,16 +2092,21 @@ static bool gfx_display_d3d10_mesh_draw(void *data, unsigned video_dims,
    dev->lpVtbl->OMSetBlendState(dev, d3d10->blend_enable, NULL,
          D3D10_DEFAULT_SAMPLE_MASK);
 
-   d3d10_set_shader(dev, &d3d10->mesh_shader);
+   d3d10_set_shader(dev, shader);
    dev->lpVtbl->VSSetConstantBuffers(dev, 0, 1, &d3d10->mesh_ubo);
    d3d10_set_texture_and_sampler(dev, 0, tex);
+   if (mesh->music)
+   {
+      dev->lpVtbl->VSSetShaderResources(dev, 0, 1, &tex->view);
+      dev->lpVtbl->VSSetSamplers(dev, 0, 1, (D3D10SamplerState*)&tex->sampler);
+   }
    dev->lpVtbl->IASetVertexBuffers(dev, 0, 1,
-         (D3D10Buffer* const)&d3d10->meshes[slot].vbo, &stride, &offset);
+         (D3D10Buffer* const)&vbo, &stride, &offset);
    dev->lpVtbl->IASetPrimitiveTopology(dev,
          mesh->topology == GFX_MESH_TRIANGLE_STRIP
          ? D3D10_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP
          : D3D10_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-   if (mesh->indices)
+   if (mesh->id && mesh->indices)
    {
       dev->lpVtbl->IASetIndexBuffer(dev, d3d10->meshes[slot].ibo,
             DXGI_FORMAT_R16_UINT, 0);
@@ -2053,6 +2115,11 @@ static bool gfx_display_d3d10_mesh_draw(void *data, unsigned video_dims,
    else
       dev->lpVtbl->Draw(dev, mesh->vertex_count, 0);
 
+   if (mesh->music)
+   {
+      D3D10ShaderResourceView empty = NULL;
+      dev->lpVtbl->VSSetShaderResources(dev, 0, 1, &empty);
+   }
    /* Back to what the quads after this one draw with */
    dev->lpVtbl->OMSetBlendState(dev, blend, blend_factor, sample_mask);
    Release(blend);
@@ -2064,6 +2131,14 @@ static bool gfx_display_d3d10_mesh_draw(void *data, unsigned video_dims,
    dev->lpVtbl->IASetPrimitiveTopology(dev, D3D10_PRIMITIVE_TOPOLOGY_POINTLIST);
    return true;
 }
+static bool gfx_display_d3d10_mesh_draw(void *data, unsigned video_dims,
+      const gfx_display_mesh_t *mesh, const float *mvp,
+      uintptr_t texture, const float *tint)
+{
+   if (!mesh) return false;
+   return gfx_display_d3d10_mesh_draw_static(data, video_dims, mesh, mvp, texture, tint);
+}
+
 
 static void gfx_display_d3d10_draw_pipeline(gfx_display_ctx_draw_t* draw,
       gfx_display_t *p_disp,
@@ -2985,12 +3060,24 @@ static void d3d10_views_publish(d3d10_video_t *d3d10);
 static void d3d10_record_free(d3d10_video_t *d3d10);
 static void d3d10_record_capture(d3d10_video_t *d3d10);
 
+/* The chain's passes reading sensors, counted as readers */
+static void d3d10_sensor_readers_sync(d3d10_video_t *d3d10)
+{
+   unsigned i, n = 0;
+   if (d3d10->chain.shader_preset)
+      for (i = 0; i < d3d10->chain.shader_preset->passes; i++)
+         if (d3d10->chain.pass[i].semantics.reads_sensors)
+            n++;
+   input_driver_shader_sensors_sync(&d3d10->sensor_readers, n);
+}
+
 static void d3d10_free_shader_preset(d3d10_video_t* d3d10)
 {
    /* The views' chains read its preset */
    d3d10_views_free_chains(d3d10, 0);
    d3d10_chain_free(&d3d10->chain, false);
    d3d10->flags &= ~(D3D10_ST_FLAG_INIT_HISTORY | D3D10_ST_FLAG_RESIZE_RTS);
+   d3d10_sensor_readers_sync(d3d10);
 }
 
 /* ---- Deferred (per-frame) shader loading for D3D10 ---- */
@@ -3328,6 +3415,7 @@ static bool d3d10_shader_load_step(void *data,
          memset(ds->passes[i].buffers, 0,
                sizeof(ds->passes[i].buffers));
       }
+      d3d10_sensor_readers_sync(d3d10);
    }
 
    /* The LUTs the installed passes read */
@@ -3496,6 +3584,7 @@ static bool d3d10_gfx_set_shader(void* data,
 
    d3d10->flags                |=  (D3D10_ST_FLAG_INIT_HISTORY
                                 |   D3D10_ST_FLAG_RESIZE_RTS);
+   d3d10_sensor_readers_sync(d3d10);
 
    return true;
 
@@ -3550,7 +3639,9 @@ static void d3d10_gfx_free(void* data)
       d3d10_release_shader(&d3d10->effects[i].shader);
    d3d10->effect_count = 0;
 
+   d3d10_release_shader(&d3d10->music_shader);
    d3d10_release_shader(&d3d10->mesh_shader);
+   Release(d3d10->mesh_stream);
    Release(d3d10->mesh_ubo);
    {
       unsigned m;
@@ -3940,8 +4031,13 @@ static void *d3d10_gfx_init(const video_info_t* video)
                d3d10->device, shader, sizeof(shader), NULL, "VSMain", "PSMain", NULL, desc,
                countof(desc), &d3d10->mesh_shader))
          d3d10_release_shader(&d3d10->mesh_shader);
+      if (!d3d10_init_shader(
+               d3d10->device, "music_mesh", sizeof("music_mesh"), NULL, "VSMain", "PSMain", NULL, desc,
+               countof(desc), &d3d10->music_shader))
+         d3d10_release_shader(&d3d10->music_shader);
 
-      buf_desc.ByteWidth      = sizeof(math_matrix_4x4) + 4 * sizeof(float);
+
+      buf_desc.ByteWidth      = sizeof(math_matrix_4x4) + 12 * sizeof(float);
       buf_desc.Usage          = D3D10_USAGE_DYNAMIC;
       buf_desc.BindFlags      = D3D10_BIND_CONSTANT_BUFFER;
       buf_desc.CPUAccessFlags = D3D10_CPU_ACCESS_WRITE;
@@ -4291,6 +4387,7 @@ static void d3d10_chain_frame(d3d10_video_t *d3d10, d3d10_chain_t *c,
    /* OriginalAspectRotated: 1 / aspect for 90 and 270 rotated content */
    if (rotation == 1 || rotation == 3)
       core_aspect_rot = 1 / core_aspect_rot;
+   c->sensor_frame = frame_count;
 
    for (i = 0; i < c->shader_preset->passes; i++)
    {
@@ -4334,6 +4431,9 @@ static void d3d10_chain_bind_pass(d3d10_video_t *d3d10, d3d10_chain_t *c,
    D3D10SamplerState       samplers[SLANG_NUM_BINDINGS] = { NULL };
    D3D10Device context                                  = d3d10->device;
    d3d10_pass_t *pass                                   = &c->pass[i];
+   const float *sensors                                 =
+      pass->semantics.reads_sensors
+      ? input_driver_sensor_snapshot_borrow(c->sensor_frame) : NULL;
    texture_sem_t *texture_sem;
 
    d3d10_set_shader(context, &pass->shader);
@@ -4359,6 +4459,9 @@ static void d3d10_chain_bind_pass(d3d10_video_t *d3d10, d3d10_chain_t *c,
                   memcpy((uint8_t*)uniform_data + uniform->offset,
                         &v, sizeof(v));
                }
+               else if (uniform->sensor)
+                  memcpy((uint8_t*)uniform_data + uniform->offset,
+                        sensors + uniform->sensor - 1, uniform->size);
                else if (uniform->data)
                   memcpy((uint8_t*)uniform_data + uniform->offset,
                         uniform->data, uniform->size);
@@ -6714,6 +6817,23 @@ video_driver_t video_d3d10 = {
    &d3d10_font
 };
 
+static enum video_texture_update gfx_display_d3d10_music_upload(void *data,
+      uintptr_t handle, unsigned row, const void *pixels)
+{
+   d3d10_video_t *video = (d3d10_video_t*)data;
+   d3d10_texture_t *texture = (d3d10_texture_t*)handle;
+   D3D10_BOX box;
+   if (!video || !texture || !pixels || !video->music_shader.vs
+         || texture->desc.Width != 484 || texture->desc.Height != 256 || row >= 256
+         || (texture->desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+            && texture->desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM)) return VIDEO_TEXTURE_UPDATE_REFUSED;
+   memset(&box, 0, sizeof(box));
+   box.top = row; box.right = 484; box.bottom = row + 1; box.back = 1;
+   video->device->lpVtbl->UpdateSubresource(video->device,
+         (D3D10Resource)texture->handle, 0, &box, pixels, 484 * 4, 0);
+   return VIDEO_TEXTURE_UPDATE_DONE;
+}
+
 gfx_display_ctx_driver_t gfx_display_ctx_d3d10 = {
    gfx_display_d3d10_draw,
    gfx_display_d3d10_draw_pipeline,
@@ -6735,5 +6855,6 @@ gfx_display_ctx_driver_t gfx_display_ctx_d3d10 = {
    NULL,                                     /* bloom_composite */
    gfx_display_d3d10_effect_install,
    NULL,                                     /* media_shader_draw */
-   gfx_display_d3d10_blur_rect
+   gfx_display_d3d10_blur_rect,
+   gfx_display_d3d10_music_upload,
 };

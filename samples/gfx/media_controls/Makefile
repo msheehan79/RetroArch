@@ -6,13 +6,13 @@ ifneq ($(findstring clang,$(shell $(CC) --version 2>/dev/null)),)
 CFLAGS += -Wno-c99-extensions -Wno-c11-extensions
 endif
 LRC := ../../../libretro-common
-SOURCES := media_controls_test.c ../../../gfx/gfx_media_display.c ../../../gfx/gfx_media_controls.c ../../../menu/menu_media_controls.c \
+# The display and controls pieces of gfx_media.c
+CFLAGS += -DGFX_MEDIA_ONLY -DGFX_MEDIA_WITH_DISPLAY -DGFX_MEDIA_WITH_CONTROLS
+SOURCES := media_controls_test.c ../../../gfx/gfx_media.c ../../../menu/menu_media_controls.c \
  ../../../menu/menu_media_browser.c ../../../libretro-common/lists/file_list.c \
  ../../../libretro-common/compat/compat_strldup.c ../../../libretro-common/compat/compat_strl.c \
  ../../../libretro-common/compat/compat_strcasestr.c
 SOURCES += ../../../gfx/gfx_media_subtitle.c $(LRC)/formats/subtitle/rsubtitle_srt.c $(LRC)/formats/subtitle/rsubtitle_vtt.c \
-           $(LRC)/formats/subtitle/rsubtitle_vtt_css.c $(LRC)/formats/subtitle/rsubtitle_vtt_css_tree.c \
-           $(LRC)/formats/subtitle/rsubtitle_vtt_selector.c \
            $(LRC)/string/stdstring.c $(LRC)/encodings/encoding_utf.c
 ifeq ($(THREADS),1)
 CFLAGS += -DHAVE_THREADS

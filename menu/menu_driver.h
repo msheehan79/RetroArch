@@ -805,6 +805,25 @@ const char *menu_display_timedate(unsigned style, unsigned separator,
 
 size_t menu_display_powerstate(gfx_display_ctx_powerstate_t *powerstate, char *s, size_t len);
 
+/* The cap for a menu wallpaper, which is drawn over the whole window:
+ * the display's size (gfx_thumbnail_downscale_cap), so a wallpaper
+ * larger than the display is decoded straight to it - less memory to
+ * decode, a smaller texture, and one good reduction rather than the
+ * GPU minifying it every frame.  0 under RGUI, which crops the image
+ * as it is. */
+unsigned menu_display_wallpaper_cap(void);
+
+/* gfx_surface_submit_file for a wallpaper: decoded at
+ * menu_display_wallpaper_cap, straight to that size where the decoder
+ * can.  Here rather than in gfx_surface.c, which builds without the
+ * scaler.  Main thread. */
+/* The struct by its tag: gfx_surface.h is not included here, as Qt's
+ * 'slots' keyword would meet its fields in every C++ file that includes
+ * this header */
+struct gfx_surface;
+bool menu_display_submit_wallpaper_file(struct gfx_surface *s,
+      const char *path, bool supports_rgba);
+
 void menu_display_handle_wallpaper_upload(retro_task_t *task,
       void *task_data,
       void *user_data, const char *err);
@@ -914,6 +933,9 @@ void menu_driver_toggle(
 bool menu_driver_media_open(const char *path);
 /* Whether menu_driver_media_open() would take path; queues nothing. */
 bool menu_driver_media_can_open(const char *path);
+/* Queue content no single core claims: the menu opens on it in the file
+ * browser and offers the cores that support it. */
+bool menu_driver_detect_core_open(const char *path);
 /* Startup presentation is released only by the activated fullscreen view. */
 int menu_driver_media_startup_token(void);
 void menu_driver_media_startup_ready(int token);

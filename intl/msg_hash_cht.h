@@ -999,6 +999,8 @@ static const struct
    char s_d3574e33[28];
    char s_9d0bdde1[16];
    char s_eded64b9[16];
+   char s_20999a54[16];
+   char s_6d77600c[7];
    char s_e22edcd8[7];
    char s_d86adca1[22];
    char s_a17f6a67[31];
@@ -1496,7 +1498,6 @@ static const struct
    char s_0e57428f[7];
    char s_167928a7[13];
    char s_acce6b35[19];
-   char s_b580a42f[13];
    char s_e5a649a5[13];
    char s_5633a523[46];
    char s_6d0ae29b[7];
@@ -2044,6 +2045,7 @@ static const struct
    char s_b45e4c28[22];
    char s_e9bca139[22];
    char s_59dc5d76[22];
+   char s_5003b375[7];
    char s_601c8e22[22];
    char s_a12ce1bf[7];
    char s_3ddc67cc[22];
@@ -2115,6 +2117,7 @@ static const struct
    char s_78585119[10];
    char s_f57f6158[10];
    char s_69b801ef[7];
+   char s_6fc70113[7];
    char s_34a16f69[13];
    char s_7706edf0[13];
    char s_3253994e[7];
@@ -2178,6 +2181,7 @@ static const struct
    char s_ebf10493[13];
    char s_a64b3a0b[19];
    char s_83e8dc72[19];
+   char s_a4524a62[7];
    char s_7cf985f0[19];
    char s_0f5266ce[13];
    char s_ea2674d3[19];
@@ -5332,6 +5336,8 @@ static const struct
    "\201)",
    "\344\270\255\345\234\226 (\344\270\273\350\246\201)",
    "\345\260\217\345\234\226 (\344\270\273\350\246\201)",
+   "\345\205\247\351\203\250\350\247\243\346\236\220\345\272\246",
+   "\350\207\252\345\213\225",
    "\345\252\222\351\253\224",
    "\351\241\257\347\244\272\350\250\230\346\206\266\351\253\224\347\224\250\351\207\217",
    "\350\250\230\346\206\266\351\253\224\346\233\264\346\226\260\351\226\223\351\232\224 (\345\271"
@@ -5923,7 +5929,6 @@ static const struct
    "\351\207\215\347\275\256",
    "\345\205\250\351\203\250\351\207\215\347\275\256",
    "\351\207\215\347\275\256\345\205\250\351\203\250\351\200\232\351\201\223",
-   "\351\207\215\347\275\256\345\217\203\346\225\270",
    "\351\207\215\347\275\256\351\200\232\351\201\223",
    "\350\253\213\351\207\215\346\226\260\345\225\237\345\213\225\346\207\211\347\224\250\347\250\213"
    "\345\274\217\344\275\277\350\256\212\346\233\264\347\224\237\346\225\210\343\200\202",
@@ -6564,6 +6569,7 @@ static const struct
    "\345\214\205\345\220\253\350\221\227\350\211\262\345\231\250\346\225\210\346\236\234",
    "\345\274\267\345\210\266\350\231\225\347\220\206\345\231\250\345\220\214\346\255\245",
    "\350\231\225\347\220\206\345\231\250\345\220\214\346\255\245\345\271\200\346\225\270",
+   "\351\240\220\350\250\255",
    "\351\253\230\345\213\225\346\205\213\347\257\204\345\234\215 (HDR)",
    "\346\272\226\347\242\272",
    "\351\253\230\345\213\225\346\205\213\347\257\204\345\234\215 (HDR)",
@@ -6644,6 +6650,7 @@ static const struct
    "\346\231\272\350\203\275\345\236\213",
    "\346\234\200\345\260\217\345\214\226",
    "\347\270\256\346\224\276",
+   "\350\207\252\345\213\225",
    "\350\246\226\347\252\227\351\253\230\345\272\246",
    "\350\246\226\347\252\227\345\257\254\345\272\246",
    "\347\270\256\346\224\276",
@@ -6711,6 +6718,7 @@ static const struct
    "\350\246\226\347\252\227\346\250\241\345\274\217",
    "\351\231\220\345\210\266\347\270\256\346\224\276\351\253\230\345\272\246",
    "\351\231\220\345\210\266\347\270\256\346\224\276\345\257\254\345\272\246",
+   "\345\205\250\351\203\250",
    "\350\207\252\350\250\202\350\246\226\347\252\227\345\244\247\345\260\217",
    "\350\246\226\347\252\227\351\253\230\345\272\246",
    "\350\236\242\345\271\225\346\260\264\345\271\263\345\201\217\347\247\273",
@@ -10446,7 +10454,7 @@ static const struct
  * compiler that pads this struct fails here instead of
  * misindexing at runtime. */
 typedef char msg_hash_cht_blob_check[
-      (sizeof(msg_hash_cht_blob) == (119937u
+      (sizeof(msg_hash_cht_blob) == (119968u
 #ifdef ANDROID
        + 157u
 #endif
@@ -11746,6 +11754,8 @@ static const msg_hash_id_t msg_hash_cht_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MATERIALUI_THUMBNAIL_VIEW_PORTRAIT_DUAL_ICON,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MATERIALUI_THUMBNAIL_VIEW_PORTRAIT_LIST_MEDIUM,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MATERIALUI_THUMBNAIL_VIEW_PORTRAIT_LIST_SMALL,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEDIA_PLAYER_VISUALIZER_RESOLUTION,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEDIA_PLAYER_VISUALIZER_RESOLUTION_AUTO,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEDIA_SETTINGS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEMORY_SHOW,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEMORY_UPDATE_INTERVAL,
@@ -12243,7 +12253,6 @@ static const msg_hash_id_t msg_hash_cht_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_ALL,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_ALL_PASSES,
-   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_PARAMETER,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_PASS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESTART_TO_TAKE_EFFECT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_SAVE,
@@ -12790,6 +12799,7 @@ static const msg_hash_id_t msg_hash_cht_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_GPU_RECORD,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HARD_SYNC,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HARD_SYNC_FRAMES,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_DEFAULT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_ENABLE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_EXPAND_GAMUT_ACCURATE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_SETTINGS,
@@ -12861,6 +12871,7 @@ static const msg_hash_id_t msg_hash_cht_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCALE_INTEGER_SCALING_SMART,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCALE_INTEGER_SCALING_UNDERSCALE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCALING_SETTINGS,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_AUTO,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_WINDOW_HEIGHT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_WINDOW_WIDTH,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_XR_SCALE,
@@ -12924,6 +12935,7 @@ static const msg_hash_id_t msg_hash_cht_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOWED_MODE_SETTINGS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_AUTO_HEIGHT_MAX,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_AUTO_WIDTH_MAX,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_BOTH,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_CUSTOM_SIZE_ENABLE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_HEIGHT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_OFFSET_X,

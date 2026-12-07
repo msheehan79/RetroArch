@@ -1243,6 +1243,7 @@ static const struct
    char s_02688604[12];
    char s_aa01ad12[11];
    char s_ea06344d[39];
+   char s_20999a54[19];
    char s_e22edcd8[7];
    char s_d86adca1[25];
    char s_a17f6a67[62];
@@ -1834,7 +1835,6 @@ static const struct
    char s_0e57428f[14];
    char s_167928a7[19];
    char s_acce6b35[31];
-   char s_b580a42f[24];
    char s_e5a649a5[24];
    char s_5633a523[63];
    char s_6d0ae29b[10];
@@ -2506,6 +2506,9 @@ static const struct
    char s_e92f8e07[26];
    char s_e9bca139[28];
    char s_59dc5d76[36];
+   char s_5003b375[9];
+   char s_8a697175[10];
+   char s_3def6a45[11];
    char s_78198818[17];
    char s_a12ce1bf[9];
    char s_bfa23080[10];
@@ -2693,6 +2696,7 @@ static const struct
    char s_c5055b7f[30];
    char s_ef3d53d8[20];
    char s_6dcc2f9f[23];
+   char s_a65bab3e[14];
    char s_7a23be94[12];
    char s_07483307[20];
    char s_33da1d6d[29];
@@ -2768,6 +2772,7 @@ static const struct
    char s_79ea50ef[38];
    char s_a64b3a0b[22];
    char s_83e8dc72[23];
+   char s_a4524a62[6];
    char s_7cf985f0[44];
    char s_cfc4e36b[12];
    char s_0f5266ce[13];
@@ -4278,8 +4283,6 @@ static const struct
    char s_8cee3615[259];
    char s_87ba81db[156];
    char s_58c80718[336];
-   char s_14ce7a81[142];
-   char s_c94003ba[269];
    char s_dc6f9d69[89];
    char s_417085f4[53];
    char s_552c6b9c[85];
@@ -6589,6 +6592,7 @@ static const struct
    "Mediaplayer",
    "Untertitel",
    "Untertitelverz\303\266gerung (Millisekunden)",
+   "Interne Aufl\303\266sung",
    "Medium",
    "Speichernutzung anzeigen",
    "Aktualisierungsintervall f\303\274r die Speichernutzung (In Frames)",
@@ -7183,7 +7187,6 @@ static const struct
    "Zur\303\274cksetzen",
    "Alle zur\303\274cksetzen",
    "Alle Durchl\303\244ufe zur\303\274cksetzen",
-   "Parameter zur\303\274cksetzen",
    "Durchlauf zur\303\274cksetzen",
    "Bitte das Programm neu starten, um die \303\204nderungen anzuwenden.",
    "Speichern",
@@ -7864,6 +7867,9 @@ static const struct
    "Screenshot: GPU verwenden",
    "GPU und CPU synchronisieren",
    "Anzahl der Frames f\303\274r GPU-CPU-Sync",
+   "Standard",
+   "HDR-Modus",
+   "Helligkeit",
    "Farbverst\303\244rkung",
    "Pr\303\244zise",
    "Erweitert",
@@ -8051,6 +8057,7 @@ static const struct
    "Doppelte Frames \303\274berspringen",
    "Bilineare Filterung",
    "Soft-Filter aktivieren",
+   "Nebeneinander",
    "Stereomodus",
    "Anaglyph (Rot/Cyan)",
    "Nebeneinander (Volle Breite)",
@@ -8126,6 +8133,7 @@ static const struct
    "Spielbildschirme auf anderen Displays",
    "Maximale Fensterh\303\266he",
    "Maximale Fensterbreite",
+   "Beide",
    "Benutzerdefinierte Fenstergr\303\266\303\237e verwenden",
    "Anzeige: %s",
    "Fensterh\303\266he",
@@ -10670,12 +10678,6 @@ static const struct
    "\274hren. Verwendung auf eigene Gefahr // Simuliert eine einfache rollende Scanline \303\274ber "
    "mehrere Unterbilder, indem der Bildschirm vertikal aufgeteilt wird und jeder Teil des Bildschirm"
    "s entsprechend der Anzahl der Unterbilder dargestellt wird.",
-   "Das Display, auf dem dieses Spielfenster angezeigt wird. Bei \342\200\236Automatisch\342\200\234"
-   " wird eines ausgew\303\244hlt, bei \342\200\236Aus\342\200\234 wird es nicht angezeigt.",
-   "Legt fest, wo dieses Spielfenster angezeigt wird: im Hauptfenster, in einem eigenen Fenster auf "
-   "einem Monitor oder gar nicht. Bei \342\200\236Automatisch\342\200\234 bleibt Spielfenster 1 im H"
-   "auptfenster, w\303\244hrend die \303\274brigen in eigenen Fenstern auf anderen Monitoren angezei"
-   "gt werden.",
    "Legt fest, wie die Bildschirme von Systemen mit mehreren Bildschirmen angeordnet werden.",
    "Den anzupassenden schwebenden Bildschirm ausw\303\244hlen.",
    "Wo dieser Spielbildschirm erscheint, sowie dessen Gr\303\266\303\237e und Position des Fensters.",
@@ -11784,7 +11786,7 @@ static const struct
  * compiler that pads this struct fails here instead of
  * misindexing at runtime. */
 typedef char msg_hash_de_blob_check[
-      (sizeof(msg_hash_de_blob) == (270709u
+      (sizeof(msg_hash_de_blob) == (270343u
 #ifdef ANDROID
        + 358u
 #endif
@@ -13610,6 +13612,7 @@ static const msg_hash_id_t msg_hash_de_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEDIA_PLAYER_SETTINGS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEDIA_PLAYER_SUBTITLES,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEDIA_PLAYER_SUBTITLE_DELAY,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEDIA_PLAYER_VISUALIZER_RESOLUTION,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEDIA_SETTINGS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEMORY_SHOW,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEMORY_UPDATE_INTERVAL,
@@ -14201,7 +14204,6 @@ static const msg_hash_id_t msg_hash_de_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_ALL,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_ALL_PASSES,
-   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_PARAMETER,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_PASS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESTART_TO_TAKE_EFFECT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_SAVE,
@@ -14872,6 +14874,9 @@ static const msg_hash_id_t msg_hash_de_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_GPU_SCREENSHOT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HARD_SYNC,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HARD_SYNC_FRAMES,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_DEFAULT,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_MODE,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_PAPER_WHITE_NITS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_EXPAND_GAMUT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_EXPAND_GAMUT_ACCURATE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_EXPAND_GAMUT_EXPANDED,
@@ -15059,6 +15064,7 @@ static const msg_hash_id_t msg_hash_de_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SKIP_DUPE_FRAMES,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SMOOTH,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SOFT_FILTER,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SPLIT_SCREENS_SIDE_BY_SIDE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_STEREO_MODE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_STEREO_MODE_ANAGLYPH,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_STEREO_MODE_SBS_FULL,
@@ -15134,6 +15140,7 @@ static const msg_hash_id_t msg_hash_de_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOWS_ENABLE_ANDROID,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_AUTO_HEIGHT_MAX,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_AUTO_WIDTH_MAX,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_BOTH,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_CUSTOM_SIZE_ENABLE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_DISPLAY,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_HEIGHT,
@@ -16627,8 +16634,6 @@ static const msg_hash_id_t msg_hash_de_ids[] =
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_SCANLINE_SYNC,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_SCANLINE_SYNC_OFFSET,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_SCAN_SUBFRAMES,
-   (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_SCREEN_DISPLAY,
-   (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_SCREEN_DISPLAY_DESKTOP,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_SCREEN_LAYOUT,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_SCREEN_SELECTED,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_SCREEN_SETTINGS,

@@ -787,7 +787,7 @@ check "conversion: allegrex" "$HOSTOFF -U__SSE__ -U__SSE2__ -U__AVX2__ -U__AVX51
 # above.
 MENUGFX="gfx/video_driver.c gfx/gfx_display.c gfx/gfx_widgets.c \
  gfx/gfx_thumbnail.c gfx/gfx_thumbnail_match.c gfx/gfx_thumbnail_results.c \
- gfx/gfx_surface.c gfx/gfx_surface_player.c \
+ gfx/gfx_surface.c \
  gfx/video_thread_wrapper.c menu/drivers/xmb.c menu/drivers/ozone.c menu/drivers/materialui.c"
 MG_BASE="-DHAVE_XMB -DHAVE_OZONE -DHAVE_MATERIALUI -DHAVE_RGUI \
  -DHAVE_GFX_WIDGETS -DHAVE_OVERLAY -DHAVE_CONFIGFILE -DRARCH_CONSOLE \
@@ -1047,8 +1047,8 @@ check "Matroska AVC/HEVC without MP4 or VP9" "-DHAVE_RWEBM" \
 check_nothreads "no threads: Matroska AVC/HEVC without MP4 or VP9" "-DHAVE_RWEBM" \
    libretro-common/formats/h264/rh264.c libretro-common/formats/h265/rh265.c \
    libretro-common/formats/webm/rwebm_video.c libretro-common/formats/image_transfer.c
-check "gfx_surface: threads" "$GLINC" gfx/gfx_surface.c gfx/gfx_thumbnail.c gfx/gfx_surface_player.c libretro-common/formats/video_player.c
-check_nothreads "no threads: gfx_surface" "$GLINC" gfx/gfx_surface.c gfx/gfx_thumbnail.c gfx/gfx_surface_player.c libretro-common/formats/video_player.c
+check "gfx_surface: threads" "$GLINC" gfx/gfx_surface.c gfx/gfx_thumbnail.c libretro-common/formats/video_player.c
+check_nothreads "no threads: gfx_surface" "$GLINC" gfx/gfx_surface.c gfx/gfx_thumbnail.c libretro-common/formats/video_player.c
 check_nothreads "no threads: gl2"          "$GLDEFS $GLINC"       gfx/drivers/gl2.c
 check_nothreads "no threads: video_driver" "$GLINC"               gfx/video_driver.c
 check_nothreads "no threads: retroarch"    "$GLINC -DHAVE_COMMAND -DHAVE_STDIN_CMD" retroarch.c
@@ -1250,6 +1250,17 @@ check "runahead: neither"          "$RADEFS"                            runahead
 check "runahead: HAVE_DYLIB only"  "$RADEFS -DHAVE_DYLIB"               runahead.c
 check "runahead: HAVE_DYNAMIC"     "$RADEFS -DHAVE_DYNAMIC"             runahead.c
 check "runahead: both"             "$RADEFS -DHAVE_DYNAMIC -DHAVE_DYLIB" runahead.c
+
+echo "== core_instance: with and without run-ahead's shadow, and DEBUG =="
+# The slot tables hold one function a slot: two with a shadow, one
+# without; the probe compiles only under DEBUG.
+for ci_dbg in "" -DDEBUG; do
+   check "core_instance: shadow${ci_dbg:+, DEBUG}" \
+      "-DHAVE_RUNAHEAD -DHAVE_DYNAMIC $ci_dbg" core_instance.c led/led_driver.c
+   check "core_instance: no shadow${ci_dbg:+, DEBUG}" \
+      "-DHAVE_RUNAHEAD $ci_dbg" core_instance.c led/led_driver.c
+done
+check "core_instance: static" "" core_instance.c led/led_driver.c
 
 # The Metal driver, as Objective-C against stand-ins for the parts of the
 # macOS SDK it uses (tools/platform_stubs/metal). No runner here has the

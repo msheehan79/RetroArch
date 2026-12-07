@@ -430,6 +430,22 @@ jobs:
           make clean
           echo "[pass] android_key_state_test (ASan)"
 
+      - name: Build and run cocoa_key_state_test (ASan + UBSan)
+        shell: bash
+        working-directory: samples/input/cocoa_key_state
+        run: |
+          set -eu
+          # The Cocoa driver's key state, read as of the poll. Pins
+          # that a change is seen only after the poll, that only a
+          # key's last change counts, that a reset's releases wait for
+          # the poll, and that every code is its own bit. A state
+          # written as events arrive is asserted to be caught.
+          make clean SANITIZER=address,undefined && make -j$(nproc) all SANITIZER=address,undefined
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+             timeout 60 ./cocoa_key_state_test
+          make clean
+          echo "[pass] cocoa_key_state_test (ASan)"
+
       - name: Build and run android_poll_changes_test (ASan + UBSan)
         shell: bash
         working-directory: samples/input/android_poll_changes
@@ -712,7 +728,8 @@ jobs:
           # asked: one fetch a poll and one translation a device,
           # however many values are read; a wheel notch the same for
           # every reader of the frame; real touches and the mouse
-          # standing for them.
+          # standing for them; Android's and Cocoa's publications
+          # against the answers each driver gave itself.
           make clean && make -j$(nproc) all
           timeout 60 ./pointer_frame_test
           make clean SANITIZER=address && make -j$(nproc) all SANITIZER=address

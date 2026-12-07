@@ -1198,6 +1198,8 @@ static const struct
    char s_337429c4[11];
    char s_4c78a5a2[17];
    char s_dbd59c7e[18];
+   char s_20999a54[28];
+   char s_6d77600c[13];
    char s_d86adca1[27];
    char s_a17f6a67[52];
    char s_9da5609f[14];
@@ -1749,7 +1751,6 @@ static const struct
    char s_3461c875[24];
    char s_167928a7[18];
    char s_acce6b35[30];
-   char s_b580a42f[17];
    char s_e5a649a5[19];
    char s_5633a523[55];
    char s_6d0ae29b[7];
@@ -2382,6 +2383,9 @@ static const struct
    char s_e92f8e07[26];
    char s_e9bca139[26];
    char s_59dc5d76[34];
+   char s_5003b375[10];
+   char s_8a697175[9];
+   char s_3def6a45[10];
    char s_78198818[21];
    char s_a12ce1bf[10];
    char s_bfa23080[12];
@@ -2471,6 +2475,7 @@ static const struct
    char s_69b801ef[11];
    char s_a40653a7[32];
    char s_52e3d6ea[26];
+   char s_6fc70113[13];
    char s_2c868ae4[8];
    char s_9c535394[8];
    char s_34a16f69[16];
@@ -2543,6 +2548,7 @@ static const struct
    char s_ebf10493[15];
    char s_a64b3a0b[27];
    char s_83e8dc72[28];
+   char s_a4524a62[4];
    char s_7cf985f0[37];
    char s_0f5266ce[16];
    char s_ea2674d3[32];
@@ -5931,6 +5937,8 @@ static const struct
    "Serwer MCP",
    "Port serwera MCP",
    "Token serwera MCP",
+   "Wewn\304\231trzna rozdzielczo\305\233\304\207",
+   "Automatyczny",
    "Wy\305\233wietl u\305\274ycie pami\304\231ci",
    "Interwa\305\202 aktualizacji u\305\274ycia pami\304\231ci (w ramkach)",
    "Menu g\305\202\303\263wne",
@@ -6485,7 +6493,6 @@ static const struct
    "Zmie\305\204 nazw\304\231 playlisty",
    "Zresetuj wszystko",
    "Zresetuj wszystkie przej\305\233cia",
-   "Resetuj parametr",
    "Resetuj przej\305\233cie",
    "Uruchom program ponownie, aby zmiany odnios\305\202y skutek.",
    "Zapisz",
@@ -7128,6 +7135,9 @@ static const struct
    "Zrzut ekranu: U\305\274ywaj GPU",
    "Trudna synchronizacja GPU",
    "Klatki twardej synchronizacji GPU",
+   "Domy\305\233lny",
+   "Tryb HDR",
+   "Jasno\305\233\304\207",
    "Wzmocnienie kolor\303\263w",
    "Dok\305\202adna",
    "Rozszerzony",
@@ -7219,6 +7229,7 @@ static const struct
    "Skalowanie",
    "Synchronizacja linii skanowania",
    "Symulacja prze\305\233wietlania",
+   "Automatyczny",
    "Poziomo",
    "Pionowo",
    "Wysoko\305\233\304\207 okna",
@@ -7291,6 +7302,7 @@ static const struct
    "Tryb okienkowy",
    "Maksymalna wysoko\305\233\304\207 okna",
    "Maksymalna szeroko\305\233\304\207 okna",
+   "Oba",
    "U\305\274yj niestandardowego rozmiaru okna",
    "Wysoko\305\233\304\207 okna",
    "Przesuni\304\231cie ekranu w poziomie",
@@ -10213,7 +10225,7 @@ static const struct
  * compiler that pads this struct fails here instead of
  * misindexing at runtime. */
 typedef char msg_hash_pl_blob_check[
-      (sizeof(msg_hash_pl_blob) == (198441u
+      (sizeof(msg_hash_pl_blob) == (198511u
 #ifdef ANDROID
        + 385u
 #endif
@@ -11908,6 +11920,8 @@ static const msg_hash_id_t msg_hash_pl_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MCP_SERVER_ENABLE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MCP_SERVER_PORT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MCP_SERVER_TOKEN,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEDIA_PLAYER_VISUALIZER_RESOLUTION,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEDIA_PLAYER_VISUALIZER_RESOLUTION_AUTO,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEMORY_SHOW,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEMORY_UPDATE_INTERVAL,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MENU_ADD_CONTENT_ENTRY_DISPLAY_MAIN_TAB,
@@ -12459,7 +12473,6 @@ static const msg_hash_id_t msg_hash_pl_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RENAME_PLAYLIST,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_ALL,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_ALL_PASSES,
-   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_PARAMETER,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_PASS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESTART_TO_TAKE_EFFECT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_SAVE,
@@ -13091,6 +13104,9 @@ static const msg_hash_id_t msg_hash_pl_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_GPU_SCREENSHOT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HARD_SYNC,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HARD_SYNC_FRAMES,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_DEFAULT,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_MODE,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_PAPER_WHITE_NITS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_EXPAND_GAMUT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_EXPAND_GAMUT_ACCURATE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_EXPAND_GAMUT_EXPANDED,
@@ -13180,6 +13196,7 @@ static const msg_hash_id_t msg_hash_pl_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCALING_SETTINGS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCANLINE_SYNC,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCAN_SUBFRAMES,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_AUTO,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_HORIZONTAL,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_VERTICAL,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_WINDOW_HEIGHT,
@@ -13252,6 +13269,7 @@ static const msg_hash_id_t msg_hash_pl_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOWED_MODE_SETTINGS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_AUTO_HEIGHT_MAX,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_AUTO_WIDTH_MAX,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_BOTH,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_CUSTOM_SIZE_ENABLE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_HEIGHT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_OFFSET_X,

@@ -54,8 +54,23 @@ void RARCH_LOG(const char *fmt, ...)  { (void)fmt; }
 void RARCH_WARN(const char *fmt, ...) { (void)fmt; }
 
 const char *msg_hash_to_str(unsigned id) { (void)id; return ""; }
-void input_driver_set_shader_uses_sensors(int on) { (void)on; }
-int  input_driver_read_sensor_snapshot(void *s) { (void)s; return 0; }
+/* The shader readers of sensors, the borrows of their snapshot, the
+ * frame last borrowed for and how many borrows were for another than
+ * the one before */
+int      test_sensor_readers;
+unsigned test_sensor_borrows;
+uint64_t test_sensor_frame;
+unsigned test_sensor_frame_changes;
+static const float test_sensor_noughts[9];
+void input_driver_shader_sensors_ref(void)   { test_sensor_readers++; }
+void input_driver_shader_sensors_unref(void) { test_sensor_readers--; }
+const float *input_driver_sensor_snapshot_borrow(uint64_t frame)
+{
+   if (test_sensor_borrows++ && frame != test_sensor_frame)
+      test_sensor_frame_changes++;
+   test_sensor_frame = frame;
+   return test_sensor_noughts;
+}
 int  video_shader_load_preset_into_shader(const char *p, void *s)
 { (void)p; (void)s; return 0; }
 /* A test that follows what is drawn into framebuffers hooks this. */

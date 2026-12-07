@@ -18,6 +18,7 @@
  */
 
 #include <ctype.h>
+#include <math.h>
 
 #include <libretro.h>
 #include <file/config_file.h>
@@ -109,6 +110,13 @@ void android_app_set_window_settings(bool notch_write_over,
 #ifdef __MACH__
 #include <TargetConditionals.h>
 #endif
+#endif
+
+#ifdef HAVE_VIDEO_WINDOWS
+/* While an override loads or unloads, the per-display HDR slots are
+ * left as they are: neither the defaults nor a file's keys touch them,
+ * so an edit made while one is active is kept. App thread only. */
+static bool config_hdr_displays_held;
 #endif
 
 /* Compile-time upper bounds for setting array sizes.
@@ -2966,6 +2974,7 @@ static const struct config_bool_row config_bool_rows[] = {
 #ifdef HAVE_OVERLAY
    CFG_ROW(bools.input_osk_overlay_auto_scale, INPUT_OSK_OVERLAY_AUTO_SCALE, DEFAULT_INPUT_OVERLAY_AUTO_SCALE),
    CFG_ROW(bools.input_overlay_auto_rotate, INPUT_OVERLAY_AUTO_ROTATE, DEFAULT_OVERLAY_AUTO_ROTATE),
+   CFG_ROW(bools.input_overlay_touch_screen, INPUT_OVERLAY_TOUCH_SCREEN, DEFAULT_OVERLAY_TOUCH_SCREEN),
 #endif
    { 0 }
 };
@@ -6409,6 +6418,17 @@ void config_set_defaults(settings_t *target)
       settings->arrays.video_screen_display[i][0] = '\0';
    }
    settings->arrays.video_menu_display[0] = '\0';
+   if (!config_hdr_displays_held)
+   {
+      for (i = 0; i < VIDEO_HDR_DISPLAYS_MAX; i++)
+      {
+         settings->uints.video_hdr_display_mode[i] = VIDEO_HDR_DISPLAY_MODE_DEFAULT;
+         settings->floats.video_hdr_display_paper_white_nits[i] = 0.0f;
+         settings->floats.video_hdr_display_menu_nits[i] = 0.0f;
+         settings->arrays.video_hdr_display_name[i][0] = '\0';
+      }
+      settings->arrays.video_hdr_main_display[0] = '\0';
+   }
 #endif
 
    custom_vp->dims   = 0;
@@ -6879,7 +6899,7 @@ static config_file_t *open_default_config_file(void)
 #ifndef RARCH_CONSOLE
    char application_data[PATH_MAX_LENGTH] = {0};
 #endif
-#if defined(_WIN32) && !defined(_XBOX)
+#if defined(_WIN32) && !defined(RARCH_CONSOLE)
    char app_path[PATH_MAX_LENGTH]         = {0};
 #if defined(__WINRT__) || defined(WINAPI_FAMILY) && WINAPI_FAMILY == WINAPI_FAMILY_PHONE_APP
    /* On UWP, the app install directory is not writable so use the writable LocalState dir instead */
@@ -7182,7 +7202,7 @@ CONFIG_NOINLINE static void config_load_video_windows(settings_t *settings, conf
             strlcpy(settings->arrays.video_screen_display[i],
                   VIDEO_WINDOW_DISPLAY_OFF,
                   sizeof(settings->arrays.video_screen_display[i]));
-#ifndef ANDROID
+#ifndef VIDEO_WINDOWS_PLACED
          /* Attached was the main window's */
          else if (i && old_mode == VIDEO_WINDOW_ATTACHED)
             strlcpy(settings->arrays.video_screen_display[i],
@@ -7205,6 +7225,68 @@ CONFIG_NOINLINE static void config_load_video_windows(settings_t *settings, conf
          > VIDEO_BLANK_UNUSED_ALWAYS)
       settings->uints.video_blank_unused_screens =
          VIDEO_BLANK_UNUSED_OFF;
+}
+
+/* A slot left all Default, nameless or naming an earlier slot's display
+ * is dropped */
+CONFIG_NOINLINE static void config_load_hdr_displays(settings_t *settings, config_file_t *conf)
+{
+   unsigned i, j;
+   if (config_hdr_displays_held)
+      return;
+   for (i = 0; i < VIDEO_HDR_DISPLAYS_MAX; i++)
+   {
+      char cfg[64];
+      unsigned value = 0;
+      unsigned mode  = VIDEO_HDR_DISPLAY_MODE_DEFAULT;
+      float paper    = 0.0f;
+      float menu     = 0.0f;
+      float nits     = 0.0f;
+      char *name     = settings->arrays.video_hdr_display_name[i];
+      size_t len     = snprintf(cfg, sizeof(cfg), "video_hdr_display%u_", i + 1);
+
+      /* video_hdr_mode's values */
+      strlcpy_lit(cfg + len, "mode", sizeof(cfg) - len);
+      if (config_get_uint(conf, cfg, &value) && value <= 2)
+         mode = value ? value : VIDEO_HDR_DISPLAY_MODE_OFF;
+      strlcpy_lit(cfg + len, "paper_white_nits", sizeof(cfg) - len);
+      if (config_get_float(conf, cfg, &nits))
+      {
+         nits = roundf(nits);
+         if (nits >= 1.0f && nits <= 10000.0f)
+            paper = nits;
+      }
+      strlcpy_lit(cfg + len, "menu_nits", sizeof(cfg) - len);
+      if (config_get_float(conf, cfg, &nits))
+      {
+         nits = roundf(nits);
+         if (nits >= 40.0f && nits <= 1000.0f)
+            menu = nits;
+      }
+      name[0] = '\0';
+      if (mode != VIDEO_HDR_DISPLAY_MODE_DEFAULT || paper != 0.0f || menu != 0.0f)
+      {
+         strlcpy_lit(cfg + len, "name", sizeof(cfg) - len);
+         config_get_array(conf, cfg, name,
+               sizeof(settings->arrays.video_hdr_display_name[i]));
+      }
+      for (j = 0; j < i && name[0]; j++)
+         if (string_is_equal(name, settings->arrays.video_hdr_display_name[j]))
+            name[0] = '\0';
+      if (!name[0])
+      {
+         mode  = VIDEO_HDR_DISPLAY_MODE_DEFAULT;
+         paper = 0.0f;
+         menu  = 0.0f;
+      }
+      settings->uints.video_hdr_display_mode[i]              = mode;
+      settings->floats.video_hdr_display_paper_white_nits[i] = paper;
+      settings->floats.video_hdr_display_menu_nits[i]        = menu;
+   }
+   settings->arrays.video_hdr_main_display[0] = '\0';
+   config_get_array(conf, "video_hdr_main_display",
+         settings->arrays.video_hdr_main_display,
+         sizeof(settings->arrays.video_hdr_main_display));
 }
 
 #undef CONFIG_NOINLINE
@@ -7547,6 +7629,7 @@ static bool config_load_file(const char *path, settings_t *settings)
 
 #ifdef HAVE_VIDEO_WINDOWS
    config_load_video_windows(settings, conf);
+   config_load_hdr_displays(settings, conf);
 #endif
 
    for (i = 0; i < RETRO_VIDEO_VIEWS_MAX; i++)
@@ -8207,10 +8290,7 @@ static bool config_load_file(const char *path, settings_t *settings)
 
 #ifdef HAVE_LIBNX
    /* Apply initial clocks */
-   {
-      extern void libnx_apply_overclock(void);
-      libnx_apply_overclock();
-   }
+   libnx_apply_overclock();
 #endif
 
 #ifdef HAVE_LAKKA_SWITCH
@@ -8361,6 +8441,7 @@ static bool config_load_file(const char *path, settings_t *settings)
  */
 bool config_load_override(void *data)
 {
+   bool loaded;
    const char *a = NULL;
    char core_path[PATH_MAX_LENGTH];
    char game_path[PATH_MAX_LENGTH];
@@ -8507,7 +8588,16 @@ bool config_load_override(void *data)
    retroarch_override_setting_unset(RARCH_OVERRIDE_SETTING_STATE_PATH, NULL);
    retroarch_override_setting_unset(RARCH_OVERRIDE_SETTING_SAVE_PATH, NULL);
 
-   if (!config_load_file(path_get(RARCH_PATH_CONFIG), settings))
+#ifdef HAVE_VIDEO_WINDOWS
+   config_hdr_displays_held = true;
+   loaded                   = config_load_file(path_get(RARCH_PATH_CONFIG),
+         settings);
+   config_hdr_displays_held = false;
+#else
+   loaded                   = config_load_file(path_get(RARCH_PATH_CONFIG),
+         settings);
+#endif
+   if (!loaded)
       return false;
 
    a = path_get(RARCH_PATH_CONFIG_OVERRIDE);
@@ -8537,6 +8627,7 @@ bool config_load_override(void *data)
 
 bool config_load_override_file(const char *config_path)
 {
+   bool loaded;
    const char *a        = NULL;
    settings_t *settings = config_st;
 
@@ -8554,7 +8645,16 @@ bool config_load_override_file(const char *config_path)
    retroarch_override_setting_unset(RARCH_OVERRIDE_SETTING_STATE_PATH, NULL);
    retroarch_override_setting_unset(RARCH_OVERRIDE_SETTING_SAVE_PATH, NULL);
 
-   if (!config_load_file(path_get(RARCH_PATH_CONFIG), settings))
+#ifdef HAVE_VIDEO_WINDOWS
+   config_hdr_displays_held = true;
+   loaded                   = config_load_file(path_get(RARCH_PATH_CONFIG),
+         settings);
+   config_hdr_displays_held = false;
+#else
+   loaded                   = config_load_file(path_get(RARCH_PATH_CONFIG),
+         settings);
+#endif
+   if (!loaded)
       return false;
 
    if (settings->bools.notification_show_config_override_load)
@@ -8590,6 +8690,7 @@ bool config_load_override_file(const char *config_path)
  */
 bool config_unload_override(void)
 {
+   bool loaded;
    settings_t *settings        = config_st;
    runloop_state_t *runloop_st = runloop_state_get_ptr();
    bool fullscreen_prev        = settings->bools.video_fullscreen;
@@ -8601,6 +8702,9 @@ bool config_unload_override(void)
    retroarch_override_setting_unset(RARCH_OVERRIDE_SETTING_STATE_PATH, NULL);
    retroarch_override_setting_unset(RARCH_OVERRIDE_SETTING_SAVE_PATH, NULL);
 
+#ifdef HAVE_VIDEO_WINDOWS
+   config_hdr_displays_held = true;
+#endif
    /* When using minimal config, reset to defaults first.
     * This ensures settings not present in the config file
     * get their default values restored after override unload. */
@@ -8610,8 +8714,11 @@ bool config_unload_override(void)
    if (settings->bools.config_save_minimal)
       config_set_defaults(config_st);
 
-   if (!config_load_file(
-            path_get(RARCH_PATH_CONFIG), config_st))
+   loaded = config_load_file(path_get(RARCH_PATH_CONFIG), config_st);
+#ifdef HAVE_VIDEO_WINDOWS
+   config_hdr_displays_held = false;
+#endif
+   if (!loaded)
       return false;
 
    if (settings->bools.video_fullscreen != fullscreen_prev)
@@ -10102,6 +10209,53 @@ bool config_save_file(const char *path)
             settings->arrays.video_menu_display);
    else
       config_unset(conf, "video_menu_display");
+
+   /* Each slot at its own index, minimal or not; one left all Default
+    * is free */
+   for (i = 0; i < VIDEO_HDR_DISPLAYS_MAX; i++)
+   {
+      char cfg[64];
+      unsigned mode = settings->uints.video_hdr_display_mode[i];
+      float paper   = settings->floats.video_hdr_display_paper_white_nits[i];
+      float menu    = settings->floats.video_hdr_display_menu_nits[i];
+      bool used     = settings->arrays.video_hdr_display_name[i][0]
+            && (   mode  != VIDEO_HDR_DISPLAY_MODE_DEFAULT
+                || paper != 0.0f
+                || menu  != 0.0f);
+      size_t len    = snprintf(cfg, sizeof(cfg), "video_hdr_display%u_", i + 1);
+
+      strlcpy_lit(cfg + len, "name", sizeof(cfg) - len);
+      if (used)
+         config_set_string(conf, cfg, settings->arrays.video_hdr_display_name[i]);
+      else
+         config_unset(conf, cfg);
+
+      strlcpy_lit(cfg + len, "mode", sizeof(cfg) - len);
+      if (used && mode != VIDEO_HDR_DISPLAY_MODE_DEFAULT)
+         config_set_uint(conf, cfg,
+               mode == VIDEO_HDR_DISPLAY_MODE_OFF ? 0 : mode);
+      else
+         config_unset(conf, cfg);
+
+      strlcpy_lit(cfg + len, "paper_white_nits", sizeof(cfg) - len);
+      if (used && paper != 0.0f)
+         config_set_float(conf, cfg, paper);
+      else
+         config_unset(conf, cfg);
+
+      strlcpy_lit(cfg + len, "menu_nits", sizeof(cfg) - len);
+      if (used && menu != 0.0f)
+         config_set_float(conf, cfg, menu);
+      else
+         config_unset(conf, cfg);
+   }
+   if (   !minimal
+       || !string_is_equal(settings->arrays.video_hdr_main_display,
+             defaults->arrays.video_hdr_main_display))
+      config_set_string(conf, "video_hdr_main_display",
+            settings->arrays.video_hdr_main_display);
+   else
+      config_unset(conf, "video_hdr_main_display");
 #endif
 
    for (i = 0; i < RETRO_VIDEO_VIEWS_MAX; i++)
@@ -10534,6 +10688,36 @@ bool config_save_file(const char *path)
  *
  * Returns: true (1) on success, (-1) if nothing to write, otherwise returns false (0).
  **/
+/* The active override list (config_load_override() joins the files it
+ * applied with '|') without @path; as it is when @path is not in it */
+static void config_override_path_drop(const char *path)
+{
+   char *list, *p;
+   size_t _len        = strlen(path);
+   const char *active = path_get(RARCH_PATH_CONFIG_OVERRIDE);
+   if (!active || !*active || !(list = strdup(active)))
+      return;
+   for (p = list; p; )
+   {
+      char *end  = strchr(p, '|');
+      size_t seg = end ? (size_t)(end - p) : strlen(p);
+      if (seg == _len && !strncmp(p, path, _len))
+      {
+         if (end)
+            memmove(p, end + 1, strlen(end + 1) + 1);
+         else
+            p[p > list ? -1 : 0] = '\0';
+         if (*list)
+            path_set(RARCH_PATH_CONFIG_OVERRIDE, list);
+         else
+            path_clear(RARCH_PATH_CONFIG_OVERRIDE);
+         break;
+      }
+      p = end ? end + 1 : NULL;
+   }
+   free(list);
+}
+
 int8_t config_save_overrides(enum override_type type,
       void *data, bool remove, const char *path)
 {
@@ -11126,6 +11310,8 @@ int8_t config_save_overrides(enum override_type type,
             if (filestream_delete(override_path) == 0)
             {
                ret = -1;
+               /* The menu shows the overrides still applied */
+               config_override_path_drop(override_path);
                RARCH_LOG("[Override] %s: \"%s\".\n",
                      "Deleted", override_path);
             }

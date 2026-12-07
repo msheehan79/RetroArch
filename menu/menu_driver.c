@@ -21,6 +21,7 @@
 #endif
 
 #include <retro_timers.h>
+#include <features/features_cpu.h>
 #include <retro_math.h>
 #include <file/file_path.h>
 #include <lists/dir_list.h>
@@ -32,6 +33,7 @@
 #include <memory/mempool.h>
 #include <retro_atomic.h>
 #include <formats/image.h>
+#include <lrc_hash.h>
 
 #include "menu_str.h"
 
@@ -86,6 +88,9 @@
 
 #include "../gfx/gfx_animation.h"
 #include "../gfx/gfx_thumbnail_results.h"
+#include "../gfx/gfx_thumbnail.h"
+#include <streams/image_texture_file.h>
+#include "../gfx/gfx_surface.h"
 #include "../input/input_driver.h"
 #include "../input/input_osk.h"
 #include "../input/input_remapping.h"
@@ -140,8 +145,6 @@ typedef struct menu_input_ctx_bind
 
 /* TODO/FIXME - public global variable */
 extern u32 __nx_applet_type;
-
-void libnx_apply_overclock(void);
 #endif
 
 /* Accelerated and latched navigation buttons */
@@ -3906,7 +3909,11 @@ static bool rarch_menu_init(
       )
 {
 #ifdef HAVE_CONFIGFILE
-   bool menu_show_start_screen = settings->bools.menu_show_start_screen;
+   /* A media launch covers the menu, which would hide the first start's
+    * dialogs and the prompt it waits on: they keep for a start that
+    * shows the menu */
+   bool menu_show_start_screen = settings->bools.menu_show_start_screen
+      && !menu_driver_media_startup_token();
    bool config_save_on_exit    = settings->bools.config_save_on_exit;
 #endif
 
@@ -4782,6 +4789,41 @@ bool menu_entries_clear(file_list_t *list)
 /* Function that gets called when we want to load in a
  * new menu wallpaper.
  */
+unsigned menu_display_wallpaper_cap(void)
+{
+   const menu_ctx_driver_t *drv = menu_driver_state.driver_ctx;
+   /* RGUI crops its wallpaper to its framebuffer from the image as it
+    * is: it takes the image whole */
+   if (drv && drv->ident && string_is_equal(drv->ident, "rgui"))
+      return 0;
+   return gfx_thumbnail_downscale_cap();
+}
+
+bool menu_display_submit_wallpaper_file(struct gfx_surface *s,
+      const char *path, bool supports_rgba)
+{
+   image_texture_request_t req;
+   struct texture_image *img;
+   unsigned cap = menu_display_wallpaper_cap();
+   if (!cap)
+      return gfx_surface_submit_file(s, path, supports_rgba);
+   if (!s || !path || !*path)
+      return false;
+   if (!(img = (struct texture_image*)calloc(1, sizeof(*img))))
+      return false;
+   gfx_surface_image_request(&req, supports_rgba, GFX_SURFACE_REQ_COMPRESSED);
+   if (!image_texture_load_request_sink(img, path, &req, cap,
+            &image_texture_downscale_sink))
+   {
+      free(img);
+      return false;
+   }
+   /* The formats no decoder streams, reduced the ordinary way; one
+    * already at its size is left as it is */
+   image_texture_scale(img, 0, cap);
+   return gfx_surface_submit_image(s, img);
+}
+
 void menu_display_handle_wallpaper_upload(
       retro_task_t *task,
       void *task_data,
@@ -4799,6 +4841,16 @@ void menu_driver_frame(bool menu_is_alive, video_frame_info_t *video_info)
    if (menu_is_alive && menu_st->driver_ctx->frame)
    {
       gfx_display_t *p_disp = disp_get_ptr();
+      p_disp->frame_time = video_info->frame_time;
+#ifdef CPU_FEATURES_PERF_COUNTER_CHEAP
+      if (video_info->frame_mark)
+      {
+         retro_perf_tick_t mark = CPU_FEATURES_MARK();
+         if (mark > video_info->frame_mark)
+            p_disp->frame_time += CPU_FEATURES_MARK_TO_USEC(mark - video_info->frame_mark);
+      }
+#endif
+      p_disp->media_shader_active = video_info->media_shader_active;
       menu_st->driver_ctx->frame(menu_st->userdata, video_info);
       /* Nothing the menu gathered may still be waiting when the frame
        * it belongs to is over */
@@ -7254,7 +7306,7 @@ static void menu_camera_preview_planar(void *user,
    if (VIDEO_SCALE_FITS(f->width, f->height))
       gfx_thumbnail_live_planes((gfx_thumbnail_t*)user, f->planes,
             f->strides, (unsigned)f->chroma_step,
-            VIDEO_SCALE_PACK(f->width, f->height), yuv);
+            VIDEO_SCALE_PACK(f->width, f->height), yuv, f->rotation);
 }
 
 static void menu_camera_preview_raw(void *user, const uint32_t *buf,
@@ -9268,11 +9320,67 @@ int generic_menu_entry_action(
          ? MENU_LIST_GET(menu_list, (unsigned)0) : NULL;
 
       if (selection_buf && menu_stack)
+      {
+         /* A rebuild no key asked for (MENU_ACTION_NOOP: a task
+          * finishing, a pad plugged in) keeps the cursor on its entry:
+          * some lists reset it, or move it to their checked entry, on
+          * every build. Where rows shifted or changed, the menu level
+          * changed, or a key caused the rebuild, the list's own choice
+          * stands.
+          *
+          * The rebuild frees the old entry's strings, so its path is
+          * remembered as a hash (no copy, no allocation) together with
+          * its type. A hash collision can only keep the cursor on the
+          * same row of a list of the same size at the same level. */
+         size_t old_size       = selection_buf->size;
+         size_t old_depth      = menu_stack->size;
+         size_t old_selection  = menu_st->selection_ptr;
+         unsigned old_type     = 0;
+         uint32_t old_hash     = 0;
+         bool keep_cursor      = false;
+
+         if (     action == MENU_ACTION_NOOP
+               && old_selection < old_size
+               && selection_buf->list[old_selection].path)
+         {
+            old_type    = selection_buf->list[old_selection].type;
+            old_hash    = djb2_calculate(
+                  selection_buf->list[old_selection].path);
+            keep_cursor = true;
+         }
+
          menu_driver_displaylist_push(
                menu_st,
                settings,
                selection_buf,
                menu_stack);
+
+         if (keep_cursor && menu_st->selection_ptr != old_selection)
+         {
+            const file_list_t *new_buf   = menu_st->entries.list
+               ? MENU_LIST_GET_SELECTION(menu_st->entries.list, (unsigned)0)
+               : NULL;
+            const file_list_t *new_stack = menu_st->entries.list
+               ? MENU_LIST_GET(menu_st->entries.list, (unsigned)0)
+               : NULL;
+
+            if (     new_buf
+                  && new_stack
+                  && new_stack->size == old_depth
+                  && new_buf->size   == old_size
+                  && new_buf->list[old_selection].type == old_type
+                  && new_buf->list[old_selection].path
+                  && djb2_calculate(new_buf->list[old_selection].path)
+                     == old_hash)
+            {
+               menu_st->selection_ptr = old_selection;
+               if (     menu_st->driver_ctx
+                     && menu_st->driver_ctx->navigation_set)
+                  menu_st->driver_ctx->navigation_set(menu_st->userdata,
+                        true);
+            }
+         }
+      }
       menu_st->flags   &= ~MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
    }
 
@@ -9481,19 +9589,12 @@ bool menu_driver_media_can_open(const char *path)
             && !string_is_equal(ident, "rgui") && !string_is_equal(ident, "glui")));
 }
 
-bool menu_driver_media_open(const char *path)
+/* Queues @path to be shown selected in its directory once the menu is
+ * up, and opened as if picked there.  A viewer launch covers the menu
+ * until the viewer is up; any other launch shows the menu as it is. */
+static bool menu_driver_launch_open(const char *path, bool cover)
 {
-   char *copy;
-   if (!path)
-   {
-      menu_driver_media_launch_clear();
-      menu_media_launch_activate = false;
-      retro_atomic_store_release_int(&menu_media_startup, 0);
-      return false;
-   }
-   if (!menu_driver_media_can_open(path))
-      return false;
-   copy = (char *)malloc(PATH_MAX_LENGTH);
+   char *copy = (char *)malloc(PATH_MAX_LENGTH);
    if (!copy)
       return false;
    if (strlcpy(copy, path, PATH_MAX_LENGTH) >= PATH_MAX_LENGTH
@@ -9508,8 +9609,32 @@ bool menu_driver_media_open(const char *path)
    menu_media_launch_serial = menu_media_launch_serial >= 0x3fffffffU
       ? 1 : menu_media_launch_serial + 1;
    retro_atomic_store_release_int(&menu_media_startup,
-         (int)(menu_media_launch_serial << 1));
+         cover ? (int)(menu_media_launch_serial << 1) : 0);
    return true;
+}
+
+bool menu_driver_media_open(const char *path)
+{
+   if (!path)
+   {
+      menu_driver_media_launch_clear();
+      menu_media_launch_activate = false;
+      retro_atomic_store_release_int(&menu_media_startup, 0);
+      return false;
+   }
+   if (!menu_driver_media_can_open(path))
+      return false;
+   return menu_driver_launch_open(path, true);
+}
+
+bool menu_driver_detect_core_open(const char *path)
+{
+   const menu_ctx_driver_t *driver = menu_driver_find_driver(
+         config_get_ptr(), "menu", false);
+   if (     !path || !*path
+         || !driver || string_is_equal(driver->ident, "null"))
+      return false;
+   return menu_driver_launch_open(path, false);
 }
 
 static enum menu_action menu_driver_media_launch(struct menu_state *menu_st,

@@ -3,8 +3,14 @@
 #include <stdio.h>
 #include <string.h>
 #undef HAVE_THREADS
-#include "../../../record/record_gpu_dispatch_vulkan.c"
-#include "../../../record/record_gpu_dispatch_vulkan_hevc.c"
+#define RECORD_GPU_VULKAN_ONLY
+#define RECORD_GPU_VULKAN_WITH_DISPATCH
+#include "../../../record/record_gpu_vulkan.c"
+#undef RECORD_GPU_VULKAN_WITH_DISPATCH
+#define RECORD_GPU_VULKAN_ONLY
+#define RECORD_GPU_VULKAN_WITH_HEVC_DISPATCH
+#include "../../../record/record_gpu_vulkan.c"
+#undef RECORD_GPU_VULKAN_WITH_HEVC_DISPATCH
 record_gpu_session_vulkan_t *record_gpu_session_vulkan_new_hevc(
       const vulkan_encode_hevc_open_t *c, const vulkan_encode_hevc_ops_t *ops,
       const record_gpu_output_vulkan_config_t *o, const char *path)

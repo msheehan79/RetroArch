@@ -2,14 +2,22 @@
 #include <stdlib.h>
 #include <string.h>
 #include <retro_atomic.h>
+#include <file/file_path.h>
+#include <string/stdstring.h>
 #include "gfx_music_player.h"
 #include "gfx_music_visualizer.h"
 #include "gfx_surface.h"
+#include "gfx_music_gpu.h"
 #include "../audio/audio_driver.h"
+#include "../configuration.h"
 #include "../tasks/task_audio_mixer.h"
+
+struct gfx_music_gpu;
 
 struct gfx_music_player
 {
+   struct gfx_music_gpu *gpu;
+   gfx_music_player_t *current, *pending;
    uint64_t clock_frames;
    int64_t duration_us; /* Published by the release store to bound. */
    gfx_music_player_t *retired_next;
@@ -21,9 +29,13 @@ struct gfx_music_player
    size_t last_published;
    retro_atomic_size_t published_frames;
    retro_atomic_int_t references, active, bound;
-   unsigned slot, rate;
-   bool paused, rgba;
+   unsigned slot, rate, dims;
+   bool paused, rgba, seekable, seek_failed, gpu_disabled;
 };
+
+static void gfx_music_gpu_close(gfx_music_player_t *p);
+static bool gfx_music_gpu_poll(gfx_music_player_t *p, gfx_thumbnail_t *thumbnail,
+      unsigned dims);
 
 /* Main-thread retirement keeps the final free off the audio thread. */
 static gfx_music_player_t *gfx_music_retired;
@@ -84,9 +96,11 @@ static void gfx_music_player_started(void *user, unsigned slot,
 void gfx_music_player_reap(void)
 {
    gfx_music_player_t **next = &gfx_music_retired;
+   gfx_music_gpu_reap();
    while (*next)
    {
       gfx_music_player_t *p = *next;
+      if (p->gpu) gfx_music_gpu_close(p);
       if (retro_atomic_load_acquire_int(&p->references) != 1)
       {
          next = &p->retired_next;
@@ -102,7 +116,11 @@ void gfx_music_player_reap(void)
 void gfx_music_player_close(gfx_music_player_t *p)
 {
    if (!p) return;
+   if (p->pending) gfx_music_player_close(p->pending);
+   if (p->current) gfx_music_player_close(p->current);
+   p->pending = p->current = NULL;
    retro_atomic_store_release_int(&p->active, 0);
+   gfx_music_gpu_close(p);
    if (retro_atomic_load_acquire_int(&p->bound))
       audio_driver_mixer_remove_stream_clocked(p->slot, p->voice, p->serial);
    p->retired_next = gfx_music_retired;
@@ -110,7 +128,8 @@ void gfx_music_player_close(gfx_music_player_t *p)
    gfx_music_player_reap();
 }
 
-gfx_music_player_t *gfx_music_player_new(const char *path)
+static gfx_music_player_t *gfx_music_player_open(const char *path, int64_t seek_us,
+      bool prepare)
 {
    task_audio_mixer_viewer_t viewer;
    gfx_music_player_t *p;
@@ -124,6 +143,13 @@ gfx_music_player_t *gfx_music_player_new(const char *path)
    retro_atomic_int_init(&p->bound, 0);
    retro_atomic_size_init(&p->published_frames, 0);
    p->rate = rate;
+   p->dims = VIDEO_SCALE_PACK(GFX_MUSIC_VISUALIZER_WIDTH, GFX_MUSIC_VISUALIZER_HEIGHT);
+   p->paused = prepare;
+   p->clock_frames = (uint64_t)(seek_us / 1000000) * rate
+      + (uint64_t)(seek_us % 1000000) * rate / 1000000;
+#ifdef HAVE_RFLAC
+   p->seekable = string_is_equal_noncase(path_get_extension(path), "flac");
+#endif
    p->path = (char*)malloc(strlen(path) + 1);
    p->visualizer = gfx_music_visualizer_new();
    if (!p->path || !p->visualizer)
@@ -138,6 +164,10 @@ gfx_music_player_t *gfx_music_player_new(const char *path)
    viewer.observer.format = gfx_music_player_format;
    viewer.observer.retain = gfx_music_player_retain;
    viewer.observer.release = gfx_music_player_release;
+   viewer.seek = prepare;
+   viewer.seek_us = seek_us;
+   viewer.seek_rate = rate;
+   viewer.seek_s16 = s16;
    viewer.active = gfx_music_player_active;
    viewer.started = gfx_music_player_started;
    if (!task_push_audio_mixer_viewer(path, &viewer))
@@ -148,6 +178,60 @@ gfx_music_player_t *gfx_music_player_new(const char *path)
    return p;
 }
 
+gfx_music_player_t *gfx_music_player_new(const char *path)
+{
+   return gfx_music_player_open(path, 0, false);
+}
+
+/* A root owns at most one current and one pending transport. Observer
+ * owners stay at stable addresses until their asynchronous retirement. */
+static void gfx_music_player_adopt(gfx_music_player_t *p)
+{
+   gfx_music_player_t *next = p->pending;
+   if (!next) return;
+   if (!retro_atomic_load_acquire_int(&next->bound))
+   {
+      if (retro_atomic_load_acquire_int(&next->references) == 1)
+      {
+         p->pending = NULL;
+         gfx_music_player_close(next);
+         p->seek_failed = true;
+         gfx_music_player_pause(p, p->paused);
+      }
+      return;
+   }
+   p->pending = NULL;
+   if (p->current) gfx_music_player_close(p->current);
+   else
+   {
+      retro_atomic_store_release_int(&p->active, 0);
+      gfx_music_gpu_close(p);
+      audio_driver_mixer_remove_stream_clocked(p->slot, p->voice, p->serial);
+   }
+   p->current = next;
+   gfx_music_player_pause(next, p->paused);
+}
+
+bool gfx_music_player_seek(gfx_music_player_t *p, int64_t target_us)
+{
+   gfx_music_player_t *next;
+   gfx_media_playback_state_t state;
+   bool paused;
+   if (!p || !gfx_music_player_state(p, &state) || !state.seekable) return false;
+   if (target_us < 0) target_us = 0;
+   if (target_us >= state.duration_us) target_us = state.duration_us - 1;
+   next = gfx_music_player_open(p->path, target_us, true);
+   if (!next) return false;
+   paused = p->paused;
+   if (p->pending) gfx_music_player_close(p->pending);
+   p->pending = NULL;
+   gfx_music_player_pause(p, true);
+   p->paused = paused;
+   p->pending = next;
+   p->seek_failed = false;
+   return true;
+}
+
 const char *gfx_music_player_path(const gfx_music_player_t *p)
 {
    return p ? p->path : NULL;
@@ -156,6 +240,13 @@ const char *gfx_music_player_path(const gfx_music_player_t *p)
 bool gfx_music_player_pause(gfx_music_player_t *p, bool paused)
 {
    size_t serial;
+   if (p && p->pending) { p->paused = paused; return true; }
+   if (p && p->current)
+   {
+      bool result = gfx_music_player_pause(p->current, paused);
+      if (result) p->paused = paused;
+      return result;
+   }
    if (!p || !retro_atomic_load_acquire_int(&p->bound)
          || !audio_mixer_voice_clock(p->voice, NULL, NULL, &serial)
          || serial != p->serial) return false;
@@ -168,11 +259,23 @@ bool gfx_music_player_state(gfx_music_player_t *p, gfx_media_playback_state_t *s
 {
    size_t frames;
    if (!p || !state) return false;
+   gfx_music_player_adopt(p);
+   if (p->current)
+   {
+      bool result = gfx_music_player_state(p->current, state);
+      state->seeking = p->pending != NULL;
+      state->paused = p->paused;
+      state->seek_failed = p->seek_failed;
+      return result;
+   }
    memset(state, 0, sizeof(*state));
-   state->dims = VIDEO_SCALE_PACK(GFX_MUSIC_VISUALIZER_WIDTH, GFX_MUSIC_VISUALIZER_HEIGHT);
+   state->seeking = p->pending != NULL;
+   state->seek_failed = p->seek_failed;
+   state->dims = p->dims;
    state->paused = p->paused;
    if (retro_atomic_load_acquire_int(&p->bound))
       state->duration_us = p->duration_us;
+   state->seekable = p->seekable && state->duration_us > 0;
    frames = retro_atomic_load_acquire_size(&p->published_frames);
    p->clock_frames += frames - p->last_published;
    p->last_published = frames;
@@ -198,35 +301,61 @@ static void gfx_music_player_shown(void *user, gfx_surface_t *surface, unsigned 
    }
    if (thumbnail->anim_surface != surface || !surface->handle) return;
    thumbnail->texture = surface->handle;
+   if (thumbnail->music_gpu)
+   {
+      gfx_music_gpu_retire((gfx_music_gpu_t*)thumbnail->music_gpu);
+      thumbnail->music_gpu = NULL;
+   }
    thumbnail->dims = surface->dims;
    thumbnail->alpha = 1.0f;
    retro_atomic_store_release_int(&thumbnail->status, GFX_THUMBNAIL_STATUS_AVAILABLE);
 }
 
 bool gfx_music_player_render(gfx_music_player_t *p,
-      uint32_t *pixels, size_t pitch, bool rgba)
+      uint32_t *pixels, size_t pitch, unsigned dims, bool rgba, int64_t now_us)
 {
-   return p && gfx_music_visualizer_render(p->visualizer, pixels, pitch, rgba);
+   if (p && p->current) return gfx_music_player_render(p->current, pixels, pitch, dims, rgba, now_us);
+   if (!p) return false;
+   if (p->dims != dims)
+   {
+      p->dims = dims;
+      gfx_music_visualizer_invalidate(p->visualizer);
+   }
+   gfx_music_visualizer_set_lod(p->visualizer, config_get_ptr()->bools.media_player_visualizer_lod);
+   return gfx_music_visualizer_render(p->visualizer, pixels, pitch, dims, rgba, now_us, p->paused);
 }
 
 void gfx_music_player_invalidate(gfx_music_player_t *p)
 {
-   if (p) gfx_music_visualizer_invalidate(p->visualizer);
+   if (p && p->current) gfx_music_player_invalidate(p->current);
+   else if (p) gfx_music_visualizer_invalidate(p->visualizer);
 }
 
-void gfx_music_player_poll(gfx_music_player_t *p, gfx_thumbnail_t *thumbnail)
+void gfx_music_player_poll(gfx_music_player_t *p, gfx_thumbnail_t *thumbnail,
+      unsigned dims, int64_t now_us)
 {
    gfx_surface_t *surface;
    uint32_t *pixels;
    bool changed;
    enum gfx_surface_submit_result result;
    if (!p || !thumbnail) return;
+   gfx_music_player_adopt(p);
+   if (p->current) { gfx_music_player_poll(p->current, thumbnail, dims, now_us); return; }
+   gfx_music_visualizer_set_lod(p->visualizer, config_get_ptr()->bools.media_player_visualizer_lod);
+   if (gfx_music_gpu_poll(p, thumbnail, dims)) return;
    surface = (gfx_surface_t*)thumbnail->anim_surface;
+   if (surface && surface->dims != dims)
+   {
+      /* The texture shown goes with its surface; the next frame replaces it. */
+      thumbnail->texture = 0;
+      retro_atomic_store_release_int(&thumbnail->status, GFX_THUMBNAIL_STATUS_PENDING);
+      gfx_surface_free(surface);
+      thumbnail->anim_surface = surface = NULL;
+   }
    if (!surface)
    {
       p->rgba = gfx_surface_wants_rgba();
-      surface = gfx_surface_new(VIDEO_SCALE_PACK(GFX_MUSIC_VISUALIZER_WIDTH,
-               GFX_MUSIC_VISUALIZER_HEIGHT), 1, IMAGE_PIXFMT_8888,
+      surface = gfx_surface_new(dims, 1, IMAGE_PIXFMT_8888,
             TEXTURE_FILTER_LINEAR, gfx_music_player_shown, thumbnail);
       if (!surface) return;
       surface->padded = 1;
@@ -235,8 +364,14 @@ void gfx_music_player_poll(gfx_music_player_t *p, gfx_thumbnail_t *thumbnail)
    if (!gfx_surface_slot_writable(surface, 0)) return;
    pixels = gfx_surface_slot_begin(surface, 0);
    if (!pixels) return;
+   if (p->dims != dims)
+   {
+      p->dims = dims;
+      gfx_music_visualizer_invalidate(p->visualizer);
+   }
+   gfx_music_visualizer_set_lod(p->visualizer, config_get_ptr()->bools.media_player_visualizer_lod);
    changed = gfx_music_visualizer_render(p->visualizer, pixels,
-         surface->pitch[0], p->rgba);
+         surface->pitch[0], dims, p->rgba, now_us, p->paused);
    gfx_surface_slot_end(surface, 0);
    if (!changed) return;
    result = gfx_surface_submit(surface, 0, p->rgba);
@@ -244,4 +379,53 @@ void gfx_music_player_poll(gfx_music_player_t *p, gfx_thumbnail_t *thumbnail)
       gfx_music_player_shown(thumbnail, surface, 0);
    else if (result != GFX_SURFACE_SUBMIT_QUEUED)
       gfx_music_visualizer_invalidate(p->visualizer);
+}
+
+static void gfx_music_gpu_close(gfx_music_player_t *p)
+{
+   if (p->gpu) gfx_music_gpu_retire(p->gpu);
+   p->gpu = NULL;
+}
+
+static bool gfx_music_gpu_poll(gfx_music_player_t *p, gfx_thumbnail_t *thumbnail,
+      unsigned dims)
+{
+   uintptr_t texture = 0;
+   int status;
+   if (p->gpu_disabled) return false;
+   if (!p->gpu)
+   {
+      if (thumbnail->anim_surface) return false;
+      p->gpu = gfx_music_gpu_create(p->visualizer, p,
+            gfx_music_player_retain, gfx_music_player_release);
+      if (!p->gpu) { p->gpu_disabled = true; return false; }
+   }
+   status = gfx_music_gpu_tick(p->gpu, dims, p->paused,
+         gfx_surface_wants_rgba(), config_get_ptr()->uints.media_player_visualizer_resolution != 0,
+         &texture);
+   if (status < 0)
+   {
+      gfx_music_gpu_close(p);
+      p->gpu_disabled = true;
+      thumbnail->texture = 0;
+      retro_atomic_store_release_int(&thumbnail->status, GFX_THUMBNAIL_STATUS_PENDING);
+      gfx_music_visualizer_invalidate(p->visualizer);
+      return false;
+   }
+   if (texture)
+   {
+      gfx_music_gpu_t *previous = (gfx_music_gpu_t*)thumbnail->music_gpu;
+      p->dims = dims;
+      thumbnail->texture = texture;
+      if (previous != p->gpu)
+      {
+         gfx_music_gpu_hold(p->gpu);
+         thumbnail->music_gpu = p->gpu;
+         if (previous) gfx_music_gpu_retire(previous);
+      }
+      thumbnail->dims = dims;
+      thumbnail->alpha = 1.0f;
+      retro_atomic_store_release_int(&thumbnail->status, GFX_THUMBNAIL_STATUS_AVAILABLE);
+   }
+   return true;
 }

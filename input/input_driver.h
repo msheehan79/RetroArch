@@ -293,11 +293,18 @@ struct bsv_movie
 
    uint8_t checkpoint_compression, checkpoint_encoding;
 
+   /* The two newest checkpoint states: each buffer's capacity and the
+    * size of the state it holds */
    uint8_t *last_save, *cur_save;
+   size_t last_save_cap, cur_save_cap;
    size_t last_save_size, cur_save_size;
    /* How far the file is known to reach while recording; UINT64_MAX
     * when it is not known, after a write from somewhere else */
    uint64_t write_end;
+   /* Where the stream lends the raw state of the checkpoint that is
+    * ready, while ckpt_lent: the core takes it from there */
+   int64_t ckpt_lent_pos;
+   size_t ckpt_lent_size;
 
    /* A checkpoint's encoding [0] and compression [1] buffers, and the
     * statestream encoder's superblock list and padded tail block [2],
@@ -306,6 +313,7 @@ struct bsv_movie
    size_t ckpt_scratch_cap[3];
 
    bool cur_save_valid;
+   bool ckpt_lent;
 };
 
 typedef struct bsv_movie bsv_movie_t;
@@ -1023,30 +1031,16 @@ typedef struct
    retro_bits_512_t keyboard_mapping_bits;    /* bool alignment */
    input_game_focus_state_t game_focus_state; /* bool alignment */
 
-   /* Cached sensor values — written once per frame in input_driver_poll()
-    * on the main thread, read by shader backends on the video thread.
-    * Not formally synchronized; relies on single-writer/single-reader
-    * float stores being practically atomic on ARM/x86. Worst case is
-    * a single stale frame of sensor data. */
-   float sensor_gyroscope_cache[3];
-   float sensor_accelerometer_cache[3];
-
-   /* Accelerometer rest position capture state.
-    * Same thread-safety model as the caches above:
-    * written on the main thread, read by shader backends
-    * on the video thread. */
+   /* Accelerometer rest position capture, the main thread's own. */
    float sensor_accelerometer_rest[3];
    float rest_accum[3];
    unsigned rest_sample_count;
    bool rest_capturing;
-   /* Set from the shader backends' pass builders (video thread under
-    * the threaded wrapper) through
-    * input_driver_set_shader_uses_sensors(), read by the poll's
-    * demand check on the main thread: atomic with release/acquire,
-    * not a plain bool. */
-   retro_atomic_int_t shader_uses_sensors;
-   /* The sensor caches below, as the shader backends read them each
-    * frame from the video thread (input_sensor_snap.h). */
+   /* Live shader readers of sensors: GLSL shaders, slang passes.
+    * Counted on the video thread, read by the poll. */
+   retro_atomic_int_t shader_sensor_readers;
+   /* What the poll publishes for the shader backends, filled and read
+    * where it lies (input_sensor_snap.h). */
    input_sensor_snap_t sensor_snap;
    bool frontend_sensors_enabled;
    /* The snapshot shaders read holds noughts and no shader reads
@@ -1136,6 +1130,18 @@ bool input_driver_set_rumble_gain(
          unsigned gain,
          unsigned input_max_users);
 
+/* A shader reader of sensors comes and goes; from the video thread. */
+void input_driver_shader_sensors_ref(void);
+void input_driver_shader_sensors_unref(void);
+/* *@counted readers, counted by the caller, brought to @n */
+void input_driver_shader_sensors_sync(unsigned *counted, unsigned n);
+
+/* The sensor snapshot for video frame @frame, nine floats at the
+ * INPUT_SENSOR_SNAP_* offsets: the newest at the frame's first borrow,
+ * the same for the rest of it, lent until a borrow for another frame.
+ * One reader: the video thread. */
+const float *input_driver_sensor_snapshot_borrow(uint64_t frame);
+
 /**
  * Sets the sensor state.
  *
@@ -1150,17 +1156,6 @@ bool input_driver_set_rumble_gain(
  *
  * @return true if the sensor state has been successfully set
  **/
-/* Release-stores the shader-demand latch; callable from the shader
- * backends on the video thread. */
-void input_driver_set_shader_uses_sensors(bool uses);
-
-/* Seqlock read of the poll-published sensor snapshot: gyroscope,
- * accelerometer and accelerometer-rest vec3s, coherent as a set.
- * For the shader backends' per-frame uniform uploads on the video
- * thread; converges immediately on the main thread. */
-void input_driver_read_sensor_snapshot(float *gyro3,
-      float *accel3, float *rest3);
-
 bool input_driver_set_sensor(
          unsigned port, bool sensors_enable,
          enum retro_sensor_action action, unsigned rate);
@@ -1374,6 +1369,9 @@ bool input_driver_game_focus_core_requested(void);
 bool input_driver_overlay_alive(void);
 bool input_driver_overlay_takes_input(void);
 bool input_driver_overlay_active_page(void);
+/* An overlay page is up and drawn: enabled, not hidden for a pen or a
+ * connected controller. */
+bool input_driver_overlay_shown(void);
 /* Whatever is down now is held back, control by control, until each is
  * let go: from the core (its buttons, keys, mouse and lightgun buttons
  * and the pointer press) and from what the run loop and the menu see
@@ -2481,6 +2479,8 @@ bool input_key_pressed(int key, bool keyboard_pressed);
 
 bool input_set_rumble_state(unsigned port,
       enum retro_rumble_effect effect, uint16_t strength);
+/* By instance slot (core_instance.h); slot 0's is the function itself. */
+extern const retro_set_rumble_state_t input_set_rumble_state_slot[];
 
 /* The device registry (input_registry.h): which controllers there are
  * and which have been here before. It mirrors what the joypad drivers
@@ -2527,6 +2527,9 @@ bool input_set_sensor_state(unsigned port,
 bool input_core_set_sensor_state(unsigned port,
       enum retro_sensor_action action, unsigned rate);
 float input_core_get_sensor_state(unsigned port, unsigned id);
+/* By instance slot (core_instance.h); slot 0's is the function itself. */
+extern const retro_set_sensor_state_t input_core_set_sensor_state_slot[];
+extern const retro_sensor_get_input_t input_core_get_sensor_state_slot[];
 
 void *input_driver_init_wrap(input_driver_t *input, const char *name);
 

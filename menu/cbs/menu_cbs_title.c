@@ -1124,7 +1124,7 @@ static int action_get_title_input_binds_list(
    return 0;
 }
 
-#if defined(HAVE_VIDEO_WINDOWS) && !defined(ANDROID)
+#if defined(HAVE_VIDEO_WINDOWS) && !defined(VIDEO_WINDOWS_PLACED)
 static int action_get_title_video_screen_settings_list(
       const char *path, const char *label,
       unsigned menu_type, char *s, size_t len)
@@ -1133,6 +1133,18 @@ static int action_get_title_video_screen_settings_list(
    if (screen < RETRO_VIDEO_VIEWS_MAX)
       snprintf(s, len, msg_hash_to_str(
                MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_SETTINGS), screen + 1);
+   return 0;
+}
+#endif
+
+#ifdef HAVE_VIDEO_WINDOWS
+/* A display's HDR page: the display's key, its path */
+static int action_get_title_video_hdr_display_settings_list(
+      const char *path, const char *label,
+      unsigned menu_type, char *s, size_t len)
+{
+   if (path)
+      strlcpy(s, path, len);
    return 0;
 }
 #endif
@@ -1192,9 +1204,13 @@ static int menu_cbs_init_bind_title_compare_label(menu_file_list_cbs_t *cbs,
          action_get_title_core_options_list},
       {MENU_ENUM_LABEL_DEFERRED_USER_BINDS_LIST,
          action_get_title_input_binds_list},
-#if defined(HAVE_VIDEO_WINDOWS) && !defined(ANDROID)
+#if defined(HAVE_VIDEO_WINDOWS) && !defined(VIDEO_WINDOWS_PLACED)
       {MENU_ENUM_LABEL_DEFERRED_VIDEO_SCREEN_SETTINGS_LIST,
          action_get_title_video_screen_settings_list},
+#endif
+#ifdef HAVE_VIDEO_WINDOWS
+      {MENU_ENUM_LABEL_DEFERRED_VIDEO_HDR_DISPLAY_SETTINGS_LIST,
+         action_get_title_video_hdr_display_settings_list},
 #endif
 #ifdef HAVE_CHEEVOS
       {MENU_ENUM_LABEL_DEFERRED_ACHIEVEMENTS_SUBMENU_LIST,

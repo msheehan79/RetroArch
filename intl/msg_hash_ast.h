@@ -324,6 +324,7 @@ static const struct
    char s_906aff13[4];
    char s_006dbffd[4];
    char s_d3574e33[12];
+   char s_20999a54[20];
    char s_9da5609f[16];
    char s_8d3a8b68[6];
    char s_e5b971a0[8];
@@ -777,6 +778,7 @@ static const struct
    char s_020e2bc5[25];
    char s_59f183c8[32];
    char s_59f183c9[30];
+   char s_3def6a45[7];
    char s_14ed14d0[7];
    char s_1fba8831[37];
    char s_ff960910[20];
@@ -1406,6 +1408,7 @@ static const struct
    "Non",
    "Non",
    "Iconu doble",
+   "Resoluci\303\263n interna",
    "Men\303\272 principal",
    "Men\303\272",
    "Siempre",
@@ -1861,6 +1864,7 @@ static const struct
    "Llargor de la pantalla completa",
    "Altor de la pantalla completa",
    "Brillu",
+   "Brillu",
    "Color del fondu de los avisos (Azul)",
    "Fondu de los avisos",
    "Color del fondu de los avisos (Verde)",
@@ -2219,7 +2223,7 @@ static const struct
  * compiler that pads this struct fails here instead of
  * misindexing at runtime. */
 typedef char msg_hash_ast_blob_check[
-      (sizeof(msg_hash_ast_blob) == (25847u
+      (sizeof(msg_hash_ast_blob) == (25874u
 #ifdef HAVE_MIST
        + 20u
 #endif
@@ -2617,6 +2621,7 @@ static const msg_hash_id_t msg_hash_ast_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MATERIALUI_THUMBNAIL_VIEW_LANDSCAPE_DISABLED,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MATERIALUI_THUMBNAIL_VIEW_PORTRAIT_DISABLED,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MATERIALUI_THUMBNAIL_VIEW_PORTRAIT_DUAL_ICON,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEDIA_PLAYER_VISUALIZER_RESOLUTION,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MENU_ADD_CONTENT_ENTRY_DISPLAY_MAIN_TAB,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MENU_DRIVER,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MENU_FILE_BROWSER_EXTENSION_DISPLAY_ALWAYS,
@@ -3070,6 +3075,7 @@ static const msg_hash_id_t msg_hash_ast_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_FULLSCREEN_MODE_SETTINGS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_FULLSCREEN_X,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_FULLSCREEN_Y,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_PAPER_WHITE_NITS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_PAPER_WHITE_NITS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_MESSAGE_BGCOLOR_BLUE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_MESSAGE_BGCOLOR_ENABLE,

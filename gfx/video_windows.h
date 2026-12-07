@@ -16,7 +16,10 @@
 #ifndef __VIDEO_WINDOWS_H
 #define __VIDEO_WINDOWS_H
 
+#include <retro_inline.h>
+
 #include "video_views.h"
+#include "video_hdr_metadata.h"
 
 RETRO_BEGIN_DECLS
 
@@ -33,6 +36,11 @@ enum video_window_mode
 /* video_screen%u_display's value for a screen shown in the main window,
  * on the desktop */
 #define VIDEO_WINDOW_DISPLAY_MAIN "main"
+
+/* video_screen%u_display's value for a screen shown on a display of its
+ * own and in the main window too: placement's Auto display unless that
+ * is RetroArch's own, else another; Auto's monitor on the desktop */
+#define VIDEO_WINDOW_DISPLAY_BOTH "both"
 
 /* video_menu_follows below this: the screen the menu goes with, 0 for
  * Game Screen 1; this value: a display of the menu's own */
@@ -62,7 +70,18 @@ typedef struct video_window_settings
    bool fullscreen;
    /* @pos was set, by the user or a window's move; (0,0) is a place */
    bool pos_set;
+   /* A separate screen shown in the main window too (Both) */
+   bool both;
 } video_window_settings_t;
+
+/* A platform whose game screens go to its displays by placement - a
+ * Presentation on a display other than RetroArch's, the menu and the
+ * notifications with them (video_windows_place()) - rather than to
+ * desktop windows of their own: Android's displays, the 3DS's two
+ * screens */
+#if defined(ANDROID) || defined(_3DS)
+#define VIDEO_WINDOWS_PLACED 1
+#endif
 
 enum video_window_native_kind
 {
@@ -331,17 +350,27 @@ typedef struct video_window_display
    bool refused;
    /* The platform's default display: Android's DEFAULT_DISPLAY */
    bool is_default;
+   /* Touches on it reach RetroArch's windows there: a touch screen or
+    * a pen digitizer is on it */
+   bool touch;
    /* A video_window_display_type */
    unsigned char type;
    /* A desktop monitor: a screen sent there gets a window of its own,
     * and nothing is placed (video_windows_resolve()) */
    bool monitor;
+   /* Can show HDR there now (Win32: Windows HDR on; Android: the
+    * panel supports HDR) */
+   bool hdr;
+   /* The platform said whether it can */
+   bool hdr_known;
    char name[VIDEO_WINDOW_DISPLAY_NAME_SIZE];
    /* The product's name; empty where unknown */
    char model[VIDEO_WINDOW_DISPLAY_MODEL_SIZE];
    /* VIDEO_SCALE_PACK of its size in the platform's logical pixels,
     * 0 where unknown */
    unsigned dims;
+   /* VIDEO_POS_PACK of its top left on the desktop, where @monitor */
+   unsigned pos;
 } video_window_display_t;
 
 /* The UI drawn over the screens, as placement sends it to a window */
@@ -349,17 +378,22 @@ enum video_window_ui_layer
 {
    VIDEO_WINDOW_UI_MENU = 0,
    VIDEO_WINDOW_UI_NOTIFICATIONS,
+   /* The overlay, across the whole window, on a built-in touch panel
+    * whose touches are then the overlay's (input_overlay_touch_screen) */
+   VIDEO_WINDOW_UI_OVERLAY,
    VIDEO_WINDOW_UI_LAYERS
 };
 
 #define VIDEO_WINDOW_UI_BIT(layer) (1u << (layer))
 
 /* Of @layers, VIDEO_WINDOW_UI_BIT()s, those with something to draw: the
- * menu while open, the notifications as VIDEO_VIEWS_UI_WANTED() asks.
- * A macro, so @widgets is asked last. */
-#define VIDEO_WINDOW_UI_DRAWN(layers, menu, msg, statistics, widgets) \
+ * menu while open, the overlay while shown, the notifications as
+ * VIDEO_VIEWS_UI_WANTED() asks. A macro, so @widgets is asked last. */
+#define VIDEO_WINDOW_UI_DRAWN(layers, menu, overlay, msg, statistics, widgets) \
    (  ((((layers) & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_MENU)) && (menu)) \
          ? VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_MENU) : 0u) \
+    | ((((layers) & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_OVERLAY)) && (overlay)) \
+         ? VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_OVERLAY) : 0u) \
     | (VIDEO_VIEWS_UI_WANTED((layers) \
             & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_NOTIFICATIONS), \
             0, msg, statistics, widgets) \
@@ -398,9 +432,24 @@ typedef struct video_windows_place_in
    retro_time_t now;
    bool mapless;
    bool menu_open;
+   /* The overlay is shown and Overlay on Touch Screen is on: it goes on
+    * a built-in touch panel's Presentation, one of its own if need be */
+   bool overlay;
+   /* RetroArch's window cannot move to another display (the 3DS's top
+    * screen): it stays on its own, the others taking the Presentation */
+   bool fixed;
    /* A staged content load is under way (content_switching) */
    bool switching;
 } video_windows_place_in_t;
+
+/* The listed displays' HDR values, by ordinal */
+typedef struct video_windows_hdr
+{
+   /* Ordinal n's at n - 1, for those in @listed */
+   video_hdr_values_t display[VIDEO_WINDOW_DISPLAYS_MAX];
+   /* The listed ordinals' VIDEO_WINDOWS_ORDINAL_BIT()s */
+   unsigned listed;
+} video_windows_hdr_t;
 
 /* Where the screens, the menu and the notifications go, by display
  * ordinal */
@@ -418,8 +467,11 @@ typedef struct video_windows_route
    unsigned display;
    /* A bit a screen: those on the Presentation */
    unsigned screens;
-   /* A bit a screen: those shown in the main window */
+   /* A bit a screen: those shown in the main window; with @screens,
+    * those shown in both (Both) */
    unsigned main_screens;
+   /* A bit a screen: those set to Both */
+   unsigned both;
    /* VIDEO_WINDOW_UI_BIT()s: the layers drawn in the Presentation's
     * window; the menu's counted as if open */
    unsigned ui;
@@ -433,8 +485,12 @@ typedef struct video_windows_route
    unsigned move_seq;
    /* A bit per listed ordinal (bit 0 = ordinal 1) */
    unsigned present;
+   /* With @monitors: the screen window @ui's layers go to, 0 for none
+    * (video_windows_overlay_window()) */
+   unsigned ui_window;
    /* Screens whose Display names a listed monitor */
    unsigned named;
+   video_windows_hdr_t hdr;
    /* The main window has nothing to show: the idle logo */
    bool logo;
    /* From video_windows_resolve(): @screens are those with a window of
@@ -482,6 +538,25 @@ typedef struct video_windows_host
    unsigned num_screens;
    bool switching;
    bool mapless;
+   /* What the last settled route was placed from: a frame with all of
+    * it again keeps that route (video_windows_place()) */
+   struct
+   {
+      video_window_display_t displays[VIDEO_WINDOW_DISPLAYS_MAX];
+      char screen_display[RETRO_VIDEO_VIEWS_MAX][VIDEO_WINDOW_DISPLAY_NAME_SIZE];
+      char menu_display[VIDEO_WINDOW_DISPLAY_NAME_SIZE];
+      unsigned count;
+      unsigned menu_follows;
+      unsigned notifications;
+      unsigned num_screens;
+      unsigned shown;
+      bool mapless;
+      bool menu_open;
+      bool overlay;
+      bool fixed;
+      bool switching;
+      bool valid;
+   } placed;
 } video_windows_host_t;
 
 /* Where a UI layer is drawn this frame */
@@ -504,6 +579,8 @@ typedef struct video_windows_frame
    video_window_settings_t settings[RETRO_VIDEO_VIEWS_MAX];
    video_windows_plan_t plan;
    unsigned core_dims;
+   /* Changes whenever core does */
+   unsigned core_gen;
    /* Count video_driver_restore_windows(), and the retries
     * (video_driver_retry_windows() and each restore) */
    unsigned restore;
@@ -543,7 +620,22 @@ typedef struct video_windows_frame
    bool stretch;
    bool scale_integer;
    bool swap_eyes;
+   /* The route's, and Video > HDR's: video_windows_hdr_values() */
+   video_windows_hdr_t hdr;
+   video_hdr_values_t hdr_unlisted;
 } video_windows_frame_t;
+
+/* The values for a window made on @frame's display @ordinal (held
+ * made[].monitor on monitors, the Presentation's display): that
+ * display's, else Video > HDR's (0, or one not listed). Any thread. */
+static INLINE const video_hdr_values_t *video_windows_hdr_values(
+      const video_windows_frame_t *frame, unsigned ordinal)
+{
+   if (     ordinal && ordinal <= VIDEO_WINDOW_DISPLAYS_MAX
+         && (frame->hdr.listed & VIDEO_WINDOWS_ORDINAL_BIT(ordinal)))
+      return &frame->hdr.display[ordinal - 1];
+   return &frame->hdr_unlisted;
+}
 
 /* Any thread; zero means the lifetime counter is exhausted. */
 unsigned video_driver_window_generation(void);
@@ -564,8 +656,12 @@ void video_windows_display_key(const video_window_display_t *displays,
       unsigned index, char *out, size_t size);
 
 /* App thread, each frame windows are on: where the screens, the menu
- * and notifications go, and RetroArch's moves. Pure. */
-void video_windows_place(video_windows_host_t *host,
+ * and notifications go, and RetroArch's moves, into @out, which holds
+ * the route this host last placed. A frame whose inputs are those the
+ * last settled route was placed from - no move, Presentation made
+ * first or display kept under way - leaves it as it is and returns
+ * false; true when it was placed again. Pure. */
+bool video_windows_place(video_windows_host_t *host,
       const video_windows_place_in_t *in, video_windows_route_t *out);
 
 /* Desktop, a frame's worth: Game Screen N's own window and its monitor
@@ -580,6 +676,16 @@ void video_windows_resolve(const video_window_display_t *displays,
       const char (*screen_display)[VIDEO_WINDOW_DISPLAY_NAME_SIZE],
       const video_window_settings_t *settings,
       video_windows_route_t *out);
+
+/* Desktop: the own window the overlay goes to with "Overlay on Touch
+ * Screen", as video_windows_resolve() routed @r: the lowest of the
+ * content's @num_screens past Game Screen 1 on a touch monitor other
+ * than RetroArch's own - its Display's, Auto's, else the one its saved
+ * bounds' centre is on. Its window id is its screen's; 0 for none.
+ * Pure. */
+unsigned video_windows_overlay_window(const video_window_display_t *displays,
+      unsigned count, const video_window_settings_t *settings,
+      const video_windows_route_t *r, unsigned num_screens);
 
 /* A window id for Game Screen 1's own window, whose id 0 is the main
  * window's: the first past the content's screens, else one no screen
@@ -726,6 +832,19 @@ void video_driver_publish_window_layout(unsigned window,
  * for that window, bounds and focus included; NULL for no window. */
 video_views_layout_t *video_driver_lend_window_layout(unsigned window);
 
+/* As the lend above, with the slot laid out for @screens of @frame at
+ * @dims (video_driver_window_layout_screens()); a slot already laid out
+ * from the same is handed back as it is, and holds @frame's core map
+ * for the publish, which then copies none. */
+video_views_layout_t *video_driver_window_layout_lent(
+      const video_windows_frame_t *frame, unsigned window,
+      unsigned screens, unsigned dims);
+
+/* As the lend above, with the slot emptied to a layout of @dims with no
+ * placements, which maps every touch off-screen. */
+video_views_layout_t *video_driver_window_layout_blank(unsigned window,
+      unsigned dims);
+
 /* The context's thread: window @window, showing @screens, was left at
  * @dims, and at @pos where @moved, while made for edit count @edit;
  * latest wins. The main thread drops it after a later edit. */
@@ -766,6 +885,13 @@ bool video_driver_translate_window_point(unsigned window,
  * @generation; false once it is closed or made again. */
 bool video_driver_window_live(unsigned window, unsigned generation);
 
+/* Main thread: a point in screen window @window, -0x7fff to 0x7fff
+ * across the whole window, -0x8000 off it, while the overlay is drawn
+ * there across it (VIDEO_WINDOW_UI_OVERLAY); false otherwise or unless
+ * its last published layout is of @generation. */
+bool video_driver_window_overlay_point(unsigned window,
+      unsigned generation, int x, int y, uint32_t *result);
+
 /* App thread: the display window @window has drawn on since it was
  * made, 0 while it has not or is gone, or has not drawn since the
  * snapshots last asked for it differently; its client size in *@dims
@@ -799,6 +925,21 @@ typedef struct video_windows_held
    /* Set by video_windows_steps(): live ids to update() this frame */
    unsigned update;
 } video_windows_held_t;
+
+/* Window @w's values by the display it was made on: the Presentation's,
+ * else on monitors held->made[w].monitor where known, else Video > HDR's.
+ * Any thread. */
+static INLINE const video_hdr_values_t *video_windows_held_hdr_values(
+      const video_windows_frame_t *frame,
+      const video_windows_held_t *held, unsigned w)
+{
+   unsigned ordinal = 0;
+   if (frame->display)
+      ordinal = held->display[w];
+   else if (held->made_known & (1u << w))
+      ordinal = held->made[w].monitor;
+   return video_windows_hdr_values(frame, ordinal);
+}
 
 /* @frame's ids with screens, UI layers or a keep, a bit an id: those
  * it wants a window for, or holds one for (a keep). Pure, any thread. */

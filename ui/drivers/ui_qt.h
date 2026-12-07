@@ -48,6 +48,8 @@
 #include <QSortFilterProxyModel>
 #include <QBitArray>
 #include <QDir>
+/* moc for Qt 6 needs the whole type behind a QList<QDockWidget*> slot */
+#include <QDockWidget>
 #include <QThread>
 #include <QMutex>
 #include <QWaitCondition>
@@ -95,7 +97,6 @@ class QTableWidgetItem;
 class QTreeWidgetItem;
 struct file_list;
 class QResizeEvent;
-class QDockWidget;
 class QComboBox;
 class QPushButton;
 class QToolButton;
@@ -461,6 +462,19 @@ private:
    QLabel *m_statusLabel;
 };
 
+/* The window cycle's application-wide event filter (see
+ * MainWindow::windowCycleEvent). No signals or slots, so no moc. */
+class MainWindow;
+class WindowCycleFilter : public QObject
+{
+public:
+   WindowCycleFilter(MainWindow *window);
+protected:
+   bool eventFilter(QObject *obj, QEvent *event);
+private:
+   MainWindow *m_window;
+};
+
 class MainWindow : public QMainWindow
 {
    Q_OBJECT
@@ -585,6 +599,7 @@ public slots:
    void initContentTableWidget();
    void onViewClosedDocksAboutToShow();
    void onShortcutButtonClicked();
+   void toggleWindowCycle(bool fromRetroArch);
    void refreshShortcutButtons();
    void layoutShortcutButtons();
    void snapShortcutDockHeight();
@@ -619,6 +634,8 @@ public slots:
    void onGotReloadPlaylists();
    void onGotReloadShaderParams();
    void onGotReloadCoreOptions();
+   void onCoreOptionsChanged();
+   void updateQuickMenuOpacity();
    void showWelcomeScreen();
    /* Write the window's persistent state (geometry, last tab, view and
     * thumbnail type, zoom) into settings_t. Called from closeEvent and
@@ -659,6 +676,7 @@ public slots:
    void onThumbnailDropped(const QImage &image, ThumbnailType type);
 
 private slots:
+   void onCycleReturnFocus();
    void onLoadCoreClicked(const QString &contentPath = QString());
    void onUnloadCoreMenuAction();
    void onTimeout();
@@ -840,11 +858,16 @@ private:
    unsigned m_failedThumbnails;
    bool m_playlistThumbnailDownloadWasCanceled;
    bool m_hasBeenShown;
+   float m_quickMenuOpacity;
+   QPointer<QWidget> m_windowCycleActiveQuickWindow;
+   QPointer<QWidget> m_windowCycleClosedWindow;
    bool m_fileBrowserInitialized;
    QString m_pendingDirScrollPath;
 
    QTimer *m_thumbnailTimer;
    QTimer *m_persistTimer;
+   QTimer *m_cycleFocusTimer;
+   WindowCycleFilter *m_windowCycleFilter;
    GridItem m_gridItem;
    BrowserType m_currentBrowser;
    QRegularExpression m_searchRegularExpression;
@@ -860,6 +883,10 @@ protected:
    void moveEvent(QMoveEvent *event);
    void showEvent(QShowEvent *event);
    bool eventFilter(QObject *obj, QEvent *event);
+   friend class WindowCycleFilter;
+   bool windowCycleEvent(QObject *obj, QEvent *event);
+   QWidget *cycleWidget(enum companion_cycle_window window);
+   enum companion_cycle_window cycleWindowOf(const QObject *obj);
 };
 
 Q_DECLARE_METATYPE(ThumbnailWidget)

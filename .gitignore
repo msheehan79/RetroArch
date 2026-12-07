@@ -34,6 +34,7 @@ gmon.out
 /retroarch
 /retroarch.cfg
 /retroarch.exe
+/retroarch*.objs
 /retroarch_debug.exe
 /config.h
 /config.mk
@@ -293,6 +294,9 @@ samples/tasks/pl_thumbnail_match/fixture/
 samples/gfx/gfx_thumbnail_anim/lookup-fixture/
 libretro-common/test/formats/rxml_oom_test
 libretro-common/test/formats/rxml_write_test
+libretro-common/test/formats/rjson_oom_test
+libretro-common/test/formats/rjson_oom_test_clang
+libretro-common/test/formats/rjson_lent_test
 samples/**/*_test_*
 samples/input/joypad_bridge_checked/rwebpad_checked_test.js
 samples/input/joypad_bridge_checked/mfi_extract.inc
@@ -414,6 +418,7 @@ samples/gfx/set_rotation_deferred/set_rotation_driver.h
 samples/gfx/window_fit/window_fit_driver.h
 samples/input/wayland_locked_motion/locked_motion_driver.h
 samples/input/wayland_read_pipe/read_pipe_driver.h
+samples/tasks/core_load_check/core_path_driver.h
 
 # os/wiiu/slang host tool
 /os/wiiu/slang/slang-cafe

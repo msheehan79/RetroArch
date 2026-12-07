@@ -34,7 +34,26 @@
  * block finishes - so the value only decides how long a device that
  * has stopped consuming takes to be noticed.  Matches the flat
  * bail-out timeouts in sdl2_audio.c and wasapi.c. */
+#ifndef OPENSL_STALL_TIMEOUT_US
 #define OPENSL_STALL_TIMEOUT_US 256000
+#endif
+
+/* Audio the core may hand a restarted player that plays none of it
+ * before the player is taken for lost: a slow output coming back
+ * (Bluetooth, an HDMI resync) plays within it. Counted in the frames
+ * handed over, so no clock is read. */
+#define OPENSL_LOST_MS     1000
+/* Players opened in turn for one lost track before the driver gives
+ * up until the next stop and start. */
+#define OPENSL_REOPEN_MAX  3
+
+#define SL_FLAG_WAS_STOPPED (1u << 0)
+#define SL_FLAG_RESTARTED   (1u << 1)
+#define SL_FLAG_REOPENED    (1u << 2)
+#define SL_FLAG_LOST        (1u << 3)
+#define SL_FLAG_STALLED     (1u << 4)
+
+#define SL_BLOCK(sl, i) ((sl)->buffer_chunk + (size_t)(i) * (sl)->buf_size)
 
 /* Helper macros, COM-style. */
 #define SLObjectItf_Realize(a, ...) ((*(a))->Realize(a, __VA_ARGS__))
@@ -49,8 +68,9 @@
 
 typedef struct sl
 {
-   uint8_t **buffer;
+   /* The blocks, one arena: block i at i * buf_size. */
    uint8_t *buffer_chunk;
+   retro_atomic_int_t *reinit_request;
 
    SLObjectItf engine_object;
    SLEngineItf engine;
@@ -74,6 +94,11 @@ typedef struct sl
    unsigned channels;
    bool nonblock;
    bool is_paused;
+   unsigned flags;
+   size_t consumed_at_start;
+   size_t stall_mark;
+   size_t dropped;
+   size_t lost_bytes;
 } sl_t;
 
 /* What the callback reaches.  Android dispatches into a player after
@@ -111,6 +136,9 @@ typedef struct sl_shared
     * play next and goes quiet until the writer enqueues again. */
    retro_atomic_size_t underruns;
    unsigned frames_per_block;
+   /* Players opened for a lost track since one last played; kept
+    * across the free and init that open them. */
+   unsigned reopens;
    bool park_ready;
 } sl_shared_t;
 
@@ -200,7 +228,6 @@ static void sl_free(void *data)
 
    /* sl_shared.park is not freed here: the callback that outlives the
     * player notifies it. It is initialized once and reused. */
-   free(sl->buffer);
    free(sl->buffer_chunk);
    free(sl);
 }
@@ -228,6 +255,10 @@ static void *sl_init(const char *device, unsigned rate, unsigned latency,
    (void)device;
    if (!sl)
       goto error;
+
+   sl->reinit_request = &audio_state_get_ptr()->reinit_request;
+   if (sl_shared.reopens)
+      sl->flags |= SL_FLAG_REOPENED;
 
    /* calloc zero-fill is not a portable initializer for an atomic -
     * initialize it explicitly before anything can touch it. */
@@ -387,18 +418,12 @@ static void *sl_init(const char *device, unsigned rate, unsigned latency,
    GOTO_IF_FAIL(SLObjectItf_Realize(sl->buffer_queue_object, SL_BOOLEAN_FALSE));
 
    sl->buf_size               = frames_per_block * frame_size;
+   sl->lost_bytes             = (size_t)rate * OPENSL_LOST_MS / 1000 * frame_size;
    sl_shared.frames_per_block = frames_per_block;
-
-   sl->buffer       = (uint8_t**)calloc(sizeof(uint8_t*), sl->buf_count);
-   if (!sl->buffer)
-      goto error;
 
    sl->buffer_chunk = (uint8_t*)calloc(sl->buf_count, sl->buf_size);
    if (!sl->buffer_chunk)
       goto error;
-
-   for (i = 0; i < sl->buf_count; i++)
-      sl->buffer[i] = sl->buffer_chunk + i * sl->buf_size;
 
    RARCH_LOG("[OpenSL] Setting audio latency: Block size = %u, Blocks = %u, Total = %u...\n",
          sl->buf_size, sl->buf_count, sl->buf_size * sl->buf_count);
@@ -420,7 +445,7 @@ static void *sl_init(const char *device, unsigned rate, unsigned latency,
    sl->buffer_index       = 0;
 
    for (i = 0; i < sl->buf_count; i++)
-      (*sl->buffer_queue)->Enqueue(sl->buffer_queue, sl->buffer[i], sl->buf_size);
+      (*sl->buffer_queue)->Enqueue(sl->buffer_queue, SL_BLOCK(sl, i), sl->buf_size);
 
    GOTO_IF_FAIL(SLObjectItf_GetInterface(sl->buffer_queue_object, SL_IID_PLAY, &sl->player));
    GOTO_IF_FAIL(SLPlayItf_SetPlayState(sl->player, SL_PLAYSTATE_PLAYING));
@@ -438,6 +463,8 @@ static bool sl_stop(void *data)
    sl_t      *sl = (sl_t*)data;
    sl->is_paused = (SLPlayItf_SetPlayState(sl->player, SL_PLAYSTATE_STOPPED)
          == SL_RESULT_SUCCESS) ? true : false;
+   if (sl->is_paused)
+      sl->flags |= SL_FLAG_WAS_STOPPED;
 
    return sl->is_paused ? true : false;
 }
@@ -462,6 +489,15 @@ static bool sl_start(void *data, bool is_shutdown)
    sl_t      *sl = (sl_t*)data;
    sl->is_paused = (SLPlayItf_SetPlayState(sl->player, SL_PLAYSTATE_PLAYING)
          == SL_RESULT_SUCCESS) ? false : true;
+   if (sl->flags & SL_FLAG_WAS_STOPPED)
+   {
+      sl->flags        |= SL_FLAG_RESTARTED;
+      sl_shared.reopens = 0;
+   }
+   else
+      sl->flags        &= ~SL_FLAG_RESTARTED;
+   sl->flags            &= ~(SL_FLAG_WAS_STOPPED | SL_FLAG_STALLED);
+   sl->consumed_at_start = retro_atomic_load_acquire_size(&sl_shared.consumed);
    return sl->is_paused ? false : true;
 }
 
@@ -471,7 +507,7 @@ static bool sl_start(void *data, bool is_shutdown)
 static bool sl_enqueue(sl_t *sl)
 {
    SLresult res = (*sl->buffer_queue)->Enqueue(sl->buffer_queue,
-         sl->buffer[sl->buffer_index], sl->buf_size);
+         SL_BLOCK(sl, sl->buffer_index), sl->buf_size);
    if (res != SL_RESULT_SUCCESS)
    {
       RARCH_ERR("[OpenSL] Failed to write. Error: 0x%x.\n", (unsigned)res);
@@ -482,11 +518,74 @@ static bool sl_enqueue(sl_t *sl)
    return true;
 }
 
+/* A whole queue played: the track came back, as blocks still in
+ * flight at the stop cannot add up to that much. */
+static bool sl_disarm_if_played(sl_t *sl, size_t played)
+{
+   size_t base = (sl->flags & SL_FLAG_RESTARTED) ? sl->consumed_at_start : 0;
+   if (played - base < (size_t)sl->buf_count * sl_shared.frames_per_block)
+      return false;
+   sl->flags        &= ~(SL_FLAG_RESTARTED | SL_FLAG_REOPENED);
+   sl_shared.reopens = 0;
+   return true;
+}
+
+/* The watchdog ran out: nothing waits on the device again until it
+ * plays, so a device gone quiet holds no thread up. */
+static void sl_stalled(sl_t *sl)
+{
+   sl->flags     |= SL_FLAG_STALLED;
+   sl->stall_mark = retro_atomic_load_acquire_size(&sl_shared.consumed);
+   sl->dropped    = 0;
+}
+
+static bool sl_still_stalled(sl_t *sl)
+{
+   if (!(sl->flags & SL_FLAG_STALLED))
+      return false;
+   if (retro_atomic_load_acquire_size(&sl_shared.consumed) == sl->stall_mark)
+      return true;
+   sl->flags &= ~SL_FLAG_STALLED;
+   return false;
+}
+
+/* Restarted after a stop and still taking nothing: Android can bring
+ * the track back paused behind the player (sleep and wake over HDMI),
+ * where no play state reaches it. Only a new player plays, so the
+ * frontend is asked to open one, as for an AAudio disconnect. */
+static void sl_drop(sl_t *sl, size_t len)
+{
+   if (     sl->is_paused
+         || !(sl->flags & (SL_FLAG_RESTARTED | SL_FLAG_REOPENED))
+         || sl_disarm_if_played(sl, sl->stall_mark))
+      return;
+   sl->dropped += len;
+   if (     sl->dropped < sl->lost_bytes
+         || sl_shared.reopens >= OPENSL_REOPEN_MAX)
+      return;
+   sl_shared.reopens++;
+   sl->flags |= SL_FLAG_LOST;
+   retro_atomic_store_release_int(sl->reinit_request, 1);
+}
+
 static ssize_t sl_write(void *data, const void *s, size_t len)
 {
    size_t _len = 0;
    sl_t           *sl = (sl_t*)data;
    const uint8_t *buf = (const uint8_t*)s;
+
+   /* A lost or stalled player takes everything, waiting on nothing,
+    * until it is replaced or plays again. */
+   if (sl->flags & SL_FLAG_LOST)
+      return (ssize_t)len;
+   if (sl_still_stalled(sl))
+   {
+      sl_drop(sl, len);
+      return (ssize_t)len;
+   }
+   if (sl->flags & (SL_FLAG_RESTARTED | SL_FLAG_REOPENED))
+      sl_disarm_if_played(sl,
+            retro_atomic_load_acquire_size(&sl_shared.consumed));
 
    while (len)
    {
@@ -522,6 +621,7 @@ static ssize_t sl_write(void *data, const void *s, size_t len)
             if (!retro_eventcount_commit_wait_timeout(&sl_shared.park, key,
                      OPENSL_STALL_TIMEOUT_US))
             {
+               sl_stalled(sl);
                stalled = true;
                break;
             }
@@ -538,7 +638,7 @@ static ssize_t sl_write(void *data, const void *s, size_t len)
 
       if (avail_write)
       {
-         memcpy(sl->buffer[sl->buffer_index] + sl->buffer_ptr, buf, avail_write);
+         memcpy(SL_BLOCK(sl, sl->buffer_index) + sl->buffer_ptr, buf, avail_write);
          sl->buffer_ptr += avail_write;
          buf            += avail_write;
          len            -= avail_write;
@@ -565,8 +665,12 @@ static size_t sl_write_begin(void *data, size_t len, void **region)
    sl_t  *sl = (sl_t*)data;
    size_t free_blocks, span;
    *region = NULL;
-   if (!sl || !sl->buffer_chunk)
+   if (     !sl || !sl->buffer_chunk || (sl->flags & SL_FLAG_LOST)
+         || sl_still_stalled(sl))
       return 0;
+   if (sl->flags & (SL_FLAG_RESTARTED | SL_FLAG_REOPENED))
+      sl_disarm_if_played(sl,
+            retro_atomic_load_acquire_size(&sl_shared.consumed));
    free_blocks = sl->buf_count
       - (size_t)retro_atomic_load_acquire_int(&sl_shared.buffered_blocks);
    if (!free_blocks)
@@ -580,7 +684,7 @@ static size_t sl_write_begin(void *data, size_t len, void **region)
       span = len;
    if (!span)
       return 0;
-   *region = sl->buffer[sl->buffer_index] + sl->buffer_ptr;
+   *region = SL_BLOCK(sl, sl->buffer_index) + sl->buffer_ptr;
    return span;
 }
 
@@ -609,6 +713,8 @@ static size_t sl_wait_writable(void *data, size_t len)
 
    if (len > total / 2)
       len = total / 2;
+   if ((sl->flags & SL_FLAG_LOST) || sl_still_stalled(sl))
+      return len;
 
    for (;;)
    {
@@ -641,7 +747,10 @@ static size_t sl_wait_writable(void *data, size_t len)
          }
          if (!retro_eventcount_commit_wait_timeout(&sl_shared.park, key,
                   OPENSL_STALL_TIMEOUT_US))
+         {
+            sl_stalled(sl);
             return 0;
+         }
       }
    }
 }

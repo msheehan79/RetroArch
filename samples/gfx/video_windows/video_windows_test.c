@@ -136,6 +136,82 @@ static void monitor_display(video_window_display_t *d, unsigned ordinal,
    strcpy(d->name, name);
 }
 
+/* Desktop: the overlay goes across the lowest screen window past Game
+ * Screen 1 that is on a touch monitor other than RetroArch's, by its
+ * Display, Auto's monitor or where its saved bounds have it */
+static void test_overlay_window(void)
+{
+   video_window_display_t d[2];
+   video_window_settings_t s[RETRO_VIDEO_VIEWS_MAX];
+   static char keys[RETRO_VIDEO_VIEWS_MAX][VIDEO_WINDOW_DISPLAY_NAME_SIZE];
+   video_windows_route_t r;
+   memset(s, 0, sizeof(s));
+   memset(keys, 0, sizeof(keys));
+   /* Two touch panels, one above the other: RetroArch on the top one */
+   monitor_display(&d[0], 1, "\\\\.\\DISPLAY1", true);
+   monitor_display(&d[1], 2, "\\\\.\\DISPLAY2", false);
+   d[0].dims  = VIDEO_SCALE_PACK(2880, 1800);
+   d[1].dims  = VIDEO_SCALE_PACK(2880, 1800);
+   d[0].pos   = VIDEO_POS_PACK(0, 0);
+   d[1].pos   = VIDEO_POS_PACK(0, 1800);
+   d[0].touch = true;
+   d[1].touch = true;
+#define OKEYS ((const char (*)[VIDEO_WINDOW_DISPLAY_NAME_SIZE])keys)
+   /* Game Screen 2 on the lower one, by Auto */
+   video_windows_resolve(d, 2, OKEYS, s, &r);
+   CHECK(r.target[1] == 2);
+   CHECK(video_windows_overlay_window(d, 2, s, &r, 2) == 1);
+   /* By name too */
+   strcpy(keys[1], d[1].name);
+   video_windows_resolve(d, 2, OKEYS, s, &r);
+   CHECK(video_windows_overlay_window(d, 2, s, &r, 2) == 1);
+   /* Not without touch there */
+   d[1].touch = false;
+   CHECK(video_windows_overlay_window(d, 2, s, &r, 2) == 0);
+   d[1].touch = true;
+   /* Not on RetroArch's own monitor: its touches are the main window's */
+   strcpy(keys[1], d[0].name);
+   video_windows_resolve(d, 2, OKEYS, s, &r);
+   CHECK(r.target[1] == 1);
+   CHECK(video_windows_overlay_window(d, 2, s, &r, 2) == 0);
+   /* Saved bounds: where their centre is */
+   keys[1][0]    = '\0';
+   s[1].dims     = VIDEO_SCALE_PACK(1000, 800);
+   s[1].pos      = VIDEO_POS_PACK(400, 2000);
+   s[1].pos_set  = true;
+   video_windows_resolve(d, 2, OKEYS, s, &r);
+   CHECK(r.target[1] == 0);
+   CHECK(video_windows_overlay_window(d, 2, s, &r, 2) == 1);
+   s[1].pos      = VIDEO_POS_PACK(400, 1000);
+   CHECK(video_windows_overlay_window(d, 2, s, &r, 2) == 0);
+   /* Off the monitors: none */
+   s[1].pos      = VIDEO_POS_PACK(9000, 2000);
+   CHECK(video_windows_overlay_window(d, 2, s, &r, 2) == 0);
+   memset(&s[1], 0, sizeof(s[1]));
+   /* Game Screen 1's own window never: its id is a spare one */
+   strcpy(keys[0], d[1].name);
+   strcpy(keys[1], VIDEO_WINDOW_DISPLAY_OFF);
+   strcpy(keys[2], VIDEO_WINDOW_DISPLAY_OFF);
+   video_windows_resolve(d, 2, OKEYS, s, &r);
+   CHECK(r.target[0] == 2 && !(r.screens & 2u));
+   CHECK(video_windows_overlay_window(d, 2, s, &r, 2) == 0);
+   /* The lowest of two */
+   strcpy(keys[1], d[1].name);
+   strcpy(keys[2], d[1].name);
+   video_windows_resolve(d, 2, OKEYS, s, &r);
+   CHECK(video_windows_overlay_window(d, 2, s, &r, 3) == 1);
+   strcpy(keys[1], VIDEO_WINDOW_DISPLAY_OFF);
+   video_windows_resolve(d, 2, OKEYS, s, &r);
+   CHECK(video_windows_overlay_window(d, 2, s, &r, 3) == 2);
+   /* Only the content's screens */
+   CHECK(video_windows_overlay_window(d, 2, s, &r, 2) == 0);
+   /* Not a placed route */
+   r.monitors = false;
+   CHECK(video_windows_overlay_window(d, 2, s, &r, 2) == 0);
+   CHECK(video_windows_overlay_window(NULL, 0, s, &r, 2) == 0);
+#undef OKEYS
+}
+
 static void test_resolve(void)
 {
    video_window_display_t d[3];
@@ -401,10 +477,11 @@ static void test_display_key_unnamed(void)
 }
 
 /* Eight records sit on the display list's JNI frame: a field that
- * grows them is a choice, not an accident */
+ * grows them is a choice, not an accident. A monitor's desktop place
+ * and whether it takes touch, for the overlay's window. */
 static void test_display_record(void)
 {
-   CHECK(sizeof(video_window_display_t) == 124);
+   CHECK(sizeof(video_window_display_t) == 128);
 }
 
 /* Auto falls back on the display marked default */
@@ -434,6 +511,7 @@ static void test_display_default(void)
 
 #define PLACE_MENU VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_MENU)
 #define PLACE_NOTE VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_NOTIFICATIONS)
+#define PLACE_OVL  VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_OVERLAY)
 
 static video_window_display_t place_d[3];
 static char place_screen[RETRO_VIDEO_VIEWS_MAX][VIDEO_WINDOW_DISPLAY_NAME_SIZE];
@@ -945,6 +1023,28 @@ static void test_place_moves(void)
    strcpy(place_d[1].name, "Screen-3");
    place_at(400000);
    CHECK(place_r.move == 1);
+   /* RetroArch's window cannot move (the 3DS's top screen): the same
+    * refusal moves nothing */
+   place_reset(1, 3);
+   strcpy(place_screen[1], "DP Screen");
+   place_in.fixed = true;
+   place_game(2, false);
+   place_at(0);
+   place_d[2].refused = true;
+   place_at(100000);
+   place_in.shown = 1;
+   place_at(200000);
+   CHECK(!place_r.move && !place_host.moving && place_r.own == 1);
+   /* and Game Screen 1 sent elsewhere goes there on the Presentation,
+    * RetroArch staying put */
+   place_reset(1, 3);
+   strcpy(place_screen[0], "Screen-2");
+   place_in.fixed = true;
+   place_game(1, false);
+   place_at(0);
+   CHECK(!place_r.move && place_r.own == 1);
+   CHECK(place_r.display == 2 && (place_r.screens & 1u)
+      && !(place_r.main_screens & 1u));
    /* Two displays that refuse: Game Screen 2's before the menu's */
    place_reset(1, 3);
    place_d[1].refused    = true;
@@ -1463,6 +1563,135 @@ static void test_place_moves(void)
 
 /* A display listed without an ordinal is never Auto's, even listed
  * after the panel it would replace */
+/* Overlay on Touch Screen: the overlay goes with a Presentation on a
+ * built-in touch panel, one made for it if need be, and never on a
+ * monitor or the default display */
+static void test_place_overlay(void)
+{
+   /* A one-screen game on the top panel: the bottom panel's
+    * Presentation is made for the overlay */
+   place_reset(1, 3);
+   place_d[0].type = VIDEO_WINDOW_TYPE_INTERNAL;
+   place_d[1].type = VIDEO_WINDOW_TYPE_INTERNAL;
+   place_game(1, true);
+   place_at(0);
+   CHECK(placed(0, 0u, 1u, 0u, 0));
+   place_in.overlay = true;
+   place_at(0);
+   CHECK(placed(2, 0u, 1u, PLACE_OVL, 0));
+   /* with a map, too */
+   place_game(1, false);
+   place_in.overlay = true;
+   strcpy(place_screen[0], "Built-in Screen");
+   place_at(0);
+   CHECK(placed(2, 0u, 1u, PLACE_OVL, 0));
+   /* Hidden: no Presentation for it */
+   place_in.overlay = false;
+   place_at(0);
+   CHECK(placed(0, 0u, 1u, 0u, 0));
+   /* A two-screen game with its second screen there: the overlay over
+    * it, with the notifications */
+   place_reset(1, 3);
+   place_d[0].type = VIDEO_WINDOW_TYPE_INTERNAL;
+   place_d[1].type = VIDEO_WINDOW_TYPE_INTERNAL;
+   place_game(2, false);
+   place_in.overlay = true;
+   place_at(0);
+   CHECK(place_r.display == 2 && (place_r.ui & PLACE_OVL)
+         && place_r.screens == 2u);
+   /* A Presentation on a monitor: no overlay there */
+   strcpy(place_screen[1], "DP Screen");
+   place_at(0);
+   CHECK(place_r.display == 3 && !(place_r.ui & PLACE_OVL));
+   /* An untyped panel is not known to take touches */
+   place_reset(1, 3);
+   place_d[0].type = VIDEO_WINDOW_TYPE_INTERNAL;
+   place_game(1, true);
+   place_in.overlay = true;
+   place_at(0);
+   CHECK(placed(0, 0u, 1u, 0u, 0));
+   /* RetroArch on the bottom panel, the game's to be on the top one:
+    * the Presentation for the overlay is made there before it moves */
+   place_reset(2, 3);
+   place_d[0].type = VIDEO_WINDOW_TYPE_INTERNAL;
+   place_d[1].type = VIDEO_WINDOW_TYPE_INTERNAL;
+   place_game(1, true);
+   place_in.overlay = true;
+   place_at(0);
+   CHECK(place_r.display == 2 && (place_r.ui & PLACE_OVL));
+   /* The game kept on the bottom panel: the top one is the default
+    * display, which takes no Presentation */
+   place_reset(2, 3);
+   place_d[0].type = VIDEO_WINDOW_TYPE_INTERNAL;
+   place_d[1].type = VIDEO_WINDOW_TYPE_INTERNAL;
+   place_game(1, true);
+   strcpy(place_screen[0], "Screen-2");
+   place_in.overlay = true;
+   place_at(0);
+   CHECK(place_r.display == 0 && !(place_r.ui & PLACE_OVL));
+}
+
+/* A frame placed from what the last settled one was keeps its route,
+ * placed nothing again; anything placement reads changing, a move or
+ * a failure under way, places it again */
+static void test_place_kept(void)
+{
+   video_windows_route_t before;
+   place_reset(1, 3);
+   place_d[0].type = VIDEO_WINDOW_TYPE_INTERNAL;
+   place_d[1].type = VIDEO_WINDOW_TYPE_INTERNAL;
+   place_game(2, false);
+   CHECK(video_windows_place(&place_host, &place_in, &place_r));
+   CHECK(placed(2, 2u, 1u, 0u, 0));
+   before = place_r;
+   /* the same again, later: kept as it is */
+   place_in.now = 5000000;
+   CHECK(!video_windows_place(&place_host, &place_in, &place_r));
+   CHECK(!memcmp(&before, &place_r, sizeof(before)));
+   /* a route the caller lost is not made up: it is the caller's */
+   memset(&place_r, 0, sizeof(place_r));
+   CHECK(!video_windows_place(&place_host, &place_in, &place_r));
+   place_r = before;
+   /* each input places it again */
+   place_in.menu_open = true;
+   CHECK(video_windows_place(&place_host, &place_in, &place_r));
+   CHECK(!video_windows_place(&place_host, &place_in, &place_r));
+   strcpy(place_screen[1], "DP Screen");
+   CHECK(video_windows_place(&place_host, &place_in, &place_r));
+   CHECK(place_r.display == 3);
+   CHECK(!video_windows_place(&place_host, &place_in, &place_r));
+   strcpy(place_menu, "DP Screen");
+   CHECK(video_windows_place(&place_host, &place_in, &place_r));
+   place_in.overlay = true;
+   CHECK(video_windows_place(&place_host, &place_in, &place_r));
+   place_in.shown = 3;
+   CHECK(video_windows_place(&place_host, &place_in, &place_r));
+   place_in.menu_follows = 1;
+   CHECK(video_windows_place(&place_host, &place_in, &place_r));
+   place_in.notifications = VIDEO_NOTIFICATIONS_WITH_MENU;
+   CHECK(video_windows_place(&place_host, &place_in, &place_r));
+   place_in.num_screens = 3;
+   CHECK(video_windows_place(&place_host, &place_in, &place_r));
+   place_d[2].on = false;
+   CHECK(video_windows_place(&place_host, &place_in, &place_r));
+   CHECK(!video_windows_place(&place_host, &place_in, &place_r));
+   place_in.failed_move = 7;
+   CHECK(video_windows_place(&place_host, &place_in, &place_r));
+   place_in.failed_move = 0;
+   /* a reset host places again */
+   video_windows_host_reset(&place_host);
+   CHECK(video_windows_place(&place_host, &place_in, &place_r));
+   /* a move under way is never kept: each frame places it */
+   place_reset(2, 3);
+   place_d[0].type = VIDEO_WINDOW_TYPE_INTERNAL;
+   place_d[1].type = VIDEO_WINDOW_TYPE_INTERNAL;
+   place_game(1, true);
+   strcpy(place_screen[0], "Built-in Screen");
+   CHECK(video_windows_place(&place_host, &place_in, &place_r));
+   CHECK(place_host.moving || place_host.make);
+   CHECK(video_windows_place(&place_host, &place_in, &place_r));
+}
+
 static void test_place_no_ordinal(void)
 {
    place_reset(1, 3);
@@ -2829,31 +3058,122 @@ static void test_window_ui_drawn(void)
    const char *empty    = "";
    const char *text     = "Saved state";
    /* Nothing away, nothing drawn away */
-   CHECK(VIDEO_WINDOW_UI_DRAWN(0u, true, text, true, true) == 0);
+   CHECK(VIDEO_WINDOW_UI_DRAWN(0u, true, false, text, true, true) == 0);
    /* A closed menu has nothing to draw; a message is not the menu's */
-   CHECK(VIDEO_WINDOW_UI_DRAWN(menu, false, text, true, true) == 0);
-   CHECK(VIDEO_WINDOW_UI_DRAWN(menu, true, none, false, false) == menu);
-   CHECK(VIDEO_WINDOW_UI_DRAWN(notes, true, none, false, false) == 0);
-   CHECK(VIDEO_WINDOW_UI_DRAWN(notes, false, empty, false, false) == 0);
-   CHECK(VIDEO_WINDOW_UI_DRAWN(notes, false, text, false, false) == notes);
-   CHECK(VIDEO_WINDOW_UI_DRAWN(notes, false, none, true, false) == notes);
-   CHECK(VIDEO_WINDOW_UI_DRAWN(notes, false, none, false, true) == notes);
-   CHECK(VIDEO_WINDOW_UI_DRAWN(menu | notes, true, none, false, false)
+   CHECK(VIDEO_WINDOW_UI_DRAWN(menu, false, false, text, true, true) == 0);
+   CHECK(VIDEO_WINDOW_UI_DRAWN(menu, true, false, none, false, false) == menu);
+   CHECK(VIDEO_WINDOW_UI_DRAWN(notes, true, false, none, false, false) == 0);
+   CHECK(VIDEO_WINDOW_UI_DRAWN(notes, false, false, empty, false, false) == 0);
+   CHECK(VIDEO_WINDOW_UI_DRAWN(notes, false, false, text, false, false) == notes);
+   CHECK(VIDEO_WINDOW_UI_DRAWN(notes, false, false, none, true, false) == notes);
+   CHECK(VIDEO_WINDOW_UI_DRAWN(notes, false, false, none, false, true) == notes);
+   CHECK(VIDEO_WINDOW_UI_DRAWN(menu | notes, true, false, none, false, false)
          == menu);
-   CHECK(VIDEO_WINDOW_UI_DRAWN(menu | notes, false, none, false, true)
+   CHECK(VIDEO_WINDOW_UI_DRAWN(menu | notes, false, false, none, false, true)
          == notes);
    /* The widgets are asked only when nothing else answered */
    widgets_asked = 0;
-   CHECK(VIDEO_WINDOW_UI_DRAWN(menu, true, none, false,
+   CHECK(VIDEO_WINDOW_UI_DRAWN(menu, true, false, none, false,
             widgets_visible(true)) == menu);
-   CHECK(VIDEO_WINDOW_UI_DRAWN(notes, false, text, false,
+   CHECK(VIDEO_WINDOW_UI_DRAWN(notes, false, false, text, false,
             widgets_visible(true)) == notes);
-   CHECK(VIDEO_WINDOW_UI_DRAWN(notes, false, none, true,
+   CHECK(VIDEO_WINDOW_UI_DRAWN(notes, false, false, none, true,
             widgets_visible(true)) == notes);
    CHECK(widgets_asked == 0);
-   CHECK(VIDEO_WINDOW_UI_DRAWN(notes, false, none, false,
+   CHECK(VIDEO_WINDOW_UI_DRAWN(notes, false, false, none, false,
             widgets_visible(false)) == 0);
    CHECK(widgets_asked == 1);
+   /* The overlay while shown, with or beside the others */
+   {
+      const unsigned ovl = VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_OVERLAY);
+      CHECK(VIDEO_WINDOW_UI_DRAWN(ovl, true, false, text, true, true) == 0);
+      CHECK(VIDEO_WINDOW_UI_DRAWN(ovl, false, true, none, false, false)
+            == ovl);
+      CHECK(VIDEO_WINDOW_UI_DRAWN(menu, false, true, none, false, false)
+            == 0);
+      CHECK(VIDEO_WINDOW_UI_DRAWN(menu | ovl | notes, true, true, text,
+               false, false) == (menu | ovl | notes));
+   }
+}
+
+/* Both: a screen on another display and in the main window too, on the
+ * 3DS (RetroArch fixed on its top screen), the Thor and the desktop */
+static void test_place_both(void)
+{
+   video_views_map_t map;
+   video_windows_plan_t plan;
+   video_window_settings_t ws[RETRO_VIDEO_VIEWS_MAX];
+   static char keys[RETRO_VIDEO_VIEWS_MAX][VIDEO_WINDOW_DISPLAY_NAME_SIZE];
+   video_window_display_t d[3];
+   video_windows_route_t r;
+   memset(ws, 0, sizeof(ws));
+
+   /* The 3DS: Game Screen 1 on the bottom screen and the top one */
+   place_reset(1, 2);
+   place_in.fixed = true;
+   strcpy(place_screen[0], VIDEO_WINDOW_DISPLAY_BOTH);
+   place_game(1, false);
+   place_at(0);
+   CHECK(place_r.both == 1u && place_r.target[0] == 2);
+   CHECK(placed(2, 1u, 1u, 0u, 0) && !place_r.logo);
+   /* the menu with it stays on the top screen */
+   CHECK(place_r.menu == 1);
+   mono_map(&map, 1);
+   video_windows_plan(&map, ws, true, true, 0, &place_r, &plan);
+   CHECK(plan.separate_mask == 1u && plan.main_mask == 1u);
+   /* forced back: the main window only */
+   video_windows_plan(&map, ws, true, true, 1u, &place_r, &plan);
+   CHECK(plan.separate_mask == 0u && plan.main_mask == 1u);
+   /* Game Screen 2 Both, the bottom screen off: the main window only */
+   place_reset(1, 2);
+   place_in.fixed = true;
+   strcpy(place_screen[1], VIDEO_WINDOW_DISPLAY_BOTH);
+   place_d[1].on = false;
+   place_game(2, false);
+   place_at(0);
+   CHECK(place_r.target[1] == 1 && placed(0, 0u, 3u, 0u, 0));
+   /* and on: there and in the main window */
+   place_d[1].on = true;
+   place_at(100000);
+   CHECK(placed(2, 2u, 3u, 0u, 0));
+   mono_map(&map, 2);
+   video_windows_plan(&map, ws, true, true, 0, &place_r, &plan);
+   CHECK(plan.separate_mask == 2u && plan.main_mask == 3u);
+
+   /* The Thor, RetroArch free to move: Both never takes it there */
+   place_reset(1, 3);
+   strcpy(place_screen[0], VIDEO_WINDOW_DISPLAY_BOTH);
+   place_game(1, false);
+   place_at(0);
+   place_in.shown = 2;
+   place_at(100000);
+   CHECK(!place_r.move && !place_host.moving && place_r.own == 1);
+   CHECK(place_r.display == 2 && place_r.screens == 1u
+      && place_r.main_screens == 1u);
+   /* refused there: the main window shows it, RetroArch stays */
+   place_d[1].refused = true;
+   place_at(200000);
+   CHECK(!place_r.move && (place_r.main_screens & 1u));
+
+   /* The desktop: a window on Auto's monitor and the main window */
+#define BOTH_KEYS ((const char (*)[VIDEO_WINDOW_DISPLAY_NAME_SIZE])keys)
+   memset(keys, 0, sizeof(keys));
+   monitor_display(&d[0], 1, "DP-1", true);
+   monitor_display(&d[1], 2, "HDMI-A-1", false);
+   strcpy(keys[0], VIDEO_WINDOW_DISPLAY_BOTH);
+   strcpy(keys[1], VIDEO_WINDOW_DISPLAY_MAIN);
+   video_windows_resolve(d, 2, BOTH_KEYS, ws, &r);
+   CHECK(r.both == 1u && (r.screens & 1u) && r.main_screens == 3u
+      && r.target[0] == 2);
+   video_windows_plan(&map, ws, true, true, 0, &r, &plan);
+   CHECK(plan.separate_mask == 1u && plan.main_mask == 3u);
+   CHECK(video_windows_display_own(d, 2, VIDEO_WINDOW_DISPLAY_BOTH, 0));
+   /* No list: the settings say Both */
+   ws[1].mode = VIDEO_WINDOW_SEPARATE;
+   ws[1].both = true;
+   video_windows_plan(&map, ws, true, true, 0, NULL, &plan);
+   CHECK(plan.separate_mask == 2u && plan.main_mask == 3u);
+#undef BOTH_KEYS
 }
 
 int main(void)
@@ -2867,10 +3187,14 @@ int main(void)
    test_display_key();
    test_display_key_unnamed();
    test_display_record();
+   test_overlay_window();
    test_display_default();
    test_place_where();
+   test_place_both();
    test_place_external();
    test_place_moves();
+   test_place_overlay();
+   test_place_kept();
    test_place_no_ordinal();
    test_blank_wanted();
    test_blank_ids();

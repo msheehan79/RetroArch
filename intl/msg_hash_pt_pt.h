@@ -417,6 +417,7 @@ static const struct
    char s_f4c9faa6[10];
    char s_906aff13[10];
    char s_006dbffd[10];
+   char s_6d77600c[12];
    char s_e22edcd8[7];
    char s_9da5609f[15];
    char s_68d27147[23];
@@ -829,6 +830,7 @@ static const struct
    char s_6c1369c6[17];
    char s_4d7e9b13[28];
    char s_69b801ef[16];
+   char s_6fc70113[12];
    char s_34a16f69[17];
    char s_7706edf0[18];
    char s_3253994e[7];
@@ -1875,6 +1877,7 @@ static const struct
    "DESLIGADO",
    "DESLIGADO",
    "DESLIGADO",
+   "Autom\303\241tico",
    "M\303\255dia",
    "Menu principal",
    "Ativar 'Modo quiosque'",
@@ -2297,6 +2300,7 @@ static const struct
    "Escala em janela",
    "Escala em n\303\272meros inteiros",
    "Dimensionamento",
+   "Autom\303\241tico",
    "Altura da janela",
    "Largura da janela",
    "Escala",
@@ -3030,7 +3034,7 @@ static const struct
  * compiler that pads this struct fails here instead of
  * misindexing at runtime. */
 typedef char msg_hash_pt_pt_blob_check[
-      (sizeof(msg_hash_pt_pt_blob) == (55197u
+      (sizeof(msg_hash_pt_pt_blob) == (55221u
 #ifdef HAVE_LAKKA
        + 17u
 #endif
@@ -3539,6 +3543,7 @@ static const msg_hash_id_t msg_hash_pt_pt_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MATERIALUI_MENU_TRANSITION_ANIM_NONE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MATERIALUI_THUMBNAIL_VIEW_LANDSCAPE_DISABLED,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MATERIALUI_THUMBNAIL_VIEW_PORTRAIT_DISABLED,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEDIA_PLAYER_VISUALIZER_RESOLUTION_AUTO,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEDIA_SETTINGS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MENU_ADD_CONTENT_ENTRY_DISPLAY_MAIN_TAB,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MENU_ENABLE_KIOSK_MODE,
@@ -3950,6 +3955,7 @@ static const msg_hash_id_t msg_hash_pt_pt_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCALE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCALE_INTEGER,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCALING_SETTINGS,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_AUTO,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_WINDOW_HEIGHT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_WINDOW_WIDTH,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_XR_SCALE,

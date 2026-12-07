@@ -1014,6 +1014,14 @@ static void gfx_display_gl2_draw_pipeline(
 static void gl2_free_meshes(gl2_t *gl)
 {
    unsigned i;
+   for (i = 0; i < (int)ARRAY_SIZE(gl->mesh_stream); i++)
+   {
+#ifdef GL2_HW_RING_SYNC
+      if (gl->mesh_stream[i].fence) glDeleteSync((GLsync)gl->mesh_stream[i].fence);
+#endif
+      if (gl->mesh_stream[i].vbo) glDeleteBuffers(1, &gl->mesh_stream[i].vbo);
+      memset(&gl->mesh_stream[i], 0, sizeof(gl->mesh_stream[i]));
+   }
    for (i = 0; i < ARRAY_SIZE(gl->meshes); i++)
    {
       if (gl->meshes[i].vbo)
@@ -1233,43 +1241,142 @@ static void gl2_free_effects(gl2_t *gl)
 
 #ifdef HAVE_GLSL
 
-static bool gfx_display_gl2_mesh_draw(void *data, unsigned video_dims,
+/* A completed fence lends a store; no orphaning or GPU wait on a draw. */
+static int gl2_mesh_stream_fill(gl2_t *gl, const gfx_display_mesh_t *mesh)
+{
+#if defined(GL2_HW_RING_SYNC) && defined(GL_MAP_WRITE_BIT) && defined(GL_MAP_UNSYNCHRONIZED_BIT) && defined(GL_SYNC_GPU_COMMANDS_COMPLETE)
+   const gfx_display_mesh_stream_t *stream = (const gfx_display_mesh_stream_t*)mesh->vertices;
+   unsigned i, capacity = gfx_display_mesh_stream_capacity_for(mesh->vertex_count);
+   if (!capacity || !glMapBufferRange || !glUnmapBuffer
+         || !glFenceSync || !glClientWaitSync || !glDeleteSync) return -1;
+   if (gl->version_major < 3) return -1;
+#ifndef HAVE_OPENGLES
+   if (gl->version_major == 3 && gl->version_minor < 2) return -1;
+#endif
+   for (i = 0; i < ARRAY_SIZE(gl->mesh_stream); i++)
+   {
+      GLuint vbo = gl->mesh_stream[i].vbo;
+      bool grown = gl->mesh_stream[i].capacity < mesh->vertex_count;
+      bool written;
+      void *mapped;
+      if (gl->mesh_stream[i].busy)
+      {
+         GLenum ready;
+         if (!gl->mesh_stream[i].fence) continue;
+         ready = glClientWaitSync((GLsync)gl->mesh_stream[i].fence, 0, 0);
+         if (ready != GL_ALREADY_SIGNALED && ready != GL_CONDITION_SATISFIED) continue;
+         glDeleteSync((GLsync)gl->mesh_stream[i].fence);
+         gl->mesh_stream[i].fence = NULL;
+         gl->mesh_stream[i].busy = false;
+      }
+      if (grown)
+      {
+         glGenBuffers(1, &vbo);
+         if (!vbo) return -1;
+      }
+      glBindBuffer(GL_ARRAY_BUFFER, vbo);
+      if (grown) glBufferData(GL_ARRAY_BUFFER,
+            (GLsizeiptr)capacity * sizeof(gfx_display_mesh_vertex_t), NULL, GL_STREAM_DRAW);
+      mapped = glMapBufferRange(GL_ARRAY_BUFFER, 0,
+            (GLsizeiptr)mesh->vertex_count * sizeof(gfx_display_mesh_vertex_t),
+            GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+      if (!mapped)
+      {
+         glBindBuffer(GL_ARRAY_BUFFER, 0);
+         if (grown) glDeleteBuffers(1, &vbo);
+         return -1;
+      }
+      written = gfx_display_mesh_stream_fill(stream, mesh->vertex_count,
+            (gfx_display_mesh_vertex_t*)mapped);
+      if (!glUnmapBuffer(GL_ARRAY_BUFFER)) written = false;
+      glBindBuffer(GL_ARRAY_BUFFER, 0);
+      if (!written)
+      {
+         if (grown) glDeleteBuffers(1, &vbo);
+         return -1;
+      }
+      if (grown)
+      {
+         if (gl->mesh_stream[i].vbo) glDeleteBuffers(1, &gl->mesh_stream[i].vbo);
+         gl->mesh_stream[i].vbo = vbo;
+         gl->mesh_stream[i].capacity = capacity;
+      }
+      return (int)i;
+   }
+#else
+   (void)gl; (void)mesh;
+#endif
+   return -1;
+}
+
+static bool gfx_display_gl2_mesh_draw_static(void *data, unsigned video_dims,
       const gfx_display_mesh_t *mesh, const float *mvp,
       uintptr_t texture, const float *tint)
 {
-   math_matrix_4x4 user, out;
+   /* The caller's MVP, read in place */
+   struct { const float *data; } user;
+   math_matrix_4x4 out;
    gl2_t *gl = (gl2_t*)data;
    GLboolean blend;
    bool drawn;
-   int slot;
+   int slot = -1, stream_slot = -1;
+   GLuint vbo, ibo = 0;
 
    if (     !gl || !mesh || !gl->shader
          || gl->shader->type != RARCH_SHADER_GLSL)
       return false;
-   if ((slot = gl2_mesh_slot(gl, mesh)) < 0)
-      return false;
-   gl->meshes[slot].last_draw = ++gl->mesh_draws;
+   if (!mesh->id)
+   {
+      if ((stream_slot = gl2_mesh_stream_fill(gl, mesh)) < 0) return false;
+      vbo = gl->mesh_stream[stream_slot].vbo;
+   }
+   else
+   {
+      if ((slot = gl2_mesh_slot(gl, mesh)) < 0) return false;
+      gl->meshes[slot].last_draw = ++gl->mesh_draws;
+      vbo = gl->meshes[slot].vbo;
+      ibo = gl->meshes[slot].ibo;
+   }
 
-   memcpy(user.data, mvp, sizeof(user.data));
+   user.data = mvp;
    matrix_4x4_multiply(out, gl->mvp_no_rot, user);
 
    /* The whole display, as draw() sets it for a strip at the origin */
    glViewport(0, 0, VIDEO_SCALE_W(video_dims), VIDEO_SCALE_H(video_dims));
+   if (mesh->music) glActiveTexture(GL_TEXTURE0);
    glBindTexture(GL_TEXTURE_2D, texture ? gl2_media_resolve(gl, (GLuint)texture) : gl->white_texture);
    /* Meshes are drawn blended, as every driver draws them */
    blend = glIsEnabled(GL_BLEND);
    glEnable(GL_BLEND);
    gl2_blend_alpha(gl);
 
-   drawn = gl_glsl_draw_mesh(gl->shader_data,
-         gl->meshes[slot].vbo, gl->meshes[slot].ibo,
-         mesh->indices ? mesh->index_count : mesh->vertex_count,
+   if (mesh->music)
+      drawn = gl_glsl_draw_music_mesh(gl->shader_data, vbo, mesh->vertex_count, out.data, tint, mesh->music);
+   else drawn = gl_glsl_draw_mesh(gl->shader_data,
+         vbo, ibo,
+         mesh->id && mesh->indices ? mesh->index_count : mesh->vertex_count,
          mesh->topology == GFX_MESH_TRIANGLE_STRIP, out.data, tint);
+
+#ifdef GL2_HW_RING_SYNC
+   if (stream_slot >= 0 && drawn)
+   {
+      gl->mesh_stream[stream_slot].busy = true;
+      gl->mesh_stream[stream_slot].fence = (void*)glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+   }
+#endif
 
    if (!blend)
       glDisable(GL_BLEND);
    return drawn;
 }
+static bool gfx_display_gl2_mesh_draw(void *data, unsigned video_dims,
+      const gfx_display_mesh_t *mesh, const float *mvp,
+      uintptr_t texture, const float *tint)
+{
+   if (!mesh) return false;
+   return gfx_display_gl2_mesh_draw_static(data, video_dims, mesh, mvp, texture, tint);
+}
+
 #endif
 
 static void gfx_display_gl2_scissor_begin(void *data, unsigned video_dims,
@@ -7091,7 +7198,8 @@ static unsigned gl2_window_ui_prepare(gl2_t *gl,
       gl2_views_init(gl);
    if (gl->views.failed || gl->scrgb.active)
       return 0;
-   drawn = VIDEO_WINDOW_UI_DRAWN(layers, menu, msg,
+   drawn = VIDEO_WINDOW_UI_DRAWN(layers, menu,
+         (gl->flags & GL2_FLAG_OVERLAY_ENABLE) ? true : false, msg,
          video_info->statistics_show, video_info->widgets_visible);
    if (!drawn)
       return layers;
@@ -7120,10 +7228,29 @@ static unsigned gl2_window_ui_prepare(gl2_t *gl,
    return layers;
 }
 
+#ifdef HAVE_OVERLAY
+/* The overlay across the whole bound target, as the touch screen's
+ * touches are read */
+static void gl2_window_ui_overlay(gl2_t *gl)
+{
+   uint32_t full = gl->flags & GL2_FLAG_OVERLAY_FULLSCREEN;
+   gl->flags    |= GL2_FLAG_OVERLAY_FULLSCREEN;
+   gl2_render_overlay(gl);
+   if (!full)
+      gl->flags &= ~GL2_FLAG_OVERLAY_FULLSCREEN;
+}
+#endif
+
 /* Layers @layers, VIDEO_WINDOW_UI_BIT()s, on the bound target */
 static void gl2_window_ui_layers(gl2_t *gl, video_frame_info_t *video_info,
       const char *msg, unsigned layers)
 {
+#ifdef HAVE_OVERLAY
+   bool overlay = (layers & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_OVERLAY))
+      && (gl->flags & GL2_FLAG_OVERLAY_ENABLE);
+   if (overlay && video_info->overlay_behind_menu)
+      gl2_window_ui_overlay(gl);
+#endif
 #if defined(HAVE_MENU)
    if (     (layers & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_MENU))
          && (gl->flags & GL2_FLAG_MENU_TEXTURE_ENABLE))
@@ -7150,6 +7277,10 @@ static void gl2_window_ui_layers(gl2_t *gl, video_frame_info_t *video_info,
       if (msg && *msg)
          font_driver_render_msg(gl, msg, strlen(msg), NULL, NULL);
    }
+#ifdef HAVE_OVERLAY
+   if (overlay && !video_info->overlay_behind_menu)
+      gl2_window_ui_overlay(gl);
+#endif
 }
 
 /* The direct layers on the bound window's back buffer of @dims, the
@@ -7365,7 +7496,7 @@ static bool gl2_window_draw(gl2_t *gl,
    const gfx_ctx_window_driver_t *ctx = gl->ctx_driver->windows;
    struct gl2_window *win             = &gl->windows.win[w];
    /* Laid out in the slot it is published in */
-   video_views_layout_t *layout       = video_driver_lend_window_layout(w);
+   video_views_layout_t *layout       = NULL;
    unsigned dims                      = win->native.dims;
    bool stock                         = !video_info->shader_active
       || !gl->views.preset;
@@ -7379,8 +7510,8 @@ static bool gl2_window_draw(gl2_t *gl,
       return false;
    if (screens)
    {
-      video_driver_window_layout_screens(f, f->window_screens[w], dims,
-            layout);
+      layout = video_driver_window_layout_lent(f, w, f->window_screens[w],
+            dims);
       blend = layout->offscreen
          && gl2_vv_target_ensure(gl, &win->canvas_target, &win->canvas,
                layout->canvas_dims);
@@ -7396,8 +7527,7 @@ static bool gl2_window_draw(gl2_t *gl,
       if (!f->window_ui[w] || gl->windows.ui_window != w)
          return false;
       /* Its touches map off-screen */
-      memset(layout, 0, sizeof(*layout));
-      layout->canvas_dims = dims;
+      layout = video_driver_window_layout_blank(w, dims);
    }
    if (!ctx->bind_gl(gl->ctx_data, &win->native))
    {
@@ -7651,12 +7781,17 @@ static bool gl2_frame(void *data, const void *frame,
 #ifdef HAVE_GFX_WIDGETS
    bool widgets_active                 = video_info->widgets_active;
 #endif
+#ifdef HAVE_OVERLAY
    bool overlay_behind_menu            = video_info->overlay_behind_menu;
+#endif
    bool video_scale_integer            = video_info->scale_integer;
    bool views_per_eye                  = false;
    /* The menu and the notifications are drawn in the main window */
    bool menu_here                      = true;
    bool notes_here                     = true;
+#ifdef HAVE_OVERLAY
+   bool overlay_here                   = true;
+#endif
    bool movie_frame                    = false;
 #if defined(GL2_VIEWS) && defined(HAVE_VIDEO_WINDOWS)
    video_views_ui_dims_t window_ui_saved;
@@ -8016,6 +8151,10 @@ static bool gl2_frame(void *data, const void *frame,
          & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_MENU));
    notes_here     = !(window_ui_away
          & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_NOTIFICATIONS));
+#ifdef HAVE_OVERLAY
+   overlay_here   = !(window_ui_away
+         & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_OVERLAY));
+#endif
 #endif
    /* As the main thread laid the UI out, also in a frame drawn whole:
     * it lays out later frames whole once it reads the fallback. */
@@ -8045,7 +8184,7 @@ static bool gl2_frame(void *data, const void *frame,
    /* Touch overlays would straddle both eyes. */
 #ifdef HAVE_OVERLAY
    if (     (gl->flags & GL2_FLAG_OVERLAY_ENABLE) && overlay_behind_menu
-         && !views_per_eye)
+         && !views_per_eye && overlay_here)
       gl2_render_overlay(gl);
 #endif
 
@@ -8087,7 +8226,7 @@ static bool gl2_frame(void *data, const void *frame,
 
 #ifdef HAVE_OVERLAY
    if (     (gl->flags & GL2_FLAG_OVERLAY_ENABLE) && !overlay_behind_menu
-         && !views_per_eye)
+         && !views_per_eye && overlay_here)
       gl2_render_overlay(gl);
 #endif
 
@@ -11358,6 +11497,24 @@ static bool gfx_display_gl2_media_shader_draw(void *data, uintptr_t image,
 }
 #endif
 
+#ifdef HAVE_GLSL
+static enum video_texture_update gfx_display_gl2_music_upload(void *data,
+      uintptr_t texture, unsigned row, const void *pixels)
+{
+   gl2_t *gl = (gl2_t*)data;
+   if (!gl || !pixels || !texture || row >= 256 || gl->version_major < 3
+         || !gl->shader || gl->shader->type != RARCH_SHADER_GLSL) return VIDEO_TEXTURE_UPDATE_REFUSED;
+   glActiveTexture(GL_TEXTURE0);
+#ifdef GL_PIXEL_UNPACK_BUFFER
+   glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+#endif
+   glBindTexture(GL_TEXTURE_2D, (GLuint)texture);
+   glTexSubImage2D(GL_TEXTURE_2D, 0, 0, row, 484, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+   glBindTexture(GL_TEXTURE_2D, 0);
+   return VIDEO_TEXTURE_UPDATE_DONE;
+}
+#endif
+
 gfx_display_ctx_driver_t gfx_display_ctx_gl = {
    gfx_display_gl2_draw,
    gfx_display_gl2_draw_pipeline,
@@ -11396,8 +11553,13 @@ gfx_display_ctx_driver_t gfx_display_ctx_gl = {
    NULL,
 #endif
 #ifdef HAVE_GL_MENU_BLUR
-   gfx_display_gl2_blur_rect
+   gfx_display_gl2_blur_rect,
 #else
-   NULL
+   NULL,
+#endif
+#ifdef HAVE_GLSL
+   gfx_display_gl2_music_upload,
+#else
+   NULL,
 #endif
 };

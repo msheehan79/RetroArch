@@ -57,7 +57,6 @@
 #endif
 #include "../gfx/gfx_instrument.h"
 #include "../gfx/gfx_surface.h"
-#include "../gfx/gfx_surface_player.h"
 #ifdef HAVE_RPNG
 #include <formats/rpng.h>
 #endif
@@ -110,6 +109,7 @@
 #include "../gfx/common/win32_common.h"
 #endif
 #include "../core_info.h"
+#include "../core_instance.h"
 #include "../driver.h"
 #include "../frontend/frontend_driver.h"
 #include "../list_special.h"
@@ -2285,7 +2285,7 @@ INPUT_NOINLINE static void input_combos_frame(
    }
 }
 
-#if defined(HAVE_VIDEO_WINDOWS) && defined(HAVE_MENU) && !defined(ANDROID)
+#if defined(HAVE_VIDEO_WINDOWS) && defined(HAVE_MENU) && !defined(VIDEO_WINDOWS_PLACED)
 static int input_pointer_menu_window(void)
 {
    if (!(menu_state_get_ptr()->flags & MENU_ST_FLAG_ALIVE))
@@ -4591,6 +4591,11 @@ static bool input_state_pointer_second(input_driver_state_t *input_st,
    int16_t second;
 
    if (!input_driver_has_device_state())
+      return false;
+   /* The overlay on the second display holds its touches as it holds
+    * the main window's */
+   if (     (input_st->flags & INP_FLAG_BLOCK_POINTER_INPUT)
+         && video_driver_overlay_on_touch_screen())
       return false;
    second = input_driver_device_state(port, RARCH_DEVICE_POINTER_SECOND,
          0, RETRO_DEVICE_ID_POINTER_COUNT);
@@ -7607,9 +7612,12 @@ INPUT_NOINLINE static void input_poll_overlay(
    {
       rarch_joypad_info_t joypad_info;
       /* Views draw a non-fullscreen overlay over the whole window, and
-       * the pointer device reports packed-frame coordinates. */
+       * the pointer device reports packed-frame coordinates; a driver's
+       * own touch screen has the overlay across all of it. */
       unsigned device                 =
-            ((ol->active->flags & OVERLAY_FULL_SCREEN) || views)
+            (     (ol->active->flags & OVERLAY_FULL_SCREEN)
+               || views
+               || video_driver_overlay_on_touch_screen())
          ? RARCH_DEVICE_POINTER_SCREEN
          : RETRO_DEVICE_POINTER;
       const input_device_driver_t
@@ -8820,11 +8828,13 @@ bool input_set_sensor_state(unsigned port,
 /* Core-facing wrappers that track which sensors the core has enabled.
  * Used as the retro_sensor_interface callbacks so the frontend knows
  * what the core requested independently of shader/platform enables. */
-bool input_core_set_sensor_state(unsigned port,
-      enum retro_sensor_action action, unsigned rate)
+static bool input_core_set_sensor_state_inst(unsigned slot,
+      unsigned port, enum retro_sensor_action action, unsigned rate)
 {
    input_driver_state_t *input_st = &input_driver_st;
    unsigned idx                   = RETRO_SENSOR_INDEX(action);
+
+   CORE_INSTANCE_PROBE("sensor_set", NULL, slot);
 
    /* A sub-device's sensor (RETRO_SENSOR_SUBDEVICE): passed on as it
     * came, for a joypad driver that knows the controller's parts */
@@ -8880,10 +8890,34 @@ bool input_core_set_sensor_state(unsigned port,
    return input_set_sensor_state(port, action, rate);
 }
 
-float input_core_get_sensor_state(unsigned port, unsigned id)
+bool input_core_set_sensor_state(unsigned port,
+      enum retro_sensor_action action, unsigned rate)
+{
+   return input_core_set_sensor_state_inst(CORE_INSTANCE_MAIN_SLOT, port,
+         action, rate);
+}
+
+#ifdef CORE_INSTANCE_HAVE_SHADOW
+static bool input_core_set_sensor_state_shadow(unsigned port,
+      enum retro_sensor_action action, unsigned rate)
+{
+   return input_core_set_sensor_state_inst(CORE_INSTANCE_SHADOW_SLOT, port,
+         action, rate);
+}
+#endif
+
+const retro_set_sensor_state_t
+input_core_set_sensor_state_slot[CORE_INSTANCE_SLOTS] =
+   CORE_INSTANCE_SLOT_TABLE(input_core_set_sensor_state,
+         input_core_set_sensor_state_shadow);
+
+static float input_core_get_sensor_state_inst(unsigned slot,
+      unsigned port, unsigned id)
 {
    input_driver_state_t *input_st = &input_driver_st;
    unsigned idx                   = RETRO_SENSOR_INDEX(id);
+
+   CORE_INSTANCE_PROBE("sensor_get", NULL, slot);
 
    if (idx)
    {
@@ -8912,6 +8946,25 @@ float input_core_get_sensor_state(unsigned port, unsigned id)
 
    return input_get_sensor_state(port, id);
 }
+
+float input_core_get_sensor_state(unsigned port, unsigned id)
+{
+   return input_core_get_sensor_state_inst(CORE_INSTANCE_MAIN_SLOT, port,
+         id);
+}
+
+#ifdef CORE_INSTANCE_HAVE_SHADOW
+static float input_core_get_sensor_state_shadow(unsigned port, unsigned id)
+{
+   return input_core_get_sensor_state_inst(CORE_INSTANCE_SHADOW_SLOT, port,
+         id);
+}
+#endif
+
+const retro_sensor_get_input_t
+input_core_get_sensor_state_slot[CORE_INSTANCE_SLOTS] =
+   CORE_INSTANCE_SLOT_TABLE(input_core_get_sensor_state,
+         input_core_get_sensor_state_shadow);
 /* ===== END input core sensor wrappers ===== */
 
 const char *joypad_driver_name(unsigned i)
@@ -9903,14 +9956,16 @@ static void input_rumble_write(unsigned slot, int value, void *userdata)
  * @return what the driver answered the last time this motor was
  * written; before the first write, whether a driver could take it.
  **/
-bool input_set_rumble_state(unsigned port,
-      enum retro_rumble_effect effect, uint16_t strength)
+static bool input_set_rumble_state_inst(unsigned inst_slot,
+      unsigned port, enum retro_rumble_effect effect, uint16_t strength)
 {
    const input_device_driver_t *primary_joypad;
    settings_t *settings     = config_get_ptr();
    uint16_t scaled_strength = strength;
    unsigned slot;
    int answer;
+
+   CORE_INSTANCE_PROBE("rumble", NULL, inst_slot);
 
    /* Both come from the core. */
    if (     port >= MAX_USERS
@@ -9942,6 +9997,26 @@ bool input_set_rumble_state(unsigned port,
 #endif
    return primary_joypad && primary_joypad->set_rumble;
 }
+
+bool input_set_rumble_state(unsigned port,
+      enum retro_rumble_effect effect, uint16_t strength)
+{
+   return input_set_rumble_state_inst(CORE_INSTANCE_MAIN_SLOT, port, effect,
+         strength);
+}
+
+#ifdef CORE_INSTANCE_HAVE_SHADOW
+static bool input_set_rumble_state_shadow(unsigned port,
+      enum retro_rumble_effect effect, uint16_t strength)
+{
+   return input_set_rumble_state_inst(CORE_INSTANCE_SHADOW_SLOT, port,
+         effect, strength);
+}
+#endif
+
+const retro_set_rumble_state_t input_set_rumble_state_slot[CORE_INSTANCE_SLOTS] =
+   CORE_INSTANCE_SLOT_TABLE(input_set_rumble_state,
+         input_set_rumble_state_shadow);
 
 /* Write what the core's rumble calls left this frame: one driver call
  * for each motor it set, with the last strength. Main thread, with the
@@ -17001,18 +17076,29 @@ static INPUT_FORCEINLINE void input_keys_pressed(
    } /* kb_blocked scope */
 }
 
-void input_driver_set_shader_uses_sensors(bool uses)
+void input_driver_shader_sensors_ref(void)
 {
-   retro_atomic_store_release_int(
-         &input_driver_st.shader_uses_sensors, uses ? 1 : 0);
+   retro_atomic_inc_int(&input_driver_st.shader_sensor_readers);
 }
 
-/* The newest the poll has published. Never waits. One reader. */
-void input_driver_read_sensor_snapshot(float *gyro3,
-      float *accel3, float *rest3)
+void input_driver_shader_sensors_unref(void)
 {
-   input_sensor_snap_take(&input_driver_st.sensor_snap,
-         gyro3, accel3, rest3);
+   retro_atomic_dec_int(&input_driver_st.shader_sensor_readers);
+}
+
+void input_driver_shader_sensors_sync(unsigned *counted, unsigned n)
+{
+   if (*counted != n)
+      (void)retro_atomic_fetch_add_int(&input_driver_st.shader_sensor_readers,
+            (int)n - (int)*counted);
+   *counted = n;
+}
+
+/* What the poll has published, one per frame. Never waits. One reader. */
+const float *input_driver_sensor_snapshot_borrow(uint64_t frame)
+{
+   return input_sensor_snap_borrow_frame(&input_driver_st.sensor_snap,
+         frame);
 }
 
 #ifdef HAVE_THREADS
@@ -18125,6 +18211,17 @@ bool input_driver_overlay_active_page(void)
    return ol && (ol->flags & INPUT_OVERLAY_ALIVE) && ol->active;
 }
 
+bool input_driver_overlay_shown(void)
+{
+   const input_overlay_t *ol = input_driver_st.overlay_ptr;
+   return     ol
+           && (ol->flags & (INPUT_OVERLAY_ALIVE | INPUT_OVERLAY_ENABLE))
+              == (INPUT_OVERLAY_ALIVE | INPUT_OVERLAY_ENABLE)
+           && !(ol->flags & (INPUT_OVERLAY_STYLUS_HIDDEN
+                 | INPUT_OVERLAY_GAMEPAD_HIDDEN))
+           && ol->active;
+}
+
 /* An overlay is up whose page takes input. */
 bool input_driver_overlay_takes_input(void)
 {
@@ -18816,6 +18913,8 @@ void input_driver_poll(void)
          > MAX_USERS) ? MAX_USERS
          : (uint8_t)settings->uints.input_max_users;
 
+   CORE_INSTANCE_PROBE("input_poll", NULL, CORE_INSTANCE_MAIN_SLOT);
+
 #ifdef HAVE_THREADS
    /* a restart of the joypad driver that another thread asked for:
     * before anything of it is polled or read */
@@ -18912,7 +19011,7 @@ void input_driver_poll(void)
    {
       bool sensors_on  = settings->bools.input_sensors_enable;
       bool shader_uses = sensors_on && retro_atomic_load_acquire_int(
-               &input_st->shader_uses_sensors);
+               &input_st->shader_sensor_readers) > 0;
       bool want        = shader_uses
          || (sensors_on && (   input_st->core_accel_rate
                             || input_st->core_gyro_rate));
@@ -18943,33 +19042,23 @@ void input_driver_poll(void)
 
       if (shader_uses || !input_st->sensor_snap_quiet)
       {
+         /* Filled where the video thread will read it */
+         float *v = input_sensor_snap_lend(&input_st->sensor_snap);
          if (shader_uses)
          {
-            /* Cache sensor values so shader backends on the video thread
-             * read a consistent per-frame snapshot instead of calling
-             * into the input subsystem directly. */
-            input_st->sensor_gyroscope_cache[0]     = input_get_sensor_state_internal(settings, 0, RETRO_SENSOR_GYROSCOPE_X);
-            input_st->sensor_gyroscope_cache[1]     = input_get_sensor_state_internal(settings, 0, RETRO_SENSOR_GYROSCOPE_Y);
-            input_st->sensor_gyroscope_cache[2]     = input_get_sensor_state_internal(settings, 0, RETRO_SENSOR_GYROSCOPE_Z);
-            input_st->sensor_accelerometer_cache[0] = input_get_sensor_state_internal(settings, 0, RETRO_SENSOR_ACCELEROMETER_X);
-            input_st->sensor_accelerometer_cache[1] = input_get_sensor_state_internal(settings, 0, RETRO_SENSOR_ACCELEROMETER_Y);
-            input_st->sensor_accelerometer_cache[2] = input_get_sensor_state_internal(settings, 0, RETRO_SENSOR_ACCELEROMETER_Z);
+            v[INPUT_SENSOR_SNAP_GYRO]      = input_get_sensor_state_internal(settings, 0, RETRO_SENSOR_GYROSCOPE_X);
+            v[INPUT_SENSOR_SNAP_GYRO  + 1] = input_get_sensor_state_internal(settings, 0, RETRO_SENSOR_GYROSCOPE_Y);
+            v[INPUT_SENSOR_SNAP_GYRO  + 2] = input_get_sensor_state_internal(settings, 0, RETRO_SENSOR_GYROSCOPE_Z);
+            v[INPUT_SENSOR_SNAP_ACCEL]     = input_get_sensor_state_internal(settings, 0, RETRO_SENSOR_ACCELEROMETER_X);
+            v[INPUT_SENSOR_SNAP_ACCEL + 1] = input_get_sensor_state_internal(settings, 0, RETRO_SENSOR_ACCELEROMETER_Y);
+            v[INPUT_SENSOR_SNAP_ACCEL + 2] = input_get_sensor_state_internal(settings, 0, RETRO_SENSOR_ACCELEROMETER_Z);
          }
          else
-         {
-            memset(input_st->sensor_gyroscope_cache,     0,
-                  sizeof(input_st->sensor_gyroscope_cache));
-            memset(input_st->sensor_accelerometer_cache, 0,
-                  sizeof(input_st->sensor_accelerometer_cache));
-         }
+            memset(v, 0, INPUT_SENSOR_SNAP_REST * sizeof(float));
+         memcpy(v + INPUT_SENSOR_SNAP_REST, input_st->sensor_accelerometer_rest,
+               sizeof(input_st->sensor_accelerometer_rest));
          input_st->sensor_snap_quiet = !shader_uses;
-
-         /* Published as one snapshot for the shader backends' reads
-          * on the video thread (input_driver_read_sensor_snapshot()) */
-         input_sensor_snap_publish(&input_st->sensor_snap,
-               input_st->sensor_gyroscope_cache,
-               input_st->sensor_accelerometer_cache,
-               input_st->sensor_accelerometer_rest);
+         input_sensor_snap_commit(&input_st->sensor_snap);
       }
    }
 

@@ -60,17 +60,22 @@ enum
    IDC_CW_CORES_STATUS, /* its status bar: "<version> - <core>" */
    IDC_CW_OPTS_LIST,      /* Core Options window */
    IDC_CW_OPTS_RESET,
-   IDC_CW_OPTS_RESET_ALL,
+   IDC_CW_OPTS_MANAGE,    /* the menu's Manage Core Options list */
+   IDC_CW_OPTS_OVERRIDES, /* and its Overrides list */
+   IDC_CW_OPTS_REMAPS,    /* and Manage Remap Files */
    IDC_CW_OPTS_CLOSE,
    IDC_CW_SHP_LIST,       /* Shader Parameters window */
    IDC_CW_SHP_EDIT,
    IDC_CW_SHP_APPLY,
    IDC_CW_SHP_RESET,
+   IDC_CW_SHP_PRESETS,    /* load, merge, save and remove presets */
+   IDC_CW_SHP_PASSES,     /* filter, scale, order, add and remove passes */
    IDC_CW_SHP_CLOSE,
    IDC_CW_SET_LIST,       /* Options window */
    IDC_CW_SET_EDIT,
    IDC_CW_SET_APPLY,
    IDC_CW_SET_CLOSE,
+   IDM_CW_SET_RESET,      /* its row menu: Reset to Default */
    IDC_CW_SC_LIST,        /* Controller Shortcuts window */
    IDC_CW_SC_EDIT,
    IDC_CW_SC_HELP,
@@ -120,10 +125,22 @@ enum
     * that pane again. */
    IDM_CW_DOCK_FIRST,
    IDM_CW_DOCK_LAST = IDM_CW_DOCK_FIRST + 15,
+   /* entry n of a menu action list (companion_core_actions_build) */
+   IDM_CW_ACTION_FIRST,
+   IDM_CW_ACTION_LAST = IDM_CW_ACTION_FIRST + 31,
+   /* load a shader preset as companion_shader_load + n */
+   IDM_CW_PRESET_LOAD_FIRST,
+   IDM_CW_PRESET_LOAD_LAST = IDM_CW_PRESET_LOAD_FIRST + 2,
    /* IDM_CW_ASSOC_BASE + i selects installed core i as the playlist's
     * default core; keep a wide gap after it. */
    IDM_CW_ASSOC_BASE = 51000,
-   IDM_CW_ASSOC_MAX  = 59999
+   IDM_CW_ASSOC_MAX  = 59999,
+   /* pass n's edit k as IDM_CW_PASS_FIRST + n * 16 + k: k < 3 a filter,
+    * then 3 + a scale, then up, down and remove (CW_PASS_*) */
+   IDM_CW_PASS_FIRST = 60000,
+   IDM_CW_PASS_LAST  = IDM_CW_PASS_FIRST + 64 * 16 - 1,
+   IDM_CW_PASS_ADD,
+   IDM_CW_PASS_CLEAR
 };
 
 #endif

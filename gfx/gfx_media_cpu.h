@@ -16,9 +16,18 @@ RETRO_BEGIN_DECLS
 gfx_media_cpu_t *gfx_media_cpu_new(gfx_anim_preview_t *session,
       gfx_media_cpu_present_t present, void *user, unsigned flags);
 #if defined(HAVE_MENU) && defined(HAVE_AUDIOMIXER)
+/* Visualizer frames of packed size @dims. */
 gfx_media_cpu_t *gfx_media_cpu_new_music(const char *path,
-      gfx_media_cpu_present_t present, void *user);
+      gfx_media_cpu_present_t present, void *user, unsigned dims);
+/* Frames from the next poll on are of packed size @dims. */
+void gfx_media_cpu_set_music_dims(gfx_media_cpu_t *player, unsigned dims);
 #endif
+/* Before the first poll: the caller keeps no more of a frame than fits
+ * packed size @dims (it scales them down to that itself).  A larger
+ * 8-bit 4:2:0 frame is then decoded as its planes and handed over made
+ * into pixels that fit @dims, keeping its shape - not converted whole
+ * to be sampled down.  0: frames at their own size. */
+void gfx_media_cpu_set_cap(gfx_media_cpu_t *player, unsigned dims);
 enum video_player_state gfx_media_cpu_poll(gfx_media_cpu_t *player,
       int64_t wall_us);
 bool gfx_media_cpu_set_repeat(gfx_media_cpu_t *player, bool repeat);

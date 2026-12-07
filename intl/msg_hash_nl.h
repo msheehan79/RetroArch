@@ -1033,6 +1033,7 @@ static const struct
    char s_d3574e33[16];
    char s_9d0bdde1[15];
    char s_eded64b9[14];
+   char s_6d77600c[12];
    char s_d86adca1[26];
    char s_a17f6a67[44];
    char s_9da5609f[10];
@@ -1526,7 +1527,6 @@ static const struct
    char s_3461c875[21];
    char s_167928a7[12];
    char s_acce6b35[18];
-   char s_b580a42f[16];
    char s_e5a649a5[11];
    char s_5633a523[69];
    char s_6d0ae29b[8];
@@ -2111,6 +2111,8 @@ static const struct
    char s_e92f8e07[30];
    char s_e9bca139[25];
    char s_59dc5d76[22];
+   char s_5003b375[10];
+   char s_3def6a45[11];
    char s_78198818[12];
    char s_a12ce1bf[9];
    char s_bfa23080[11];
@@ -2183,6 +2185,7 @@ static const struct
    char s_69b801ef[8];
    char s_a40653a7[24];
    char s_52e3d6ea[28];
+   char s_6fc70113[12];
    char s_34a16f69[14];
    char s_7706edf0[15];
    char s_3253994e[7];
@@ -5191,6 +5194,7 @@ static const struct
    "Duaal pictogram",
    "Lijst (Medium)",
    "Lijst (Klein)",
+   "Automatisch",
    "Geheugengebruik weergeven",
    "Update-interval geheugengebruik (in frames)",
    "Hoofdmenu",
@@ -5684,7 +5688,6 @@ static const struct
    "Hernoem afspeellijst",
    "Reset alles",
    "Reset alle passes",
-   "Reset parameter",
    "Reset pass",
    "Herstart het programma om de wijzigingen van kracht te laten worden.",
    "Opslaan",
@@ -6276,6 +6279,8 @@ static const struct
    "Schermafbeelding: gebruik GPU",
    "Harde GPU Synchronisatie",
    "Harde GPU Sync Frames",
+   "Standaard",
+   "Helderheid",
    "Kleur Boost",
    "Accuraat",
    "Uitgebreid",
@@ -6348,6 +6353,7 @@ static const struct
    "Schalen",
    "Scanlijn Synchronisatie",
    "Rollende scanlijn simulatie",
+   "Automatisch",
    "Window Hoogte",
    "Window Breedte",
    "Schaal",
@@ -8620,7 +8626,7 @@ static const struct
  * compiler that pads this struct fails here instead of
  * misindexing at runtime. */
 typedef char msg_hash_nl_blob_check[
-      (sizeof(msg_hash_nl_blob) == (171518u
+      (sizeof(msg_hash_nl_blob) == (171547u
 #ifdef ANDROID
        + 375u
 #endif
@@ -10082,6 +10088,7 @@ static const msg_hash_id_t msg_hash_nl_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MATERIALUI_THUMBNAIL_VIEW_PORTRAIT_DUAL_ICON,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MATERIALUI_THUMBNAIL_VIEW_PORTRAIT_LIST_MEDIUM,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MATERIALUI_THUMBNAIL_VIEW_PORTRAIT_LIST_SMALL,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEDIA_PLAYER_VISUALIZER_RESOLUTION_AUTO,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEMORY_SHOW,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEMORY_UPDATE_INTERVAL,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MENU_ADD_CONTENT_ENTRY_DISPLAY_MAIN_TAB,
@@ -10575,7 +10582,6 @@ static const msg_hash_id_t msg_hash_nl_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RENAME_PLAYLIST,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_ALL,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_ALL_PASSES,
-   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_PARAMETER,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_PASS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESTART_TO_TAKE_EFFECT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_SAVE,
@@ -11159,6 +11165,8 @@ static const msg_hash_id_t msg_hash_nl_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_GPU_SCREENSHOT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HARD_SYNC,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HARD_SYNC_FRAMES,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_DEFAULT,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_PAPER_WHITE_NITS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_EXPAND_GAMUT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_EXPAND_GAMUT_ACCURATE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_EXPAND_GAMUT_EXPANDED,
@@ -11231,6 +11239,7 @@ static const msg_hash_id_t msg_hash_nl_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCALING_SETTINGS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCANLINE_SYNC,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCAN_SUBFRAMES,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_AUTO,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_WINDOW_HEIGHT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_WINDOW_WIDTH,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_XR_SCALE,

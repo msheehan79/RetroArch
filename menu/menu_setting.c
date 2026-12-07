@@ -146,6 +146,7 @@ void android_app_set_window_settings(bool notch_write_over,
 #include "../gfx/common/vulkan_custom_driver.h"
 #endif
 #include "../gfx/video_views.h"
+#include "../gfx/gfx_music_visualizer.h"
 #include "../gfx/video_windows.h"
 #ifdef HAVE_OPENXR
 #include "../input/common/input_openxr.h"
@@ -337,6 +338,13 @@ void win32_menubar_rebuild(void);
 static const setting_actions_t settings_actions_none;
 static setting_actions_t settings_actions_pool[512];
 static unsigned settings_actions_pool_n;
+
+#ifdef HAVE_VIDEO_WINDOWS
+/* The display a page is open for, and its rows' copy of that display's
+ * slot: mode, Brightness and Menu Brightness, 0 for Default */
+static char setting_video_hdr_display_key[VIDEO_WINDOW_DISPLAY_NAME_SIZE];
+static unsigned setting_video_hdr_display_values[3];
+#endif
 
 static const setting_actions_t *settings_actions_intern(
       const setting_actions_t *t)
@@ -1716,7 +1724,7 @@ static int setting_fraction_action_right_default(
  *
  * Reset a setting's value to its defaults.
  **/
-static void setting_reset_setting(rarch_setting_t* setting)
+static void setting_reset_setting_internal(rarch_setting_t* setting, bool notify)
 {
    if (!setting)
       return;
@@ -1757,7 +1765,7 @@ static void setting_reset_setting(rarch_setting_t* setting)
                   strlcpy(setting->value.target.string,
                         setting->default_value.string,
                         setting->size);
-               if (setting->actions->change)
+               if (notify && setting->actions->change)
                   setting->actions->change(setting);
             }
             else
@@ -1769,8 +1777,47 @@ static void setting_reset_setting(rarch_setting_t* setting)
          break;
    }
 
-   if (setting->actions->change)
+   if (notify && setting->actions->change)
       setting->actions->change(setting);
+}
+
+static void setting_reset_setting(rarch_setting_t *setting)
+{
+   setting_reset_setting_internal(setting, true);
+}
+
+bool menu_setting_reset_to_default(rarch_setting_t *setting)
+{
+   if (!setting || !setting->actions)
+      return false;
+   if (setting->type == ST_BIND)
+   {
+      if (!setting->actions->start || setting->actions->start(setting) != 0)
+         return false;
+      setting_generic_handle_change(setting);
+      return true;
+   }
+   switch (setting->type)
+   {
+      case ST_BOOL:
+      case ST_INT:
+      case ST_UINT:
+      case ST_SIZE:
+      case ST_FLOAT:
+         break;
+      case ST_STRING:
+      case ST_STRING_OPTIONS:
+      case ST_PATH:
+      case ST_DIR:
+         if (!setting->value.target.string || !setting->default_value.string)
+            return false;
+         break;
+      default:
+         return false;
+   }
+   setting_reset_setting_internal(setting, false);
+   setting_generic_handle_change(setting);
+   return true;
 }
 
 static int setting_generic_action_start_default(rarch_setting_t *setting)
@@ -2689,7 +2736,7 @@ static rarch_setting_t setting_int_setting(const char* name,
    return result;
 }
 
-#if defined(HAVE_NETWORKING) || (defined(HAVE_VIDEO_WINDOWS) && !defined(ANDROID))
+#if defined(HAVE_NETWORKING) || (defined(HAVE_VIDEO_WINDOWS) && !defined(VIDEO_WINDOWS_PLACED))
 static void config_bool_alt(
       rarch_setting_t **list,
       rarch_setting_info_t *list_info,
@@ -2790,7 +2837,7 @@ static void config_int(
    MENU_SETTINGS_LIST_CURRENT_ADD_ENUM_VALUE_IDX(list, list_info, SHORT_enum_idx);
 }
 
-#if defined(HAVE_VIDEO_WINDOWS) && !defined(ANDROID)
+#if defined(HAVE_VIDEO_WINDOWS) && !defined(VIDEO_WINDOWS_PLACED)
 static void config_int_alt(
       rarch_setting_t **list,
       rarch_setting_info_t *list_info,
@@ -3924,6 +3971,28 @@ static size_t setting_get_string_representation_video_stereo_mode(
    return 0;
 }
 
+static size_t setting_get_string_representation_video_split_screens(
+      rarch_setting_t *setting, char *s, size_t len)
+{
+   if (setting)
+   {
+      switch (*setting->value.target.unsigned_integer)
+      {
+         case VIDEO_SPLIT_SCREENS_OFF:
+            return strlcpy(s, msg_hash_to_str(
+                     MENU_ENUM_LABEL_VALUE_OFF), len);
+         case VIDEO_SPLIT_SCREENS_STACKED:
+            return strlcpy(s, msg_hash_to_str(
+                     MENU_ENUM_LABEL_VALUE_VIDEO_SPLIT_SCREENS_STACKED), len);
+         case VIDEO_SPLIT_SCREENS_SIDE_BY_SIDE:
+            return strlcpy(s, msg_hash_to_str(
+                     MENU_ENUM_LABEL_VALUE_VIDEO_SPLIT_SCREENS_SIDE_BY_SIDE),
+                  len);
+      }
+   }
+   return 0;
+}
+
 static size_t setting_get_string_representation_video_screen_layout(
       rarch_setting_t *setting, char *s, size_t len)
 {
@@ -3937,6 +4006,9 @@ static size_t setting_get_string_representation_video_screen_layout(
          case VIDEO_SCREEN_LAYOUT_HORIZONTAL:
             return strlcpy(s, msg_hash_to_str(
                      MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_HORIZONTAL), len);
+         case VIDEO_SCREEN_LAYOUT_AUTO:
+            return strlcpy(s, msg_hash_to_str(
+                     MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_AUTO), len);
       }
    }
    return 0;
@@ -4049,26 +4121,28 @@ static size_t setting_get_string_representation_video_blank_unused_screens(
 #endif
 
 /* The display rows' values: "" for Auto, "|main" on the desktop,
- * "|key" a display, then "|off"; the menu's row has no Main Window
- * or Off */
+ * "|key" a display, then "|both" and "|off"; the menu's row has no Main
+ * Window, Both or Off */
 static char setting_video_screen_display_list[
       VIDEO_WINDOW_DISPLAYS_MAX * VIDEO_WINDOW_DISPLAY_NAME_SIZE
       + sizeof("|" VIDEO_WINDOW_DISPLAY_MAIN)
+      + sizeof("|" VIDEO_WINDOW_DISPLAY_BOTH)
       + sizeof("|" VIDEO_WINDOW_DISPLAY_OFF)];
 static char setting_video_menu_display_list[
       VIDEO_WINDOW_DISPLAYS_MAX * VIDEO_WINDOW_DISPLAY_NAME_SIZE + 1];
 /* The rows' copy of the published list, about 1 KiB, kept off the
  * stack; app thread */
-/* A key the values can hold: named, no '|' in it, and not Off's or
- * Main Window's */
+/* A key the values can hold: named, no '|' in it, and not Off's, Main
+ * Window's or Both's */
 static bool setting_video_screen_display_offered(const char *key)
 {
    return key[0] && !strchr(key, '|')
       && !string_is_equal(key, VIDEO_WINDOW_DISPLAY_OFF)
-      && !string_is_equal(key, VIDEO_WINDOW_DISPLAY_MAIN);
+      && !string_is_equal(key, VIDEO_WINDOW_DISPLAY_MAIN)
+      && !string_is_equal(key, VIDEO_WINDOW_DISPLAY_BOTH);
 }
 
-#ifndef ANDROID
+#ifndef VIDEO_WINDOWS_PLACED
 bool menu_setting_video_screen_window_own(unsigned screen)
 {
    unsigned count;
@@ -4182,18 +4256,41 @@ void menu_setting_video_screen_display_values(void)
          len > keys ? setting_video_screen_display_list + keys : "|",
          sizeof(setting_video_menu_display_list));
    strlcpy(setting_video_screen_display_list + len,
-         "|" VIDEO_WINDOW_DISPLAY_OFF,
+         "|" VIDEO_WINDOW_DISPLAY_BOTH "|" VIDEO_WINDOW_DISPLAY_OFF,
          sizeof(setting_video_screen_display_list) - len);
+}
+
+size_t menu_setting_video_display_suffix(
+      const video_window_display_t *displays, unsigned count,
+      const char *key, char *s, size_t len)
+{
+   char other[VIDEO_WINDOW_DISPLAY_NAME_SIZE];
+   unsigned i;
+   for (i = 0; i < count; i++)
+   {
+      unsigned w = VIDEO_SCALE_W(displays[i].dims);
+      unsigned h = VIDEO_SCALE_H(displays[i].dims);
+      video_windows_display_key(displays, i, other, sizeof(other));
+      if (!string_is_equal(other, key))
+         continue;
+      if (displays[i].model[0] && displays[i].dims)
+         return snprintf(s, len, " (%s %ux%u)", displays[i].model, w, h);
+      if (displays[i].model[0])
+         return snprintf(s, len, " (%s)", displays[i].model);
+      if (displays[i].dims)
+         return snprintf(s, len, " (%ux%u)", w, h);
+      break;
+   }
+   return 0;
 }
 
 static size_t setting_get_string_representation_video_screen_display(
       rarch_setting_t *setting, char *s, size_t len)
 {
-   const video_window_display_t *displays;
-   char key[VIDEO_WINDOW_DISPLAY_NAME_SIZE];
-   unsigned i, count;
    size_t _len;
+   unsigned count;
    const char *value;
+   const video_window_display_t *displays;
    if (!setting)
       return 0;
    value = setting->value.target.string;
@@ -4205,6 +4302,9 @@ static size_t setting_get_string_representation_video_screen_display(
    if (string_is_equal(value, VIDEO_WINDOW_DISPLAY_MAIN))
       return strlcpy(s, msg_hash_to_str(
                MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_MAIN), len);
+   if (string_is_equal(value, VIDEO_WINDOW_DISPLAY_BOTH))
+      return strlcpy(s, msg_hash_to_str(
+               MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_BOTH), len);
    if (!value[0])
       return strlcpy(s, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_AUTO), len);
    _len = snprintf(s, len, msg_hash_to_str(
@@ -4212,29 +4312,14 @@ static size_t setting_get_string_representation_video_screen_display(
    if (_len >= len)
       return _len;
    displays = video_driver_borrow_window_displays(&count);
-   for (i = 0; i < count; i++)
-   {
-      unsigned w = VIDEO_SCALE_W(displays[i].dims);
-      unsigned h = VIDEO_SCALE_H(displays[i].dims);
-      video_windows_display_key(displays, i, key, sizeof(key));
-      if (!string_is_equal(key, value))
-         continue;
-      if (displays[i].model[0] && displays[i].dims)
-         return _len + snprintf(s + _len, len - _len, " (%s %ux%u)",
-               displays[i].model, w, h);
-      if (displays[i].model[0])
-         return _len + snprintf(s + _len, len - _len, " (%s)",
-               displays[i].model);
-      if (displays[i].dims)
-         return _len + snprintf(s + _len, len - _len, " (%ux%u)", w, h);
-      break;
-   }
-   return _len;
+   return _len + menu_setting_video_display_suffix(displays, count, value,
+         s + _len, len - _len);
 }
 
 /* Left and right go through Auto, Main Window on a screen's row on the
- * desktop, the displays listed and, on a screen's row, Off; one no
- * longer listed goes to Auto on the right and the last on the left */
+ * desktop, the displays listed and, on a screen's row, Both and Off;
+ * one no longer listed goes to Auto on the right and the last on the
+ * left */
 static int setting_video_screen_display_step(rarch_setting_t *setting,
       bool right)
 {
@@ -4251,7 +4336,7 @@ static int setting_video_screen_display_step(rarch_setting_t *setting,
    off   = setting->enum_idx != MENU_ENUM_LABEL_VIDEO_MENU_DISPLAY;
    displays = video_driver_borrow_window_displays(&count);
    m        = (off && video_windows_offer_main(displays, count)) ? 1 : 0;
-   pos   = value[0] ? VIDEO_WINDOW_DISPLAYS_MAX + 3 : 0;
+   pos   = value[0] ? VIDEO_WINDOW_DISPLAYS_MAX + 4 : 0;
    for (i = 0; i < count; i++)
    {
       video_windows_display_key(displays, i, key, sizeof(key));
@@ -4261,9 +4346,11 @@ static int setting_video_screen_display_step(rarch_setting_t *setting,
          pos = n + 1 + m;
       listed[n++] = i;
    }
-   last = off ? n + m + 1 : n;
+   last = off ? n + m + 2 : n;
    if (m && string_is_equal(value, VIDEO_WINDOW_DISPLAY_MAIN))
       pos = 1;
+   if (off && string_is_equal(value, VIDEO_WINDOW_DISPLAY_BOTH))
+      pos = last - 1;
    if (off && string_is_equal(value, VIDEO_WINDOW_DISPLAY_OFF))
       pos = last;
    if (pos > last)
@@ -4274,13 +4361,15 @@ static int setting_video_screen_display_step(rarch_setting_t *setting,
       value[0] = '\0';
    else if (pos <= m)
       strlcpy(value, VIDEO_WINDOW_DISPLAY_MAIN, setting->size);
+   else if (pos == n + m + 1)
+      strlcpy(value, VIDEO_WINDOW_DISPLAY_BOTH, setting->size);
    else if (pos > n + m)
       strlcpy(value, VIDEO_WINDOW_DISPLAY_OFF, setting->size);
    else
       video_windows_display_key(displays, listed[pos - 1 - m], value,
             setting->size);
    config_get_ptr()->flags |= SETTINGS_FLG_MODIFIED;
-#ifndef ANDROID
+#ifndef VIDEO_WINDOWS_PLACED
    /* A screen's window rows follow its choice */
    menu_state_get_ptr()->flags |= MENU_ST_FLAG_PREVENT_POPULATE
                                |  MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
@@ -4315,7 +4404,7 @@ static int setting_string_action_start_video_screen_display(
    if (!setting)
       return -1;
    setting->value.target.string[0] = '\0';
-#ifndef ANDROID
+#ifndef VIDEO_WINDOWS_PLACED
    /* A screen's window rows follow its choice */
    menu_state_get_ptr()->flags |= MENU_ST_FLAG_PREVENT_POPULATE
                                |  MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
@@ -4323,7 +4412,7 @@ static int setting_string_action_start_video_screen_display(
    return 0;
 }
 
-#ifndef ANDROID
+#ifndef VIDEO_WINDOWS_PLACED
 /* The window rows step these; the settings keep both axes in a word.
  * Read again on each use: a moved window changes only the settings. */
 static int setting_video_screen_window_xy[RETRO_VIDEO_VIEWS_MAX][2];
@@ -4422,6 +4511,141 @@ static size_t setting_get_string_representation_video_screen_window_pos(
    return snprintf(s, len, "%d", setting_int_get(setting));
 }
 #endif
+
+bool menu_setting_video_hdr_display_open(const char *key)
+{
+   unsigned i, count;
+   const video_window_display_t *displays =
+      video_driver_borrow_window_displays(&count);
+   for (i = 0; key && i < count; i++)
+   {
+      /* Not scanned in place: the page's value callbacks read the key,
+       * on the video thread under threaded video */
+      char listed[VIDEO_WINDOW_DISPLAY_NAME_SIZE];
+      video_windows_display_key(displays, i, listed, sizeof(listed));
+      if (string_is_equal(listed, key))
+      {
+         strlcpy(setting_video_hdr_display_key, listed,
+               sizeof(setting_video_hdr_display_key));
+         return true;
+      }
+   }
+   setting_video_hdr_display_key[0] = '\0';
+   return false;
+}
+
+const char *menu_setting_video_hdr_display_key(void)
+{
+   return setting_video_hdr_display_key;
+}
+
+static void setting_video_hdr_display_read(rarch_setting_t *setting)
+{
+   settings_t *settings = config_get_ptr();
+   unsigned *values     = setting_video_hdr_display_values;
+   int slot             = video_driver_hdr_display_slot(settings,
+         setting_video_hdr_display_key, NULL, 0, false);
+   values[0] = values[1] = values[2] = 0;
+   if (slot < 0)
+      return;
+   values[0] = settings->uints.video_hdr_display_mode[slot];
+   values[1] = (unsigned)roundf(
+         settings->floats.video_hdr_display_paper_white_nits[slot]);
+   values[2] = (unsigned)roundf(
+         settings->floats.video_hdr_display_menu_nits[slot]);
+}
+
+static void setting_video_hdr_display_change(rarch_setting_t *setting)
+{
+   settings_t *settings = config_get_ptr();
+   unsigned row         = setting->index_offset;
+   unsigned value       = setting_video_hdr_display_values[row];
+   float was            = 0.0f;
+   unsigned count;
+   int slot;
+   const video_window_display_t *displays =
+      video_driver_borrow_window_displays(&count);
+   slot = video_driver_hdr_display_slot(settings,
+         setting_video_hdr_display_key, NULL, 0, false);
+   if (slot >= 0 && row)
+      was = (row == 1)
+         ? settings->floats.video_hdr_display_paper_white_nits[slot]
+         : settings->floats.video_hdr_display_menu_nits[slot];
+   /* From Default: the value it followed, to tens */
+   if (row && value && was == 0.0f)
+   {
+      video_hdr_values_t followed;
+      unsigned tens;
+      video_driver_hdr_resolve(settings, NULL, &followed);
+      tens = 10 * (unsigned)roundf((row == 1
+               ? followed.paper_white_nits : followed.menu_nits)
+            / 10.0f);
+      if (tens)
+         value = tens;
+   }
+   if (row == 2 && value < 40)
+      value = 0;
+   /* Default never takes a slot: a new one may be an unplugged
+    * display's */
+   if (slot < 0 && value)
+      slot = video_driver_hdr_display_slot(settings,
+            setting_video_hdr_display_key, displays, count, true);
+   if (slot >= 0)
+   {
+      if (!row)
+         settings->uints.video_hdr_display_mode[slot] = value;
+      else if (row == 1)
+         settings->floats.video_hdr_display_paper_white_nits[slot] =
+            (float)value;
+      else
+         settings->floats.video_hdr_display_menu_nits[slot] = (float)value;
+      if (     settings->uints.video_hdr_display_mode[slot]
+               == VIDEO_HDR_DISPLAY_MODE_DEFAULT
+            && settings->floats.video_hdr_display_paper_white_nits[slot] == 0.0f
+            && settings->floats.video_hdr_display_menu_nits[slot] == 0.0f)
+         settings->arrays.video_hdr_display_name[slot][0] = '\0';
+      settings->flags |= SETTINGS_FLG_MODIFIED;
+   }
+   setting_video_hdr_display_read(setting);
+   if (video_driver_hdr_main_update())
+   {
+      int reinit_flags = DRIVER_VIDEO_AND_INPUT_MASK;
+      command_event(CMD_EVENT_REINIT, &reinit_flags);
+   }
+   menu_state_get_ptr()->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH
+                               |  MENU_ST_FLAG_PREVENT_POPULATE;
+}
+
+static size_t setting_get_string_representation_video_hdr_display_mode(
+      rarch_setting_t *setting, char *s, size_t len)
+{
+   static const enum msg_hash_enums modes[] = {
+      MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_DEFAULT,
+      MENU_ENUM_LABEL_VALUE_VIDEO_HDR_MODE_HDR10,
+      MENU_ENUM_LABEL_VALUE_VIDEO_HDR_MODE_SCRGB,
+      MENU_ENUM_LABEL_VALUE_VIDEO_HDR_MODE_OFF
+   };
+   unsigned mode;
+   if (!setting)
+      return 0;
+   setting_video_hdr_display_read(setting);
+   mode = *setting->value.target.unsigned_integer;
+   if (mode >= ARRAY_SIZE(modes))
+      return 0;
+   return strlcpy(s, msg_hash_to_str(modes[mode]), len);
+}
+
+static size_t setting_get_string_representation_video_hdr_display_nits(
+      rarch_setting_t *setting, char *s, size_t len)
+{
+   if (!setting)
+      return 0;
+   setting_video_hdr_display_read(setting);
+   if (*setting->value.target.unsigned_integer == 0)
+      return strlcpy(s, msg_hash_to_str(
+               MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_DEFAULT), len);
+   return snprintf(s, len, "%u", *setting->value.target.unsigned_integer);
+}
 
 static int setting_action_video_screen_windows_restore(
       rarch_setting_t *setting, size_t idx, bool wraparound)
@@ -9000,6 +9224,18 @@ static size_t setting_get_string_representation_uint_audio_output_layout(
    return 0;
 }
 
+static size_t setting_get_string_representation_uint_media_player_visualizer_resolution(
+      rarch_setting_t *setting, char *s, size_t len)
+{
+   if (!setting)
+      return 0;
+   if (*setting->value.target.unsigned_integer == GFX_MUSIC_VISUALIZER_RESOLUTION_640X360)
+      return (size_t)snprintf(s, len, "%ux%u",
+            GFX_MUSIC_VISUALIZER_WIDTH, GFX_MUSIC_VISUALIZER_HEIGHT);
+   return strlcpy(s, msg_hash_to_str(
+         MENU_ENUM_LABEL_VALUE_MEDIA_PLAYER_VISUALIZER_RESOLUTION_AUTO), len);
+}
+
 static size_t setting_get_string_representation_uint_audio_format_negotiation(
       rarch_setting_t *setting, char *s, size_t len)
 {
@@ -9906,9 +10142,13 @@ int menu_action_handle_setting(rarch_setting_t *setting,
    if (!setting)
       return -1;
 
-#if defined(HAVE_VIDEO_WINDOWS) && !defined(ANDROID)
+#ifdef HAVE_VIDEO_WINDOWS
+#ifndef VIDEO_WINDOWS_PLACED
    if (setting->actions->read == setting_video_screen_window_read)
       setting_video_screen_window_read(setting);
+#endif
+   if (setting->actions->read == setting_video_hdr_display_read)
+      setting_video_hdr_display_read(setting);
 #endif
 
    switch (setting->type)
@@ -11633,6 +11873,14 @@ static void general_write_handler(rarch_setting_t *setting)
             driver_ctl(RARCH_DRIVER_CTL_SET_REFRESH_RATE,
                   &settings->floats.video_refresh_rate);
          break;
+      case MENU_ENUM_LABEL_VIDEO_VSYNC:
+      case MENU_ENUM_LABEL_VIDEO_THREADED_DISPLAY_PACING:
+         /* Either decides whether the core keeps the content's rate or
+          * the display's, and so whether audio is skewed: the rates
+          * are adjusted in place */
+         driver_ctl(RARCH_DRIVER_CTL_SET_REFRESH_RATE,
+               &settings->floats.video_refresh_rate);
+         break;
 
       case MENU_ENUM_LABEL_VIDEO_REFRESH_RATE_AUTO:
          driver_ctl(RARCH_DRIVER_CTL_SET_REFRESH_RATE, setting->value.target.fraction);
@@ -11713,8 +11961,11 @@ static void general_write_handler(rarch_setting_t *setting)
             settings->flags               |= SETTINGS_FLG_MODIFIED;
             settings->uints.video_hdr_mode = *setting->value.target.unsigned_integer;
 
-            reinit_flags                   = DRIVER_VIDEO_AND_INPUT_MASK;
-            rarch_cmd                      = CMD_EVENT_REINIT;
+            if (video_driver_hdr_main_update())
+            {
+               reinit_flags                = DRIVER_VIDEO_AND_INPUT_MASK;
+               rarch_cmd                   = CMD_EVENT_REINIT;
+            }
 
             /* Switching HDR on/off shows or hides the dependent HDR
              * items (paper white, expand gamut, scanlines, ...), so
@@ -11727,24 +11978,16 @@ static void general_write_handler(rarch_setting_t *setting)
          break;
       case MENU_ENUM_LABEL_MENU_HDR_BRIGHTNESS_NITS:
          {
-            video_driver_state_t *video_st       = video_state_get_ptr();
             settings->flags                     |= SETTINGS_FLG_MODIFIED;
             settings->floats.video_hdr_menu_nits = roundf(*setting->value.target.fraction);
-
-            if (video_st && video_st->poke && video_st->poke->set_hdr_menu_nits)
-               video_st->poke->set_hdr_menu_nits(video_st->data,
-                     settings->floats.video_hdr_menu_nits);
+            video_driver_hdr_main_update();
          }
          break;
       case MENU_ENUM_LABEL_VIDEO_HDR_PAPER_WHITE_NITS:
          {
-            video_driver_state_t *video_st                = video_state_get_ptr();
             settings->flags                              |= SETTINGS_FLG_MODIFIED;
             settings->floats.video_hdr_paper_white_nits   = roundf(*setting->value.target.fraction);
-
-            if (video_st && video_st->poke && video_st->poke->set_hdr_paper_white_nits)
-               video_st->poke->set_hdr_paper_white_nits(video_st->data,
-                     settings->floats.video_hdr_paper_white_nits);
+            video_driver_hdr_main_update();
          }
          break;
       case MENU_ENUM_LABEL_VIDEO_HDR_MAX_NITS:
@@ -12364,6 +12607,14 @@ static void general_write_handler(rarch_setting_t *setting)
          /* Reset wallpaper by menu context rebuild */
          menu_driver_context_rebuild();
          break;
+#ifdef HAVE_XMB
+      case MENU_ENUM_LABEL_XMB_RIBBON_ENABLE:
+         {
+            struct menu_state *menu_st = menu_state_get_ptr();
+            menu_st->flags            |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
+         }
+         break;
+#endif
 #if HAVE_CLOUDSYNC
       case MENU_ENUM_LABEL_CLOUD_SYNC_DRIVER:
          {
@@ -17249,7 +17500,7 @@ static void setting_append_list_video_screen_windows(
       MENU_SETTINGS_LIST_CURRENT_ADD_ENUM_IDX_PTR(list, list_info,
             (enum msg_hash_enums)(MENU_ENUM_LABEL_VIDEO_SCREEN_DISPLAY + screen));
 
-#ifndef ANDROID
+#ifndef VIDEO_WINDOWS_PLACED
       snprintf(name, sizeof(name),
             MENU_ENUM_LABEL_VIDEO_SCREEN_SETTINGS_STR, screen + 1);
       snprintf(label, sizeof(label), msg_hash_to_str(
@@ -17400,6 +17651,80 @@ static void setting_append_list_video_screen_windows(
    SETTINGS_ACTION_SET(right, &(*list)[list_info->index - 1], &setting_string_action_right_video_screen_display)
    SETTINGS_ACTION_SET(ok, &(*list)[list_info->index - 1], &setting_string_action_ok_video_screen_display)
    SETTINGS_ACTION_SET(repr, &(*list)[list_info->index - 1], &setting_get_string_representation_video_screen_display)
+}
+
+/* A display's page rows, on the display its page was opened for, then
+ * Video > HDR's row for each display */
+static void setting_append_list_video_hdr_displays(
+      rarch_setting_t **list, rarch_setting_info_t *list_info,
+      rarch_setting_group_info_t *group_info,
+      rarch_setting_group_info_t *subgroup_info,
+      const char *parent_group)
+{
+   unsigned i;
+   CONFIG_UINT(
+         list, list_info,
+         &setting_video_hdr_display_values[0],
+         MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_MODE,
+         MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_MODE,
+         0,
+         group_info,
+         subgroup_info,
+         parent_group,
+         setting_video_hdr_display_change,
+         setting_video_hdr_display_read);
+   (*list)[list_info->index - 1].index_offset = 0;
+   menu_settings_list_current_add_range(list, list_info,
+         0, VIDEO_HDR_DISPLAY_MODE_OFF, 1, true, true);
+   SETTINGS_ACTION_SET(repr, &(*list)[list_info->index - 1], &setting_get_string_representation_video_hdr_display_mode)
+
+   CONFIG_UINT(
+         list, list_info,
+         &setting_video_hdr_display_values[1],
+         MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_PAPER_WHITE_NITS,
+         MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_PAPER_WHITE_NITS,
+         0,
+         group_info,
+         subgroup_info,
+         parent_group,
+         setting_video_hdr_display_change,
+         setting_video_hdr_display_read);
+   (*list)[list_info->index - 1].index_offset = 1;
+   menu_settings_list_current_add_range(list, list_info,
+         0, 10000, 10, true, true);
+   SETTINGS_ACTION_SET(repr, &(*list)[list_info->index - 1], &setting_get_string_representation_video_hdr_display_nits)
+
+   CONFIG_UINT(
+         list, list_info,
+         &setting_video_hdr_display_values[2],
+         MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_MENU_NITS,
+         MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_MENU_NITS,
+         0,
+         group_info,
+         subgroup_info,
+         parent_group,
+         setting_video_hdr_display_change,
+         setting_video_hdr_display_read);
+   (*list)[list_info->index - 1].index_offset = 2;
+   menu_settings_list_current_add_range(list, list_info,
+         0, 1000, 10, true, true);
+   SETTINGS_ACTION_SET(repr, &(*list)[list_info->index - 1], &setting_get_string_representation_video_hdr_display_nits)
+
+   for (i = 0; i < VIDEO_HDR_DISPLAYS_MAX; i++)
+   {
+      char name[64];
+      char label[64];
+      snprintf(name, sizeof(name),
+            MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_SETTINGS_STR, i + 1);
+      snprintf(label, sizeof(label), msg_hash_to_str(
+               MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_SETTINGS), i + 1);
+      CONFIG_ACTION_ALT(list, list_info, name, label,
+            group_info, subgroup_info, parent_group);
+      (*list)[list_info->index - 1].index_offset = i;
+      MENU_SETTINGS_LIST_CURRENT_ADD_ENUM_IDX_PTR(list, list_info,
+            (enum msg_hash_enums)
+            (MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_SETTINGS + i));
+   }
 }
 #endif
 
@@ -17705,6 +18030,22 @@ static void settings_build_video(
 
             END_SUB_GROUP(list, list_info, parent_group);
          }
+#ifdef HAVE_VIDEO_WINDOWS
+         else
+         {
+            /* Another display may do HDR: Video's list decides */
+            START_SUB_GROUP(list, list_info, "HDR", &group_info, &subgroup_info, parent_group);
+
+            ADD_DESC(vid_desc_18);
+
+            END_SUB_GROUP(list, list_info, parent_group);
+         }
+
+         START_SUB_GROUP(list, list_info, "HDR Displays", &group_info, &subgroup_info, parent_group);
+         setting_append_list_video_hdr_displays(list, list_info,
+               &group_info, &subgroup_info, parent_group);
+         END_SUB_GROUP(list, list_info, parent_group);
+#endif
 
          START_SUB_GROUP(list, list_info, "Stereo 3D & Screens", &group_info, &subgroup_info, parent_group);
 

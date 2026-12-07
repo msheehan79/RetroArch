@@ -412,6 +412,96 @@ static void blur_plans(void)
          "one axis a pass, each reading the last, widening, into image 0");
 }
 
+static unsigned mesh_stream_writes, mesh_stream_lends;
+static bool mesh_stream_decline;
+static unsigned mesh_stream_write(void *user, gfx_display_mesh_vertex_t *vertices)
+{
+   unsigned i;
+   CHECK(user == &mesh_stream_writes, "stream writer keeps its owner");
+   mesh_stream_writes++;
+   for (i = 0; i < 3; i++)
+      vtx(&vertices[i], i == 1 ? 1.0f : -1.0f, i == 2 ? 1.0f : -1.0f,
+            0.0f, 0, 0, 255, 128, 64, 255);
+   return 3;
+}
+static unsigned mesh_stream_many(void *user, gfx_display_mesh_vertex_t *vertices)
+{
+   unsigned i;
+   (void)user;
+   for (i = 0; i < 9600; i++)
+      vtx(&vertices[i], i % 3 == 1 ? 1.0f : -1.0f, i % 3 == 2 ? 1.0f : -1.0f,
+            0.0f, 0, 0, 255, 128, 64, 255);
+   return 9600;
+}
+static bool mesh_stream_native(void *data, unsigned dims, const gfx_display_mesh_t *mesh,
+      const float *mvp, uintptr_t texture, const float *tint)
+{
+   gfx_display_mesh_vertex_t lent[3];
+   const gfx_display_mesh_stream_t *stream = (const gfx_display_mesh_stream_t*)mesh->vertices;
+   (void)data; (void)texture; (void)tint;
+   CHECK(!mesh->id && mesh->vertex_count == 3 && dims && mvp,
+         "native stream has a distinct synchronous descriptor");
+   if (mesh_stream_decline) return false;
+   mesh_stream_lends++;
+   CHECK(gfx_display_mesh_stream_fill(stream, mesh->vertex_count, lent) && lent[1].x == 1.0f,
+         "producer writes into the native lend");
+   return true;
+}
+static void mesh_streams(gfx_display_t *display)
+{
+   gfx_display_mesh_stream_t stream;
+   gfx_display_mesh_draw_t draw;
+   unsigned old;
+   memset(&draw, 0, sizeof(draw));
+   stream.write = mesh_stream_write;
+   stream.user = &mesh_stream_writes;
+   stream.vertex_count = 3;
+   rec_ctx.mesh_draw = mesh_stream_native;
+   old = rec_draws;
+   gfx_display_mesh_stream_draw(display, NULL, VIDEO_SCALE_PACK(640, 480), &stream, &draw);
+   CHECK(mesh_stream_lends == 1 && mesh_stream_writes == 1 && rec_draws == old,
+         "a native lend avoids fallback materialization and conversion");
+   mesh_stream_decline = true;
+   gfx_display_mesh_stream_draw(display, NULL, VIDEO_SCALE_PACK(640, 480), &stream, &draw);
+   CHECK(mesh_stream_writes == 2 && rec_draws == old + 1 && rec_vertices == 5,
+         "a declined lend uses the ordinary GPU draw fallback");
+   stream.vertex_count = GFX_DISPLAY_MESH_STREAM_MAX_VERTICES + 2;
+   gfx_display_mesh_stream_draw(display, NULL, VIDEO_SCALE_PACK(640, 480), &stream, &draw);
+   stream.vertex_count = 2;
+   gfx_display_mesh_stream_draw(display, NULL, VIDEO_SCALE_PACK(640, 480), &stream, &draw);
+   CHECK(mesh_stream_writes == 2 && rec_draws == old + 1, "invalid stream sizes are refused");
+   {
+      gfx_display_mesh_vertex_t lent[3];
+      unsigned writes = mesh_stream_writes;
+      stream.vertex_count = 3;
+      CHECK(!gfx_display_mesh_stream_fill(NULL, 3, lent)
+            && !gfx_display_mesh_stream_fill(&stream, 3, NULL)
+            && !gfx_display_mesh_stream_fill(&stream, 0, lent)
+            && !gfx_display_mesh_stream_fill(&stream, 2, lent)
+            && !gfx_display_mesh_stream_fill(&stream, 6, lent),
+            "invalid native lends never invoke the producer");
+      CHECK(mesh_stream_writes == writes, "refused lends leave producer state alone");
+      CHECK(gfx_display_mesh_stream_capacity_for(1) == 4096
+            && gfx_display_mesh_stream_capacity_for(4096) == 4096
+            && gfx_display_mesh_stream_capacity_for(4097) == 8192
+            && gfx_display_mesh_stream_capacity_for(GFX_DISPLAY_MESH_STREAM_MAX_VERTICES)
+               == GFX_DISPLAY_MESH_STREAM_MAX_VERTICES
+            && !gfx_display_mesh_stream_capacity_for(0)
+            && !gfx_display_mesh_stream_capacity_for(GFX_DISPLAY_MESH_STREAM_MAX_VERTICES + 1),
+            "native upload growth is bounded and does not chase each changing triangle");
+      stream.write = mesh_stream_many;
+      CHECK(!gfx_display_mesh_stream_fill(&stream, 3, NULL),
+            "missing destination declines before a large writer is invoked");
+   }
+   rec_ctx.mesh_draw = NULL;
+   stream.vertex_count = 9600;
+   stream.write = mesh_stream_many;
+   old = rec_draws;
+   gfx_display_mesh_stream_draw(display, NULL, VIDEO_SCALE_PACK(640, 480), &stream, &draw);
+   CHECK(rec_draws == old + 2 && rec_vertices == 8000,
+         "large fallback streams fit a bounded native vertex ring");
+}
+
 int main(void)
 {
    gfx_display_t *p_disp = disp_get_ptr();
@@ -437,6 +527,8 @@ int main(void)
    rec_ctx.handles_vertex_strip   = true;
    p_disp->dispctx                = &rec_ctx;
 
+   mesh_streams(p_disp);
+
    /* create */
    vtx(&v[0], -1, -1, 0, 0, 0, 255, 0, 0, 255);
    vtx(&v[1],  1, -1, 0, 65535, 0, 0, 255, 0, 255);
@@ -448,6 +540,14 @@ int main(void)
       CHECK(!make(v, 4, bad, 3, GFX_MESH_TRIANGLES, 0), "an index past the vertices is refused");
       CHECK(!make(v, 4, good, 5, GFX_MESH_TRIANGLES, 0), "a part triangle is refused");
       CHECK(!make(v, 0, NULL, 0, GFX_MESH_TRIANGLE_STRIP, 0), "no vertices is refused");
+      mesh = make(NULL, 614406, NULL, 0, GFX_MESH_TRIANGLES, 0);
+      CHECK(mesh && !mesh->music && mesh->vertex_count == 614406,
+            "an unindexed parameter grid may exceed the 16-bit index range");
+      gfx_display_mesh_free(mesh);
+      CHECK(!make(NULL, 614406, good, 6, GFX_MESH_TRIANGLES, 0),
+            "an indexed mesh remains within the 16-bit index range");
+      CHECK(!make(NULL, GFX_DISPLAY_MESH_STREAM_MAX_VERTICES + 1, NULL, 0, GFX_MESH_TRIANGLE_STRIP, 0),
+            "unindexed parameter grids remain bounded");
       mesh = make(NULL, 4, NULL, 0, GFX_MESH_TRIANGLE_STRIP, GFX_MESH_FLAG_POSITIONS);
       CHECK(mesh && mesh->positions, "the owner can fill a mesh in place");
       if (mesh)
@@ -681,6 +781,38 @@ int main(void)
          CHECK(rec_bloom_composites == 1, "nor is one added in without it");
          gfx_display_bloom_prepass(NULL, test_time);
          CHECK(rec_bloom_calls == 3, "a frame without the glow asks for none");
+         {
+            /* XMB's Ribbon Opacity scales the colour's alpha: the
+             * sheet, the dust and the glow dim together, and a
+             * ribbon left out draws nothing and asks for no glow */
+            const gfx_display_effect_t *ribbon_fx = md.effect;
+            float dim[16];
+            unsigned k, calls;
+            for (k = 0; k < 16; k++)
+               dim[k] = ((k & 3) == 3) ? 0.25f : 1.0f;
+            md.color = dim;
+            md.bloom = true;
+            md.time  = test_time;
+            gfx_display_mesh_draw(p_disp, NULL, vd, gfx_display_mesh_fullscreen(), &md);
+            CHECK(TEST_NEAR(gfx_display_ribbon_data(p_disp)[49 * 4 + 2], 0.25f)
+                  && TEST_NEAR(p_disp->bloom_alpha, 0.25f),
+                  "a dimmed ribbon dims its sheet, dust and glow");
+            gfx_display_bloom_prepass(NULL, test_time);
+            CHECK(TEST_NEAR(gfx_display_ribbon_data(p_disp)[49 * 4 + 2], 0.25f),
+                  "and the next frame's glow is drawn dimmed");
+            CHECK(TEST_NEAR(dim[3], 0.25f) && TEST_NEAR(dim[15], 0.25f),
+                  "the menu's colour keeps its alpha");
+            md.effect = NULL;
+            draws     = rec_draws;
+            calls     = rec_bloom_calls;
+            gfx_display_mesh_draw(p_disp, NULL, vd, gfx_display_mesh_fullscreen(), &md);
+            gfx_display_bloom_prepass(NULL, test_time);
+            CHECK(rec_draws == draws && rec_bloom_calls == calls,
+                  "a ribbon left out draws nothing and no glow");
+            md.effect = ribbon_fx;
+            md.color  = white;
+            md.bloom  = false;
+         }
          rec_ctx.bloom_composite = NULL;
       }
       md.bloom = false;

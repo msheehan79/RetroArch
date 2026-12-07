@@ -210,8 +210,14 @@ enum gfx_thumbnail_flags
    GFX_THUMB_FLAG_BG_ONLY     = (1 << 2),
    GFX_THUMB_FLAG_ANIM_ACTIVE = (1 << 3),
    GFX_THUMB_FLAG_MEDIA_COMPLETED = (1 << 4),
-   GFX_THUMB_FLAG_MEDIA_ENDED = (1 << 5)
+   GFX_THUMB_FLAG_MEDIA_ENDED = (1 << 5),
+   /* Quarter turns clockwise the texture is drawn at: dims are the
+    * turned picture's, the texture keeps the source's axes */
+   GFX_THUMB_FLAG_TURNS       = (3 << 6)
 };
+#define GFX_THUMB_FLAG_TURNS_SHIFT 6
+#define GFX_THUMB_TURNS(flags) \
+   (((flags) & GFX_THUMB_FLAG_TURNS) >> GFX_THUMB_FLAG_TURNS_SHIFT)
 
 /* Holds all runtime parameters associated with
  * an entry thumbnail.
@@ -261,6 +267,7 @@ typedef struct
     * the decode, a frame ahead on a worker where there is one. */
    void *anim_player;
    void *music_player; /* explicit fullscreen music only; never a preview */
+   void *music_gpu; /* main-owned hold on the displayed scene */
    void *anim_lifetime;
    /* The GPU surface (gfx_surface_t*) the still goes to, and the
     * animation's frames are decoded into and shown from: one
@@ -326,6 +333,7 @@ static INLINE void gfx_thumbnail_init_blank(gfx_thumbnail_t *t)
    t->anim_sess       = NULL;
    t->anim_player     = NULL;
    t->music_player    = NULL;
+   t->music_gpu       = NULL;
    t->anim_lifetime   = NULL;
    t->anim_surface    = NULL;
    t->anim_buf_len    = 0;
@@ -456,6 +464,12 @@ bool gfx_thumbnail_reset_if_orphaned(gfx_thumbnail_t *thumbnail);
  * NOTE 2: 'playlist' and 'idx' are only required here for
  *         on-demand thumbnail download support
  *         (an annoyance...) */ 
+/* The size, longest side, to cap an image to that is drawn no larger
+ * than the display (a thumbnail, a menu wallpaper): the display's
+ * longest side, or the viewport's where that is larger; 0 (no cap)
+ * while neither is known. */
+unsigned gfx_thumbnail_downscale_cap(void);
+
 void gfx_thumbnail_request(
       gfx_thumbnail_path_data_t *path_data, enum gfx_thumbnail_id thumbnail_id,
       playlist_t *playlist, size_t idx, gfx_thumbnail_t *thumbnail,
@@ -498,12 +512,15 @@ typedef void (*gfx_thumbnail_live_end_t)(void *user);
 void gfx_thumbnail_live_begin(gfx_thumbnail_t *thumbnail,
       gfx_thumbnail_live_end_t end, void *user);
 /* A 4:2:0 frame of @dims in @yuv (IMAGE_YUV_FLAG_*) as luma, Cb and
- * Cr planes, chroma samples @chroma_step bytes apart; or XRGB words
- * rows @pitch bytes apart, copied in opaque. False when the frame was not taken - a
- * thumbnail no longer live, or the last frame still on its way. */
+ * Cr planes, chroma samples @chroma_step bytes apart, shown turned
+ * @rotation degrees clockwise (0, 90, 180, 270) at draw time; or XRGB
+ * words rows @pitch bytes apart, copied in opaque. False when the
+ * frame was not taken - a thumbnail no longer live, or the last frame
+ * still on its way. */
 bool gfx_thumbnail_live_planes(gfx_thumbnail_t *thumbnail,
       const uint8_t *const planes[3], const size_t strides[3],
-      unsigned chroma_step, unsigned dims, unsigned yuv);
+      unsigned chroma_step, unsigned dims, unsigned yuv,
+      unsigned rotation);
 bool gfx_thumbnail_live_pixels(gfx_thumbnail_t *thumbnail,
       const uint32_t *pixels, unsigned dims, size_t pitch);
 

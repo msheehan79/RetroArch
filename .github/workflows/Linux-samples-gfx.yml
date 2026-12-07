@@ -1164,10 +1164,7 @@ jobs:
           DEF="-DRARCH_INTERNAL -DHAVE_THREADS -DHAVE_MENU -DHAVE_MODELINE"
           DEF="$DEF -DHAVE_X11 -DHAVE_XRANDR -DHAVE_CONFIGFILE -DHAVE_DYNAMIC"
           DEF="$DEF -DHAVE_XCB"
-          for f in gfx/modeline/modeline_core.c \
-                   gfx/modeline/modeline_monitor.c \
-                   gfx/modeline/modeline_list.c \
-                   gfx/modeline/modeline_ini.c \
+          for f in gfx/modeline/modeline.c \
                    gfx/video_crt_switch.c \
                    gfx/display_servers/dispserv_x11.c; do
              gcc $C89 $INC $DEF -c "$f" -o /dev/null
@@ -1423,7 +1420,8 @@ jobs:
           set -eu
           EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 \
           CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
-          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
+          ASAN_OPTIONS=detect_leaks=1 LSAN_OPTIONS=suppressions=$GITHUB_WORKSPACE/.github/workflows/scripts/lsan-system.supp:print_suppressions=0 \
+          UBSAN_OPTIONS=halt_on_error=1 \
             python3 samples/gfx/gles_texture_lend/menu_memory.py
 
       - name: GLSL presets reading a view in place, pixel oracle (Mesa EGL, ASan + UBSan)
@@ -1437,7 +1435,8 @@ jobs:
           # from a copy of the view, every filter and wrap taken, both
           # row orders, GLES 3 and 2; what can't be read keeps the copy.
           make clean
-          LIBGL_ALWAYS_SOFTWARE=1 ASAN_OPTIONS=detect_leaks=0 \
+          LIBGL_ALWAYS_SOFTWARE=1 ASAN_OPTIONS=detect_leaks=1 \
+             LSAN_OPTIONS=suppressions=$GITHUB_WORKSPACE/.github/workflows/scripts/lsan-system.supp:print_suppressions=0 \
              UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
              timeout 120 make check SANITIZER=address,undefined
           echo "[pass] glsl_rect_test, glsl_in_place_test, glsl_colour_test"
@@ -1453,7 +1452,8 @@ jobs:
           # gl2 makes it (GL legacy and core profile, GLES 3 and 2) and
           # drawn once; the SPIR-V passes spirv-val.
           make clean
-          LIBGL_ALWAYS_SOFTWARE=1 ASAN_OPTIONS=detect_leaks=0 \
+          LIBGL_ALWAYS_SOFTWARE=1 ASAN_OPTIONS=detect_leaks=1 \
+             LSAN_OPTIONS=suppressions=$GITHUB_WORKSPACE/.github/workflows/scripts/lsan-system.supp:print_suppressions=0 \
              UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
              timeout 120 make check SANITIZER=address,undefined
           make clean
@@ -1468,7 +1468,8 @@ jobs:
           # same after the backend's own program as before it, and the
           # ribbon's glow leaves no GLSL program bound over the Cg ones.
           make clean
-          LIBGL_ALWAYS_SOFTWARE=1 ASAN_OPTIONS=detect_leaks=0 \
+          LIBGL_ALWAYS_SOFTWARE=1 ASAN_OPTIONS=detect_leaks=1 \
+             LSAN_OPTIONS=suppressions=$GITHUB_WORKSPACE/.github/workflows/scripts/lsan-system.supp:print_suppressions=0 \
              UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
              timeout 120 make check-cg SANITIZER=address,undefined
           make clean
@@ -1518,11 +1519,16 @@ jobs:
         working-directory: samples/gfx/hdr_metadata
         run: |
           set -eu
+          . "$GITHUB_WORKSPACE/.github/workflows/scripts/wine-server.sh"
           make clean
           make check SANITIZER=address,undefined
           CFLAGS='-fsanitize=address,undefined -fno-omit-frame-pointer' python3 run.py
           CFLAGS='-fsanitize=thread -fno-omit-frame-pointer' python3 run.py
+          CFLAGS='-fsanitize=address,undefined -fno-omit-frame-pointer' python3 vulkan_mode.py
+          CC=x86_64-w64-mingw32-gcc RUNNER=wine WINEDEBUG=-all python3 vulkan_mode.py
           CFLAGS='-fsanitize=address,undefined -fno-omit-frame-pointer' python3 ownership.py
+          python3 readers.py
+          python3 menu_display_list.py
 
       - name: Menu framebuffer loans (ASan/UBSan, TSan)
         shell: bash
@@ -2646,6 +2652,8 @@ jobs:
           python3 samples/gfx/d3d_failure_paths/sw_lend_ctr.py
           CFLAGS="-O1 -g -std=c89 -Wall -Wextra -Werror=declaration-after-statement -fsanitize=address,undefined -fno-omit-frame-pointer" python3 samples/gfx/d3d_failure_paths/upload_ctr.py
           CC=x86_64-w64-mingw32-gcc RUNNER=wine python3 samples/gfx/d3d_failure_paths/upload_ctr.py
+          CFLAGS="-O1 -g -std=c89 -Wall -Wextra -Werror=declaration-after-statement -fsanitize=address,undefined -fno-omit-frame-pointer" python3 samples/gfx/d3d_failure_paths/overlay_ctr.py
+          CC=x86_64-w64-mingw32-gcc RUNNER=wine python3 samples/gfx/d3d_failure_paths/overlay_ctr.py
 
       - name: SDL2 cached and direct menu loans (ASan and UBSan)
         run: |
@@ -2841,10 +2849,10 @@ jobs:
         run: |
           set -o pipefail
           # A core that locks and unlocks the context in a tight loop
-          # gives way to a frontend waiting for it, parked on an
-          # eventcount rather than spinning, and a wake left over from a
-          # frontend nobody was parked for does not let it skip the
-          # next one; a core that does not give way must be caught.
+          # queues behind a frontend waiting for it, waiters park on an
+          # eventcount rather than spin and get in in the order they
+          # asked, and the lock nests on one thread; a plain critical
+          # section in its place must be caught.
           samples/gfx/d3d11_turns/run.sh
 
       - name: libretro_d3d12.h version 2, the contract run (mingw + Wine + vkd3d, headless)
@@ -3337,7 +3345,7 @@ jobs:
         working-directory: samples/gfx/modeline_edid_parse
         run: |
           set -eu
-          # The EDID reader in gfx/modeline/modeline_edid.c, fed the
+          # The EDID reader in gfx/modeline/modeline.c, fed the
           # block the writer produces (round trip), a hand-built EDID
           # 1.4 with CTA-861 and DisplayID 2.0 extensions checked
           # field by field, the defect cases (short, wrong header, bad
@@ -4005,8 +4013,24 @@ jobs:
           ASAN_OPTIONS=detect_leaks=1:allocator_may_return_null=1 \
           UBSAN_OPTIONS=print_stacktrace=1 \
           AUDIO_BYTES_PER_TICK=65536 FRAMES=120 timeout 300 \
-             ./gfx_thumbnail_preview_test fixtures/*.mp4 fixtures/anim_lossless.webp
+             ./gfx_thumbnail_preview_test fixtures/*.mp4 fixtures/vp9_tiles.webm fixtures/anim_lossless.webp
           echo "[pass] gfx_thumbnail_preview_test (ASan)"
+          # A display smaller than the videos, on this driver that takes
+          # no planes: their frames are made into pixels at its size.
+          ASAN_OPTIONS=detect_leaks=1:allocator_may_return_null=1 \
+          UBSAN_OPTIONS=print_stacktrace=1 OUTPUT_LONG_SIDE=96 \
+          AUDIO_BYTES_PER_TICK=65536 FRAMES=60 timeout 300 \
+             ./gfx_thumbnail_preview_test fixtures/*.mp4 fixtures/vp9_tiles.webm fixtures/anim_lossless.webp
+          echo "[pass] gfx_thumbnail_preview_test capped (ASan)"
+          # A driver that converts planes itself: frames go up as planes,
+          # made the display's size when they are larger.
+          for side in 96 1920; do
+            ASAN_OPTIONS=detect_leaks=1:allocator_may_return_null=1 \
+            UBSAN_OPTIONS=print_stacktrace=1 PLANAR_DRIVER=1 OUTPUT_LONG_SIDE=$side \
+            AUDIO_BYTES_PER_TICK=65536 FRAMES=60 timeout 300 \
+               ./gfx_thumbnail_preview_test fixtures/*.mp4 fixtures/vp9_tiles.webm fixtures/anim_lossless.webp
+          done
+          echo "[pass] gfx_thumbnail_preview_test planar driver (ASan)"
           mkdir -p fixtures/packet_span
           ffmpeg -v error -y -f lavfi \
              -i 'testsrc2=size=1280x720:rate=1,noise=alls=100:allf=t+u:all_seed=10' \
@@ -4132,6 +4156,12 @@ jobs:
           CPU_GAP=1 CPU_GROUP=1 CPU_GAP_FRAMES=48 ./gfx_thumbnail_preview_test_threaded fixtures/video_group.webm
           GROUP_SEEK=1 ./gfx_thumbnail_preview_test fixtures/video_group.webm
           GROUP_SEEK=1 ./gfx_thumbnail_preview_test_threaded fixtures/video_group.webm
+          # The CPU media player with RGUI's cap: frames larger than the
+          # box come made into pixels fitting it, lined up with the
+          # whole frame and in its colours; others as they were.
+          cap_fixtures="$(ls fixtures/*.mp4 | grep -v huge) fixtures/video_group.webm fixtures/vp9_tiles.webm fixtures/anim_lossless.webp"
+          CPU_CAP=1 ./gfx_thumbnail_preview_test $cap_fixtures
+          CPU_CAP=1 ./gfx_thumbnail_preview_test_threaded $cap_fixtures
           for codec in opus vorbis; do
             python3 webm_audio_padding.py --audio-group-void fixtures/audio_group_"$codec".webm fixtures/audio_refill_"$codec".webm
           done
@@ -4233,7 +4263,7 @@ jobs:
           python3 movie_timeline_fixtures.py fixtures/movie-timeline
           TSAN_OPTIONS=halt_on_error=1 timeout 60 ./preview_av1_hw_test
           TSAN_OPTIONS=halt_on_error=1:allocator_may_return_null=1 FRAMES=60 timeout 300 \
-             ./gfx_thumbnail_preview_test fixtures/*.mp4 fixtures/anim_lossless.webp
+             ./gfx_thumbnail_preview_test fixtures/*.mp4 fixtures/vp9_tiles.webm fixtures/anim_lossless.webp
           echo "[pass] gfx_thumbnail_preview_test (TSan)"
           # and threaded under TSan, which is the run that can see a
           # race between the worker, the pool and the poll

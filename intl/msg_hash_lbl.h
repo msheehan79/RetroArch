@@ -1196,6 +1196,10 @@ MSG_HASH(
    "deferred_video_hdr_settings_list"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_VIDEO_HDR_DISPLAY_SETTINGS_LIST,
+   "deferred_video_hdr_display_settings_list"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_DEFERRED_VIDEO_STEREO_SETTINGS_LIST,
    "deferred_video_stereo_settings_list"
    )
@@ -1214,6 +1218,22 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_LABEL_DEFERRED_VIDEO_DLSS_NR_SETTINGS_LIST,
    "deferred_video_dlss_nr_settings_list"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_SETTINGS,
+   "video_hdr_display%u_settings"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_MODE,
+   "video_hdr_display_mode"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_PAPER_WHITE_NITS,
+   "video_hdr_display_paper_white_nits"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_MENU_NITS,
+   "video_hdr_display_menu_nits"
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VIDEO_SCREEN_SETTINGS,
@@ -1650,6 +1670,10 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_LABEL_INPUT_OVERLAY_AUTO_ROTATE,
    "input_overlay_auto_rotate"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_INPUT_OVERLAY_TOUCH_SCREEN,
+   "input_overlay_touch_screen"
    )
 MSG_HASH(
    MENU_ENUM_LABEL_INPUT_OSK_OVERLAY_AUTO_SCALE,

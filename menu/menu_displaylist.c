@@ -2028,7 +2028,7 @@ static unsigned menu_displaylist_parse_core_option_dropdown_list(
    return count;
 }
 
-static unsigned menu_displaylist_parse_core_option_override_list(file_list_t *list,
+unsigned menu_displaylist_parse_core_option_override_list(file_list_t *list,
       bool show_core_options_flush)
 {
    unsigned count               = 0;
@@ -2419,10 +2419,12 @@ static unsigned menu_displaylist_parse_supported_cores(
                MENU_ENUM_LABEL_NO_CORES_AVAILABLE,
                0, 0, 0, NULL))
             count++;
-
-         info->flags |= MD_FLAG_DOWNLOAD_CORE;
       }
    }
+
+   /* A core not installed yet can be downloaded from here; the
+    * downloader then lists only cores that support this content */
+   info->flags |= MD_FLAG_DOWNLOAD_CORE;
 
    return count;
 }
@@ -2683,7 +2685,7 @@ static size_t menu_displaylist_edid_cat(char *s, size_t _len, size_t len,
 
 /* System Information > Display Information > EDID: the block the
  * display server read off the display in use, decoded field by field
- * by the reader in gfx/modeline/modeline_edid.c, then the raw bytes. */
+ * by the reader in gfx/modeline/modeline.c, then the raw bytes. */
 static unsigned menu_displaylist_parse_display_edid(file_list_t *list)
 {
    unsigned count = 0;
@@ -2784,9 +2786,9 @@ static unsigned menu_displaylist_parse_display_edid(file_list_t *list)
       if (info->bit_depth)
          _len += snprintf(value + _len, sizeof(value) - _len, ", %u bpc",
                info->bit_depth);
-      if (info->interface > 0 && info->interface < 6)
+      if (info->edid_interface > 0 && info->edid_interface < 6)
          _len += snprintf(value + _len, sizeof(value) - _len, ", %s",
-               ifaces[info->interface]);
+               ifaces[info->edid_interface]);
       if (info->dfp1x)
          strlcpy_lit(value + _len, ", DFP 1.x", sizeof(value) - _len);
    }
@@ -9354,6 +9356,20 @@ static unsigned menu_displaylist_no_entries_fallback(
    return count;
 }
 
+/* Opening a list and refreshing it reach the same build. A refresh
+ * (a core download or backup finishing) finds the list's own entries,
+ * of entry_type, still in the buffer; opening it finds them absent.
+ * A refresh should keep the cursor where the user left it, so callers
+ * set MD_FLAG_NEED_CLEAR (cursor to the first entry) only when this is
+ * false or the cursor is past the new end. Only the first row is
+ * probed: a list whose last build was the "no entries" row counts as
+ * opened, which costs nothing, as there was no cursor to keep. */
+static bool menu_displaylist_is_refresh(const file_list_t *list,
+      unsigned entry_type)
+{
+   return list->size && list->list[0].type == entry_type;
+}
+
 typedef struct menu_displaylist_settings_row
 {
    enum msg_hash_enums label;
@@ -9379,7 +9395,7 @@ static unsigned menu_displaylist_parse_settings_rows(
    return count;
 }
 
-#if defined(HAVE_VIDEO_WINDOWS) && !defined(ANDROID)
+#if defined(HAVE_VIDEO_WINDOWS) && !defined(VIDEO_WINDOWS_PLACED)
 /* Game Screen @screen's own window: fullscreen and size, and where it
  * goes once it has a size */
 static unsigned menu_displaylist_video_screen_window_rows(
@@ -9411,6 +9427,46 @@ static unsigned menu_displaylist_video_screen_window_rows(
          count++;
    }
    return count;
+}
+#endif
+
+#ifdef HAVE_VIDEO_WINDOWS
+/* A row for each listed display, opening its HDR page; a lone display
+ * only once it has a slot. A row keeps its display's key in alt, its
+ * index in entry_idx and its name in path: rows are drawn where the
+ * list is not read. */
+static unsigned menu_displaylist_video_hdr_display_rows(
+      file_list_t *list, settings_t *settings)
+{
+   char key[VIDEO_WINDOW_DISPLAY_NAME_SIZE];
+   char name[NAME_MAX_LENGTH];
+   unsigned i, count;
+   unsigned rows                          = 0;
+   const video_window_display_t *displays =
+      video_driver_borrow_window_displays(&count);
+   for (i = 0; i < count && i < VIDEO_HDR_DISPLAYS_MAX; i++)
+   {
+      size_t _len;
+      enum msg_hash_enums row  = (enum msg_hash_enums)
+         (MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_SETTINGS + i);
+      rarch_setting_t *setting = menu_setting_find_enum(row);
+      video_windows_display_key(displays, i, key, sizeof(key));
+      if (     !setting
+            || (count < 2 && video_driver_hdr_display_slot(settings, key,
+                  NULL, 0, false) < 0))
+         continue;
+      _len = strlcpy(name, key, sizeof(name));
+      if (_len < sizeof(name))
+         menu_setting_video_display_suffix(displays, count, key,
+               name + _len, sizeof(name) - _len);
+      if (menu_entries_append(list, name, setting->name, row,
+               MENU_SETTING_ACTION, 0, i, NULL))
+      {
+         file_list_set_alt_at_offset(list, list->size - 1, key);
+         rows++;
+      }
+   }
+   return rows;
 }
 #endif
 
@@ -10710,12 +10766,19 @@ unsigned menu_displaylist_build_list(
                   { MENU_ENUM_LABEL_VIDEO_SYNCHRONIZATION_SETTINGS, PARSE_ACTION, false },
                   { MENU_ENUM_LABEL_VIDEO_FULLSCREEN_MODE_SETTINGS, PARSE_ACTION, false },
                   { MENU_ENUM_LABEL_VIDEO_WINDOWED_MODE_SETTINGS, PARSE_ACTION, false },
-                  { MENU_ENUM_LABEL_VIDEO_HDR_SETTINGS, PARSE_ACTION, false },
-                  { MENU_ENUM_LABEL_VIDEO_GAME_SCREENS_SETTINGS, PARSE_ACTION, false },
                };
                count += menu_displaylist_parse_settings_rows(list, settings,
                      dl_rows_6, (unsigned)ARRAY_SIZE(dl_rows_6));
             }
+            if (     video_driver_hdr_menu_offered()
+                  && MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(list,
+                     MENU_ENUM_LABEL_VIDEO_HDR_SETTINGS,
+                     PARSE_ACTION, false) == 0)
+               count++;
+            if (MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(list,
+                     MENU_ENUM_LABEL_VIDEO_GAME_SCREENS_SETTINGS,
+                     PARSE_ACTION, false) == 0)
+               count++;
 #ifdef HAVE_OPENXR
             if (     video_driver_has_headset_path(settings->arrays.video_driver)
                   && MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(list,
@@ -12775,6 +12838,8 @@ unsigned menu_displaylist_build_list(
                {MENU_ENUM_LABEL_DESKTOP_MENU_THUMBNAIL_TYPE,                           PARSE_ONLY_UINT,   true},
                {MENU_ENUM_LABEL_DESKTOP_MENU_SUGGEST_LOADED_CORE_FIRST,                PARSE_ONLY_BOOL,   true},
                {MENU_ENUM_LABEL_DESKTOP_MENU_SAVE_LAST_TAB,                            PARSE_ONLY_BOOL,   true},
+               {MENU_ENUM_LABEL_DESKTOP_MENU_TOGGLE_CYCLE,                             PARSE_ONLY_BOOL,   true},
+               {MENU_ENUM_LABEL_DESKTOP_MENU_QUICK_MENU_OPACITY,                       PARSE_ONLY_FLOAT,  true},
                {MENU_ENUM_LABEL_DESKTOP_MENU_SAVE_GEOMETRY,                            PARSE_ONLY_BOOL,   true},
                {MENU_ENUM_LABEL_DESKTOP_MENU_SHOW_WELCOME_SCREEN,                      PARSE_ONLY_BOOL,   true},
                {MENU_ENUM_LABEL_DESKTOP_MENU_SCAN_FINISH_CONFIRM,                      PARSE_ONLY_BOOL,   true},
@@ -13292,13 +13357,13 @@ unsigned menu_displaylist_build_list(
          break;
       case DISPLAYLIST_VIDEO_HDR_SETTINGS_LIST:
          {
-            if ((video_driver_get_disp_flags() & VIDEO_FLAG_HDR_SUPPORT))
+            if (video_driver_hdr_menu_offered())
             {
                if (MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(list,
                         MENU_ENUM_LABEL_VIDEO_HDR_ENABLE,
                         PARSE_ONLY_UINT, false) == 0)
                   count++;
-               if (settings->uints.video_hdr_mode > 0)
+               if (video_driver_hdr_any_display_on())
                {
                   if (MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(list,
                            MENU_ENUM_LABEL_VIDEO_HDR_PAPER_WHITE_NITS,
@@ -13341,6 +13406,12 @@ unsigned menu_displaylist_build_list(
                      count++;
                   }
                }
+#ifdef HAVE_VIDEO_WINDOWS
+               /* The companion has no submenus */
+               if (!include_everything)
+                  count += menu_displaylist_video_hdr_display_rows(list,
+                        settings);
+#endif
             }
          }
          break;
@@ -13393,6 +13464,15 @@ unsigned menu_displaylist_build_list(
                   MENU_ENUM_LABEL_VIDEO_SCREEN_LAYOUT,
                   PARSE_ONLY_UINT, false) == 0)
             count++;
+         if (MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(list,
+                  MENU_ENUM_LABEL_VIDEO_SPLIT_SCREENS,
+                  PARSE_ONLY_UINT, false) == 0)
+            count++;
+         if (     settings->uints.video_split_screens
+               && MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(list,
+                  MENU_ENUM_LABEL_VIDEO_SPLIT_GAP,
+                  PARSE_ONLY_UINT, false) == 0)
+            count++;
 #ifdef HAVE_VIDEO_WINDOWS
          if (video_driver_test_all_flags(GFX_CTX_FLAGS_VIDEO_WINDOWS))
          {
@@ -13404,12 +13484,12 @@ unsigned menu_displaylist_build_list(
             {
                unsigned screens = menu_setting_video_screens();
                unsigned screen;
-#ifdef ANDROID
+#ifdef VIDEO_WINDOWS_PLACED
                menu_setting_video_screen_display_values();
 #endif
                for (screen = 0; screen < screens; screen++)
                {
-#ifdef ANDROID
+#ifdef VIDEO_WINDOWS_PLACED
                   if (MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(list,
                            (enum msg_hash_enums)
                            (MENU_ENUM_LABEL_VIDEO_SCREEN_DISPLAY + screen),
@@ -13437,8 +13517,8 @@ unsigned menu_displaylist_build_list(
                      count++;
 #endif
                }
-#ifdef ANDROID
-               /* Only Android places the menu and notifications */
+#ifdef VIDEO_WINDOWS_PLACED
+               /* Placement puts the menu and notifications on a display */
                if (MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(list,
                         MENU_ENUM_LABEL_VIDEO_MENU_FOLLOWS,
                         PARSE_ONLY_UINT, false) == 0)
@@ -13866,6 +13946,8 @@ unsigned menu_displaylist_build_list(
                {MENU_ENUM_LABEL_MEDIA_PLAYER_CONTROLS_TIMEOUT, PARSE_ONLY_UINT},
                {MENU_ENUM_LABEL_MEDIA_PLAYER_SUBTITLES, PARSE_ONLY_BOOL},
                {MENU_ENUM_LABEL_MEDIA_PLAYER_SUBTITLE_DELAY, PARSE_ONLY_INT},
+               {MENU_ENUM_LABEL_MEDIA_PLAYER_VISUALIZER_RESOLUTION, PARSE_ONLY_UINT},
+               {MENU_ENUM_LABEL_MEDIA_PLAYER_VISUALIZER_LOD, PARSE_ONLY_BOOL},
             };
             for (i = 0; i < ARRAY_SIZE(build_list); i++)
                if (MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(list,
@@ -13949,6 +14031,7 @@ unsigned menu_displaylist_build_list(
                {MENU_ENUM_LABEL_OVERLAY_PRESET,                            PARSE_ONLY_PATH,  false },
                {MENU_ENUM_LABEL_OVERLAY_OPACITY,                           PARSE_ONLY_FLOAT, false },
                {MENU_ENUM_LABEL_INPUT_OVERLAY_BEHIND_MENU,                 PARSE_ONLY_BOOL,  false },
+               {MENU_ENUM_LABEL_INPUT_OVERLAY_TOUCH_SCREEN,                PARSE_ONLY_BOOL,  false },
                {MENU_ENUM_LABEL_INPUT_OVERLAY_HIDE_IN_MENU,                PARSE_ONLY_BOOL,  false },
                {MENU_ENUM_LABEL_INPUT_OVERLAY_HIDE_WHEN_GAMEPAD_CONNECTED, PARSE_ONLY_BOOL,  false },
                {MENU_ENUM_LABEL_INPUT_OVERLAY_SHOW_INPUTS,                 PARSE_ONLY_UINT,  false },
@@ -14000,6 +14083,10 @@ unsigned menu_displaylist_build_list(
                   case MENU_ENUM_LABEL_INPUT_OVERLAY_SHOW_INPUTS_PORT:
                      build_list[i].checked = input_overlay_enable &&
                          (input_overlay_show_inputs == OVERLAY_SHOW_INPUT_PHYSICAL);
+                     break;
+                  case MENU_ENUM_LABEL_INPUT_OVERLAY_TOUCH_SCREEN:
+                     build_list[i].checked = input_overlay_enable
+                        && video_driver_overlay_has_touch_screen();
                      break;
                   case MENU_ENUM_LABEL_OVERLAY_SCALE_LANDSCAPE:
                   case MENU_ENUM_LABEL_OVERLAY_ASPECT_ADJUST_LANDSCAPE:
@@ -14822,6 +14909,9 @@ unsigned menu_displaylist_build_list(
                   case MENU_ENUM_LABEL_RECORDING_SETTINGS:
                      build_list[i].checked = settings->bools.settings_show_recording;
                      break;
+                  case MENU_ENUM_LABEL_CAMERA_SETTINGS:
+                     build_list[i].checked = settings->bools.settings_show_camera;
+                     break;
                   case MENU_ENUM_LABEL_USER_INTERFACE_SETTINGS:
                      build_list[i].checked = settings->bools.settings_show_user_interface;
                      break;
@@ -15006,6 +15096,7 @@ unsigned menu_displaylist_build_list(
                {MENU_ENUM_LABEL_SETTINGS_SHOW_CORE,             PARSE_ONLY_BOOL},
                {MENU_ENUM_LABEL_SETTINGS_SHOW_SAVING,           PARSE_ONLY_BOOL},
                {MENU_ENUM_LABEL_SETTINGS_SHOW_RECORDING,        PARSE_ONLY_BOOL},
+               {MENU_ENUM_LABEL_SETTINGS_SHOW_CAMERA,           PARSE_ONLY_BOOL},
                {MENU_ENUM_LABEL_SETTINGS_SHOW_CONFIGURATION,    PARSE_ONLY_BOOL},
                {MENU_ENUM_LABEL_SETTINGS_SHOW_ACCESSIBILITY,    PARSE_ONLY_BOOL},
 #ifdef HAVE_TRANSLATE
@@ -15452,17 +15543,17 @@ unsigned menu_displaylist_build_list(
             unsigned menu_rgui_particle_effect         = settings->uints.menu_rgui_particle_effect;
             unsigned menu_screensaver_timeout          = settings->uints.menu_screensaver_timeout;
             unsigned ozone_font_scale                  = settings->uints.menu_ozone_font_scale;
+            unsigned xmb_shader_pipeline               = settings->uints.menu_xmb_shader_pipeline;
 
             static menu_displaylist_build_info_selective_t build_list[] = {
                {MENU_ENUM_LABEL_MENU_SCALE_FACTOR,                            PARSE_ONLY_FLOAT,  true},
                {MENU_ENUM_LABEL_OZONE_PADDING_FACTOR,                         PARSE_ONLY_FLOAT,  true},
                {MENU_ENUM_LABEL_MENU_FRAMEBUFFER_OPACITY,                     PARSE_ONLY_FLOAT,  true},
-               {MENU_ENUM_LABEL_TIMEDATE_MODE,                                PARSE_ONLY_UINT,   true},
-               {MENU_ENUM_LABEL_TIMEDATE_12HOUR,                              PARSE_ONLY_BOOL,   false},
-               {MENU_ENUM_LABEL_TIMEDATE_STYLE,                               PARSE_ONLY_UINT,   false},
-               {MENU_ENUM_LABEL_TIMEDATE_DATE_SEPARATOR,                      PARSE_ONLY_UINT,   true},
                {MENU_ENUM_LABEL_MENU_HDR_BRIGHTNESS_NITS,                     PARSE_ONLY_FLOAT,  false},
                {MENU_ENUM_LABEL_XMB_RIBBON_ENABLE,                            PARSE_ONLY_UINT,   true},
+               {MENU_ENUM_LABEL_XMB_RIBBON_OPACITY,                           PARSE_ONLY_UINT,   false},
+               {MENU_ENUM_LABEL_XMB_RIBBON_BLOOM_ENABLE,                      PARSE_ONLY_BOOL,   false},
+               {MENU_ENUM_LABEL_XMB_RIBBON_PARTICLES_ENABLE,                  PARSE_ONLY_BOOL,   false},
                {MENU_ENUM_LABEL_XMB_THEME,                                    PARSE_ONLY_UINT,   true},
                {MENU_ENUM_LABEL_XMB_MENU_COLOR_THEME,                         PARSE_ONLY_UINT,   true},
                {MENU_ENUM_LABEL_XMB_ALPHA_FACTOR,                             PARSE_ONLY_UINT,   true},
@@ -15495,12 +15586,11 @@ unsigned menu_displaylist_build_list(
                {MENU_ENUM_LABEL_MENU_RGUI_SHADOWS,                            PARSE_ONLY_BOOL,   true},
                {MENU_ENUM_LABEL_XMB_SHADOWS_ENABLE,                           PARSE_ONLY_BOOL,   true},
                {MENU_ENUM_LABEL_XMB_PLASTIC_EFFECT_ENABLE,                    PARSE_ONLY_BOOL,   true},
-               {MENU_ENUM_LABEL_XMB_RIBBON_BLOOM_ENABLE,                      PARSE_ONLY_BOOL,   true},
-               {MENU_ENUM_LABEL_XMB_RIBBON_PARTICLES_ENABLE,                  PARSE_ONLY_BOOL,   true},
                {MENU_ENUM_LABEL_MENU_BACKDROP_BLUR,                           PARSE_ONLY_BOOL,   false},
                {MENU_ENUM_LABEL_MENU_TEXTURE_MIPMAPPING,                      PARSE_ONLY_BOOL,   true},
                {MENU_ENUM_LABEL_MATERIALUI_ICONS_ENABLE,                      PARSE_ONLY_BOOL,   true},
                {MENU_ENUM_LABEL_MATERIALUI_PLAYLIST_ICONS_ENABLE,             PARSE_ONLY_BOOL,   false},
+               {MENU_ENUM_LABEL_XMB_TITLE_ICONS,                              PARSE_ONLY_BOOL,   true},
                {MENU_ENUM_LABEL_XMB_ENTRY_ICONS,                              PARSE_ONLY_BOOL,   true},
                {MENU_ENUM_LABEL_XMB_SWITCH_ICONS,                             PARSE_ONLY_BOOL,   true},
                {MENU_ENUM_LABEL_XMB_CURRENT_MENU_ICON,                        PARSE_ONLY_UINT,   true},
@@ -15510,6 +15600,11 @@ unsigned menu_displaylist_build_list(
                {MENU_ENUM_LABEL_OZONE_HEADER_SEPARATOR,                       PARSE_ONLY_UINT,   true},
                {MENU_ENUM_LABEL_OZONE_SHOW_SIDEBAR,                           PARSE_ONLY_BOOL,   true},
                {MENU_ENUM_LABEL_OZONE_COLLAPSE_SIDEBAR,                       PARSE_ONLY_BOOL,   true},
+               {MENU_ENUM_LABEL_MATERIALUI_MENU_TRANSITION_ANIMATION,         PARSE_ONLY_UINT,   true},
+               {MENU_ENUM_LABEL_MENU_HORIZONTAL_ANIMATION,                    PARSE_ONLY_BOOL,   true},
+               {MENU_ENUM_LABEL_MENU_XMB_ANIMATION_HORIZONTAL_HIGHLIGHT,      PARSE_ONLY_UINT,   false},
+               {MENU_ENUM_LABEL_MENU_XMB_ANIMATION_OPENING_MAIN_MENU,         PARSE_ONLY_UINT,   false},
+               {MENU_ENUM_LABEL_MENU_XMB_ANIMATION_MOVE_UP_DOWN,              PARSE_ONLY_UINT,   true},
                {MENU_ENUM_LABEL_MATERIALUI_LANDSCAPE_LAYOUT_OPTIMIZATION,     PARSE_ONLY_UINT,   true},
                {MENU_ENUM_LABEL_MATERIALUI_SHOW_NAV_BAR,                      PARSE_ONLY_BOOL,   true},
                {MENU_ENUM_LABEL_MATERIALUI_AUTO_ROTATE_NAV_BAR,               PARSE_ONLY_BOOL,   false},
@@ -15553,11 +15648,10 @@ unsigned menu_displaylist_build_list(
                {MENU_ENUM_LABEL_MENU_SHOW_FULL_PATHS,                         PARSE_ONLY_BOOL,   true},
                {MENU_ENUM_LABEL_OZONE_SCROLL_CONTENT_METADATA,                PARSE_ONLY_BOOL,   true},
                {MENU_ENUM_LABEL_MENU_RGUI_EXTENDED_ASCII,                     PARSE_ONLY_BOOL,   true},
-               {MENU_ENUM_LABEL_MATERIALUI_MENU_TRANSITION_ANIMATION,         PARSE_ONLY_UINT,   true},
-               {MENU_ENUM_LABEL_MENU_HORIZONTAL_ANIMATION,                    PARSE_ONLY_BOOL,   true},
-               {MENU_ENUM_LABEL_MENU_XMB_ANIMATION_HORIZONTAL_HIGHLIGHT,      PARSE_ONLY_UINT,   false},
-               {MENU_ENUM_LABEL_MENU_XMB_ANIMATION_OPENING_MAIN_MENU,         PARSE_ONLY_UINT,   false},
-               {MENU_ENUM_LABEL_MENU_XMB_ANIMATION_MOVE_UP_DOWN,              PARSE_ONLY_UINT,   true},
+               {MENU_ENUM_LABEL_TIMEDATE_MODE,                                PARSE_ONLY_UINT,   true},
+               {MENU_ENUM_LABEL_TIMEDATE_12HOUR,                              PARSE_ONLY_BOOL,   false},
+               {MENU_ENUM_LABEL_TIMEDATE_STYLE,                               PARSE_ONLY_UINT,   false},
+               {MENU_ENUM_LABEL_TIMEDATE_DATE_SEPARATOR,                      PARSE_ONLY_UINT,   true},
             };
 
             for (i = 0; i < ARRAY_SIZE(build_list); i++)
@@ -15567,6 +15661,11 @@ unsigned menu_displaylist_build_list(
                   case MENU_ENUM_LABEL_MENU_XMB_ANIMATION_HORIZONTAL_HIGHLIGHT:
                   case MENU_ENUM_LABEL_MENU_XMB_ANIMATION_OPENING_MAIN_MENU:
                      build_list[i].checked = menu_horizontal_animation;
+                     break;
+                  case MENU_ENUM_LABEL_XMB_RIBBON_OPACITY:
+                  case MENU_ENUM_LABEL_XMB_RIBBON_BLOOM_ENABLE:
+                  case MENU_ENUM_LABEL_XMB_RIBBON_PARTICLES_ENABLE:
+                     build_list[i].checked = (xmb_shader_pipeline == XMB_SHADER_PIPELINE_RIBBON);
                      break;
                   case MENU_ENUM_LABEL_MENU_BACKDROP_BLUR:
                      /* The menus that blur behind their dialogs */
@@ -15615,7 +15714,8 @@ unsigned menu_displaylist_build_list(
                      build_list[i].checked = truncate_playlist;
                      break;
                   case MENU_ENUM_LABEL_MENU_HDR_BRIGHTNESS_NITS:
-                     build_list[i].checked = (settings->uints.video_hdr_mode > 0);
+                     build_list[i].checked = video_driver_hdr_menu_offered()
+                        && video_driver_hdr_any_display_on();
                      break;
                   case MENU_ENUM_LABEL_TIMEDATE_12HOUR:
                      build_list[i].checked = settings->uints.menu_timedate_mode
@@ -17327,63 +17427,70 @@ static bool menu_displaylist_ctl_internal(
             info->flags |= MD_FLAG_NEED_PUSH;
             break;
          case DISPLAYLIST_CORE_CONTENT:
-            menu_entries_clear(info->list);
-#ifdef HAVE_NETWORKING
-            count = (unsigned)print_buf_lines(info->list, "", menu->core_buf,
-                  menu->core_len, FILE_TYPE_DOWNLOAD_CORE_CONTENT,
-                  true);
-
-            /* Mark entries with "[#]" if the file already exists in the
-             * download directory (core assets folder + category sub-folder). */
             {
-               /* '<core assets>/<category>/' is written once and each
-                * entry's file name after it, in place */
-               char chk_path[PATH_MAX_LENGTH];
-               const char *core_assets = settings->paths.directory_core_assets;
-               const char *category    = NULL;
+               bool refresh = menu_displaylist_is_refresh(info->list,
+                     FILE_TYPE_DOWNLOAD_CORE_CONTENT);
 
-               if (core_assets && *core_assets && info->path && *info->path)
-                  category = path_basename(info->path);
+               menu_entries_clear(info->list);
+#ifdef HAVE_NETWORKING
+               count = (unsigned)print_buf_lines(info->list, "", menu->core_buf,
+                     menu->core_len, FILE_TYPE_DOWNLOAD_CORE_CONTENT,
+                     true);
 
-               if (category && *category)
+               /* Mark entries with "[#]" if the file already exists in the
+                * download directory (core assets folder + category sub-folder). */
                {
-                  size_t i;
-                  size_t _len;
-                  fill_pathname_join_special(chk_path, core_assets,
-                        category, sizeof(chk_path));
-                  _len = fill_pathname_slash(chk_path, sizeof(chk_path));
-                  for (i = 0; i < count; i++)
+                  /* '<core assets>/<category>/' is written once and each
+                   * entry's file name after it, in place */
+                  char chk_path[PATH_MAX_LENGTH];
+                  const char *core_assets = settings->paths.directory_core_assets;
+                  const char *category    = NULL;
+
+                  if (core_assets && *core_assets && info->path && *info->path)
+                     category = path_basename(info->path);
+
+                  if (category && *category)
                   {
-                     const char *fname = info->list->list[i].path;
-                     if (!fname || !*fname)
-                        continue;
-                     strlcpy(chk_path + _len, fname, sizeof(chk_path) - _len);
-                     if (path_is_valid(chk_path))
-                        file_list_set_label_at_offset(info->list, i, "[#]");
+                     size_t i;
+                     size_t _len;
+                     fill_pathname_join_special(chk_path, core_assets,
+                           category, sizeof(chk_path));
+                     _len = fill_pathname_slash(chk_path, sizeof(chk_path));
+                     for (i = 0; i < count; i++)
+                     {
+                        const char *fname = info->list->list[i].path;
+                        if (!fname || !*fname)
+                           continue;
+                        strlcpy(chk_path + _len, fname, sizeof(chk_path) - _len);
+                        if (path_is_valid(chk_path))
+                           file_list_set_label_at_offset(info->list, i, "[#]");
+                     }
                   }
                }
-            }
 
-            menu_displaylist_no_entries_fallback(info->list, count, FILE_TYPE_NONE);
+               menu_displaylist_no_entries_fallback(info->list, count, FILE_TYPE_NONE);
 
-            info->flags       |= MD_FLAG_NEED_REFRESH
-                               | MD_FLAG_NEED_PUSH
-                               | MD_FLAG_NEED_CLEAR;
+               if (!refresh || menu_st->selection_ptr >= count)
+                  info->flags |= MD_FLAG_NEED_CLEAR;
+
+               info->flags    |= MD_FLAG_NEED_REFRESH
+                               | MD_FLAG_NEED_PUSH;
+#else
+               (void)refresh;
 #endif
+            }
             break;
          case DISPLAYLIST_CORE_CONTENT_DIRS:
-            menu_entries_clear(info->list);
             {
+               bool refresh = menu_displaylist_is_refresh(info->list,
+                     FILE_TYPE_DOWNLOAD_URL);
+
+               menu_entries_clear(info->list);
 #ifdef HAVE_NETWORKING
-               char new_label[NAME_MAX_LENGTH];
-               const char *
-                  network_buildbot_assets_url = settings->paths.network_buildbot_assets_url;
-
-               fill_pathname_join_special(new_label,
-                     network_buildbot_assets_url,
-                     "cores", sizeof(new_label));
-
-               if ((count = (unsigned)print_buf_lines(info->list, new_label, menu->core_buf,
+               /* The entries carry no label: the download action builds
+                * '<assets>/cores/<entry>' itself, so no per-entry copy
+                * of the base URL is made (an empty label is lent). */
+               if ((count = (unsigned)print_buf_lines(info->list, "", menu->core_buf,
                            menu->core_len, FILE_TYPE_DOWNLOAD_URL, true)) == 0)
                   menu_entries_append(info->list,
                         msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NO_ENTRIES_TO_DISPLAY),
@@ -17391,25 +17498,38 @@ static bool menu_displaylist_ctl_internal(
                         MENU_ENUM_LABEL_NO_ENTRIES_TO_DISPLAY,
                         FILE_TYPE_NONE, 0, 0, NULL);
 
-               info->flags       |= MD_FLAG_NEED_REFRESH
-                                  | MD_FLAG_NEED_PUSH
-                                  | MD_FLAG_NEED_CLEAR;
+               if (!refresh || menu_st->selection_ptr >= count)
+                  info->flags |= MD_FLAG_NEED_CLEAR;
+
+               info->flags    |= MD_FLAG_NEED_REFRESH
+                               | MD_FLAG_NEED_PUSH;
+#else
+               (void)refresh;
 #endif
             }
             break;
          case DISPLAYLIST_CORE_SYSTEM_FILES:
-            menu_entries_clear(info->list);
+            {
+               bool refresh = menu_displaylist_is_refresh(info->list,
+                     FILE_TYPE_DOWNLOAD_CORE_SYSTEM_FILES);
+
+               menu_entries_clear(info->list);
 #ifdef HAVE_NETWORKING
-            count = (unsigned)print_buf_lines(info->list, "", menu->core_buf,
-                  menu->core_len, FILE_TYPE_DOWNLOAD_CORE_SYSTEM_FILES,
-                  true);
+               count = (unsigned)print_buf_lines(info->list, "", menu->core_buf,
+                     menu->core_len, FILE_TYPE_DOWNLOAD_CORE_SYSTEM_FILES,
+                     true);
 
-            menu_displaylist_no_entries_fallback(info->list, count, FILE_TYPE_NONE);
+               menu_displaylist_no_entries_fallback(info->list, count, FILE_TYPE_NONE);
 
-            info->flags       |= MD_FLAG_NEED_REFRESH
-                               | MD_FLAG_NEED_PUSH
-                               | MD_FLAG_NEED_CLEAR;
+               if (!refresh || menu_st->selection_ptr >= count)
+                  info->flags |= MD_FLAG_NEED_CLEAR;
+
+               info->flags    |= MD_FLAG_NEED_REFRESH
+                               | MD_FLAG_NEED_PUSH;
+#else
+               (void)refresh;
 #endif
+            }
             break;
          case DISPLAYLIST_CORES_UPDATER:
             menu_entries_clear(info->list);
@@ -17419,13 +17539,43 @@ static bool menu_displaylist_ctl_internal(
                menu_search_terms_t *search_terms= menu_entries_search_get_terms();
                bool show_experimental_cores     = settings->bools.network_buildbot_show_experimental_cores;
                size_t selection                 = menu_st->selection_ptr;
+               char content_ext[32];
+               size_t content_ext_len           = 0;
+
+               /* Reached from a supported-cores list, only cores
+                * whose info file names the content's extension are
+                * listed; a core with no info file yet stays listed */
+               if (menu && menu->detect_content_path[0])
+               {
+                  const file_list_t *stack = MENU_LIST_GET(
+                        menu_st->entries.list, 0);
+                  size_t j;
+                  for (j = 0; stack && j < stack->size; j++)
+                  {
+                     const char *ext;
+                     if (!string_is_equal(stack->list[j].label,
+                              MENU_ENUM_LABEL_DEFERRED_CORE_LIST_STR))
+                        continue;
+                     ext = path_get_extension(menu->detect_content_path);
+                     for (; ext[content_ext_len]
+                           && content_ext_len < sizeof(content_ext);
+                           content_ext_len++)
+                        content_ext[content_ext_len] = (char)
+                           TOLOWER(ext[content_ext_len]);
+                     /* Longer than any extension: no filter */
+                     if (ext[content_ext_len])
+                        content_ext_len = 0;
+                     break;
+                  }
+               }
 
                if (core_list)
                {
                   size_t menu_index = 0;
+                  size_t list_size  = core_updater_list_size(core_list);
                   size_t i;
 
-                  for (i = 0; i < core_updater_list_size(core_list); i++)
+                  for (i = 0; i < list_size; i++)
                   {
                      const core_updater_list_entry_t *entry = NULL;
 
@@ -17463,6 +17613,14 @@ static bool menu_displaylist_ctl_internal(
                            if (!entry_valid)
                               continue;
                         }
+
+                        if (     content_ext_len
+                              && entry->supported_extensions
+                              && !string_ext_list_find(
+                                 entry->supported_extensions,
+                                 strlen(entry->supported_extensions),
+                                 content_ext, content_ext_len))
+                           continue;
 
                         if (menu_entries_append(info->list,
                                  entry->remote_filename,
@@ -17936,6 +18094,8 @@ static bool menu_displaylist_ctl_internal(
          case DISPLAYLIST_CONTENTLESS_CORES:
             {
                size_t contentless_core_ptr = menu_st->contentless_core_ptr;
+               bool refresh                = menu_displaylist_is_refresh(
+                     info->list, MENU_SETTING_ACTION_CONTENTLESS_CORE_RUN);
 
                menu_entries_clear(info->list);
                count = menu_displaylist_contentless_cores(info->list,
@@ -17951,8 +18111,18 @@ static bool menu_displaylist_ctl_internal(
                 * menu via a 'cancel' operation, the last selected
                 * menu index is lost. We therefore have to apply
                 * a cached index value after rebuilding the list... */
-               if (contentless_core_ptr < count)
-                  menu_st->selection_ptr = contentless_core_ptr;
+
+               /* Apply it only when the list is opened (the return
+                * from the quick menu finds the quick menu's entries in
+                * the buffer) or the cursor is now past the end. A
+                * background refresh keeps the cursor. */
+               if (!refresh || menu_st->selection_ptr >= count)
+               {
+                  if (contentless_core_ptr < count)
+                     menu_st->selection_ptr = contentless_core_ptr;
+                  else if (menu_st->selection_ptr >= count)
+                     menu_st->selection_ptr = 0;
+               }
 
                info->flags    &= ~MD_FLAG_NEED_SORT;
                info->flags    |=  MD_FLAG_NEED_PUSH;
@@ -19095,8 +19265,10 @@ static bool menu_displaylist_ctl_internal(
                      count++;
 #endif
 
-#if defined(HAVE_LIBNX) && !defined(__SWITCH2__)
-               if (MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(
+#if defined(HAVE_LIBNX)
+               /* Switch 2 leaves the rates at 0 when clkrst cannot list them */
+               if (SWITCH_CPU_SPEEDS_VALUES[SWITCH_DEFAULT_CPU_PROFILE]
+                     && MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(
                      info->list,
                      MENU_ENUM_LABEL_SWITCH_CPU_PROFILE,
                      PARSE_ACTION, false) == 0)
@@ -19194,7 +19366,7 @@ static bool menu_displaylist_ctl_internal(
             info->flags      |=  MD_FLAG_NEED_ENTRIES_REFRESH;
             break;
          case DISPLAYLIST_VIDEO_SCREEN_SETTINGS_LIST:
-#if defined(HAVE_VIDEO_WINDOWS) && !defined(ANDROID)
+#if defined(HAVE_VIDEO_WINDOWS) && !defined(VIDEO_WINDOWS_PLACED)
             {
                unsigned screen = menu_setting_video_screen_page(info->path);
                menu_entries_clear(info->list);
@@ -19210,6 +19382,30 @@ static bool menu_displaylist_ctl_internal(
                   count += menu_displaylist_video_screen_window_rows(
                         info->list, settings, screen);
                }
+               if (!count)
+                  menu_entries_append(info->list,
+                        msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NO_SETTINGS_FOUND),
+                        MENU_ENUM_LABEL_NO_SETTINGS_FOUND_STR,
+                        MENU_ENUM_LABEL_NO_SETTINGS_FOUND,
+                        0, 0, 0, NULL);
+               info->flags |= MD_FLAG_NEED_REFRESH
+                            | MD_FLAG_NEED_PUSH;
+            }
+#endif
+            break;
+         case DISPLAYLIST_VIDEO_HDR_DISPLAY_SETTINGS_LIST:
+#ifdef HAVE_VIDEO_WINDOWS
+            {
+               static const menu_displaylist_settings_row_t rows[] = {
+                  { MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_MODE, PARSE_ONLY_UINT, false },
+                  { MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_PAPER_WHITE_NITS, PARSE_ONLY_UINT, false },
+                  { MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_MENU_NITS, PARSE_ONLY_UINT, false },
+               };
+               menu_entries_clear(info->list);
+               /* None until a display's row opens the page */
+               if (*menu_setting_video_hdr_display_key())
+                  count = menu_displaylist_parse_settings_rows(info->list,
+                        settings, rows, (unsigned)ARRAY_SIZE(rows));
                if (!count)
                   menu_entries_append(info->list,
                         msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NO_SETTINGS_FOUND),

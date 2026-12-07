@@ -1242,6 +1242,7 @@ static const struct
    char s_337429c4[12];
    char s_4c78a5a2[20];
    char s_dbd59c7e[29];
+   char s_20999a54[20];
    char s_e22edcd8[7];
    char s_d86adca1[38];
    char s_a17f6a67[66];
@@ -1800,7 +1801,6 @@ static const struct
    char s_0e57428f[15];
    char s_167928a7[20];
    char s_acce6b35[33];
-   char s_b580a42f[29];
    char s_e5a649a5[26];
    char s_5633a523[77];
    char s_6d0ae29b[12];
@@ -2459,6 +2459,9 @@ static const struct
    char s_e92f8e07[52];
    char s_e9bca139[52];
    char s_59dc5d76[62];
+   char s_5003b375[12];
+   char s_8a697175[9];
+   char s_3def6a45[12];
    char s_78198818[17];
    char s_a12ce1bf[8];
    char s_bfa23080[8];
@@ -2603,6 +2606,7 @@ static const struct
    char s_552163d9[28];
    char s_ef3d53d8[19];
    char s_6dcc2f9f[16];
+   char s_a65bab3e[15];
    char s_7a23be94[14];
    char s_07483307[23];
    char s_166f5c6e[11];
@@ -2672,6 +2676,7 @@ static const struct
    char s_79ea50ef[40];
    char s_a64b3a0b[29];
    char s_83e8dc72[29];
+   char s_a4524a62[9];
    char s_7cf985f0[47];
    char s_0f5266ce[20];
    char s_ea2674d3[33];
@@ -4085,8 +4090,6 @@ static const struct
    char s_8cee3615[310];
    char s_87ba81db[187];
    char s_58c80718[347];
-   char s_14ce7a81[116];
-   char s_c94003ba[238];
    char s_dc6f9d69[58];
    char s_552c6b9c[94];
    char s_0eeecc15[79];
@@ -6290,6 +6293,7 @@ static const struct
    "Serveur MCP",
    "Port du serveur MCP",
    "Jeton (token) du serveur MCP",
+   "R\303\251solution interne",
    "M\303\251dia",
    "Afficher l'utilisation de la m\303\251moire",
    "Fr\303\251quence d'actualisation de l'utilisation m\303\251moire (en images) ",
@@ -6852,7 +6856,6 @@ static const struct
    "R\303\251initialiser",
    "Tout r\303\251initialiser",
    "R\303\251initialiser tous les passages",
-   "R\303\251initialiser le param\303\250tre",
    "R\303\251initialiser le passage",
    "Veuillez red\303\251marrer le programme pour que les modifications prennent effet.",
    "Enregistrer",
@@ -7522,6 +7525,9 @@ static const struct
    "Capture d'\303\251cran : utiliser le processeur graphique",
    "Synchronisation mat\303\251rielle du processeur graphique",
    "Images de synchronisation mat\303\251rielle du processeur graphique",
+   "Par d\303\251faut",
+   "Mode HDR",
+   "Luminosit\303\251",
    "Boost de couleur",
    "Pr\303\251cis",
    "\303\211tendu",
@@ -7667,6 +7673,7 @@ static const struct
    "Contexte mat\303\251riel partag\303\251",
    "Filtre bilin\303\251aire",
    "Filtre logiciel",
+   "C\303\264te \303\240 c\303\264te",
    "Mode st\303\251r\303\251o",
    "Anaglyphe (rouge/cyan)",
    "Entrelac\303\251",
@@ -7737,6 +7744,7 @@ static const struct
    "\303\211crans de jeu sur d\342\200\231autres moniteurs",
    "Hauteur de fen\303\252tre maximale",
    "Largeur de fen\303\252tre maximale",
+   "Les deux",
    "Utiliser une taille de fen\303\252tre personnalis\303\251e",
    "Hauteur de fen\303\252tre",
    "D\303\251calage horizontal de l'\303\251cran",
@@ -10261,12 +10269,6 @@ static const struct
    "\251crans. \303\200 utiliser \303\240 vos risques et p\303\251rils // Simule une ligne de balaya"
    "ge roulante basique au cours de plusieurs sous-images en divisant l'\303\251cran verticalement e"
    "t en rendant chaque partie de l'\303\251cran en fonction du nombre de sous-images disponibles.",
-   "L'\303\251cran sur lequel ce jeu s'affiche. Auto en s\303\251lectionne un automatiquement, D\303"
-   "\251sactiv\303\251 ne retient aucun \303\251cran.",
-   "O\303\271 cet \303\251cran de jeu s'affiche : dans la fen\303\252tre principale, dans une fen"
-   "\303\252tre d\303\251di\303\251e sur un moniteur, ou nulle part. Auto place l'\303\251cran de je"
-   "u 1 dans la fen\303\252tre principale et attribue aux autres une fen\303\252tre sur un autre mon"
-   "iteur.",
    "Comment disposer les \303\251crans des syst\303\250mes multi-\303\251crans.",
    "L'endroit o\303\271 cet \303\251cran de jeu s'affiche, ainsi que la taille et la position de sa "
    "fen\303\252tre.",
@@ -11145,7 +11147,7 @@ static const struct
  * compiler that pads this struct fails here instead of
  * misindexing at runtime. */
 typedef char msg_hash_fr_blob_check[
-      (sizeof(msg_hash_fr_blob) == (258160u
+      (sizeof(msg_hash_fr_blob) == (257854u
 #ifdef ANDROID
        + 373u
 #endif
@@ -12938,6 +12940,7 @@ static const msg_hash_id_t msg_hash_fr_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MCP_SERVER_ENABLE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MCP_SERVER_PORT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MCP_SERVER_TOKEN,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEDIA_PLAYER_VISUALIZER_RESOLUTION,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEDIA_SETTINGS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEMORY_SHOW,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEMORY_UPDATE_INTERVAL,
@@ -13496,7 +13499,6 @@ static const msg_hash_id_t msg_hash_fr_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_ALL,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_ALL_PASSES,
-   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_PARAMETER,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_PASS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESTART_TO_TAKE_EFFECT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_SAVE,
@@ -14154,6 +14156,9 @@ static const msg_hash_id_t msg_hash_fr_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_GPU_SCREENSHOT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HARD_SYNC,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HARD_SYNC_FRAMES,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_DEFAULT,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_MODE,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_PAPER_WHITE_NITS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_EXPAND_GAMUT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_EXPAND_GAMUT_ACCURATE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_EXPAND_GAMUT_EXPANDED,
@@ -14298,6 +14303,7 @@ static const msg_hash_id_t msg_hash_fr_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SHARED_CONTEXT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SMOOTH,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SOFT_FILTER,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_SPLIT_SCREENS_SIDE_BY_SIDE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_STEREO_MODE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_STEREO_MODE_ANAGLYPH,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_STEREO_MODE_INTERLACED,
@@ -14367,6 +14373,7 @@ static const msg_hash_id_t msg_hash_fr_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOWS_ENABLE_ANDROID,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_AUTO_HEIGHT_MAX,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_AUTO_WIDTH_MAX,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_BOTH,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_CUSTOM_SIZE_ENABLE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_HEIGHT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_OFFSET_X,
@@ -15762,8 +15769,6 @@ static const msg_hash_id_t msg_hash_fr_ids[] =
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_SCANLINE_SYNC,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_SCANLINE_SYNC_OFFSET,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_SCAN_SUBFRAMES,
-   (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_SCREEN_DISPLAY,
-   (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_SCREEN_DISPLAY_DESKTOP,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_SCREEN_LAYOUT,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_SCREEN_SETTINGS,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_SCREEN_WINDOW_FULLSCREEN,

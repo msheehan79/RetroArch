@@ -22,6 +22,7 @@
 #include <sys/wait.h>
 
 #include <errno.h>
+#include <poll.h>
 #include <unistd.h>
 
 #include <X11/Xatom.h>
@@ -1972,6 +1973,35 @@ static void x11_video_window_refocus(Window win)
    XFlush(g_x11_dpy);
 }
 
+/* A desktop companion window just closed: the focus goes back to the
+ * video window, but only while the active window is still one of the
+ * two given or the video window itself - one the user moved to since
+ * keeps it. On the video's own connection, no second one opened. */
+bool x11_video_refocus_from(uintptr_t first, uintptr_t second)
+{
+   Atom active, actual;
+   int format;
+   unsigned long count, remaining;
+   unsigned char *data = NULL;
+   Window foreground   = None;
+   if (!g_x11_dpy || !g_x11_win)
+      return false;
+   active = XInternAtom(g_x11_dpy, "_NET_ACTIVE_WINDOW", False);
+   if (XGetWindowProperty(g_x11_dpy, DefaultRootWindow(g_x11_dpy),
+            active, 0, 1, False, XA_WINDOW, &actual, &format, &count,
+            &remaining, &data) == Success
+         && actual == XA_WINDOW && format == 32 && count == 1 && data)
+      foreground = *(Window*)data;
+   if (data)
+      XFree(data);
+   if (     foreground != (Window)first
+         && foreground != (Window)second
+         && foreground != g_x11_win)
+      return false;
+   x11_video_window_refocus(g_x11_win);
+   return true;
+}
+
 bool x11_video_window_take(void *owner, unsigned screen,
       video_window_native_t *window, unsigned *display, VisualID visual)
 {
@@ -2667,11 +2697,47 @@ static Bool x11_wait_notify(Display *d, XEvent *e, char *arg)
    return e->type == MapNotify && e->xmap.window == g_x11_win;
 }
 
+/* The map, for as long as a window manager may take over it. One that
+ * holds the redirect and never answers the MapRequest must not hold
+ * up the start for good: past the wait the window goes on unmapped,
+ * and its MapNotify, if it ever comes, reaches the event loop.
+ * Bounded by the wait itself, not a clock: poll() on the connection
+ * with a timeout, ended by a quiet timeout or by a burst of other
+ * events that never brings the map. */
+#define X11_MAP_WAIT_MSEC  5000
+#define X11_MAP_WAIT_WAKES 256
+static bool x11_wait_map(XEvent *event)
+{
+   unsigned wakes;
+   XFlush(g_x11_dpy);
+   for (wakes = 0; wakes < X11_MAP_WAIT_WAKES; wakes++)
+   {
+      struct pollfd fd;
+      if (XCheckIfEvent(g_x11_dpy, event, x11_wait_notify, NULL))
+         return true;
+      fd.fd      = ConnectionNumber(g_x11_dpy);
+      fd.events  = POLLIN;
+      fd.revents = 0;
+      if (poll(&fd, 1, X11_MAP_WAIT_MSEC) == 0)
+         return false;
+   }
+   return XCheckIfEvent(g_x11_dpy, event, x11_wait_notify, NULL);
+}
+
 /* Without a window manager no ConfigureNotify follows the map. */
 void x11_event_queue_check(XEvent *event)
 {
    XWindowAttributes target;
-   XIfEvent(g_x11_dpy, event, x11_wait_notify, NULL);
+   if (!x11_wait_map(event))
+   {
+      /* A window manager that went away with the MapRequest unanswered
+       * took the map with it: asked again, the server maps the window
+       * itself, or a manager there now answers this one */
+      XMapWindow(g_x11_dpy, g_x11_win);
+      if (!x11_wait_map(event))
+         RARCH_WARN("[X11] The window manager has not mapped the window; "
+               "going on without it.\n");
+   }
 #ifdef RARCH_HAVE_X11_MONITORS
    x11_monitors_window(g_x11_win);
 #endif

@@ -71,6 +71,7 @@ extern "C" {
 #include <retro_timers.h>
 #include <string/stdstring.h>
 #include <retro_miscellaneous.h>
+#include <input/input_driver.h>
 
 #ifdef Q_OS_UNIX
 #include <locale.h>
@@ -766,6 +767,10 @@ static const QString qt_theme_dark_stylesheet = QString(R"(
       min-width:80px;
       padding:1px 3px 1px 3px;
       outline:none;
+   }
+   QPushButton[compact="true"] {
+      min-width:0px;
+      padding:1px 8px 1px 8px;
    }
    QPushButton::disabled, QToolButton::disabled {
       color:grey;
@@ -1682,6 +1687,28 @@ private:
    QSharedPointer<QAtomicInt> m_cancel;
 };
 
+WindowCycleFilter::WindowCycleFilter(MainWindow *window) :
+   QObject(window)
+   ,m_window(window)
+{
+}
+
+bool WindowCycleFilter::eventFilter(QObject *obj, QEvent *event)
+{
+   switch (event->type())
+   {
+      case QEvent::KeyPress:
+      case QEvent::KeyRelease:
+      case QEvent::WindowActivate:
+      case QEvent::ApplicationDeactivate:
+      case QEvent::Hide:
+         return m_window->windowCycleEvent(obj, event);
+      default:
+         break;
+   }
+   return false;
+}
+
 MainWindow::MainWindow(QWidget *parent) :
    QMainWindow(parent)
    ,m_loadCoreWindow(new LoadCoreWindow(this))
@@ -1756,11 +1783,11 @@ MainWindow::MainWindow(QWidget *parent) :
    ,m_statusMessageElapsedTimer()
 #if defined(HAVE_MENU)
 #if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
-   ,m_shaderParamsDialog(new ShaderParamsDialog(this))
+   ,m_shaderParamsDialog(new ShaderParamsDialog())
 #endif
 #endif
-   ,m_coreOptionsDialog(new CoreOptionsDialog(this))
-   ,m_controlsDialog(new ControlsDialog(this))
+   ,m_coreOptionsDialog(new CoreOptionsDialog())
+   ,m_controlsDialog(new ControlsDialog())
    ,m_downloadingPlaylistThumbnails(false)
    ,m_thumbnailDownloadProgressDialog(new QProgressDialog(this))
    ,m_pendingThumbnailDownloadTypes()
@@ -1770,10 +1797,15 @@ MainWindow::MainWindow(QWidget *parent) :
    ,m_failedThumbnails(0)
    ,m_playlistThumbnailDownloadWasCanceled(false)
    ,m_hasBeenShown(false)
+   ,m_quickMenuOpacity(-1.0f)
+   ,m_windowCycleActiveQuickWindow(NULL)
+   ,m_windowCycleClosedWindow(NULL)
    ,m_fileBrowserInitialized(false)
    ,m_pendingDirScrollPath()
    ,m_thumbnailTimer(new QTimer(this))
    ,m_persistTimer(new QTimer(this))
+   ,m_cycleFocusTimer(new QTimer(this))
+   ,m_windowCycleFilter(NULL)
    ,m_gridItem(this)
    ,m_currentBrowser(BROWSER_TYPE_PLAYLISTS)
    ,m_searchRegularExpression()
@@ -1786,6 +1818,7 @@ MainWindow::MainWindow(QWidget *parent) :
 
    m_searchDebounceTimer->setSingleShot(true);
    m_searchDebounceTimer->setInterval(300);
+   m_cycleFocusTimer->setSingleShot(true);
 
    qRegisterMetaType<QPointer<ThumbnailWidget> >("ThumbnailWidget");
    qRegisterMetaType<retro_task_callback_t>("retro_task_callback_t");
@@ -1854,6 +1887,13 @@ MainWindow::MainWindow(QWidget *parent) :
 
    setCurrentCoreLabel();
    setCoreActions();
+
+   /* Qt's top-level companion windows receive keyboard input themselves.
+    * A QApplication event filter sees those events regardless of which
+    * companion window currently owns focus; it is its own object so the
+    * per-object filters on docks and shortcut buttons do not run twice. */
+   m_windowCycleFilter = new WindowCycleFilter(this);
+   qApp->installEventFilter(m_windowCycleFilter);
 
    /* Both of these are necessary to get the folder to scroll
     * to the top of the view */
@@ -2343,6 +2383,7 @@ void MainWindow::setupSignalConnections()
    connect(m_searchDebounceTimer, SIGNAL(timeout()), this,
          SLOT(onSearchEnterPressed()));
    connect(m_timer, SIGNAL(timeout()), this, SLOT(onTimeout()));
+   connect(m_cycleFocusTimer, SIGNAL(timeout()), this, SLOT(onCycleReturnFocus()));
    connect(m_loadCoreWindow, SIGNAL(coreLoaded()), this,
          SLOT(onCoreLoaded()));
    connect(m_loadCoreWindow, SIGNAL(windowClosed()), this,
@@ -2448,10 +2489,12 @@ void MainWindow::setupSignalConnections()
          this, SLOT(onCoreUpdaterTableContextMenuRequested(const QPoint&)));
    connect(m_coreUpdaterTable, SIGNAL(doubleClicked(const QModelIndex&)),
          this, SLOT(onUpdaterTableDoubleClicked(const QModelIndex&)));
+
 }
 
 MainWindow::~MainWindow()
 {
+   qApp->removeEventFilter(m_windowCycleFilter);
 #ifdef HAVE_MENU
    if (m_viewOptionsDialog)
       m_viewOptionsDialog->applyCurrentCategory();
@@ -2460,6 +2503,14 @@ MainWindow::~MainWindow()
       m_playlistSearchCancel->storeRelease(1);
 #ifdef QT_ONLINE_UPDATER
    file_list_free(m_updaterList);
+#endif
+   /* the Quick Menu windows are top-level windows of their own */
+   delete m_coreOptionsDialog;
+   delete m_controlsDialog;
+#if defined(HAVE_MENU)
+#if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
+   delete m_shaderParamsDialog;
+#endif
 #endif
 }
 
@@ -3040,8 +3091,9 @@ void MainWindow::onShaderParamsClicked()
 #if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
    if (!m_shaderParamsDialog)
       return;
+   updateQuickMenuOpacity();
    m_shaderParamsDialog->show();
-   onGotReloadShaderParams();
+   m_shaderParamsDialog->refresh();
 #endif
 #endif
 }
@@ -3054,6 +3106,111 @@ void MainWindow::onGotReloadShaderParams()
       m_shaderParamsDialog->reload();
 #endif
 #endif
+}
+
+/* The cycle's window, and back; NULL / INACTIVE for any other */
+QWidget *MainWindow::cycleWidget(enum companion_cycle_window window)
+{
+   switch (window)
+   {
+      case COMPANION_CYCLE_MAIN:
+         return this;
+      case COMPANION_CYCLE_CORE_OPTIONS:
+         return m_coreOptionsDialog;
+      case COMPANION_CYCLE_CONTROLS:
+         return m_controlsDialog;
+      case COMPANION_CYCLE_SHADERS:
+#if defined(HAVE_MENU) && (defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL))
+         return m_shaderParamsDialog;
+#endif
+      default:
+         break;
+   }
+   return NULL;
+}
+
+enum companion_cycle_window MainWindow::cycleWindowOf(const QObject *obj)
+{
+   unsigned i;
+   if (!obj)
+      return COMPANION_CYCLE_INACTIVE;
+   for (i = COMPANION_CYCLE_MAIN; i <= COMPANION_CYCLE_SHADERS; i++)
+      if (obj == cycleWidget((enum companion_cycle_window)i))
+         return (enum companion_cycle_window)i;
+   return COMPANION_CYCLE_INACTIVE;
+}
+
+/* The toggle hotkey: the shared cycle picks the window (see
+ * companion_core_cycle_step), this shows it */
+void MainWindow::toggleWindowCycle(bool fromRetroArch)
+{
+   companion_core_t *core = ui_companion_qt_core();
+   enum companion_cycle_window showWindow, hideWindow;
+   unsigned windows = COMPANION_CYCLE_MASK(COMPANION_CYCLE_MAIN);
+   QWidget *target;
+   QWidget *oldWindow;
+   m_cycleFocusTimer->stop();
+
+   if (m_coreOptionsDialog)
+      windows |= COMPANION_CYCLE_MASK(COMPANION_CYCLE_CORE_OPTIONS);
+   if (m_controlsDialog)
+      windows |= COMPANION_CYCLE_MASK(COMPANION_CYCLE_CONTROLS);
+#if defined(HAVE_MENU) && (defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL))
+   if (m_shaderParamsDialog)
+      windows |= COMPANION_CYCLE_MASK(COMPANION_CYCLE_SHADERS);
+#endif
+
+   if (!companion_core_cycle_step(core, fromRetroArch, windows, &showWindow, &hideWindow))
+   {
+      companion_core_prepare_show_window(core);
+      activateWindow();
+      raise();
+      show();
+      if (companion_core_video_started_fullscreen(core))
+         lower();
+      return;
+   }
+
+   switch (showWindow)
+   {
+      case COMPANION_CYCLE_CORE_OPTIONS:
+         onCoreOptionsClicked();
+         break;
+      case COMPANION_CYCLE_CONTROLS:
+         onControlsClicked();
+         break;
+      case COMPANION_CYCLE_SHADERS:
+         onShaderParamsClicked();
+         break;
+      default:
+         break;
+   }
+   target    = cycleWidget(showWindow);
+   oldWindow = cycleWidget(hideWindow);
+   if (target)
+   {
+      target->show();
+      if (target != this)
+         lower();
+      target->raise();
+      target->activateWindow();
+   }
+   /* Closed after the next is up: closing the focused dialog first can
+    * raise the main window. */
+   if (oldWindow && oldWindow != target)
+      oldWindow->close();
+   companion_core_cycle_step_done(core);
+}
+
+void MainWindow::onCycleReturnFocus()
+{
+   QWidget *active = QApplication::activeWindow();
+   if (!config_get_ptr()->bools.desktop_menu_toggle_cycle || !isVisible()
+         || !m_windowCycleClosedWindow || m_windowCycleClosedWindow->isVisible()
+         || (active && active != this && active != m_windowCycleClosedWindow))
+      return;
+   companion_core_cycle_focus_video((uintptr_t)winId(),
+         (uintptr_t)m_windowCycleClosedWindow->winId());
 }
 
 void MainWindow::onViewMenuAboutToShow()
@@ -3075,8 +3232,9 @@ void MainWindow::onControlsClicked()
        || !m_controlsDialog)
       return;
 
+   updateQuickMenuOpacity();
    m_controlsDialog->show();
-   m_controlsDialog->reload();
+   m_controlsDialog->refresh();
 }
 
 void MainWindow::onCoreOptionsClicked()
@@ -3084,15 +3242,40 @@ void MainWindow::onCoreOptionsClicked()
    if (!m_coreOptionsDialog)
       return;
 
+   updateQuickMenuOpacity();
    m_coreOptionsDialog->show();
-
-   onGotReloadCoreOptions();
+   /* Every show used to rebuild every row's widgets (each value label
+    * copied into a combo box again); now only when they changed */
+   m_coreOptionsDialog->refresh();
 }
 
 void MainWindow::onGotReloadCoreOptions()
 {
    if (m_coreOptionsDialog && m_coreOptionsDialog->isVisible())
       m_coreOptionsDialog->reload();
+}
+
+void MainWindow::onCoreOptionsChanged()
+{
+   companion_core_option_take_changed(ui_companion_qt_core());
+   if (m_coreOptionsDialog)
+      m_coreOptionsDialog->syncOptions();
+}
+
+void MainWindow::updateQuickMenuOpacity()
+{
+   float opacity = companion_core_quick_menu_opacity();
+   if (m_quickMenuOpacity == opacity)
+      return;
+   m_quickMenuOpacity = opacity;
+   if (m_coreOptionsDialog)
+      m_coreOptionsDialog->setWindowOpacity(opacity);
+   if (m_controlsDialog)
+      m_controlsDialog->setWindowOpacity(opacity);
+#if defined(HAVE_MENU) && (defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL))
+   if (m_shaderParamsDialog)
+      m_shaderParamsDialog->setWindowOpacity(opacity);
+#endif
 }
 
 void MainWindow::appendLogMessage(const QString &msg)
@@ -5378,16 +5561,9 @@ void MainWindow::onCoreUpdaterListPublished()
          int row = (int)i;
          if (!core_updater_list_get_index(coreList, i, &entry) || !entry)
             continue;
-         if (entry->licenses_list)
-         {
-            size_t j;
-            for (j = 0; j < entry->licenses_list->size; j++)
-            {
-               if (!license.isEmpty())
-                  license += QStringLiteral(", ");
-               license += QString::fromUtf8(entry->licenses_list->elems[j].data);
-            }
-         }
+         if (entry->licenses)
+            license = QString::fromUtf8(entry->licenses)
+                  .replace(QChar('|'), QString(", "));
          if (entry->date.year)
             date = QStringLiteral("%1-%2-%3").arg(entry->date.year, 4, 10, QChar('0'))
                   .arg(entry->date.month, 2, 10, QChar('0'))
@@ -5694,6 +5870,7 @@ TreeView* MainWindow::dirTreeView() { return m_dirTree; }
 void MainWindow::onTimeout()
 {
    uint8_t flags = content_get_flags();
+   updateQuickMenuOpacity();
 
    /* Pump the task queue to process pending HTTP transfers etc. */
    task_queue_check();
@@ -6197,6 +6374,7 @@ void MainWindow::restoreDockLayout()
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
+   companion_core_cycle_reset(ui_companion_qt_core());
    persistSettings();
    QMainWindow::closeEvent(event);
 }
@@ -6238,6 +6416,78 @@ void MainWindow::showEvent(QShowEvent *event)
    applyPendingDockSizes();
    refreshShortcutButtons();
    schedulePersistSettings();
+}
+
+/* The window cycle's events, from the application-wide filter: only
+ * the event types below reach this, so every other event the application
+ * dispatches costs one switch, and the per-object filter below never sees
+ * an event twice. */
+bool MainWindow::windowCycleEvent(QObject *obj, QEvent *event)
+{
+   companion_core_t *core = ui_companion_qt_core();
+   switch (event->type())
+   {
+      case QEvent::WindowActivate:
+         if (obj->isWidgetType() && static_cast<QWidget*>(obj)->isWindow())
+         {
+            enum companion_cycle_window window = cycleWindowOf(obj);
+            m_windowCycleActiveQuickWindow = (window > COMPANION_CYCLE_MAIN)
+               ? static_cast<QWidget*>(obj) : NULL;
+         }
+         break;
+      case QEvent::KeyPress:
+      case QEvent::KeyRelease:
+      {
+         QKeyEvent *keyEvent = static_cast<QKeyEvent*>(event);
+         if (     !config_get_ptr()->bools.desktop_menu_toggle_cycle
+               || keyEvent->isAutoRepeat()
+               || ControlsDialog::detectActive()
+#ifdef HAVE_MENU
+               || BindButton::captureActive()
+#endif
+               )
+            break;
+         if (     companion_core_cycle_key(core, qt_bind_key_to_retrok(keyEvent),
+                     event->type() == QEvent::KeyPress)
+               && cycleWindowOf(QApplication::activeWindow()) != COMPANION_CYCLE_INACTIVE)
+         {
+            toggleWindowCycle(false);
+            keyEvent->accept();
+            return true;
+         }
+         break;
+      }
+      case QEvent::ApplicationDeactivate:
+         m_windowCycleActiveQuickWindow = NULL;
+         companion_core_cycle_deactivate(core);
+         break;
+      case QEvent::Hide:
+      {
+         /* Escape hides a QDialog without a Close event; an ignored
+          * Close should not reset the cycle before the dialog hides. */
+         enum companion_cycle_window window = cycleWindowOf(obj);
+         unsigned todo;
+         bool wasActive;
+         if (window <= COMPANION_CYCLE_MAIN)
+            break;
+         wasActive = (obj == m_windowCycleActiveQuickWindow);
+         todo      = companion_core_cycle_window_hidden(core, window, wasActive);
+         if (wasActive)
+            m_windowCycleActiveQuickWindow = NULL;
+         if (todo & COMPANION_CYCLE_RETURN_FOCUS)
+         {
+            m_windowCycleClosedWindow = static_cast<QWidget*>(obj);
+            /* Let the window manager process the hide first */
+            m_cycleFocusTimer->start(0);
+         }
+         if (todo & COMPANION_CYCLE_LOWER_MAIN)
+            lower();
+         break;
+      }
+      default:
+         break;
+   }
+   return false;
 }
 
 bool MainWindow::eventFilter(QObject *obj, QEvent *event)
@@ -7591,15 +7841,8 @@ static void ui_companion_qt_toggle(void *data, bool force)
 
    if (ui_companion_toggle || force)
    {
-      companion_core_prepare_show_window(handle->core);
-
-      win_handle->qtWindow->activateWindow();
-      win_handle->qtWindow->raise();
-      win_handle->qtWindow->show();
+      win_handle->qtWindow->toggleWindowCycle(true);
       win_handle->qtWindow->schedulePersistSettings();
-
-      if (companion_core_video_started_fullscreen(handle->core))
-         win_handle->qtWindow->lower();
 
       if (!already_started)
       {
@@ -7667,6 +7910,18 @@ static void ui_companion_qt_notify_refresh(void *data)
    win_handle->qtWindow->deferReloadPlaylists();
 }
 
+static void ui_companion_qt_notify_core_options(void *data)
+{
+   ui_companion_qt_t *handle  = (ui_companion_qt_t*)data;
+   ui_window_qt_t *win_handle = handle
+      ? (ui_window_qt_t*)handle->window : NULL;
+   /* any thread: one queued wake carries every change before it runs */
+   if (     win_handle && win_handle->qtWindow
+         && companion_core_option_mark_changed(handle->core))
+      QMetaObject::invokeMethod(win_handle->qtWindow,
+            "onCoreOptionsChanged", Qt::QueuedConnection);
+}
+
 static void ui_companion_qt_notify_core_updater_list(void *data)
 {
    ui_companion_qt_t *handle  = (ui_companion_qt_t*)data;
@@ -7720,6 +7975,7 @@ ui_companion_driver_t ui_companion_qt = {
    ui_companion_qt_notify_refresh,
    ui_companion_qt_notify_thumbnails,
    ui_companion_qt_notify_core_updater_list,
+   ui_companion_qt_notify_core_options,
    ui_companion_qt_msg_queue_push,
    NULL,
    NULL,

@@ -7391,6 +7391,34 @@ MSG_HASH(
    "scRGB"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_MODE,
+   "HDR Mode"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_VIDEO_HDR_DISPLAY_MODE,
+   "HDR output on this display. Default follows Video > HDR."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_PAPER_WHITE_NITS,
+   "Brightness"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_VIDEO_HDR_DISPLAY_PAPER_WHITE_NITS,
+   "HDR brightness on this display, in nits. Default follows Video > HDR."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_MENU_NITS,
+   "Menu Brightness"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_VIDEO_HDR_DISPLAY_MENU_NITS,
+   "The menu's brightness on this display under HDR, in nits. Default follows User Interface > Appearance."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_DEFAULT,
+   "Default"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_VIDEO_SWAPCHAIN_BIT_DEPTH,
    "Output Bit Depth"
    )
@@ -7986,6 +8014,22 @@ MSG_HASH(
    "Horizontal"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_AUTO,
+   "Auto"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_MEDIA_PLAYER_VISUALIZER_RESOLUTION_AUTO,
+   "Auto"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SPLIT_SCREENS_STACKED,
+   "Top and Bottom"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SPLIT_SCREENS_SIDE_BY_SIDE,
+   "Side by Side"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_SEPARATE,
    "Separate"
    )
@@ -8004,6 +8048,14 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_SUBLABEL_VIDEO_SCREEN_SETTINGS,
    "Where this game screen appears, and its window's size and position."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_SETTINGS,
+   "Display %u"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_VIDEO_HDR_DISPLAY_SETTINGS,
+   "HDR Mode and Brightness for this display. Values left at Default follow Video > HDR; Menu Brightness follows User Interface > Appearance."
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_DISPLAY,
@@ -8035,11 +8087,11 @@ MSG_HASH(
    )
 MSG_HASH(
    MENU_ENUM_SUBLABEL_VIDEO_SCREEN_DISPLAY,
-   "The display this game screen appears on. Auto picks one; Off leaves it out."
+   "The display this game screen appears on. Auto picks one; Both shows it on another display and on RetroArch's own as well; Off leaves it out."
    )
 MSG_HASH(
    MENU_ENUM_SUBLABEL_VIDEO_SCREEN_DISPLAY_DESKTOP,
-   "Where this game screen appears: in the main window, in a window of its own on a monitor, or nowhere. Auto keeps Game Screen 1 in the main window and gives the others a window on another monitor."
+   "Where this game screen appears: in the main window, in a window of its own on a monitor, both, or nowhere. Auto keeps Game Screen 1 in the main window and gives the others a window on another monitor."
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_WINDOW_FULLSCREEN,
@@ -8100,6 +8152,10 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_MAIN,
    "Main Window"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_BOTH,
+   "Both"
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_VIDEO_NOTIFICATIONS_WITH_GAME,
@@ -15653,6 +15709,14 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_SUBLABEL_INPUT_OVERLAY_AUTO_ROTATE,
    "If supported by current overlay, automatically rotate layout to match screen orientation/aspect ratio."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_INPUT_OVERLAY_TOUCH_SCREEN,
+   "Overlay on Touch Screen"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_INPUT_OVERLAY_TOUCH_SCREEN,
+   "Draw the overlay on the device's own touch screen, such as the 3DS's bottom screen, where it takes that screen's touches, instead of over the game."
    )
 /* GENERATED REGION: overlay auto-scale setting (see settings_def_overlay_auto_scale.h). */
 #define SETTINGS_DEF_STRINGS_PASS
@@ -31736,6 +31800,14 @@ MSG_HASH(
    "Remember last content browser tab:"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_MENU_VIEW_OPTIONS_TOGGLE_CYCLE,
+   "Toggle hotkey cycles windows:"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_MENU_VIEW_OPTIONS_QUICK_MENU_OPACITY,
+   "Quick Menu windows opacity:"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_VALUE_QT_MENU_VIEW_OPTIONS_THEME,
    "Theme:"
    )
@@ -32172,10 +32244,6 @@ MSG_HASH(
    "Reset All Passes"
    )
 MSG_HASH(
-   MENU_ENUM_LABEL_VALUE_QT_RESET_PARAMETER,
-   "Reset Parameter"
-   )
-MSG_HASH(
    MENU_ENUM_LABEL_VALUE_QT_DOWNLOAD_THUMBNAIL,
    "Download thumbnail"
    )
@@ -32214,6 +32282,10 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_QT_RESET,
    "Reset"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_SET,
+   "Set"
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_QT_RESET_ALL,
@@ -32334,6 +32406,10 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_QT_BIND_DEFAULT,
    "Default"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_RESET_TO_DEFAULT,
+   "Reset to Default"
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_QT_CONTROLS_ANALOG,

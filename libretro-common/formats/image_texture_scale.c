@@ -278,56 +278,111 @@ static bool downscale_box(uint32_t *d,
  * make the fullscreen view soft.
  *
  * Returns true if the image was replaced. */
+/* What downscale_image does to a w x h image under 'cap': the target
+ * dw x dh, and the power-of-two box f (1 for none) taking it to bw x bh
+ * before the sinc stage.  False when the image is left as it is. */
+static bool downscale_plan(unsigned w, unsigned h, unsigned cap,
+      unsigned *dw, unsigned *dh, unsigned *f,
+      unsigned *bw, unsigned *bh)
+{
+   double ratio;
+   unsigned k;
+
+   if (!cap || (w < 1) || (h < 1))
+      return false;
+   if ((w <= cap) && (h <= cap))
+      return false;
+
+   ratio = (w > h) ? (double)cap / (double)w : (double)cap / (double)h;
+   *dw   = (unsigned)(w * ratio);
+   *dh   = (unsigned)(h * ratio);
+
+   if ((*dw < 1) || (*dh < 1))
+      return false;
+
+   /* Stage 1: decimate as far as can be done without undershooting
+    * the target, leaving the sinc stage a ratio below 2 - and so its
+    * minimum 8-tap kernel.  Stopping earlier (at a ratio of 2 or
+    * more) widens the kernel to 16 taps or beyond, each doubling the
+    * filter's work on every pixel it sees. */
+   for (k = 1; (w / (k * 2)) >= *dw; k *= 2) ;
+
+   if (k > 1 && (w / k) && (h / k))
+   {
+      *f  = k;
+      *bw = w / k;
+      *bh = h / k;
+   }
+   else
+   {
+      *f  = 1;
+      *bw = w;
+      *bh = h;
+   }
+   return true;
+}
+
+/* The sinc stage's buffer and filter, sw x sh to dw x dh, made before
+ * anything that cannot be undone. */
+static uint32_t *downscale_sinc_begin(struct scaler_ctx *ctx,
+      unsigned sw, unsigned sh, unsigned dw, unsigned dh, bool pix10)
+{
+   uint32_t *out = (uint32_t*)malloc((size_t)dw * dh * sizeof(uint32_t));
+   if (!out)
+      return NULL;
+
+   memset(ctx, 0, sizeof(*ctx));
+   ctx->in_width    = sw;
+   ctx->in_height   = sh;
+   ctx->in_stride   = sw * sizeof(uint32_t);
+   ctx->out_width   = dw;
+   ctx->out_height  = dh;
+   ctx->out_stride  = dw * sizeof(uint32_t);
+   ctx->in_fmt      = pix10 ? SCALER_FMT_XRGB2101010 : SCALER_FMT_ARGB8888;
+   ctx->out_fmt     = ctx->in_fmt;
+   ctx->scaler_type = SCALER_TYPE_SINC;
+
+   if (!scaler_ctx_gen_filter(ctx))
+   {
+      free(out);
+      return NULL;
+   }
+   return out;
+}
+
+static void downscale_sinc_run(struct scaler_ctx *ctx, uint32_t *out,
+      const uint32_t *in)
+{
+   scaler_ctx_scale(ctx, out, in);
+   scaler_ctx_gen_reset(ctx);
+}
+
+/* Cap a decoded image to 'cap' pixels on its longest side, preserving
+ * aspect ratio.
+ *
+ * The sidebar thumbnail and the fullscreen view share one texture -
+ * going fullscreen only raises a flag and fades alpha, it never
+ * re-requests the image - so the cap has to be the size the larger of
+ * the two views can use, which is the display, not the sidebar box.
+ * At display size the fullscreen view is unchanged, since it can
+ * never be drawn larger than the panel, and the sidebar downsamples
+ * from it on the GPU for free.  Sizing to the sidebar instead would
+ * make the fullscreen view soft.
+ *
+ * Returns true if the image was replaced. */
 static bool downscale_image(unsigned cap, struct texture_image *img)
 {
    struct scaler_ctx ctx;
    unsigned sw, sh, dw, dh, f;
    uint32_t *out = NULL;
-   bool boxed    = false;
-   double ratio;
 
-   if (!cap || !img || !img->pixels)
+   if (!img || !img->pixels)
       return false;
-   if ((img->width < 1) || (img->height < 1))
-      return false;
-   if ((img->width <= cap) && (img->height <= cap))
+   if (!downscale_plan(img->width, img->height, cap, &dw, &dh, &f,
+            &sw, &sh))
       return false;
 
-   ratio = (img->width > img->height)
-         ? (double)cap / (double)img->width
-         : (double)cap / (double)img->height;
-
-   dw    = (unsigned)(img->width  * ratio);
-   dh    = (unsigned)(img->height * ratio);
-
-   if ((dw < 1) || (dh < 1))
-      return false;
-
-   sw    = img->width;
-   sh    = img->height;
-
-   /* Stage 1: decimate as far as can be done without undershooting
-    * the target, leaving the sinc stage a ratio below 2 - and so its
-    * minimum 8-tap kernel.  Stopping earlier (at a ratio of 2 or
-    * more) widens the kernel to 16 taps or beyond and costs another
-    * LSB of DC per step, since the accumulate truncates once per
-    * tap. */
-   for (f = 1; (sw / (f * 2)) >= dw; f *= 2) ;
-
-   /* The box stage runs in place, so nothing that can fail may follow
-    * it: the sinc stage's buffer and filter are made first, sized for
-    * what the box will leave, and if either fails the image is left as
-    * it was - as when the box had a buffer of its own. */
-   if (f > 1 && (sw / f) && (sh / f))
-   {
-      sw    /= f;
-      sh    /= f;
-      boxed  = true;
-   }
-   else
-      f      = 1;
-
-   if (boxed && sw == dw && sh == dh)
+   if (f > 1 && sw == dw && sh == dh)
    {
       downscale_box(img->pixels, img->width, img->height, f, img->pix10,
             &sw, &sh);
@@ -347,34 +402,18 @@ static bool downscale_image(unsigned cap, struct texture_image *img)
       return true;
    }
 
-   /* Stage 2: sinc to the exact target. */
-   if (!(out = (uint32_t*)malloc((size_t)dw * dh * sizeof(uint32_t))))
+   /* Stage 2: sinc to the exact target.  The box stage runs in place,
+    * so nothing that can fail may follow it: the sinc stage's buffer
+    * and filter are made first, sized for what the box will leave,
+    * and if either fails the image is left as it was. */
+   if (!(out = downscale_sinc_begin(&ctx, sw, sh, dw, dh, img->pix10)))
       return false;
 
-   memset(&ctx, 0, sizeof(ctx));
-   ctx.in_width    = sw;
-   ctx.in_height   = sh;
-   ctx.in_stride   = sw * sizeof(uint32_t);
-   ctx.out_width   = dw;
-   ctx.out_height  = dh;
-   ctx.out_stride  = dw * sizeof(uint32_t);
-   ctx.in_fmt      = img->pix10
-         ? SCALER_FMT_XRGB2101010 : SCALER_FMT_ARGB8888;
-   ctx.out_fmt     = ctx.in_fmt;
-   ctx.scaler_type = SCALER_TYPE_SINC;
-
-   if (!scaler_ctx_gen_filter(&ctx))
-   {
-      free(out);
-      return false;
-   }
-
-   if (boxed)
+   if (f > 1)
       downscale_box(img->pixels, img->width, img->height, f, img->pix10,
             &sw, &sh);
 
-   scaler_ctx_scale(&ctx, out, img->pixels);
-   scaler_ctx_gen_reset(&ctx);
+   downscale_sinc_run(&ctx, out, img->pixels);
 
    free(img->pixels);
 
@@ -383,6 +422,316 @@ static bool downscale_image(unsigned cap, struct texture_image *img)
    img->height = dh;
 
    return true;
+}
+
+/* ---- The box stage fed a row at a time ----------------------------- */
+
+/* How the rows become the image: the box alone reaching the target;
+ * the sinc stage fed as rows come (top-down or bottom-up), or the
+ * whole box gathered for it first (rows in no such order, or a filter
+ * the streaming scaler does not take) */
+enum
+{
+   BOX_ROWS_EXACT = 0,
+   BOX_ROWS_UNDECIDED,     /* streaming, the way the first row says */
+   BOX_ROWS_STREAM,
+   BOX_ROWS_BUFFERED
+};
+
+struct image_box_rows
+{
+   struct scaler_ctx    sc;      /* the streaming sinc stage */
+   struct scaler_stream st;
+   uint32_t *box;     /* bw x bh, the box stage's output (exact, buffered) */
+   uint32_t *out;     /* dw x dh, the image the stream makes */
+   uint32_t *row;     /* bw: a box row on its way to the stream, or a
+                       * source row put into words */
+   uint32_t *sum;     /* bw lane sums of the block being gathered */
+   unsigned  w, h;    /* the source */
+   unsigned  f, shift;
+   unsigned  bw, bh;  /* after the box */
+   unsigned  dw, dh;  /* the target */
+   unsigned  rows;    /* rows gathered into the current block */
+   unsigned  blocks;  /* block rows made */
+   int       mode;
+   bool      failed;
+};
+
+image_box_rows_t *image_box_rows_new(unsigned w, unsigned h, unsigned cap)
+{
+   image_box_rows_t *b;
+   unsigned dw, dh, f, bw, bh;
+
+   /* Only an image the downscale would reduce, with a box the 32-bit
+    * sums of downscale_box cover */
+   if (     !downscale_plan(w, h, cap, &dw, &dh, &f, &bw, &bh)
+         || f > 4096u)
+      return NULL;
+   if (!(b = (image_box_rows_t*)calloc(1, sizeof(*b))))
+      return NULL;
+   for (b->shift = 0; (1u << b->shift) < f * f; b->shift++) ;
+   b->w  = w;
+   b->h  = h;
+   b->f  = f;
+   b->bw = bw;
+   b->bh = bh;
+   b->dw = dw;
+   b->dh = dh;
+   if (f > 1 && !(b->sum = (uint32_t*)malloc((size_t)bw * 4
+               * sizeof(uint32_t))))
+      goto fail;
+
+   if (f > 1 && bw == dw && bh == dh)
+   {
+      b->mode = BOX_ROWS_EXACT;
+      if (!(b->box = (uint32_t*)malloc((size_t)bw * bh * sizeof(uint32_t))))
+         goto fail;
+      return b;
+   }
+
+   b->sc.in_width    = bw;
+   b->sc.in_height   = bh;
+   b->sc.in_stride   = bw * sizeof(uint32_t);
+   b->sc.out_width   = dw;
+   b->sc.out_height  = dh;
+   b->sc.out_stride  = dw * sizeof(uint32_t);
+   b->sc.in_fmt      = SCALER_FMT_ARGB8888;
+   b->sc.out_fmt     = SCALER_FMT_ARGB8888;
+   b->sc.scaler_type = SCALER_TYPE_SINC;
+   if (scaler_ctx_gen_filter_stream(&b->sc))
+   {
+      b->mode = BOX_ROWS_UNDECIDED;
+      scaler_stream_init(&b->st);
+      if (     !(b->out = (uint32_t*)malloc((size_t)dw * dh
+                  * sizeof(uint32_t)))
+            || !(b->row = (uint32_t*)malloc((size_t)bw * sizeof(uint32_t))))
+         goto fail;
+      return b;
+   }
+   /* No box and no stream: nothing to gain over the whole decode */
+   if (f == 1)
+      goto fail;
+   b->mode = BOX_ROWS_BUFFERED;
+   if (!(b->box = (uint32_t*)malloc((size_t)bw * bh * sizeof(uint32_t))))
+      goto fail;
+   return b;
+
+fail:
+   image_box_rows_free(b);
+   return NULL;
+}
+
+/* A row of 4-byte pixels in memory order as pixel words: lane k is
+ * bits 8k, as the decoders' surfaces hold them.  On a little-endian
+ * host an aligned row already is that, and is used where it lies. */
+static const uint32_t *box_rows_words(image_box_rows_t *b,
+      const uint8_t *px, unsigned n)
+{
+   unsigned x;
+#ifndef MSB_FIRST
+   if (!((uintptr_t)px & 3))
+      return (const uint32_t*)px;
+#endif
+   for (x = 0; x < n; x++, px += 4)
+      b->row[x] = (uint32_t)px[0]         | ((uint32_t)px[1] <<  8)
+                | ((uint32_t)px[2] << 16) | ((uint32_t)px[3] << 24);
+   return b->row;
+}
+
+/* A box row made: into the stream, or kept */
+static void box_rows_emit(image_box_rows_t *b, const uint32_t *row)
+{
+   if (     b->mode == BOX_ROWS_STREAM
+         && !scaler_ctx_stream_push(&b->sc, &b->st, row, b->out, b->dw,
+            NULL, NULL))
+      b->failed = true;
+   b->blocks++;
+}
+
+/* Row y of the source, as 4-byte pixels in memory order.  Rows come
+ * once each, in top-down or bottom-up order, so a block's f rows come
+ * together; the rows and columns past the last whole block are the
+ * ones downscale_box leaves out.  Lane k of a pixel is bits 8k of the
+ * pixel word, exactly as the decoders' surfaces hold it, and the sums
+ * are the same integers downscale_box adds; the sinc stage, streamed or
+ * not, is the scaler's own; so the result is the same, bit for bit. */
+void image_box_rows_put(image_box_rows_t *b, unsigned y, const uint8_t *px)
+{
+   unsigned  x, i;
+   unsigned  f     = b->f;
+   unsigned  bw    = b->bw;
+   unsigned  shift = b->shift;
+
+   if (b->failed || y >= b->bh * f)
+      return;
+
+   /* The order shows at the first row: the top row streams top-down,
+    * the bottom one (of the rows the box takes) bottom-up; anything
+    * else gathers the box (or, with no box, the image) for the
+    * full-frame sinc stage */
+   if (b->mode == BOX_ROWS_UNDECIDED)
+   {
+      if (y == 0)
+         b->mode = BOX_ROWS_STREAM;
+      else if (y == b->bh * f - 1)
+      {
+         scaler_stream_init_reverse(&b->st, &b->sc);
+         b->mode = BOX_ROWS_STREAM;
+      }
+      else
+      {
+         scaler_ctx_gen_reset(&b->sc);
+         free(b->out);
+         b->out  = NULL;
+         b->mode = BOX_ROWS_BUFFERED;
+         if (!(b->box = (uint32_t*)malloc((size_t)bw * b->bh
+                     * sizeof(uint32_t))))
+         {
+            b->failed = true;
+            return;
+         }
+      }
+   }
+
+   if (f == 1)
+   {
+      if (b->mode == BOX_ROWS_STREAM)
+         box_rows_emit(b, box_rows_words(b, px, bw));
+      else
+      {
+         uint32_t *drow = b->box + (size_t)y * bw;
+#ifndef MSB_FIRST
+         memcpy(drow, px, (size_t)bw * sizeof(uint32_t));
+#else
+         memcpy(drow, box_rows_words(b, px, bw),
+               (size_t)bw * sizeof(uint32_t));
+#endif
+         box_rows_emit(b, drow);
+      }
+      return;
+   }
+
+   if (f <= 16)
+   {
+      /* A whole block's sums fit 16 bits a lane (16 * 16 * 255 <
+       * 65536), so the four lanes ride in one word: bytes 0 and 2 of
+       * the pixel in the low half, 1 and 3 in the high, two adds a
+       * pixel. */
+      uint64_t *sum = (uint64_t*)b->sum;
+      if (!b->rows)
+         memset(sum, 0, (size_t)bw * sizeof(uint64_t));
+      for (x = 0; x < bw; x++)
+      {
+         uint64_t       v = sum[x];
+         const uint8_t *p = px + (size_t)x * f * 4;
+         for (i = 0; i < f; i++, p += 4)
+         {
+            uint32_t q = (uint32_t)p[0]         | ((uint32_t)p[1] <<  8)
+                       | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+            v += (uint64_t)(q & 0x00FF00FFu)
+               | ((uint64_t)((q >> 8) & 0x00FF00FFu) << 32);
+         }
+         sum[x] = v;
+      }
+      if (++b->rows == f)
+      {
+         uint32_t *drow = b->mode == BOX_ROWS_STREAM ? b->row
+                        : b->box + (size_t)(y / f) * bw;
+         for (x = 0; x < bw; x++)
+         {
+            uint64_t v = sum[x];
+            drow[x] =  (uint32_t)(( v        & 0xFFFFu) >> shift)
+                  |   ((uint32_t)(((v >> 32) & 0xFFFFu) >> shift) <<  8)
+                  |   ((uint32_t)(((v >> 16) & 0xFFFFu) >> shift) << 16)
+                  |   ((uint32_t)( (v >> 48)            >> shift) << 24);
+         }
+         b->rows = 0;
+         box_rows_emit(b, drow);
+      }
+      return;
+   }
+
+   {
+      uint32_t *sum = b->sum;
+      if (!b->rows)
+         memset(sum, 0, (size_t)bw * 4 * sizeof(uint32_t));
+      for (x = 0; x < bw; x++)
+      {
+         uint32_t s0 = sum[x * 4 + 0], s1 = sum[x * 4 + 1];
+         uint32_t s2 = sum[x * 4 + 2], s3 = sum[x * 4 + 3];
+         const uint8_t *p = px + (size_t)x * f * 4;
+         for (i = 0; i < f; i++, p += 4)
+         {
+            s0 += p[0];
+            s1 += p[1];
+            s2 += p[2];
+            s3 += p[3];
+         }
+         sum[x * 4 + 0] = s0;
+         sum[x * 4 + 1] = s1;
+         sum[x * 4 + 2] = s2;
+         sum[x * 4 + 3] = s3;
+      }
+      if (++b->rows == f)
+      {
+         uint32_t *drow = b->mode == BOX_ROWS_STREAM ? b->row
+                        : b->box + (size_t)(y / f) * bw;
+         for (x = 0; x < bw; x++)
+            drow[x] =  (sum[x * 4 + 0] >> shift)
+                  |   ((sum[x * 4 + 1] >> shift) <<  8)
+                  |   ((sum[x * 4 + 2] >> shift) << 16)
+                  |   ((sum[x * 4 + 3] >> shift) << 24);
+         b->rows = 0;
+         box_rows_emit(b, drow);
+      }
+   }
+}
+
+bool image_box_rows_finish(image_box_rows_t *b, uint32_t **pixels,
+      unsigned *width, unsigned *height)
+{
+   struct scaler_ctx ctx;
+   uint32_t *out;
+
+   if (!b || b->failed || b->blocks != b->bh || b->rows)
+      return false;
+   switch (b->mode)
+   {
+      case BOX_ROWS_EXACT:
+         *pixels = b->box;
+         b->box  = NULL;
+         break;
+      case BOX_ROWS_STREAM:
+         if (!scaler_stream_done(&b->st, &b->sc))
+            return false;
+         *pixels = b->out;
+         b->out  = NULL;
+         break;
+      case BOX_ROWS_BUFFERED:
+         if (!(out = downscale_sinc_begin(&ctx, b->bw, b->bh, b->dw, b->dh,
+                     false)))
+            return false;
+         downscale_sinc_run(&ctx, out, b->box);
+         *pixels = out;
+         break;
+      default:
+         return false;
+   }
+   *width  = b->dw;
+   *height = b->dh;
+   return true;
+}
+
+void image_box_rows_free(image_box_rows_t *b)
+{
+   if (!b)
+      return;
+   scaler_ctx_gen_reset(&b->sc);
+   free(b->box);
+   free(b->out);
+   free(b->row);
+   free(b->sum);
+   free(b);
 }
 
 bool image_texture_scale(struct texture_image *img,
@@ -441,3 +790,32 @@ bool image_texture_scale(struct texture_image *img,
       changed = true;
    return changed;
 }
+
+static void *image_box_rows_begin_sink(unsigned w, unsigned h, unsigned cap)
+{
+   return image_box_rows_new(w, h, cap);
+}
+
+static void image_box_rows_put_sink(void *b, unsigned y, const uint8_t *px)
+{
+   image_box_rows_put((image_box_rows_t*)b, y, px);
+}
+
+static bool image_box_rows_finish_sink(void *b, uint32_t **pixels,
+      unsigned *width, unsigned *height)
+{
+   return image_box_rows_finish((image_box_rows_t*)b, pixels, width,
+         height);
+}
+
+static void image_box_rows_free_sink(void *b)
+{
+   image_box_rows_free((image_box_rows_t*)b);
+}
+
+const struct image_row_sink image_texture_downscale_sink = {
+   image_box_rows_begin_sink,
+   image_box_rows_put_sink,
+   image_box_rows_finish_sink,
+   image_box_rows_free_sink
+};

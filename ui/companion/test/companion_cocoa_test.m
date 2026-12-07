@@ -121,6 +121,7 @@ id<ApplePlatform> apple_platform = nil;
  * companion stays "down" for RetroArch's menu. */
 int stub_keyboard_resets;
 void apple_input_keyboard_reset(void) { stub_keyboard_resets++; }
+unsigned apple_input_keycode_to_retrok(unsigned code) { (void)code; return RETROK_UNKNOWN; }
 
 /* CocoaView: the driver reaches for +get; return a view in no window,
  * exactly the situation on a Metal build that broke focus before. */
@@ -330,6 +331,48 @@ int main(int argc, char **argv)
       ui_companion_wimp_cocoa.toggle(data, true);
       pump(data, 200);
       CHECK(stub_keyboard_resets > before, "showing the companion resets RetroArch's keyboard state (apple_input_keyboard_reset)");
+   }
+
+   /* The toggle hotkey's window cycle (companion_core_cycle_*): main,
+    * Core Options, Shader Parameters (no Controls window here), main.
+    * Each step shows the next window before the last goes out. */
+   {
+      NSWindow *opts, *shp;
+      test_settings.bools.desktop_menu_toggle_cycle = true;
+      ui_companion_wimp_cocoa.toggle(data, true);
+      pump(data, 100);
+      CHECK([win isVisible], "cycle: first press shows the main window");
+      CHECK([ctrl cycleStep:NO], "cycle: a press in the companion steps");
+      pump(data, 100);
+      opts = [ctrl valueForKey:@"optsWindow"];
+      CHECK(opts && [opts isVisible], "cycle: Core Options next");
+      CHECK([ctrl cycleStep:NO], "cycle: steps again");
+      pump(data, 100);
+      shp = [ctrl valueForKey:@"shpWindow"];
+      CHECK(shp && [shp isVisible] && ![opts isVisible],
+            "cycle: Shader Parameters next, Core Options out");
+      CHECK([ctrl cycleStep:NO], "cycle: back round");
+      pump(data, 100);
+      CHECK([win isVisible] && ![shp isVisible], "cycle: main window again, Shaders out");
+      CHECK(companion_core_cycle_current(peek->core) == COMPANION_CYCLE_MAIN,
+            "cycle: the core agrees");
+      test_settings.bools.desktop_menu_toggle_cycle = false;
+      CHECK(![ctrl cycleStep:NO], "cycle off: the plain toggle");
+   }
+
+   /* Options: Reset to Default on a row (the window cycle's row) */
+   {
+      NSTableView *table;
+      [ctrl performSelector:@selector(showOptions:) withObject:nil];
+      pump(data, 50);
+      table = [ctrl valueForKey:@"setTable"];
+      CHECK(table && [table menu] && [[table menu] numberOfItems] == 1,
+            "options table has a Reset to Default menu");
+      test_settings.bools.desktop_menu_toggle_cycle = true;
+      [table selectRowIndexes:[NSIndexSet indexSetWithIndex:13] byExtendingSelection:NO];
+      [ctrl performSelector:@selector(settingResetToDefault:) withObject:nil];
+      CHECK(!test_settings.bools.desktop_menu_toggle_cycle, "Reset to Default resets the row");
+      [[ctrl valueForKey:@"setWindow"] orderOut:nil];
    }
 
    /* Playlist lands through iterate */
@@ -723,7 +766,7 @@ int main(int argc, char **argv)
       pump(data, 200);
       ow = [ctrl valueForKey:@"setWindow"]; ot = [ctrl valueForKey:@"setTable"];
       CHECK(ow && [ow isVisible] && ot, "Options window shown");
-      CHECK([ot numberOfRows] == 13, "13 settings listed (%ld)", (long)[ot numberOfRows]);
+      CHECK([ot numberOfRows] == 15, "15 settings listed (%ld)", (long)[ot numberOfRows]);
       ds = [ot dataSource];
       test_settings.bools.desktop_menu_save_geometry = false;
       [ot selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];

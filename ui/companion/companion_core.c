@@ -53,7 +53,12 @@
 #include "../../config.h"
 #endif
 
+#ifdef HAVE_X11
+#include "../../gfx/common/x11_common.h"
+#endif
+
 #include "../../configuration.h"
+#include "../../config.def.h"
 #include "../../content.h"
 #include "../../core_info.h"
 #include "../../gfx/video_driver.h"
@@ -70,7 +75,12 @@
 #include "../../tasks/task_file_transfer.h"
 #include "../../gfx/gfx_thumbnail_results.h"
 #ifdef HAVE_MENU
+#include <lists/file_list.h>
 #include "../../menu/menu_driver.h"
+#include "../../menu/menu_cbs.h"
+#include "../../menu/menu_displaylist.h"
+#include "../../menu/menu_entries.h"
+#include "../../menu/menu_setting.h"
 #endif
 
 #include "companion_core.h"
@@ -95,6 +105,11 @@ struct companion_core
 {
    companion_callbacks_t cb;
    void *ud;
+   enum companion_cycle_window cycle_window;
+   /* a step under way (its windows still showing and hiding), the
+    * enable hotkey held in a companion window */
+   bool cycle_stepping;
+   bool cycle_hotkey_held;
 
    /* Controller shortcuts as last read: each row's number, combinations
     * first; 0 is an empty row's, which adds the lowest number free */
@@ -178,6 +193,26 @@ struct companion_core
 #ifdef HAVE_THREADS
    sthread_t *browse_thread;
 #endif
+
+   /* Core Options rows, laid out from the manager whose serial is
+    * opt_serial: an option's index, or a category's key with the
+    * options under it naming its row as their heading */
+   struct companion_opt_row
+   {
+      const char *cat;
+      size_t opt;
+      size_t heading;
+   } *opt_rows;
+   size_t opt_rows_count;
+   size_t opt_rows_cap;
+#ifdef HAVE_MENU
+   /* The menu action list last built, and which of its entries show */
+   file_list_t *actions;
+   uint8_t action_idx[32];
+   uint8_t action_count;
+#endif
+   unsigned opt_serial;
+   retro_atomic_int_t opt_changed;
 
    /* Budget for the parse step currently running. */
    retro_time_t budget_end;
@@ -437,6 +472,10 @@ void companion_core_free(companion_core_t *core)
    free(core->browse_pattern);
    if (core->delete_done)
       string_list_free(core->delete_done);
+   free(core->opt_rows);
+#ifdef HAVE_MENU
+   file_list_free(core->actions);
+#endif
    free(core);
 }
 
@@ -568,7 +607,8 @@ const char *companion_core_shortcut_help(companion_core_t *core, bool macro,
 enum { CS_SAVE_GEOMETRY, CS_SAVE_LAST_TAB, CS_THEME, CS_SHOW_HIDDEN,
        CS_HIGHLIGHT, CS_SUGGEST_LOADED, CS_INITIAL_PLAYLIST,
        CS_THUMB_CACHE, CS_THUMB_MAX, CS_CUSTOM_THEME, CS_ALL_LIST_MAX,
-       CS_ALL_GRID_MAX, CS_SCAN_CONFIRM, CS_COUNT };
+       CS_ALL_GRID_MAX, CS_SCAN_CONFIRM, CS_TOGGLE_CYCLE,
+       CS_QUICK_MENU_OPACITY, CS_COUNT };
 
 static const char *cs_theme_choices[] = { "System default", "Dark", "Custom" };
 
@@ -586,6 +626,8 @@ static const struct { const char *label; enum companion_setting_kind kind; } cs_
    { "All Playlists: max entries (list)",  COMPANION_SETTING_UINT },
    { "All Playlists: max entries (grid)",  COMPANION_SETTING_UINT },
    { "Confirm when a scan finishes",       COMPANION_SETTING_BOOL },
+   { "Toggle hotkey cycles windows",       COMPANION_SETTING_BOOL },
+   { "Quick Menu windows opacity (%, 20-100)", COMPANION_SETTING_UINT },
 };
 
 size_t companion_core_setting_count(companion_core_t *core)
@@ -616,6 +658,8 @@ const char *companion_core_setting_sublabel(companion_core_t *core, size_t i)
       MENU_ENUM_SUBLABEL_QT_MENU_VIEW_OPTIONS_ALL_PLAYLISTS_LIST_MAX_COUNT,
       MENU_ENUM_SUBLABEL_QT_MENU_VIEW_OPTIONS_ALL_PLAYLISTS_GRID_MAX_COUNT,
       MENU_ENUM_SUBLABEL_QT_MENU_VIEW_OPTIONS_SCAN_FINISH_CONFIRM,
+      MENU_ENUM_SUBLABEL_DESKTOP_MENU_TOGGLE_CYCLE,
+      MENU_ENUM_SUBLABEL_DESKTOP_MENU_QUICK_MENU_OPACITY,
    };
    (void)core;
    return i < CS_COUNT ? msg_hash_to_str(cs_help[i]) : "";
@@ -661,6 +705,10 @@ const char *companion_core_setting_get(companion_core_t *core, size_t i, char *s
       case CS_ALL_LIST_MAX:     snprintf(s, len, "%u", st->uints.desktop_menu_all_playlists_list_max_count); break;
       case CS_ALL_GRID_MAX:     snprintf(s, len, "%u", st->uints.desktop_menu_all_playlists_grid_max_count); break;
       case CS_SCAN_CONFIRM:     strlcpy(s, st->bools.desktop_menu_scan_finish_confirm ? "1" : "0", len); break;
+      case CS_TOGGLE_CYCLE:     strlcpy(s, st->bools.desktop_menu_toggle_cycle ? "1" : "0", len); break;
+      case CS_QUICK_MENU_OPACITY:
+         snprintf(s, len, "%u", (unsigned)(companion_core_quick_menu_opacity() * 100.0f + 0.5f));
+         break;
       default: break;
    }
    return s;
@@ -728,9 +776,39 @@ bool companion_core_setting_set(companion_core_t *core, size_t i, const char *te
       case CS_ALL_LIST_MAX:     st->uints.desktop_menu_all_playlists_list_max_count = u; break;
       case CS_ALL_GRID_MAX:     st->uints.desktop_menu_all_playlists_grid_max_count = u; break;
       case CS_SCAN_CONFIRM:     st->bools.desktop_menu_scan_finish_confirm = b; break;
+      case CS_TOGGLE_CYCLE:     st->bools.desktop_menu_toggle_cycle = b; break;
+      case CS_QUICK_MENU_OPACITY:
+         if (u < 20 || u > 100)
+            return false;
+         st->floats.desktop_menu_quick_menu_opacity = (float)u / 100.0f;
+         break;
       default: return false;
    }
    return true;
+}
+
+bool companion_core_setting_row_reset(companion_core_t *core, size_t i)
+{
+   static const unsigned char cs_reset[CS_COUNT] = {
+      COMPANION_DESKTOP_SAVE_GEOMETRY,
+      COMPANION_DESKTOP_SAVE_LAST_TAB,
+      COMPANION_DESKTOP_THEME,
+      COMPANION_DESKTOP_SHOW_HIDDEN_FILES,
+      COMPANION_DESKTOP_HIGHLIGHT_COLOR,
+      COMPANION_DESKTOP_SUGGEST_CORE,
+      COMPANION_DESKTOP_INITIAL_PLAYLIST,
+      COMPANION_DESKTOP_THUMBNAIL_CACHE,
+      COMPANION_DESKTOP_THUMBNAIL_SIZE,
+      COMPANION_DESKTOP_CUSTOM_THEME,
+      COMPANION_DESKTOP_ALL_PLAYLISTS_LIST_MAX,
+      COMPANION_DESKTOP_ALL_PLAYLISTS_GRID_MAX,
+      COMPANION_DESKTOP_SCAN_FINISH_CONFIRM,
+      COMPANION_DESKTOP_TOGGLE_CYCLE,
+      COMPANION_DESKTOP_QUICK_MENU_OPACITY
+   };
+   (void)core;
+   return i < CS_COUNT && companion_core_desktop_option_reset(
+         (enum companion_desktop_option)cs_reset[i]);
 }
 
 /* --- Core Options / shader parameters ------------------------------------ */
@@ -741,31 +819,136 @@ static core_option_manager_t *companion_core_opts(void)
    return st ? st->core_options : NULL;
 }
 
-size_t companion_core_option_count(companion_core_t *core)
+static bool companion_core_opt_row_add(companion_core_t *core,
+      const char *cat, size_t opt, size_t heading)
 {
-   core_option_manager_t *o = companion_core_opts();
-   (void)core;
-   return o ? o->size : 0;
+   struct companion_opt_row *row;
+   if (core->opt_rows_count == core->opt_rows_cap)
+   {
+      size_t cap = core->opt_rows_cap ? core->opt_rows_cap * 2 : 64;
+      struct companion_opt_row *rows = (struct companion_opt_row*)
+         realloc(core->opt_rows, cap * sizeof(*rows));
+      if (!rows)
+         return false;
+      core->opt_rows     = rows;
+      core->opt_rows_cap = cap;
+   }
+   row          = &core->opt_rows[core->opt_rows_count++];
+   row->cat     = cat;
+   row->opt     = opt;
+   row->heading = heading;
+   return true;
 }
 
-const char *companion_core_option_desc(companion_core_t *core, size_t i)
+/* An option the menu would list: visible, named, with values */
+static bool companion_core_opt_shown(const struct core_option *option)
 {
-   core_option_manager_t *o = companion_core_opts();
-   (void)core;
-   if (!o || i >= o->size)
-      return "";
-   return core_option_manager_get_desc(o, i, false);
+   return option && option->visible && option->vals && option->vals->size
+      && option->desc && *option->desc;
 }
 
-const char *companion_core_option_info(companion_core_t *core, size_t i)
+static void companion_core_opt_layout(companion_core_t *core,
+      core_option_manager_t *o)
+{
+   size_t i, n;
+
+   core->opt_rows_count = 0;
+   core->opt_serial     = o ? o->serial : 0;
+   if (!o || !o->option_map)
+      return;
+
+   n = nested_list_get_size(o->option_map);
+   for (i = 0; i < n; i++)
+   {
+      nested_list_item_t *item         = nested_list_get_item_idx(
+            o->option_map, i);
+      const struct core_option *option = (const struct core_option*)
+         nested_list_item_get_value(item);
+      if (option)
+      {
+         if (companion_core_opt_shown(option))
+            companion_core_opt_row_add(core, NULL, option->opt_idx,
+                  (size_t)-1);
+      }
+      else if (item)
+      {
+         size_t j, heading      = core->opt_rows_count;
+         const char *cat        = nested_list_item_get_id(item);
+         nested_list_t *members = nested_list_item_get_children(item);
+         if (!cat || !*cat || !members
+               || !companion_core_opt_row_add(core, cat, 0, (size_t)-1))
+            continue;
+         for (j = 0; j < nested_list_get_size(members); j++)
+         {
+            option = (const struct core_option*)nested_list_item_get_value(
+                  nested_list_get_item_idx(members, j));
+            if (companion_core_opt_shown(option))
+               companion_core_opt_row_add(core, NULL, option->opt_idx,
+                     heading);
+         }
+         /* a category with nothing to show is not listed */
+         if (core->opt_rows_count == heading + 1)
+            core->opt_rows_count = heading;
+      }
+   }
+}
+
+size_t companion_core_option_rows(companion_core_t *core, unsigned *serial)
 {
    core_option_manager_t *o = companion_core_opts();
+   if (!core)
+      return 0;
+   if (!o || o->serial != core->opt_serial)
+      companion_core_opt_layout(core, o);
+   if (serial)
+      *serial = core->opt_serial;
+   return core->opt_rows_count;
+}
+
+bool companion_core_option_row(companion_core_t *core, size_t r,
+      companion_option_row_t *row)
+{
+   core_option_manager_t *o = companion_core_opts();
+   const struct companion_opt_row *slot;
    const char *s;
-   (void)core;
-   if (!o || i >= o->size)
-      return "";
-   s = core_option_manager_get_info(o, i, false);
-   return s ? s : "";
+
+   if (     !core || !row || !o || o->serial != core->opt_serial
+         || r >= core->opt_rows_count)
+      return false;
+   slot = &core->opt_rows[r];
+   if (slot->cat)
+   {
+      s            = core_option_manager_get_category_desc(o, slot->cat);
+      row->desc    = (s && *s) ? s : slot->cat;
+      s            = core_option_manager_get_category_info(o, slot->cat);
+      row->info    = s ? s : "";
+      row->key     = slot->cat;
+      row->option  = (size_t)-1;
+      row->heading = (size_t)-1;
+      row->kind    = COMPANION_OPTION_ROW_CATEGORY;
+   }
+   else
+   {
+      row->desc    = core_option_manager_get_desc(o, slot->opt, true);
+      s            = core_option_manager_get_info(o, slot->opt, true);
+      row->info    = s ? s : "";
+      row->key     = o->opts[slot->opt].key;
+      row->option  = slot->opt;
+      row->heading = slot->heading;
+      row->kind    = COMPANION_OPTION_ROW_OPTION;
+   }
+   return true;
+}
+
+bool companion_core_option_mark_changed(companion_core_t *core)
+{
+   return core && retro_atomic_exchange_int(&core->opt_changed, 1) == 0;
+}
+
+void companion_core_option_take_changed(companion_core_t *core)
+{
+   if (core)
+      retro_atomic_exchange_int(&core->opt_changed, 0);
 }
 
 size_t companion_core_option_value_count(companion_core_t *core, size_t i)
@@ -820,11 +1003,249 @@ void companion_core_option_reset(companion_core_t *core, size_t i)
    core_option_manager_set_val(o, i, o->opts[i].default_index, true);
 }
 
-void companion_core_option_reset_all(companion_core_t *core)
+/* --- Menu action lists ---------------------------------------------------- */
+
+size_t companion_core_actions_build(companion_core_t *core,
+      enum companion_action_list which)
 {
-   size_t i, n = companion_core_option_count(core);
-   for (i = 0; i < n; i++)
-      companion_core_option_reset(core, i);
+#ifdef HAVE_MENU
+   size_t i;
+   settings_t *settings = config_get_ptr();
+   if (!core)
+      return 0;
+   if (core->actions)
+      file_list_deinitialize(core->actions);
+   else if (!(core->actions = (file_list_t*)calloc(1, sizeof(*core->actions))))
+      return 0;
+   core->action_count = 0;
+
+   switch (which)
+   {
+      case COMPANION_ACTIONS_CORE_OPTIONS:
+         menu_displaylist_parse_core_option_override_list(core->actions,
+               settings->bools.quick_menu_show_core_options_flush);
+         break;
+      case COMPANION_ACTIONS_OVERRIDES:
+         menu_displaylist_build_list(core->actions, settings,
+               DISPLAYLIST_OPTIONS_OVERRIDES, true);
+         break;
+      case COMPANION_ACTIONS_SHADER_PRESETS:
+         menu_displaylist_build_list(core->actions, settings,
+               DISPLAYLIST_SHADER_PRESET_MANAGER, true);
+         break;
+      case COMPANION_ACTIONS_REMAPS:
+         menu_displaylist_parse_remap_file_manager_list(core->actions,
+               settings->bools.remap_save_on_exit);
+         break;
+   }
+
+   for (i = 0; i < core->actions->size
+         && core->action_count < ARRAY_SIZE(core->action_idx); i++)
+   {
+      const rarch_setting_t *setting;
+      const menu_file_list_cbs_t *cbs = (const menu_file_list_cbs_t*)
+         core->actions->list[i].actiondata;
+      if (!cbs)
+         continue;
+      /* A setting with a value has its own widget in every companion;
+       * an action setting (Save Core Overrides) runs from the list */
+      setting = menu_setting_find_enum(cbs->enum_idx);
+      if (!setting || setting->type == ST_ACTION)
+         core->action_idx[core->action_count++] = (uint8_t)i;
+   }
+   return core->action_count;
+#else
+   (void)core;
+   (void)which;
+   return 0;
+#endif
+}
+
+#ifdef HAVE_MENU
+static const menu_file_list_cbs_t *companion_core_action_cbs(
+      companion_core_t *core, size_t i, size_t *idx)
+{
+   if (!core || !core->actions || i >= core->action_count)
+      return NULL;
+   *idx = core->action_idx[i];
+   if (*idx >= core->actions->size)
+      return NULL;
+   return (const menu_file_list_cbs_t*)core->actions->list[*idx].actiondata;
+}
+
+static enum companion_action_kind companion_core_action_kind(
+      enum msg_hash_enums id)
+{
+   switch (id)
+   {
+      case MENU_ENUM_LABEL_CORE_OPTION_OVERRIDE_INFO:
+      case MENU_ENUM_LABEL_OVERRIDE_FILE_INFO:
+      case MENU_ENUM_LABEL_VIDEO_SHADER_PRESET_FILE_INFO:
+      case MENU_ENUM_LABEL_REMAP_FILE_INFO:
+         return COMPANION_ACTION_INFO;
+      case MENU_ENUM_LABEL_OVERRIDE_FILE_LOAD:
+      case MENU_ENUM_LABEL_REMAP_FILE_LOAD:
+         return COMPANION_ACTION_OPEN_FILE;
+      case MENU_ENUM_LABEL_OVERRIDE_FILE_SAVE_AS:
+      case MENU_ENUM_LABEL_VIDEO_SHADER_PRESET_SAVE_AS:
+      case MENU_ENUM_LABEL_REMAP_FILE_SAVE_AS:
+         return COMPANION_ACTION_NAME;
+      default:
+         break;
+   }
+   return COMPANION_ACTION_RUN;
+}
+#endif
+
+const char *companion_core_action(companion_core_t *core, size_t i,
+      enum companion_action_kind *kind, char *s, size_t len)
+{
+#ifdef HAVE_MENU
+   size_t idx;
+   enum companion_action_kind k;
+   const menu_file_list_cbs_t *cbs = companion_core_action_cbs(core, i, &idx);
+   const struct item_file *item;
+   if (s && len)
+      *s = '\0';
+   if (!cbs)
+      return NULL;
+   item = &core->actions->list[idx];
+   k    = companion_core_action_kind(cbs->enum_idx);
+   if (kind)
+      *kind = k;
+   if (s && len)
+   {
+      if (k == COMPANION_ACTION_INFO)
+      {
+         if (cbs->action_get_value)
+         {
+            char shown[NAME_MAX_LENGTH];
+            unsigned w = 0;
+            cbs->action_get_value(core->actions, &w, item->type,
+                  (unsigned)idx, item->label, s, len, item->path,
+                  shown, sizeof(shown));
+         }
+      }
+      else if (cbs->action_sublabel)
+         cbs->action_sublabel(core->actions, item->type, (unsigned)idx,
+               item->label, item->path, s, len);
+   }
+   return item->path;
+#else
+   (void)core; (void)i; (void)kind;
+   if (s && len)
+      *s = '\0';
+   return NULL;
+#endif
+}
+
+const char *companion_core_action_browse(companion_core_t *core, size_t i,
+      char *dir, size_t len)
+{
+#ifdef HAVE_MENU
+   size_t idx;
+   const menu_file_list_cbs_t *cbs = companion_core_action_cbs(core, i, &idx);
+   if (dir && len)
+      *dir = '\0';
+   if (     !dir || !cbs
+         || (     cbs->enum_idx != MENU_ENUM_LABEL_OVERRIDE_FILE_LOAD
+               && cbs->enum_idx != MENU_ENUM_LABEL_REMAP_FILE_LOAD))
+      return NULL;
+   {
+      /* where the menu's own browser for it starts: the core's folder
+       * under the configs or remaps, else that folder itself */
+      settings_t *settings  = config_get_ptr();
+      const char *core_name = runloop_state_get_ptr()->system.info.library_name;
+      const char *base      = cbs->enum_idx == MENU_ENUM_LABEL_REMAP_FILE_LOAD
+         ? settings->paths.directory_input_remapping
+         : settings->paths.directory_menu_config;
+      if (core_name && *core_name && *base)
+      {
+         fill_pathname_join_special(dir, base, core_name, len);
+         if (!path_is_directory(dir))
+            *dir = '\0';
+      }
+      if (!*dir)
+         strlcpy(dir, base, len);
+   }
+   return cbs->enum_idx == MENU_ENUM_LABEL_REMAP_FILE_LOAD ? "rmp" : "cfg";
+#else
+   (void)core; (void)i;
+   if (dir && len)
+      *dir = '\0';
+   return NULL;
+#endif
+}
+
+bool companion_core_action_run(companion_core_t *core, size_t i,
+      const char *arg)
+{
+#ifdef HAVE_MENU
+   size_t idx;
+   const struct item_file *item;
+   rarch_setting_t *setting;
+   const menu_file_list_cbs_t *cbs = companion_core_action_cbs(core, i, &idx);
+   if (!cbs)
+      return false;
+   switch (companion_core_action_kind(cbs->enum_idx))
+   {
+      case COMPANION_ACTION_INFO:
+         return false;
+      case COMPANION_ACTION_OPEN_FILE:
+         if (!arg || !*arg)
+            return false;
+         if (cbs->enum_idx == MENU_ENUM_LABEL_REMAP_FILE_LOAD)
+            return menu_remap_file_load(arg);
+         return menu_override_file_load(arg);
+      case COMPANION_ACTION_NAME:
+         if (!arg || !*arg)
+            return false;
+         if (cbs->enum_idx == MENU_ENUM_LABEL_OVERRIDE_FILE_SAVE_AS)
+            return menu_override_file_save_as(arg) == 1;
+         if (cbs->enum_idx == MENU_ENUM_LABEL_REMAP_FILE_SAVE_AS)
+            return menu_remap_file_save_as(arg) == 0;
+         return menu_shader_preset_save_as(arg);
+      case COMPANION_ACTION_RUN:
+         break;
+   }
+   item = &core->actions->list[idx];
+   /* An action setting (Save Core Overrides) runs by the setting itself:
+    * its list callback runs whatever setting the menu has selected */
+   if (     (setting = menu_setting_find_enum(cbs->enum_idx))
+         && setting->type == ST_ACTION)
+      return menu_action_handle_setting(setting, item->type,
+            MENU_ACTION_OK, false) != -1;
+   return cbs->action_ok && cbs->action_ok(item->path, item->label,
+         item->type, idx, idx) == 0;
+#else
+   (void)core; (void)i; (void)arg;
+   return false;
+#endif
+}
+
+size_t companion_core_override_layer(companion_core_t *core, size_t i,
+      const char **s)
+{
+   const char *p = path_get(RARCH_PATH_CONFIG_OVERRIDE);
+   const char *end;
+   (void)core;
+   if (s)
+      *s = NULL;
+   if (!p)
+      return 0;
+   /* config_load_override() joins the files it applied with '|' */
+   for (; i && *p; i--)
+   {
+      if (!(p = strchr(p, '|')))
+         return 0;
+      p++;
+   }
+   if (!*p)
+      return 0;
+   end = strchr(p, '|');
+   if (s)
+      *s = p;
+   return end ? (size_t)(end - p) : strlen(p);
 }
 
 /* menu_shader_get() is only compiled when a shader stack is; without
@@ -882,6 +1303,28 @@ float companion_core_shader_param_current(companion_core_t *core, size_t i)
    return video_shader_param_get(&s->parameters[i]);
 }
 
+/* As the menu does: the menu copy and the driver's own, which takes
+ * it with one atomic store and no reload */
+static void companion_core_shader_param_store(struct video_shader *s,
+      size_t i, float v)
+{
+   video_shader_ctx_t live;
+   video_shader_param_set(&s->parameters[i], v);
+   s->flags |= SHDR_FLAG_MODIFIED;
+   if (video_shader_driver_get_current_shader(&live) && live.data)
+   {
+      size_t j = i;
+      if (     j >= live.data->num_parameters
+            || !string_is_equal(live.data->parameters[j].id,
+               s->parameters[i].id))
+         for (j = 0; j < live.data->num_parameters; j++)
+            if (string_is_equal(live.data->parameters[j].id,
+                     s->parameters[i].id))
+               break;
+      video_shader_driver_set_parameter(live.data, (unsigned)j, v);
+   }
+}
+
 void companion_core_shader_param_set(companion_core_t *core, size_t i, float v)
 {
    struct video_shader *s = companion_core_shader();
@@ -890,7 +1333,7 @@ void companion_core_shader_param_set(companion_core_t *core, size_t i, float v)
       return;
    if (v < s->parameters[i].minimum) v = s->parameters[i].minimum;
    if (v > s->parameters[i].maximum) v = s->parameters[i].maximum;
-   video_shader_param_set(&s->parameters[i], v);
+   companion_core_shader_param_store(s, i, v);
 }
 
 void companion_core_shader_param_reset(companion_core_t *core, size_t i)
@@ -899,20 +1342,288 @@ void companion_core_shader_param_reset(companion_core_t *core, size_t i)
    (void)core;
    if (!s || i >= s->num_parameters)
       return;
-   video_shader_param_set(&s->parameters[i], s->parameters[i].initial);
+   companion_core_shader_param_store(s, i, s->parameters[i].initial);
 }
 
 const char *companion_core_shader_path(companion_core_t *core)
 {
-   struct video_shader *s = companion_core_shader();
+#ifdef COMPANION_HAVE_SHADERS
+   /* for a simple preset the shader's own path is its first pass */
+   const char *s = video_shader_get_current_shader_preset();
    (void)core;
-   return (s && s->path[0]) ? s->path : "";
+   return s ? s : "";
+#else
+   (void)core;
+   return "";
+#endif
 }
 
 void companion_core_shader_apply(companion_core_t *core)
 {
    (void)core;
    command_event(CMD_EVENT_SHADERS_APPLY_CHANGES, NULL);
+}
+
+unsigned companion_core_shader_sim_res(companion_core_t *core,
+      enum companion_sim_res which)
+{
+   settings_t *settings = config_get_ptr();
+#ifdef HAVE_MENU
+   if (which != COMPANION_SIM_RES_CURRENT)
+   {
+      const rarch_setting_t *w = menu_setting_find_enum(
+            MENU_ENUM_LABEL_VIDEO_SHADER_SIMULATED_INPUT_RES_WIDTH);
+      const rarch_setting_t *h = menu_setting_find_enum(
+            MENU_ENUM_LABEL_VIDEO_SHADER_SIMULATED_INPUT_RES_HEIGHT);
+      if (w && h)
+      {
+         if (which == COMPANION_SIM_RES_MIN)
+            return VIDEO_SCALE_PACK((unsigned)w->min, (unsigned)h->min);
+         if (which == COMPANION_SIM_RES_MAX)
+            return VIDEO_SCALE_PACK((unsigned)w->max, (unsigned)h->max);
+         return VIDEO_SCALE_PACK(w->default_value.unsigned_integer,
+               h->default_value.unsigned_integer);
+      }
+   }
+#endif
+   (void)core;
+   if (which == COMPANION_SIM_RES_MIN)
+      return VIDEO_SCALE_PACK(1, 1);
+   if (which == COMPANION_SIM_RES_MAX)
+      return VIDEO_SCALE_PACK(VIDEO_SCALE_DIM_MAX, VIDEO_SCALE_DIM_MAX);
+   return VIDEO_SCALE_PACK(
+         settings->uints.video_shader_simulated_input_resolution_width,
+         settings->uints.video_shader_simulated_input_resolution_height);
+}
+
+void companion_core_shader_sim_res_set(companion_core_t *core,
+      unsigned dims)
+{
+   settings_t *settings = config_get_ptr();
+   unsigned min         = companion_core_shader_sim_res(core,
+         COMPANION_SIM_RES_MIN);
+   unsigned max         = companion_core_shader_sim_res(core,
+         COMPANION_SIM_RES_MAX);
+   unsigned w           = VIDEO_SCALE_W(dims);
+   unsigned h           = VIDEO_SCALE_H(dims);
+   if (w < VIDEO_SCALE_W(min))
+      w = VIDEO_SCALE_W(min);
+   if (w > VIDEO_SCALE_W(max))
+      w = VIDEO_SCALE_W(max);
+   if (h < VIDEO_SCALE_H(min))
+      h = VIDEO_SCALE_H(min);
+   if (h > VIDEO_SCALE_H(max))
+      h = VIDEO_SCALE_H(max);
+   if (     w == settings->uints.video_shader_simulated_input_resolution_width
+         && h == settings->uints.video_shader_simulated_input_resolution_height)
+      return;
+   configuration_set_uint(settings,
+         settings->uints.video_shader_simulated_input_resolution_width, w);
+   configuration_set_uint(settings,
+         settings->uints.video_shader_simulated_input_resolution_height, h);
+   /* One apply for both */
+   command_event(CMD_EVENT_SHADERS_APPLY_CHANGES, NULL);
+}
+
+void companion_core_shader_preset_browse(companion_core_t *core,
+      bool pass, char *dir, size_t dir_len, char *exts, size_t exts_len)
+{
+   size_t _len = 0;
+   (void)core;
+   if (dir && dir_len)
+   {
+      const char *last = NULL;
+#ifdef COMPANION_HAVE_SHADERS
+      if (pass)
+         menu_driver_get_last_shader_pass_path(&last, NULL);
+      else
+         menu_driver_get_last_shader_preset_path(&last, NULL);
+#endif
+      strlcpy(dir, (last && *last) ? last
+            : config_get_ptr()->paths.directory_video_shader, dir_len);
+   }
+   if (exts && exts_len)
+   {
+      gfx_ctx_flags_t flags;
+      *exts       = '\0';
+      flags.flags = 0;
+      video_context_driver_get_flags(&flags);
+      if (BIT32_GET(flags.flags, GFX_CTX_FLAGS_SHADERS_CG))
+         _len += strlcpy(exts + _len, pass ? "cg " : "cgp ", exts_len - _len);
+      if (_len < exts_len && BIT32_GET(flags.flags, GFX_CTX_FLAGS_SHADERS_GLSL))
+         _len += strlcpy(exts + _len, pass ? "glsl " : "glslp ", exts_len - _len);
+      if (_len < exts_len && BIT32_GET(flags.flags, GFX_CTX_FLAGS_SHADERS_SLANG))
+         _len += strlcpy(exts + _len, pass ? "slang " : "slangp ", exts_len - _len);
+      if (_len && _len < exts_len)
+         exts[_len - 1] = '\0';
+   }
+}
+
+size_t companion_core_shader_pass_count(companion_core_t *core)
+{
+   struct video_shader *s = companion_core_shader();
+   (void)core;
+   return s ? s->passes : 0;
+}
+
+bool companion_core_shader_pass(companion_core_t *core, size_t i,
+      companion_shader_pass_t *pass)
+{
+   struct video_shader *s = companion_core_shader();
+   (void)core;
+   if (!s || !pass || i >= s->passes)
+      return false;
+   pass->path   = s->pass[i].source.path;
+   pass->filter = s->pass[i].filter;
+   pass->scale  = (s->pass[i].fbo.flags & FBO_SCALE_FLAG_VALID)
+      ? s->pass[i].fbo.scale_x : 0;
+   return true;
+}
+
+const char *companion_core_shader_filter_label(unsigned filter)
+{
+   switch (filter)
+   {
+      case RARCH_FILTER_UNSPEC:
+         return msg_hash_to_str(MENU_ENUM_LABEL_VALUE_DONT_CARE);
+      case RARCH_FILTER_LINEAR:
+         return msg_hash_to_str(MENU_ENUM_LABEL_VALUE_LINEAR);
+      case RARCH_FILTER_NEAREST:
+         return msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NEAREST);
+      default:
+         break;
+   }
+   return NULL;
+}
+
+/* Marks the menu copy changed and applies it, as Apply Changes does */
+static bool companion_core_shader_changed(struct video_shader *s)
+{
+   s->flags |= SHDR_FLAG_MODIFIED;
+   command_event(CMD_EVENT_SHADERS_APPLY_CHANGES, NULL);
+   return true;
+}
+
+/* Parameters come from the passes' sources: found again after the
+ * passes change, they keep the values they had, matched by id. The
+ * ids are copied, the resolve rewrites them in place. */
+static void companion_core_shader_reresolve(struct video_shader *s)
+{
+#ifdef COMPANION_HAVE_SHADERS
+   struct companion_param_kept { char id[64]; float value; } *kept = NULL;
+   unsigned i, j, n = s->num_parameters;
+   if (n && (kept = (struct companion_param_kept*)malloc(n * sizeof(*kept))))
+      for (i = 0; i < n; i++)
+      {
+         strlcpy(kept[i].id, s->parameters[i].id, sizeof(kept[i].id));
+         kept[i].value = video_shader_param_get(&s->parameters[i]);
+      }
+   video_shader_resolve_parameters(s);
+   for (i = 0; kept && i < s->num_parameters; i++)
+      for (j = 0; j < n; j++)
+         if (string_is_equal(kept[j].id, s->parameters[i].id))
+         {
+            video_shader_param_set(&s->parameters[i], kept[j].value);
+            break;
+         }
+   free(kept);
+#else
+   /* video_shader_parse.c is a shader stack's; without one there is
+    * no shader to come here with */
+   (void)s;
+#endif
+}
+
+bool companion_core_shader_pass_set(companion_core_t *core, size_t i,
+      unsigned filter, unsigned scale)
+{
+   struct video_shader *s = companion_core_shader();
+   (void)core;
+   if (     !s || i >= s->passes || !companion_core_shader_filter_label(filter)
+         || scale > COMPANION_SHADER_SCALE_MAX)
+      return false;
+   s->pass[i].filter      = filter;
+   s->pass[i].fbo.scale_x = scale;
+   s->pass[i].fbo.scale_y = scale;
+   if (scale)
+      s->pass[i].fbo.flags |=  FBO_SCALE_FLAG_VALID;
+   else
+      s->pass[i].fbo.flags &= ~FBO_SCALE_FLAG_VALID;
+   return companion_core_shader_changed(s);
+}
+
+bool companion_core_shader_pass_move(companion_core_t *core, size_t i,
+      bool up)
+{
+   struct video_shader_pass tmp;
+   struct video_shader *s = companion_core_shader();
+   size_t j               = up ? i - 1 : i + 1;
+   (void)core;
+   if (!s || i >= s->passes || (up && !i) || (!up && j >= s->passes))
+      return false;
+   tmp          = s->pass[i];
+   s->pass[i]   = s->pass[j];
+   s->pass[j]   = tmp;
+   companion_core_shader_reresolve(s);
+   return companion_core_shader_changed(s);
+}
+
+bool companion_core_shader_pass_remove(companion_core_t *core, size_t i)
+{
+   struct video_shader_pass gone;
+   struct video_shader *s = companion_core_shader();
+   (void)core;
+   if (!s || !s->passes)
+      return false;
+   if (i == (size_t)-1)
+      s->passes = 0;
+   else
+   {
+      if (i >= s->passes)
+         return false;
+      /* the removed pass goes past the end, its sources still owned */
+      gone = s->pass[i];
+      memmove(&s->pass[i], &s->pass[i + 1],
+            (s->passes - i - 1) * sizeof(s->pass[0]));
+      s->pass[--s->passes] = gone;
+   }
+   return companion_core_shader_changed(s);
+}
+
+bool companion_core_shader_pass_add(companion_core_t *core, const char *path)
+{
+   struct video_shader *s = companion_core_shader();
+   (void)core;
+   if (!s || !path || !*path || s->passes >= GFX_MAX_SHADERS)
+      return false;
+   strlcpy(s->pass[s->passes].source.path, path,
+         sizeof(s->pass[s->passes].source.path));
+   s->passes++;
+#ifdef COMPANION_HAVE_SHADERS
+   menu_driver_set_last_shader_pass_path(path);
+#endif
+   companion_core_shader_reresolve(s);
+   return companion_core_shader_changed(s);
+}
+
+bool companion_core_shader_preset_load(companion_core_t *core,
+      const char *path, enum companion_shader_load mode)
+{
+#ifdef COMPANION_HAVE_SHADERS
+   struct video_shader *s = companion_core_shader();
+   (void)core;
+   if (!s || !path || !*path)
+      return false;
+   menu_driver_set_last_shader_preset_path(path);
+   if (mode == COMPANION_SHADER_LOAD)
+      return menu_shader_manager_set_preset(s,
+            video_shader_parse_type(path), path, true);
+   return menu_shader_manager_append_preset(s, path,
+         mode == COMPANION_SHADER_PREPEND);
+#else
+   (void)core; (void)path; (void)mode;
+   return false;
+#endif
 }
 
 /* --- hidden playlists ----------------------------------------------------- */
@@ -3891,7 +4602,8 @@ int companion_core_browse_activate(companion_core_t *core, size_t i,
 
 /* --- Window hand-off ---------------------------------------------------- */
 
-void companion_core_prepare_show_window(companion_core_t *core)
+static void companion_core_prepare_show_window_internal(
+      companion_core_t *core, bool toggle_fullscreen)
 {
    settings_t *settings           = config_get_ptr();
    video_driver_state_t *video_st = video_state_get_ptr();
@@ -3903,14 +4615,284 @@ void companion_core_prepare_show_window(companion_core_t *core)
       command_event(CMD_EVENT_GRAB_MOUSE_TOGGLE, NULL);
    if (video_st && video_st->poke && video_st->poke->show_mouse)
       video_st->poke->show_mouse(video_st->data, true);
-   if (settings->bools.video_fullscreen)
+   if (toggle_fullscreen && settings->bools.video_fullscreen)
       command_event(CMD_EVENT_FULLSCREEN_TOGGLE, NULL);
+}
+
+void companion_core_prepare_show_window(companion_core_t *core)
+{
+   companion_core_prepare_show_window_internal(core, true);
+}
+
+void companion_core_prepare_show_window_no_fullscreen(companion_core_t *core)
+{
+   companion_core_prepare_show_window_internal(core, false);
+}
+
+void companion_core_cycle_reset(companion_core_t *core)
+{
+   if (core)
+      core->cycle_window = COMPANION_CYCLE_INACTIVE;
+}
+
+enum companion_cycle_window companion_core_cycle_current(companion_core_t *core)
+{
+   return core ? core->cycle_window : COMPANION_CYCLE_INACTIVE;
+}
+
+enum companion_cycle_window companion_core_cycle_next(companion_core_t *core)
+{
+   if (!core)
+      return COMPANION_CYCLE_INACTIVE;
+   if (core->cycle_window == COMPANION_CYCLE_SHADERS)
+      core->cycle_window = COMPANION_CYCLE_MAIN;
+   else
+      core->cycle_window = (enum companion_cycle_window)(core->cycle_window + 1);
+   return core->cycle_window;
+}
+
+static bool companion_cycle_enabled(void)
+{
+   settings_t *settings = config_get_ptr();
+   return settings && settings->bools.desktop_menu_toggle_cycle;
+}
+
+static bool companion_cycle_is_quick(enum companion_cycle_window window)
+{
+   return window >= COMPANION_CYCLE_CORE_OPTIONS
+       && window <= COMPANION_CYCLE_SHADERS;
+}
+
+/* Whether a window the backend has can be shown now: Controls are a
+ * running core's (Qt's View > Controls is greyed out without one). */
+static bool companion_cycle_available(enum companion_cycle_window window)
+{
+   if (window == COMPANION_CYCLE_CONTROLS)
+   {
+      const char *core_path = path_get(RARCH_PATH_CORE);
+      return core_path && *core_path
+         && retroarch_ctl(RARCH_CTL_IS_CORE_LOADED, (void*)core_path);
+   }
+   return true;
+}
+
+bool companion_core_cycle_step(companion_core_t *core, bool from_retroarch,
+      unsigned windows, enum companion_cycle_window *show,
+      enum companion_cycle_window *hide)
+{
+   enum companion_cycle_window previous, next;
+   *show = COMPANION_CYCLE_INACTIVE;
+   *hide = COMPANION_CYCLE_INACTIVE;
+   if (!core)
+      return false;
+   if (!companion_cycle_enabled())
+   {
+      core->cycle_window = COMPANION_CYCLE_INACTIVE;
+      return false;
+   }
+   core->cycle_stepping = true;
+   previous             = core->cycle_window;
+   if (from_retroarch)
+      core->cycle_window = COMPANION_CYCLE_INACTIVE;
+   else if (companion_cycle_is_quick(previous))
+      *hide = previous;
+   /* Ends within a round: the main window is always there */
+   for (;;)
+   {
+      next = companion_core_cycle_next(core);
+      if (next == COMPANION_CYCLE_MAIN)
+         break;
+      if (     (windows & COMPANION_CYCLE_MASK(next))
+            && companion_cycle_available(next))
+         break;
+   }
+   /* From RetroArch the video stays as it is: fullscreen stays */
+   if (next == COMPANION_CYCLE_MAIN && from_retroarch)
+      companion_core_prepare_show_window_no_fullscreen(core);
+   if (*hide == next)
+      *hide = COMPANION_CYCLE_INACTIVE;
+   *show = next;
+   return true;
+}
+
+void companion_core_cycle_step_done(companion_core_t *core)
+{
+   if (core)
+      core->cycle_stepping = false;
+}
+
+bool companion_core_cycle_key(companion_core_t *core, unsigned key, bool down)
+{
+   const struct retro_keybind *toggle_bind, *enable_bind;
+   unsigned toggle_key, enable_key;
+   if (!core || key == RETROK_UNKNOWN || !companion_cycle_enabled())
+      return false;
+   toggle_bind = input_config_bind(0, RARCH_UI_COMPANION_TOGGLE);
+   enable_bind = input_config_bind(0, RARCH_ENABLE_HOTKEY);
+   toggle_key  = toggle_bind ? RETRO_KEYBIND_KEY(toggle_bind) : RETROK_UNKNOWN;
+   enable_key  = enable_bind ? RETRO_KEYBIND_KEY(enable_bind) : RETROK_UNKNOWN;
+   if (enable_key != RETROK_UNKNOWN && key == enable_key)
+      core->cycle_hotkey_held = down;
+   return down
+      && toggle_key != RETROK_UNKNOWN
+      && key == toggle_key
+      && (     !enable_bind
+            || !RETRO_KEYBIND_VALID(enable_bind)
+            || enable_key == RETROK_UNKNOWN
+            || enable_key == toggle_key
+            || core->cycle_hotkey_held);
+}
+
+void companion_core_cycle_deactivate(companion_core_t *core)
+{
+   if (!core)
+      return;
+   core->cycle_hotkey_held = false;
+   if (!core->cycle_stepping)
+      core->cycle_window = COMPANION_CYCLE_INACTIVE;
+}
+
+unsigned companion_core_cycle_window_hidden(companion_core_t *core,
+      enum companion_cycle_window window, bool was_active)
+{
+   unsigned flags = 0;
+   if (!core || core->cycle_stepping)
+      return 0;
+   if (companion_cycle_enabled())
+   {
+      video_driver_state_t *video_st = video_state_get_ptr();
+      settings_t *settings           = config_get_ptr();
+      if (was_active && companion_cycle_is_quick(window))
+         flags |= COMPANION_CYCLE_RETURN_FOCUS;
+      /* Core Options closed by hand over fullscreen video: the main
+       * window goes back behind it */
+      if (     window == COMPANION_CYCLE_CORE_OPTIONS
+            && core->cycle_window == COMPANION_CYCLE_CORE_OPTIONS
+            && video_st
+            && (settings->bools.video_fullscreen
+               || ((uint32_t)retro_atomic_load_relaxed_int(&video_st->flags)
+                  & VIDEO_FLAG_FORCE_FULLSCREEN)))
+         flags |= COMPANION_CYCLE_LOWER_MAIN;
+   }
+   core->cycle_window = COMPANION_CYCLE_INACTIVE;
+   return flags;
+}
+
+void companion_core_cycle_focus_video(uintptr_t main_window, uintptr_t dialog_window)
+{
+   video_driver_state_t *video_st = video_state_get_ptr();
+   if (!video_st || !video_st->window)
+   {
+      RARCH_WARN("[Companion] Cannot return focus: no video window.\n");
+      return;
+   }
+#if defined(_WIN32) && !defined(_XBOX) && !defined(__WINRT__)
+   if (video_st->display_type == RARCH_DISPLAY_WIN32)
+   {
+      HWND foreground = GetForegroundWindow();
+      HWND video      = (HWND)video_st->window;
+      if (foreground != (HWND)main_window && foreground != (HWND)dialog_window
+            && foreground != video)
+         return;
+      if (!SetForegroundWindow(video) && GetForegroundWindow() != video)
+         RARCH_WARN("[Companion] Could not return focus to the video window.\n");
+      return;
+   }
+#endif
+#ifdef HAVE_X11
+   if (video_st->display_type == RARCH_DISPLAY_X11)
+   {
+      x11_video_refocus_from(main_window, dialog_window);
+      return;
+   }
+#endif
+   (void)main_window;
+   (void)dialog_window;
+   RARCH_WARN("[Companion] Video focus handoff is not supported by this display driver.\n");
 }
 
 bool companion_core_video_started_fullscreen(companion_core_t *core)
 {
    video_driver_state_t *video_st = video_state_get_ptr();
    return core && video_st && ((uint32_t)retro_atomic_load_relaxed_int(&video_st->flags) & VIDEO_FLAG_STARTED_FULLSCREEN);
+}
+
+float companion_core_quick_menu_opacity(void)
+{
+   float value = config_get_ptr()->floats.desktop_menu_quick_menu_opacity;
+   if (!(value >= 0.2f))
+      return 0.2f;
+   return value > 1.0f ? 1.0f : value;
+}
+
+bool companion_core_setting_reset(struct rarch_setting *setting)
+{
+#ifdef HAVE_MENU
+   return menu_setting_reset_to_default(setting);
+#else
+   (void)setting;
+   return false;
+#endif
+}
+
+bool companion_core_desktop_option_reset(enum companion_desktop_option option)
+{
+   settings_t *settings = config_get_ptr();
+   switch (option)
+   {
+      case COMPANION_DESKTOP_SAVE_GEOMETRY:
+         settings->bools.desktop_menu_save_geometry = DEFAULT_DESKTOP_MENU_SAVE_GEOMETRY;
+         break;
+      case COMPANION_DESKTOP_SAVE_DOCK_POSITIONS:
+         settings->bools.desktop_menu_save_dock_positions = DEFAULT_DESKTOP_MENU_SAVE_DOCK_POSITIONS;
+         break;
+      case COMPANION_DESKTOP_SAVE_LAST_TAB:
+         settings->bools.desktop_menu_save_last_tab = DEFAULT_DESKTOP_MENU_SAVE_LAST_TAB;
+         break;
+      case COMPANION_DESKTOP_TOGGLE_CYCLE:
+         settings->bools.desktop_menu_toggle_cycle = DEFAULT_DESKTOP_MENU_TOGGLE_CYCLE;
+         break;
+      case COMPANION_DESKTOP_QUICK_MENU_OPACITY:
+         settings->floats.desktop_menu_quick_menu_opacity = DEFAULT_DESKTOP_MENU_QUICK_MENU_OPACITY;
+         break;
+      case COMPANION_DESKTOP_SHOW_HIDDEN_FILES:
+         settings->bools.show_hidden_files = DEFAULT_SHOW_HIDDEN_FILES;
+         break;
+      case COMPANION_DESKTOP_SUGGEST_CORE:
+         settings->bools.desktop_menu_suggest_loaded_core_first = DEFAULT_DESKTOP_MENU_SUGGEST_LOADED_CORE_FIRST;
+         break;
+      case COMPANION_DESKTOP_INITIAL_PLAYLIST:
+         settings->paths.desktop_menu_initial_playlist[0] = '\0';
+         break;
+      case COMPANION_DESKTOP_THUMBNAIL_CACHE:
+         settings->uints.desktop_menu_thumbnail_cache_limit = DEFAULT_DESKTOP_MENU_THUMBNAIL_CACHE_LIMIT;
+         break;
+      case COMPANION_DESKTOP_THUMBNAIL_SIZE:
+         settings->uints.desktop_menu_thumbnail_max_size = DEFAULT_DESKTOP_MENU_THUMBNAIL_MAX_SIZE;
+         break;
+      case COMPANION_DESKTOP_THEME:
+         settings->uints.desktop_menu_theme = DEFAULT_DESKTOP_MENU_THEME;
+         break;
+      case COMPANION_DESKTOP_HIGHLIGHT_COLOR:
+         settings->arrays.desktop_menu_highlight_color[0] = '\0';
+         break;
+      case COMPANION_DESKTOP_CUSTOM_THEME:
+         settings->paths.desktop_menu_custom_theme[0] = '\0';
+         break;
+      case COMPANION_DESKTOP_ALL_PLAYLISTS_LIST_MAX:
+         settings->uints.desktop_menu_all_playlists_list_max_count = DEFAULT_DESKTOP_MENU_ALL_PLAYLISTS_LIST_MAX_COUNT;
+         break;
+      case COMPANION_DESKTOP_ALL_PLAYLISTS_GRID_MAX:
+         settings->uints.desktop_menu_all_playlists_grid_max_count = DEFAULT_DESKTOP_MENU_ALL_PLAYLISTS_GRID_MAX_COUNT;
+         break;
+      case COMPANION_DESKTOP_SCAN_FINISH_CONFIRM:
+         settings->bools.desktop_menu_scan_finish_confirm = DEFAULT_DESKTOP_MENU_SCAN_FINISH_CONFIRM;
+         break;
+      default:
+         return false;
+   }
+   settings->flags |= SETTINGS_FLG_MODIFIED;
+   return true;
 }
 
 /* --- Inbound notifications ------------------------------------------- */

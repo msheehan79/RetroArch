@@ -49,7 +49,7 @@ static int test_release(test_viewer_t *v,unsigned x,unsigned y) { return ozone_p
 #include "../../../gfx/common/win32_common.h"
 #endif
 #include <retro_timers.h>
-#include "../../../gfx/gfx_surface_player.h"
+#include "../../../gfx/gfx_surface.h"
 #include "../../../gfx/gfx_anim_preview.h"
 
 static unsigned test_hdr_transfer(void)
@@ -286,6 +286,9 @@ int main(int argc,char **argv)
    bool folder = getenv("MEDIA_TEST_CONTINUOUS") != NULL;
    setvbuf(stdout, NULL, _IONBF, 0);
    if(argc!=3)return 2;
+#ifdef MEDIA_TEST_MUSIC
+   if (getenv("MEDIA_TEST_SILENT_AUDIO")) media_music_silent_sink();
+#endif
    native_gpu=getenv("MEDIA_TEST_GPU")!=NULL;
    config_file_set_io_default(config_file_io_filestream());rtime_init();retroarch_config_init();
    retroarch_ctl(RARCH_CTL_STATE_FREE,NULL);frontend_driver_init_first(NULL);
@@ -313,7 +316,12 @@ int main(int argc,char **argv)
    CHECK("actual texture menu initialized",menu_st->driver_ctx&&!strcmp(menu_st->driver_ctx->ident,TEST_IDENT));
    if(failures){main_exit(NULL);return 1;}
    viewer=(test_viewer_t*)menu_st->userdata;
+#if defined(TEST_MATERIALUI)
+   /* Material UI shows this row without the pad since f21d76e5. */
+   CHECK("Port N Controls' Controllers row keeps Material UI's plain icon",!test_pad_icon(viewer,MENU_ENUM_LABEL_INPUT_PORT_CONTROLLERS,MENU_ENUM_LABEL_INPUT_PORT_CONTROLLERS_STR,MENU_SETTING_ACTION));
+#else
    CHECK("Port N Controls' Controllers row has the pad icon",test_pad_icon(viewer,MENU_ENUM_LABEL_INPUT_PORT_CONTROLLERS,MENU_ENUM_LABEL_INPUT_PORT_CONTROLLERS_STR,MENU_SETTING_ACTION));
+#endif
    CHECK("Plays As controller row has the pad icon",test_pad_icon(viewer,MENU_ENUM_LABEL_INPUT_PLAYS_AS,MENU_ENUM_LABEL_INPUT_PLAYS_AS_STR,MENU_SETTINGS_INPUT_PLAYS_AS_BEGIN));
    video=video_state_get_ptr();old_poke=video->poke;
    if(!native_gpu)

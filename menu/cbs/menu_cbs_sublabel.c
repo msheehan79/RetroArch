@@ -486,7 +486,7 @@ DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_input_overlay_hide_when_gamepad_conn
 #else
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_input_overlay_hide_when_gamepad_connected, MENU_ENUM_SUBLABEL_INPUT_OVERLAY_HIDE_WHEN_GAMEPAD_CONNECTED)
 #endif
-#if defined(ANDROID)
+#if defined(VIDEO_WINDOWS_PLACED)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_video_windows_enable_android, MENU_ENUM_SUBLABEL_VIDEO_WINDOWS_ENABLE_ANDROID)
 #else
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_video_windows_enable, MENU_ENUM_SUBLABEL_VIDEO_WINDOWS_ENABLE)
@@ -603,7 +603,9 @@ DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_xmb_layout,                         
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_xmb_menu_color_theme,                  MENU_ENUM_SUBLABEL_XMB_MENU_COLOR_THEME)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_xmb_icon_theme,                        MENU_ENUM_SUBLABEL_XMB_THEME)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_menu_ribbon_enable,                    MENU_ENUM_SUBLABEL_XMB_RIBBON_ENABLE)
+DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_xmb_ribbon_opacity,                    MENU_ENUM_SUBLABEL_XMB_RIBBON_OPACITY)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_xmb_current_menu_icon,                 MENU_ENUM_SUBLABEL_XMB_CURRENT_MENU_ICON)
+DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_xmb_title_icons,                       MENU_ENUM_SUBLABEL_XMB_TITLE_ICONS)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_xmb_entry_icons,                       MENU_ENUM_SUBLABEL_XMB_ENTRY_ICONS)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_xmb_switch_icons,                      MENU_ENUM_SUBLABEL_XMB_SWITCH_ICONS)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_xmb_shadows_enable,                    MENU_ENUM_SUBLABEL_XMB_SHADOWS_ENABLE)
@@ -1637,16 +1639,21 @@ static int action_bind_sublabel_core_updater_entry(
    /* Search for specified core */
    if (   core_list
        && core_updater_list_get_filename(core_list, path, &entry)
-       && entry->licenses_list)
+       && entry->licenses)
    {
-      unsigned i;
-      /* Add license text */
-      for (i = 0; i < entry->licenses_list->size; i++)
+      /* Add license text, the info file's '|' shown as ", " */
+      const char *l = entry->licenses;
+      for (; *l && _len + 2 < len; l++)
       {
-         _len += strlcpy(s + _len, entry->licenses_list->elems[i].data, len - _len);
-         if ((i + 1) < entry->licenses_list->size)
-            _len += strlcpy_lit(s + _len, ", ", len - _len);
+         if (*l == '|')
+         {
+            s[_len++] = ',';
+            s[_len++] = ' ';
+         }
+         else
+            s[_len++] = *l;
       }
+      s[_len] = '\0';
    }
    else /* No license found - set to N/A */
       strlcpy(s + _len, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NOT_AVAILABLE), len - _len);
@@ -2437,6 +2444,7 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_INPUT_OVERLAY_SHOW_INPUTS_PORT, MENU_ENUM_SUBLABEL_INPUT_OVERLAY_SHOW_INPUTS_PORT },
       { MENU_ENUM_LABEL_INPUT_OVERLAY_SHOW_MOUSE_CURSOR, MENU_ENUM_SUBLABEL_INPUT_OVERLAY_SHOW_MOUSE_CURSOR },
       { MENU_ENUM_LABEL_INPUT_OVERLAY_AUTO_ROTATE, MENU_ENUM_SUBLABEL_INPUT_OVERLAY_AUTO_ROTATE },
+      { MENU_ENUM_LABEL_INPUT_OVERLAY_TOUCH_SCREEN, MENU_ENUM_SUBLABEL_INPUT_OVERLAY_TOUCH_SCREEN },
       { MENU_ENUM_LABEL_INPUT_OVERLAY_AUTO_SCALE, MENU_ENUM_SUBLABEL_INPUT_OVERLAY_AUTO_SCALE },
       { MENU_ENUM_LABEL_INPUT_OSK_OVERLAY_AUTO_SCALE, MENU_ENUM_SUBLABEL_INPUT_OSK_OVERLAY_AUTO_SCALE },
       { MENU_ENUM_LABEL_INPUT_OVERLAY_DPAD_DIAGONAL_SENSITIVITY, MENU_ENUM_SUBLABEL_INPUT_OVERLAY_DPAD_DIAGONAL_SENSITIVITY },
@@ -2555,6 +2563,9 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_VIDEO_REFRESH_RATE_AUTO, MENU_ENUM_SUBLABEL_VIDEO_REFRESH_RATE_AUTO },
       { MENU_ENUM_LABEL_VIDEO_REFRESH_RATE_POLLED, MENU_ENUM_SUBLABEL_VIDEO_REFRESH_RATE_POLLED },
       { MENU_ENUM_LABEL_VIDEO_HDR_ENABLE, MENU_ENUM_SUBLABEL_VIDEO_HDR_ENABLE },
+      { MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_MODE, MENU_ENUM_SUBLABEL_VIDEO_HDR_DISPLAY_MODE },
+      { MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_PAPER_WHITE_NITS, MENU_ENUM_SUBLABEL_VIDEO_HDR_DISPLAY_PAPER_WHITE_NITS },
+      { MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_MENU_NITS, MENU_ENUM_SUBLABEL_VIDEO_HDR_DISPLAY_MENU_NITS },
       { MENU_ENUM_LABEL_VIDEO_SWAPCHAIN_BIT_DEPTH, MENU_ENUM_SUBLABEL_VIDEO_SWAPCHAIN_BIT_DEPTH },
       { MENU_ENUM_LABEL_MENU_HDR_BRIGHTNESS_NITS, MENU_ENUM_SUBLABEL_MENU_HDR_BRIGHTNESS_NITS },
       { MENU_ENUM_LABEL_VIDEO_HDR_PAPER_WHITE_NITS, MENU_ENUM_SUBLABEL_VIDEO_HDR_PAPER_WHITE_NITS },
@@ -2585,6 +2596,8 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_VIDEO_STEREO_SWAP_EYES, MENU_ENUM_SUBLABEL_VIDEO_STEREO_SWAP_EYES },
       { MENU_ENUM_LABEL_VIDEO_GAME_SCREENS_SETTINGS, MENU_ENUM_SUBLABEL_VIDEO_GAME_SCREENS_SETTINGS },
       { MENU_ENUM_LABEL_VIDEO_SCREEN_LAYOUT, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_LAYOUT },
+      { MENU_ENUM_LABEL_VIDEO_SPLIT_SCREENS, MENU_ENUM_SUBLABEL_VIDEO_SPLIT_SCREENS },
+      { MENU_ENUM_LABEL_VIDEO_SPLIT_GAP, MENU_ENUM_SUBLABEL_VIDEO_SPLIT_GAP },
       { MENU_ENUM_LABEL_VIDEO_MENU_FOLLOWS, MENU_ENUM_SUBLABEL_VIDEO_MENU_FOLLOWS },
       { MENU_ENUM_LABEL_VIDEO_NOTIFICATIONS_WINDOW, MENU_ENUM_SUBLABEL_VIDEO_NOTIFICATIONS_WINDOW },
       { MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOWS_RESTORE, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_WINDOWS_RESTORE },
@@ -2621,6 +2634,7 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_VIDEO_SCREEN_XR_RESET_ALL, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_XR_RESET_ALL },
       { MENU_ENUM_LABEL_VIDEO_SCREEN_XR_EDIT, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_XR_EDIT },
       { MENU_ENUM_LABEL_VIDEO_SCREEN_SETTINGS, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_SETTINGS },
+      { MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_SETTINGS, MENU_ENUM_SUBLABEL_VIDEO_HDR_DISPLAY_SETTINGS },
       { MENU_ENUM_LABEL_VIDEO_SCREEN_DISPLAY, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_DISPLAY },
       { MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_FULLSCREEN, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_WINDOW_FULLSCREEN },
       { MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_X, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_WINDOW_X },
@@ -2722,6 +2736,7 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_SETTINGS_SHOW_FILE_BROWSER, MENU_ENUM_SUBLABEL_SETTINGS_SHOW_FILE_BROWSER },
       { MENU_ENUM_LABEL_SETTINGS_SHOW_FRAME_THROTTLE, MENU_ENUM_SUBLABEL_SETTINGS_SHOW_FRAME_THROTTLE },
       { MENU_ENUM_LABEL_SETTINGS_SHOW_RECORDING, MENU_ENUM_SUBLABEL_SETTINGS_SHOW_RECORDING },
+      { MENU_ENUM_LABEL_SETTINGS_SHOW_CAMERA, MENU_ENUM_SUBLABEL_SETTINGS_SHOW_CAMERA },
       { MENU_ENUM_LABEL_SETTINGS_SHOW_ONSCREEN_DISPLAY, MENU_ENUM_SUBLABEL_SETTINGS_SHOW_ONSCREEN_DISPLAY },
       { MENU_ENUM_LABEL_SETTINGS_SHOW_USER_INTERFACE, MENU_ENUM_SUBLABEL_SETTINGS_SHOW_USER_INTERFACE },
       { MENU_ENUM_LABEL_SETTINGS_SHOW_AI_SERVICE, MENU_ENUM_SUBLABEL_SETTINGS_SHOW_AI_SERVICE },
@@ -3408,6 +3423,9 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       if (     cbs->enum_idx >= MENU_ENUM_LABEL_VIDEO_SCREEN_SETTINGS
             && cbs->enum_idx <= MENU_ENUM_LABEL_VIDEO_SCREEN_SETTINGS_LAST)
          key = MENU_ENUM_LABEL_VIDEO_SCREEN_SETTINGS;
+      else if (     cbs->enum_idx >= MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_SETTINGS
+            && cbs->enum_idx <= MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_SETTINGS_LAST)
+         key = MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_SETTINGS;
       else if (     cbs->enum_idx >= MENU_ENUM_LABEL_VIDEO_SCREEN_DISPLAY
             && cbs->enum_idx <= MENU_ENUM_LABEL_VIDEO_SCREEN_DISPLAY_LAST)
       {
@@ -3608,6 +3626,11 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
          case MENU_ENUM_LABEL_XMB_RIBBON_ENABLE:
 #ifdef HAVE_XMB
             BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_menu_ribbon_enable);
+#endif
+            break;
+         case MENU_ENUM_LABEL_XMB_RIBBON_OPACITY:
+#ifdef HAVE_XMB
+            BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_xmb_ribbon_opacity);
 #endif
             break;
          case MENU_ENUM_LABEL_MENU_XMB_ANIMATION_HORIZONTAL_HIGHLIGHT:
@@ -3818,6 +3841,11 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
          case MENU_ENUM_LABEL_XMB_CURRENT_MENU_ICON:
 #ifdef HAVE_XMB
             BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_xmb_current_menu_icon);
+#endif
+            break;
+         case MENU_ENUM_LABEL_XMB_TITLE_ICONS:
+#ifdef HAVE_XMB
+            BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_xmb_title_icons);
 #endif
             break;
          case MENU_ENUM_LABEL_XMB_ENTRY_ICONS:
@@ -4093,7 +4121,7 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
 #endif
             break;
          case MENU_ENUM_LABEL_VIDEO_WINDOWS_ENABLE:
-#if defined(ANDROID)
+#if defined(VIDEO_WINDOWS_PLACED)
             BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_video_windows_enable_android);
 #else
             BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_video_windows_enable);

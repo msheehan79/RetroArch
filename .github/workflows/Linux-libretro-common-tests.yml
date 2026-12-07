@@ -44,7 +44,7 @@ jobs:
     # need 24.04's gcc-mipsel-linux-gnu.
     runs-on: ubuntu-24.04
     env:
-      APT_PKGS: build-essential check pkg-config zlib1g-dev gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 wine wine64 ffmpeg gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf gcc-mipsel-linux-gnu qemu-user ccache
+      APT_PKGS: build-essential check pkg-config zlib1g-dev clang libclang-rt-18-dev gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 wine wine64 ffmpeg gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf gcc-mipsel-linux-gnu qemu-user ccache
     # The suites and the stack check have grown with the tree; the
     # companion harnesses are a job of their own, run beside this one.
     timeout-minutes: 30
@@ -116,7 +116,7 @@ jobs:
           # runtime depends on how many processors the runner has.
           # COVERAGE=0: nothing here reads the coverage, and collecting
           # it instruments every compile and runs lcov once a suite
-          make -f Makefile.test unit-tests COVERAGE=0 \
+          make -f Makefile.test unit-tests COVERAGE=0 REQUIRE_CLANG_UBSAN=1 \
              LIBCHECK_CFLAGS="$(pkg-config --cflags check)" \
              CFLAGS="$(pkg-config --cflags check)"
           echo "[pass] libretro-common unit test suites"
@@ -184,6 +184,27 @@ jobs:
           # by file with a count, and the counts only go down.
           tools/check.sh tools/input_state_grab_check.c --selftest
           tools/check.sh tools/input_state_grab_check.c
+
+      - name: Check gfx_surface_submit_image is given heap images
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -eu
+          # It free()s the texture_image struct it is given; a struct on
+          # the stack (the load content animation's icon) corrupted the
+          # heap and crashed RetroArch as content started.
+          tools/check.sh tools/surface_image_ownership_check.c --selftest
+          tools/check.sh tools/surface_image_ownership_check.c
+
+      - name: Check no identifier is a name Windows defines as a macro
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -eu
+          # small, hyper (rpcndr.h), interface (objbase.h), far, near:
+          # a field of one of those names breaks the MSVC unity build
+          # (griffin.c), which no Linux build would notice.
+          tools/windows_macro_names_check.sh
 
       - name: Check the GL drivers take the hardware ring's fence ahead of the swap
         shell: bash

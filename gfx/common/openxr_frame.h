@@ -173,7 +173,7 @@ typedef struct openxr_frame
     * frame, no XR thread. */
    bool inline_host;
    bool repeating;                 /* inside openxr_frame_repeat */
-   /* A latched seqlock over two copies of its words (openxr_frame.c):
+   /* A latched seqlock over two copies of its words (openxr.c):
     * the writer's own copy, the stamp and the words. */
    openxr_tracked_t tracked;       /* the frame loop's thread */
    retro_atomic_int_t tracked_seq;
@@ -237,7 +237,7 @@ typedef struct openxr_frame
     * (openxr_frame_host_poll); poller says whose xrPollEvent it is. */
    retro_spsc_t events;            /* openxr_event_t */
    retro_eventcount_t idle;
-   retro_atomic_int_t poller;      /* OPENXR_POLLER_* (openxr_frame.c) */
+   retro_atomic_int_t poller;      /* OPENXR_POLLER_* (openxr.c) */
    bool idle_ready;
    retro_atomic_int_t interval;
    unsigned tick_count;            /* XR thread */
@@ -253,8 +253,8 @@ typedef struct openxr_frame
    retro_atomic_int_t want_rate;
    float asked_rate;               /* XR thread */
    float requested_rate;           /* XR thread */
-   int64_t rate_retry_usec;        /* XR thread */
-   int64_t perf_retry_usec;        /* XR thread */
+   int64_t rate_retry_at;          /* XR thread, the runtime's XrTime */
+   int64_t perf_retry_at;          /* XR thread, the runtime's XrTime */
    unsigned perf_applied;         /* CPU/GPU success bits, XR thread */
    /* XR_EXT_performance_settings: the clocks last asked for this
     * session, -1 none yet, 0 sustained high, 1 boosted. XR thread. */

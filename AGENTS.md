@@ -117,9 +117,9 @@ writing the code:
   `OUT` and `OPTIONAL` as nothing, `objbase.h` defines `interface` as
   `struct`, and windows.h defines `min` and `max` as function-like
   macros. mingw-w64 guards some of these defines, so a mingw build is
-  no proof. `tools/win_macro_names_check.py` covers `small` and
-  `hyper`. To check a file by hand, compile it with `-Dsmall=char
-  -Dhyper=__int64`.
+  no proof. `tools/win_macro_names_check.py` covers `small`, `hyper`,
+  `near` and `far`. To check a file by hand, compile it with
+  `-Dsmall=char -Dhyper=__int64 -Dnear= -Dfar=`.
 - The griffin builds (MSVC, UWP and most consoles) compile almost every
   .c file as one translation unit through `griffin/griffin.c`. So
   file-scope `static` names must be unique across all the files griffin
@@ -141,6 +141,20 @@ writing the code:
   `Shaders.metal`, for example. Before adding an `#include` to such a
   file, run `tools/ci_local.py which` on it and run the samples it
   lists.
+
+## File layout
+
+- Includes go at the top of a file, right after the initial copyright
+  text, before any code, definition or declaration. A conditional
+  include keeps its `#if` there too.
+- When merging files into one translation unit, move each merged
+  file's includes up into that top block and drop the duplicates.
+  Do not leave them in the middle of the file where the merged code
+  starts.
+- File-scope variables (static or global) and struct, union and enum
+  definitions come directly after the includes, before any function.
+  A merged translation unit gathers them there too, from every file
+  it joins.
 
 ## Comments
 

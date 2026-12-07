@@ -29,22 +29,21 @@ UUT_OBJ := gfx_thumbnail_uut.o
 # The preview session gfx_thumbnail drives its feeder and audio through.
 ANIM_PREVIEW_SRC := $(REPO_ROOT)/gfx/gfx_anim_preview.c
 ANIM_PREVIEW_OBJ := gfx_anim_preview_uut.o
-# The streaming surface the animation frames go through, real.
+# The streaming surface the animation frames go through, real, with
+# the playback that feeds it.
 SURFACE_SRC := $(REPO_ROOT)/gfx/gfx_surface.c
 SURFACE_OBJ := gfx_surface_uut.o
-# The playback the animation goes through, and its surface side.
-PLAYER_SRC := $(REPO_ROOT)/gfx/gfx_surface_player.c
-PLAYER_OBJ := gfx_surface_player_uut.o
 
 # Layout facts (settings_t offsets/size) for the stubs, compiled with
 # UUT_CFLAGS so they match what the UUT's configuration.h produces.
 LAYOUT_OBJ := settings_layout_uut.o
 
+# The player and CPU pieces of gfx_media.c
+CFLAGS += -DGFX_MEDIA_ONLY -DGFX_MEDIA_WITH_PLAYER -DGFX_MEDIA_WITH_CPU
 SOURCES := gfx_thumbnail_preview_test.c \
            $(REPO_ROOT)/gfx/gfx_thumbnail_results.c \
            $(REPO_ROOT)/gfx/gfx_thumbnail_match.c \
-           $(REPO_ROOT)/gfx/gfx_media_player.c \
-           $(REPO_ROOT)/gfx/gfx_media_cpu.c \
+           $(REPO_ROOT)/gfx/gfx_media.c \
            stubs_retroarch.c music_player_stubs.c \
            $(REPO_ROOT)/libretro-common/audio/audio_mixer.c \
            $(LIBRETRO_COMM_DIR)/audio/resampler/audio_resampler.c \
@@ -77,6 +76,7 @@ SOURCES := gfx_thumbnail_preview_test.c \
            $(LIBRETRO_COMM_DIR)/formats/mp4/rmp4.c \
            $(LIBRETRO_COMM_DIR)/formats/mp4/rmp4_video.c \
            $(LIBRETRO_COMM_DIR)/formats/vp8/rvp8.c \
+           $(LIBRETRO_COMM_DIR)/formats/vp9/rvp9.c \
            $(LIBRETRO_COMM_DIR)/formats/webp/rwebp.c \
            $(LIBRETRO_COMM_DIR)/formats/webm/rwebm.c \
            $(LIBRETRO_COMM_DIR)/formats/webm/rwebm_video.c \
@@ -92,7 +92,7 @@ SOURCES := gfx_thumbnail_preview_test.c \
 
 CFLAGS  += -Wall -std=gnu99 -g1 -O1 \
            -DHAVE_RMP4 -DHAVE_RWEBM -DHAVE_RAAC -DHAVE_ROPUS -DHAVE_RVORBIS -DHAVE_RFLAC -DHAVE_RH264 -DHAVE_RWEBP \
-           -DHAVE_AUDIOMIXER \
+           -DHAVE_RVP9 -DHAVE_AUDIOMIXER \
            $(MMAP_DEF) -D_GNU_SOURCE -DMEMMAP_TEST_NO_RESERVE \
            -I. -I$(REPO_ROOT) -I$(LIBRETRO_COMM_DIR)/include
 
@@ -402,9 +402,6 @@ $(ANIM_PREVIEW_OBJ): $(ANIM_PREVIEW_SRC)
 $(SURFACE_OBJ): $(SURFACE_SRC)
 	$(CC) -c -o $@ $< $(UUT_CFLAGS)
 
-$(PLAYER_OBJ): $(PLAYER_SRC)
-	$(CC) -c -o $@ $< $(UUT_CFLAGS)
-
 $(LAYOUT_OBJ): settings_layout_uut.c
 	$(CC) -c -o $@ $< $(UUT_CFLAGS)
 
@@ -415,8 +412,7 @@ $(SAMPLE_OBJDIR)/%.o: $$(call sample_src,$$*).c
 	@mkdir -p $(@D)
 	$(CC) -c -o $@ $< $(CFLAGS)
 
-$(TARGET): $(OBJS) $(UUT_OBJ) $(LAYOUT_OBJ) $(ANIM_PREVIEW_OBJ) $(SURFACE_OBJ) \
-      $(PLAYER_OBJ)
+$(TARGET): $(OBJS) $(UUT_OBJ) $(LAYOUT_OBJ) $(ANIM_PREVIEW_OBJ) $(SURFACE_OBJ)
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 # The same test with HAVE_THREADS: the thumbnail decodes on its worker
@@ -439,14 +435,11 @@ gfx_anim_preview_uut.t.o: $(ANIM_PREVIEW_SRC)
 	$(CC) -c -o $@ $< $(UUT_CFLAGS) $(THREADED_DEFS)
 gfx_surface_uut.t.o: $(SURFACE_SRC)
 	$(CC) -c -o $@ $< $(UUT_CFLAGS) $(THREADED_DEFS)
-gfx_surface_player_uut.t.o: $(PLAYER_SRC)
-	$(CC) -c -o $@ $< $(UUT_CFLAGS) $(THREADED_DEFS)
 settings_layout_uut.t.o: settings_layout_uut.c
 	$(CC) -c -o $@ $< $(UUT_CFLAGS) $(THREADED_DEFS)
 
 $(THREADED_TARGET): $(THREADED_OBJS) gfx_thumbnail_uut.t.o settings_layout_uut.t.o \
-                    gfx_anim_preview_uut.t.o gfx_surface_uut.t.o \
-                    gfx_surface_player_uut.t.o
+                    gfx_anim_preview_uut.t.o gfx_surface_uut.t.o
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 # The fixtures are container layouts, not clips: see mkfixtures.py.
@@ -457,7 +450,7 @@ fixtures:
 check: $(AV1_HW_TARGET) $(TARGET) $(THREADED_TARGET) $(DECODE_TARGET) $(DECODE_TARGET_NORWEBM) $(PLATFORM_TARGETS) $(BLIT_BANDS_TARGET) $(CATCHUP_TARGET) $(CATCHUP_THREADED_TARGET) $(AUDIO_ORACLE_TARGET) $(AUDIO_FEED_TARGET) fixtures
 check: $(AUDIO_FEED_THREADED_TARGET)
 	./$(AV1_HW_TARGET)
-	./$(TARGET) fixtures/*.mp4 fixtures/anim_lossless.webp
+	./$(TARGET) fixtures/*.mp4 fixtures/vp9_tiles.webm fixtures/anim_lossless.webp
 ifneq ($(OS),Windows_NT)
 	./$(ANIM_WINDOW_TARGET) fixtures
 endif
@@ -492,7 +485,6 @@ clean:
 	rm -rf $(SAMPLE_OBJDIR)
 	rm -f $(TARGET) $(THREADED_TARGET) $(THREADED_TARGET).exe $(THREADED_OBJS) \
 	      gfx_thumbnail_uut.t.o settings_layout_uut.t.o gfx_anim_preview_uut.t.o gfx_surface_uut.t.o \
-	      gfx_surface_player_uut.t.o $(PLAYER_OBJ) \
 	      $(DECODE_TARGET) $(DECODE_TARGET_NORWEBM) \
 	      $(ANIM_WINDOW_TARGET) $(BLIT_BANDS_TARGET) $(CATCHUP_TARGET) $(CATCHUP_THREADED_TARGET) $(AUDIO_ORACLE_TARGET) $(AUDIO_FEED_TARGET) $(AUDIO_FEED_TARGET).exe $(BENCH_TARGET) \
 	      $(TARGET).exe $(CATCHUP_TARGET).exe $(BENCH_TARGET).exe $(BLIT_BANDS_TARGET).exe \

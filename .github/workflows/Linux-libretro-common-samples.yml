@@ -212,7 +212,13 @@ jobs:
             data_transfer_prefix_test
             data_transfer_window_test
             audio_transfer_window_test
-            # rvorbis' codebook size bound, and a real stream past it.
+            # Ogg Vorbis seeks drop the frames before the target without
+            # a buffer, and land on the playthrough's samples.
+            audio_transfer_vorbis_seek_test
+            # rvorbis' codebook size bound, a real stream past it, all
+            # 16 submaps of a mapping, a residue classbook's bound, Ogg
+            # packets decoded in place however the input is cut, and the
+            # overlap taken where it was decoded.
             rvorbis_codebook_test
             rjpeg_test
             # Baseline JPEG encoding, decoded back with rjpeg; a step
@@ -432,6 +438,7 @@ jobs:
             screenshot_io_bench
             word_wrap_overflow_test
             word_wrap_offset_test
+            memdesc_test
             task_queue_title_error_test
             task_queue_snapshot_test
             task_queue_init_failure_test
@@ -522,6 +529,9 @@ jobs:
             # Runs its natural tier only here; procbarrier-tiers.yml
             # forces every tier on Linux, Windows and macOS runners.
             retro_procbarrier_test
+            # rthreads' lock: exclusion, try_lock, scond handoff, timed
+            # wait; the Windows step below runs it on every sleep tier.
+            slock_test
             retro_asym_eventcount_test
             # Two processes hand a counter back and forth 200000 times,
             # each parked between turns: a lost wake hangs it, and its
@@ -2134,6 +2144,19 @@ jobs:
             -lwinmm -o thread_cleanup_test.exe
           timeout 30 wine ./thread_cleanup_test.exe
 
+      - name: rthreads lock on every sleep tier under Wine
+        shell: bash
+        working-directory: libretro-common/samples/rthreads/slock_test
+        env:
+          WINEDEBUG: -all
+        run: |
+          set -eu
+          . "$GITHUB_WORKSPACE/.github/workflows/scripts/wine-server.sh"
+          # The Win32 slock is rthreads' own lock word and parks as
+          # scond does: run on the alert, keyed and event tiers, with
+          # and without the spin before parking.
+          WINE=wine ./run.sh
+
       - name: rtt under Wine
         shell: bash
         working-directory: libretro-common/samples/gfx/font
@@ -2239,6 +2262,20 @@ jobs:
           make clean
           make CC=x86_64-w64-mingw32-gcc EXE=.exe rtime_calendar_test.exe
           timeout 120 wine ./rtime_calendar_test.exe
+          make clean
+
+      - name: Build and run the memory map test under Wine
+        shell: bash
+        working-directory: libretro-common/samples/memory/memdesc_test
+        env:
+          WINEDEBUG: -all
+        run: |
+          set -eu
+          set -o pipefail
+          . "$GITHUB_WORKSPACE/.github/workflows/scripts/wine-server.sh"
+          make clean
+          make CC=x86_64-w64-mingw32-gcc EXE=.exe all
+          timeout 120 wine ./memdesc_test.exe
           make clean
 
       - name: Build and run native DVD packets under Wine

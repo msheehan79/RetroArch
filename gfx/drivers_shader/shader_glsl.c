@@ -37,6 +37,7 @@
 #include "glsl_planar.h"
 #endif
 #include "../common/xmb_plastic.h"
+#include "../common/music_visualizer_glsl.h"
 #include "../video_shader_parse.h"
 #ifdef HAVE_REWIND
 #include "../../state_manager.h"
@@ -91,6 +92,13 @@ struct shader_uniforms_frame
    int tex_coord;
 };
 
+/* A #pragma parameter a program reads */
+struct glsl_param_loc
+{
+   GLint loc;
+   unsigned idx;
+};
+
 struct shader_uniforms
 {
 #if defined(VITA)
@@ -129,6 +137,11 @@ struct shader_uniforms
    struct shader_uniforms_frame feedback;
    struct shader_uniforms_frame pass[GFX_MAX_SHADERS];
    struct shader_uniforms_frame prev[PREV_TEXTURES];
+
+   /* The parameters this program reads, looked up once; NULL with a
+    * count when they could not be kept and are looked up each frame */
+   struct glsl_param_loc *params;
+   unsigned num_params;
 };
 
 static const char *glsl_prefixes[] = {
@@ -215,11 +228,12 @@ typedef struct glsl_shader_data
    size_t   coord_scratch_cap;
    /* gfx_display meshes: made the first time one is drawn, and not
     * tried again once it could not be */
-   GLuint mesh_prg;
-   GLint  mesh_mvp;
-   GLint  mesh_tint;
-   GLint  mesh_attr[3];
-   bool   mesh_failed;
+   struct glsl_mesh_program
+   {
+      GLuint id;
+      GLint mvp, tint, music, view, attr[3];
+      bool failed;
+   } mesh, music_mesh;
    uint8_t plastic_tried;
    struct glsl_in_place in_place;
    /* Private viewer programs, compiled while the preset is loaded. */
@@ -232,6 +246,8 @@ typedef struct glsl_shader_data
 #endif
    /* Compiling something that may fail, with the copy to fall back on */
    bool quiet;
+   /* Counted once in the input driver's shader sensor readers */
+   bool reads_sensors;
 } glsl_shader_data_t;
 
 /* Select immutable program metadata by borrow, without swapping its arrays
@@ -270,6 +286,11 @@ static void gl_glsl_planar_free(glsl_shader_data_t *glsl);
 
 /* A gfx_display mesh vertex: three floats, then texture coordinates and
  * colour as normalised integers the vertex fetch widens */
+static const char *stock_music_fragment_core = "#version 130\n" GLSL(
+   in vec2 tex_coord; in vec4 color; out vec4 FragColor;
+   void main() { if(any(greaterThan(abs(tex_coord),vec2(1.0)))) discard; FragColor=color; }
+);
+
 static const char *stock_vertex_mesh_legacy = GLSL(
    attribute vec3 VertexCoord;
    attribute vec2 TexCoord;
@@ -870,6 +891,66 @@ static void gl_glsl_find_uniforms_frame(glsl_shader_data_t *glsl,
 
 }
 
+static void gl_glsl_find_params(const glsl_shader_data_t *glsl,
+      GLuint prog, struct shader_uniforms *uni)
+{
+   unsigned i, n = 0;
+   const struct video_shader_parameter *param = glsl->shader->parameters;
+   for (i = 0; i < glsl->shader->num_parameters; i++)
+      if (glGetUniformLocation(prog, param[i].id) >= 0)
+         n++;
+   uni->params     = NULL;
+   uni->num_params = n;
+   if (!n || !(uni->params = (struct glsl_param_loc*)
+            malloc(n * sizeof(*uni->params))))
+      return;
+   for (i = 0, n = 0; i < glsl->shader->num_parameters
+         && n < uni->num_params; i++)
+   {
+      GLint loc = glGetUniformLocation(prog, param[i].id);
+      if (loc >= 0)
+      {
+         uni->params[n].loc = loc;
+         uni->params[n].idx = i;
+         n++;
+      }
+   }
+   uni->num_params = n;
+}
+
+static void gl_glsl_params_free(struct shader_uniforms *uni)
+{
+   free(uni->params);
+   uni->params     = NULL;
+   uni->num_params = 0;
+}
+
+/* Programs past the first that share its uniforms are aliases of it */
+static void gl_glsl_uniforms_free(glsl_shader_data_t *glsl)
+{
+   unsigned i;
+   for (i = 1; i < VIDEO_SHADER_PROGRAM_COUNT; i++)
+      if (glsl->uniforms[i].params != glsl->uniforms[0].params)
+         gl_glsl_params_free(&glsl->uniforms[i]);
+   gl_glsl_params_free(&glsl->uniforms[0]);
+}
+
+/* The bound program @prog's parameters */
+static void gl_glsl_set_parameters(const glsl_shader_data_t *glsl,
+      GLuint prog, const struct shader_uniforms *uni)
+{
+   unsigned i;
+   const struct video_shader_parameter *param = glsl->shader->parameters;
+   if (uni->params)
+      for (i = 0; i < uni->num_params; i++)
+         glUniform1f(uni->params[i].loc,
+               video_shader_param_get(&param[uni->params[i].idx]));
+   else if (uni->num_params)
+      for (i = 0; i < glsl->shader->num_parameters; i++)
+         glUniform1f(glGetUniformLocation(prog, param[i].id),
+               video_shader_param_get(&param[i]));
+}
+
 static void gl_glsl_find_uniforms(glsl_shader_data_t *glsl,
       unsigned pass, GLuint prog,
       struct shader_uniforms *uni)
@@ -909,10 +990,14 @@ static void gl_glsl_find_uniforms(glsl_shader_data_t *glsl,
    uni->accelerometer         = gl_glsl_get_uniform(glsl, prog, "Accelerometer");
    uni->accelerometer_rest    = gl_glsl_get_uniform(glsl, prog, "AccelerometerRest");
 
-   if (  uni->gyroscope >= 0
-      || uni->accelerometer >= 0
-      || uni->accelerometer_rest >= 0)
-      input_driver_set_shader_uses_sensors(true);
+   if (     !glsl->reads_sensors
+         && (   uni->gyroscope >= 0
+             || uni->accelerometer >= 0
+             || uni->accelerometer_rest >= 0))
+   {
+      glsl->reads_sensors = true;
+      input_driver_shader_sensors_ref();
+   }
 
    for (i = 0; i < glsl->shader->luts; i++)
       uni->lut_texture[i] = glGetUniformLocation(prog, glsl->shader->lut[i].id);
@@ -949,6 +1034,8 @@ static void gl_glsl_find_uniforms(glsl_shader_data_t *glsl,
       gl_glsl_find_uniforms_frame(glsl, prog, &uni->prev[i], frame_base);
    }
 
+   gl_glsl_find_params(glsl, prog, uni);
+
    glUseProgram(0);
 }
 
@@ -976,14 +1063,20 @@ static void gl_glsl_destroy_resources(glsl_shader_data_t *glsl)
    if (!glsl)
       return;
 
+   if (glsl->reads_sensors)
+   {
+      glsl->reads_sensors = false;
+      input_driver_shader_sensors_unref();
+   }
+
    glsl->current_idx = 0;
 
    glUseProgram(0);
 
-   if (glsl->mesh_prg)
-      glDeleteProgram(glsl->mesh_prg);
-   glsl->mesh_prg    = 0;
-   glsl->mesh_failed = false;
+   if (glsl->mesh.id) glDeleteProgram(glsl->mesh.id);
+   if (glsl->music_mesh.id) glDeleteProgram(glsl->music_mesh.id);
+   memset(&glsl->mesh, 0, sizeof(glsl->mesh));
+   memset(&glsl->music_mesh, 0, sizeof(glsl->music_mesh));
 
    for (i = 0; i < VIDEO_SHADER_PROGRAM_COUNT; i++)
    {
@@ -1007,6 +1100,7 @@ static void gl_glsl_destroy_resources(glsl_shader_data_t *glsl)
    gl_glsl_planar_free(glsl);
 #endif
 
+   gl_glsl_uniforms_free(glsl);
    memset(glsl->prg, 0, sizeof(glsl->prg));
    memset(glsl->uniforms, 0, sizeof(glsl->uniforms));
    glsl->active_idx         = 0;
@@ -1037,7 +1131,6 @@ static void gl_glsl_deinit(void *data)
       return;
 
    gl_glsl_destroy_resources(glsl);
-   input_driver_set_shader_uses_sensors(false);
 
    free(glsl->coord_scratch);
    free(glsl);
@@ -1639,31 +1732,25 @@ static void gl_glsl_set_params(void *dat, void *shader_data)
 
    glActiveTexture(GL_TEXTURE0);
 
-   /* #pragma parameters. */
-   for (i = 0; i < glsl->shader->num_parameters; i++)
-   {
+   gl_glsl_set_parameters(glsl,
+         gl_glsl_program(glsl, glsl->active_idx)->id,
+         gl_glsl_uniforms(glsl, glsl->active_idx));
 
-      int location = glGetUniformLocation(
-            gl_glsl_program(glsl, glsl->active_idx)->id,
-            glsl->shader->parameters[i].id);
-      glUniform1f(location,
-            video_shader_param_get(&glsl->shader->parameters[i]));
-   }
-
-   /* Sensor uniforms — values are 0.0 if sensors disabled or not available */
    {
       const struct shader_uniforms *uni = gl_glsl_uniforms(glsl, glsl->active_idx);
-      /* One coherent seqlock'd snapshot of the values
-       * input_driver_poll() published on the main thread. */
-      float gyro[3], accel[3], rest[3];
-      input_driver_read_sensor_snapshot(gyro, accel, rest);
-
-      if (uni->gyroscope >= 0)
-         glUniform3fv(uni->gyroscope, 1, gyro);
-      if (uni->accelerometer >= 0)
-         glUniform3fv(uni->accelerometer, 1, accel);
-      if (uni->accelerometer_rest >= 0)
-         glUniform3fv(uni->accelerometer_rest, 1, rest);
+      if (     uni->gyroscope          >= 0
+            || uni->accelerometer      >= 0
+            || uni->accelerometer_rest >= 0)
+      {
+         const float *v = input_driver_sensor_snapshot_borrow(
+               params->frame_counter);
+         if (uni->gyroscope >= 0)
+            glUniform3fv(uni->gyroscope, 1, v + INPUT_SENSOR_SNAP_GYRO);
+         if (uni->accelerometer >= 0)
+            glUniform3fv(uni->accelerometer, 1, v + INPUT_SENSOR_SNAP_ACCEL);
+         if (uni->accelerometer_rest >= 0)
+            glUniform3fv(uni->accelerometer_rest, 1, v + INPUT_SENSOR_SNAP_REST);
+      }
    }
 }
 
@@ -2036,8 +2123,8 @@ void gl_glsl_set_viewer_hdr(bool enabled)
    glsl_viewer_hdr = enabled;
 }
 
-bool gl_glsl_draw_mesh(void *shader_data, unsigned vbo, unsigned ibo,
-      unsigned count, bool strip, const float *mvp, const float *tint)
+static bool gl_glsl_draw_mesh_program(void *shader_data, unsigned vbo, unsigned ibo,
+      unsigned count, bool strip, const float *mvp, const float *tint, const float *music)
 {
    static const char *attr_names[3] = { "VertexCoord", "TexCoord", "Color" };
    static const GLint attr_sizes[3] = { 3, 2, 4 };
@@ -2047,52 +2134,75 @@ bool gl_glsl_draw_mesh(void *shader_data, unsigned vbo, unsigned ibo,
    glsl_shader_data_t *glsl = (glsl_shader_data_t*)shader_data;
    GLenum mode              = strip ? GL_TRIANGLE_STRIP : GL_TRIANGLES;
    unsigned i;
+   struct glsl_mesh_program *state;
 
-   if (!glsl || glsl->mesh_failed)
-      return false;
-   if (!glsl->mesh_prg)
+   if (!glsl) return false;
+   state = music ? &glsl->music_mesh : &glsl->mesh;
+   if (state->failed) return false;
+   if (!state->id)
    {
       struct shader_program_glsl_data program;
       struct shader_program_info info;
+      char *source = music ? gfx_music_deform_glsl() : NULL;
+      if (music && !source) return false;
       memset(&program, 0, sizeof(program));
       info.data     = NULL;
       info.vertex   = glsl_core ? stock_vertex_mesh_core   : stock_vertex_mesh_legacy;
       info.fragment = glsl_core ? stock_fragment_mesh_core : stock_fragment_mesh_legacy;
+      if (music)
+      {
+         info.vertex = source;
+         info.fragment = stock_music_fragment_core;
+      }
       info.combined = NULL;
       info.idx      = 0;
       info.is_file  = false;
       if (!gl_glsl_compile_program(glsl, 0, &program, &info) || !program.id)
       {
-         glsl->mesh_failed = true;
+         free(source);
+         state->failed = true;
          return false;
       }
-      glsl->mesh_prg  = program.id;
-      glsl->mesh_mvp  = glGetUniformLocation(program.id, "MVPMatrix");
-      glsl->mesh_tint = glGetUniformLocation(program.id, "Tint");
-      for (i = 0; i < 3; i++)
-         glsl->mesh_attr[i] = glGetAttribLocation(program.id, attr_names[i]);
-      if (glsl->mesh_mvp < 0 || glsl->mesh_attr[0] < 0)
+      free(source);
+      state->id  = program.id;
+      state->mvp  = glGetUniformLocation(program.id, "MVPMatrix");
+      state->tint = glGetUniformLocation(program.id, "Tint");
+      state->music = glGetUniformLocation(program.id, "Music");
+      state->view = glGetUniformLocation(program.id, "MusicView");
+      glUseProgram(program.id);
       {
-         glDeleteProgram(glsl->mesh_prg);
-         glsl->mesh_prg    = 0;
-         glsl->mesh_failed = true;
+         GLint sampler = glGetUniformLocation(program.id, "Texture");
+         if (sampler >= 0) glUniform1i(sampler, 0);
+      }
+      for (i = 0; i < 3; i++)
+         state->attr[i] = glGetAttribLocation(program.id, attr_names[i]);
+      if (state->mvp < 0 || state->attr[0] < 0)
+      {
+         glDeleteProgram(state->id);
+         state->id    = 0;
+         state->failed = true;
          return false;
       }
    }
 
-   glUseProgram(glsl->mesh_prg);
-   glUniformMatrix4fv(glsl->mesh_mvp, 1, GL_FALSE, mvp);
-   if (glsl->mesh_tint >= 0)
-      glUniform4fv(glsl->mesh_tint, 1, tint);
+   glUseProgram(state->id);
+   glUniformMatrix4fv(state->mvp, 1, GL_FALSE, mvp);
+   if (state->tint >= 0)
+      glUniform4fv(state->tint, 1, tint);
 
+   if (music)
+   {
+      if (state->music >= 0) glUniform4fv(state->music, 1, music);
+      if (state->view >= 0) glUniform4fv(state->view, 1, music + 4);
+   }
    /* Read as the mesh stores it, 20 bytes a vertex */
    glBindBuffer(GL_ARRAY_BUFFER, vbo);
    for (i = 0; i < 3; i++)
    {
-      if (glsl->mesh_attr[i] < 0)
+      if (state->attr[i] < 0)
          continue;
-      glEnableVertexAttribArray(glsl->mesh_attr[i]);
-      glVertexAttribPointer(glsl->mesh_attr[i], attr_sizes[i],
+      glEnableVertexAttribArray(state->attr[i]);
+      glVertexAttribPointer(state->attr[i], attr_sizes[i],
             attr_types[i], i ? GL_TRUE : GL_FALSE, 20,
             (const GLvoid*)(uintptr_t)attr_offsets[i]);
    }
@@ -2105,14 +2215,25 @@ bool gl_glsl_draw_mesh(void *shader_data, unsigned vbo, unsigned ibo,
    else
       glDrawArrays(mode, 0, count);
    for (i = 0; i < 3; i++)
-      if (glsl->mesh_attr[i] >= 0)
-         glDisableVertexAttribArray(glsl->mesh_attr[i]);
+      if (state->attr[i] >= 0)
+         glDisableVertexAttribArray(state->attr[i]);
    glBindBuffer(GL_ARRAY_BUFFER, 0);
 
    /* Whatever the caller draws next draws with its own program */
    glUseProgram(gl_glsl_program(glsl, glsl->active_idx)->id);
    return true;
 }
+bool gl_glsl_draw_mesh(void *data, unsigned vbo, unsigned ibo,
+      unsigned count, bool strip, const float *mvp, const float *tint)
+{
+   return gl_glsl_draw_mesh_program(data, vbo, ibo, count, strip, mvp, tint, NULL);
+}
+bool gl_glsl_draw_music_mesh(void *data, unsigned vbo, unsigned count,
+      const float *mvp, const float *tint, const float *music)
+{
+   return gl_glsl_draw_mesh_program(data, vbo, 0, count, false, mvp, tint, music);
+}
+
 
 #ifndef GL_CLAMP_TO_BORDER
 #define GL_CLAMP_TO_BORDER 0x812D
@@ -2124,8 +2245,11 @@ static void gl_glsl_in_place_free(glsl_shader_data_t *glsl)
    unsigned i;
    struct glsl_in_place *ip = &glsl->in_place;
    for (i = 0; i < ip->count; i++)
+   {
       if (ip->pass[i].prg.id)
          glDeleteProgram(ip->pass[i].prg.id);
+      gl_glsl_params_free(&ip->pass[i].uni);
+   }
    free(ip->pass);
    memset(ip, 0, sizeof(*ip));
 }
@@ -2383,8 +2507,11 @@ static void gl_glsl_viewer_free(glsl_shader_data_t *glsl)
 {
    unsigned i;
    for (i = 0; i < glsl->viewer.count; i++)
+   {
       if (glsl->viewer.pass[i].prg.id)
          glDeleteProgram(glsl->viewer.pass[i].prg.id);
+      gl_glsl_params_free(&glsl->viewer.pass[i].uni);
+   }
    free(glsl->viewer.pass);
    memset(&glsl->viewer, 0, sizeof(glsl->viewer));
    memset(glsl->viewer_pass, 0, sizeof(glsl->viewer_pass));
@@ -2504,7 +2631,10 @@ static void gl_glsl_planar_dispose(struct glsl_planar_state *state)
    if (!state) return;
    if (state->pass)
       for (i = 0; i < state->count; i++)
+      {
          if (state->pass[i].prg.id) glDeleteProgram(state->pass[i].prg.id);
+         gl_glsl_params_free(&state->pass[i].uni);
+      }
    free(state->pass); free(state->loc); free(state);
 }
 

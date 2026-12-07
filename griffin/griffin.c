@@ -186,6 +186,7 @@ PERFORMANCE
 ============================================================ */
 #include "../libretro-common/features/features_cpu.c"
 #include "../libretro-common/memory/mem_stats.c"
+#include "../libretro-common/memory/memdesc.c"
 
 /*============================================================
 CONFIG FILE
@@ -404,16 +405,10 @@ VIDEO CONTEXT
 #if defined(ANDROID) \
       && (defined(HAVE_RMP4) || defined(HAVE_RVP9) || defined(HAVE_RAV1) \
             || defined(HAVE_RECORD_MEDIACODEC))
-#include "../gfx/common/vulkan_android_device.c"
+#include "../gfx/common/vulkan_android.c"
 #include "../gfx/common/android_image_queue.c"
 #include "../gfx/common/android_frame.c"
-#include "../gfx/common/vulkan_android_image.c"
-#include "../gfx/common/vulkan_android_sync.c"
-#include "../gfx/common/vulkan_android_pipeline.c"
-#include "../gfx/common/vulkan_android_submit.c"
 #include "../gfx/common/vulkan_android_queue.c"
-#include "../gfx/common/vulkan_android_cache_entry.c"
-#include "../gfx/common/vulkan_android_cache.c"
 #ifdef HAVE_THREADS
 #include "../gfx/common/mediacodec_inventory.c"
 #include "../gfx/common/android_image_ndk.c"
@@ -421,17 +416,13 @@ VIDEO CONTEXT
 #include "../gfx/common/mediacodec_color.c"
 #include "../gfx/common/mediacodec_frame_export.c"
 #ifdef HAVE_RMP4
-#include "../gfx/common/mediacodec_hevc_packet.c"
-#include "../gfx/common/mediacodec_hevc_decoder.c"
-#include "../gfx/common/mediacodec_hevc_backend.c"
+#include "../gfx/common/mediacodec_hevc.c"
 #endif
 #ifdef HAVE_RVP9
-#include "../gfx/common/mediacodec_vp9_decoder.c"
-#include "../gfx/common/mediacodec_vp9_backend.c"
+#include "../gfx/common/mediacodec_vp9.c"
 #endif
 #ifdef HAVE_RAV1
-#include "../gfx/common/mediacodec_av1_decoder.c"
-#include "../gfx/common/mediacodec_av1_backend.c"
+#include "../gfx/common/mediacodec_av1.c"
 #endif
 #endif
 #endif
@@ -460,12 +451,7 @@ VIDEO CONTEXT
 #ifdef HAVE_OPENXR
 /* The headset's units that name no graphics API. */
 #include "../gfx/video_xr.c"
-#include "../gfx/common/openxr_runtime.c"
-#include "../gfx/common/openxr_session.c"
-#include "../gfx/common/openxr_tracking.c"
-#include "../gfx/common/openxr_host.c"
-#include "../gfx/common/openxr_swapchain.c"
-#include "../gfx/common/openxr_frame.c"
+#include "../gfx/common/openxr.c"
 #include "../input/common/input_openxr.c"
 #if defined(ANDROID) && defined(HAVE_OPENGLES3)
 #include "../gfx/common/openxr_binding_gles.c"
@@ -701,10 +687,6 @@ VIDEO IMAGE
 #include "../libretro-common/formats/dts/rdts.c"
 #endif
 
-#if defined(HAVE_RDTS) || defined(HAVE_RAC3)
-#include "../audio/audio_bitstream.c"
-#endif
-
 #ifdef HAVE_RWAV
 #include "../libretro-common/formats/wav/rwav.c"
 #endif
@@ -774,18 +756,18 @@ VIDEO DRIVER
 #ifndef HAVE_PYROWAVE
 #include "../record/record_gpu_queue.c"
 #endif
-#include "../record/record_gpu_capture_d3d12.c"
-#include "../record/record_gpu_worker_d3d12.c"
+/* The output, session and dispatch pieces need the AC3 encoder. */
+#ifndef HAVE_RAC3
+#define RECORD_GPU_D3D12_ONLY
+#define RECORD_GPU_D3D12_WITH_CAPTURE
+#define RECORD_GPU_D3D12_WITH_WORKER
+#endif
+#include "../record/record_gpu_d3d12.c"
 #ifndef HAVE_RAC3
 #include "../libretro-common/formats/ac3/rac3_frame.c"
 #endif
 #include "../record/record_mux_mp4.c"
 #include "../record/record_file_win32.c"
-#ifdef HAVE_RAC3
-#include "../record/record_gpu_output_d3d12.c"
-#include "../record/record_gpu_session_d3d12.c"
-#include "../record/record_gpu_dispatch_d3d12.c"
-#endif
 #include "../gfx/drivers/d3d12.c"
 #endif
 
@@ -1267,8 +1249,6 @@ AUDIO
 #include "../audio/audio_upmix.c"
 #include "../audio/audio_stretch.c"
 #include "../audio/audio_speed_lpf.c"
-#include "../audio/audio_pipeline_stretch.c"
-#include "../audio/audio_binaural.c"
 #if defined(__PS3__) || defined (__PSL1GHT__)
 #include "../audio/drivers/ps3_audio.c"
 #elif defined(XENON)
@@ -1399,11 +1379,7 @@ MIDI
 DRIVERS
 ============================================================ */
 #ifdef HAVE_MODELINE
-#include "../gfx/modeline/modeline_core.c"
-#include "../gfx/modeline/modeline_monitor.c"
-#include "../gfx/modeline/modeline_list.c"
-#include "../gfx/modeline/modeline_ini.c"
-#include "../gfx/modeline/modeline_edid.c"
+#include "../gfx/modeline/modeline.c"
 #include "../gfx/video_crt_switch.c"
 #ifdef _WIN32
 #include "../gfx/display_servers/win32_modeline_resync.c"
@@ -1416,14 +1392,10 @@ DRIVERS
 #include "../gfx/gfx_display.c"
 #include "../gfx/gfx_instrument.c"
 #include "../gfx/gfx_surface.c"
-#include "../gfx/gfx_surface_player.c"
 #include "../gfx/gfx_thumbnail.c"
 #include "../gfx/gfx_thumbnail_match.c"
 #include "../gfx/gfx_thumbnail_results.c"
-#include "../gfx/gfx_media_controls.c"
-#include "../gfx/gfx_media_display.c"
-#include "../gfx/gfx_media_player.c"
-#include "../gfx/gfx_media_cpu.c"
+#include "../gfx/gfx_media.c"
 #include "../gfx/gfx_anim_preview.c"
 
 /* rflac is used by the audio mixer (HAVE_RFLAC) and by the CHD FLAC
@@ -1530,6 +1502,7 @@ CORES
 #endif
 #include "../gfx/gfx_music_visualizer.c"
 #include "../gfx/gfx_music_player.c"
+#include "../gfx/gfx_music_gpu.c"
 #endif
 #ifdef HAVE_FFMPEG
 #include "../cores/libretro-ffmpeg/ffmpeg_core.c"
@@ -1704,6 +1677,7 @@ RETROARCH
 ============================================================ */
 #include "../retroarch.c"
 #include "../runloop.c"
+#include "../core_instance.c"
 #include "../calendar_time.c"
 #ifdef HAVE_RUNAHEAD
 #include "../runahead.c"
@@ -1765,26 +1739,13 @@ RECORDING
 #include "../record/record_audio_tap.c"
 #include "../record/record_aac_probe.c"
 #include "../record/record_mp4_audio_edit.c"
-#include "../record/record_mediacodec_encoder.c"
+#include "../record/record_mediacodec.c"
 #include "../record/record_mux_mediacodec.c"
-#include "../record/record_mediacodec_worker.c"
-#include "../record/record_mediacodec_surface.c"
 #include "../record/record_mediacodec_file.c"
-#include "../record/record_mediacodec_file_edit.c"
 #include "../record/record_session_mediacodec.c"
 #include "../record/record_dispatch_mediacodec.c"
 #include "../record/record_gpu_dispatch_mediacodec.c"
-#include "../record/record_mediacodec_gpu_worker.c"
-#include "../record/record_android_capture_config.c"
-#include "../record/record_android_capture_request.c"
-#include "../record/record_android_capture_images.c"
-#include "../record/record_android_capture_submit.c"
-#include "../record/record_android_capture_pipe.c"
-#include "../record/record_android_capture_pool.c"
-#include "../record/record_android_capture_ops.c"
-#include "../record/record_android_capture_egl.c"
-#include "../record/record_android_capture_gl.c"
-#include "../record/record_android_capture_draw.c"
+#include "../record/record_android_capture.c"
 #ifndef HAVE_PYROWAVE
 #include "../record/record_gpu_queue.c"
 #endif
@@ -1820,12 +1781,7 @@ RECORDING
 #include "../libretro-common/formats/pyrowave/rpyrowave_stream.c"
 #include "../libretro-common/net/rpyrowave_socket.c"
 #include "../record/record_gpu_queue.c"
-#include "../record/record_pyrowave_pcm.c"
-#include "../record/record_pyrowave_clock.c"
-#include "../record/record_pyrowave_audio_clock.c"
-#include "../record/record_pyrowave_session.c"
-#include "../record/record_pyrowave_connection.c"
-#include "../record/record_pyrowave_dispatch.c"
+#include "../record/record_pyrowave_core.c"
 #include "../record/record_pyrowave_source.c"
 #include "../record/record_pyrowave_source_d3d12.c"
 #include "../record/record_pyrowave_source_d3d11.c"
@@ -1908,16 +1864,7 @@ NETPLAY
 #include "../libretro-common/net/net_resolve.c"
 #include "../libretro-common/net/net_http.c"
 #ifdef HAVE_RTMP
-#include "../libretro-common/net/net_rtmp_chunk.c"
-#include "../libretro-common/net/net_rtmp_command.c"
-#include "../libretro-common/net/net_rtmp_control.c"
-#include "../libretro-common/net/net_rtmp_handshake.c"
-#include "../libretro-common/net/net_rtmp_publish.c"
-#include "../libretro-common/net/net_rtmp_receive.c"
-#include "../libretro-common/net/net_rtmp_reply.c"
-#include "../libretro-common/net/net_rtmp_session.c"
-#include "../libretro-common/net/net_rtmp_socket.c"
-#include "../libretro-common/net/net_rtmp_client.c"
+#include "../libretro-common/net/net_rtmp.c"
 #endif
 #ifdef HAVE_IFINFO
 #include "../libretro-common/net/net_ifinfo.c"
@@ -2021,9 +1968,6 @@ MENU
 #include "../menu/menu_driver.c"
 #include "../menu/menu_timedate.c"
 #include "../libretro-common/formats/subtitle/rsubtitle_vtt.c"
-#include "../libretro-common/formats/subtitle/rsubtitle_vtt_css.c"
-#include "../libretro-common/formats/subtitle/rsubtitle_vtt_css_tree.c"
-#include "../libretro-common/formats/subtitle/rsubtitle_vtt_selector.c"
 #include "../libretro-common/formats/subtitle/rsubtitle_srt.c"
 #include "../tasks/task_subtitle.c"
 #include "../gfx/gfx_media_subtitle.c"

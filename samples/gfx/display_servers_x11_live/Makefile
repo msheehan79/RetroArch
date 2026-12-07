@@ -8,15 +8,13 @@ TARGET := display_servers_x11_live_test
 # RandR shim silently drops created modes and is not a valid target.
 REPO_ROOT := ../../..
 
+# The display piece of gfx_media.c
+CFLAGS += -DGFX_MEDIA_ONLY -DGFX_MEDIA_WITH_DISPLAY
 SOURCES := display_servers_x11_live_test.c \
            $(REPO_ROOT)/gfx/display_servers/dispserv_x11.c \
-           $(REPO_ROOT)/gfx/gfx_media_display.c \
+           $(REPO_ROOT)/gfx/gfx_media.c \
            $(REPO_ROOT)/gfx/common/xinerama_common.c \
-           $(REPO_ROOT)/gfx/modeline/modeline_core.c \
-           $(REPO_ROOT)/gfx/modeline/modeline_monitor.c \
-           $(REPO_ROOT)/gfx/modeline/modeline_list.c \
-           $(REPO_ROOT)/gfx/modeline/modeline_edid.c \
-           $(REPO_ROOT)/gfx/modeline/modeline_ini.c \
+           $(REPO_ROOT)/gfx/modeline/modeline.c \
            $(REPO_ROOT)/libretro-common/compat/compat_strl.c
 
 # MODELINE_STANDALONE keeps the engine off verbosity.h and the

@@ -106,12 +106,16 @@ jobs:
           set -eu
           bin="$MEDIA_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
           unity="$RUNNER_TEMP/android-record-unity.c"
-          : > "$unity"
-          for source in gfx/common/mediacodec_inventory.c record/record_mediacodec_encoder.c \
-              record/record_mux_mediacodec.c record/record_mediacodec_worker.c \
-              record/record_mediacodec_surface.c record/record_android_capture_images.c \
-              record/record_android_capture_submit.c record/record_android_capture_gl.c \
-              record/record_android_capture_draw.c record/record_mediacodec_gpu_worker.c \
+          # The unity takes the pieces of record_android_capture.c and
+          # record_mediacodec.c it took as files before they were joined.
+          printf '%s\n' '#define RECORD_ANDROID_CAPTURE_ONLY' '#define RECORD_ANDROID_CAPTURE_WITH_IMAGES' \
+            '#define RECORD_ANDROID_CAPTURE_WITH_SUBMIT' '#define RECORD_ANDROID_CAPTURE_WITH_GL' \
+            '#define RECORD_ANDROID_CAPTURE_WITH_DRAW' \
+            '#define RECORD_MEDIACODEC_ONLY' '#define RECORD_MEDIACODEC_WITH_ENCODER' \
+            '#define RECORD_MEDIACODEC_WITH_WORKER' '#define RECORD_MEDIACODEC_WITH_SURFACE' \
+            '#define RECORD_MEDIACODEC_WITH_GPU_WORKER' > "$unity"
+          for source in gfx/common/mediacodec_inventory.c record/record_mediacodec.c \
+              record/record_mux_mediacodec.c record/record_android_capture.c \
               record/record_mediacodec_file.c record/record_gpu_queue.c \
               record/record_audio_queue.c libretro-common/queues/retro_spsc.c; do
             printf '#include "%s/%s"\n' "$PWD" "$source" >> "$unity"
@@ -132,9 +136,7 @@ jobs:
                   exit 1
                 fi
                 for source in android_image_queue android_image_ndk mediacodec_session android_frame \
-                    mediacodec_color mediacodec_frame_export vulkan_android_device \
-                    vulkan_android_image vulkan_android_pipeline vulkan_android_sync \
-                    vulkan_android_submit vulkan_android_cache_entry vulkan_android_cache vulkan_android_queue; do
+                    mediacodec_color mediacodec_frame_export vulkan_android vulkan_android_queue; do
                   "$bin/$target$api-clang" $extra -O1 -std=c89 -pedantic -Wall -Wextra -Werror \
                     -Wno-long-long -Wno-c99-extensions -Wno-c11-extensions -Wframe-larger-than=2048 \
                     -DHAVE_THREADS -DHAVE_DYLIB -Ilibretro-common/include -Igfx/include \

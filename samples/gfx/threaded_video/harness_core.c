@@ -787,10 +787,21 @@ RETRO_API void harness_core_fb_access(unsigned a) { harness_fb_access = a; }
 static unsigned harness_stamp;
 /* The number the last frame pushed, not a dupe, carried */
 static unsigned harness_last_pushed;
+/* The number last written to the core's own buffer: a dupe frame
+ * writes it too, so a frame pushed from that buffer earlier now reads
+ * this */
+static unsigned harness_last_written;
+/* Whether the last frame pushed was rendered into a loan */
+static unsigned harness_last_lent;
+/* Frames pushed from the core's own buffer after a declined loan */
+static unsigned harness_fb_declined_pushes;
 RETRO_API void harness_core_stamp(unsigned on)      { harness_stamp = on; }
 RETRO_API unsigned harness_core_last_pushed(void)   { return harness_last_pushed; }
+RETRO_API unsigned harness_core_last_written(void)  { return harness_last_written; }
+RETRO_API unsigned harness_core_last_lent(void)     { return harness_last_lent; }
 RETRO_API unsigned harness_core_fb_granted(void)   { return harness_fb_granted; }
 RETRO_API unsigned harness_core_fb_uncached(void)  { return harness_fb_uncached; }
+RETRO_API unsigned harness_core_fb_declined_pushes(void) { return harness_fb_declined_pushes; }
 
 /* The same switches from the environment, for a core RetroArch loads
  * itself (samples/gfx/menu_wine/swfb.py): HARNESS_CORE_SW_FB as
@@ -898,6 +909,8 @@ void retro_run(void)
          *(uint16_t*)px = (uint16_t)v;
    }
    push = dst;
+   if (dst == frame)
+      harness_last_written = n;
    if (harness_use_fb == 2 && h == H)
    {
       /* Cropped window: CROP_Y rows down and CROP_X pixels in, at the
@@ -911,6 +924,9 @@ void retro_run(void)
    else
    {
       harness_last_pushed = n;
+      harness_last_lent   = dst != frame;
+      if (harness_use_fb && h == H && dst == frame)
+         harness_fb_declined_pushes++;
       video_cb(push, out_w, out_h, pitch);
    }
 }

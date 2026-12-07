@@ -61,6 +61,7 @@ HAVE_PATCH = 1
 HAVE_CHEATS = 1
 HAVE_RUNAHEAD = 1
 HAVE_NETWORKING = 1
+HAVE_NETWORKGAMEPAD = 1
 HAVE_IFINFO = 1
 HAVE_NETPLAYDISCOVERY = 1
 HAVE_CHEEVOS = 1
@@ -88,6 +89,8 @@ HAVE_LIBNX = 1
 HAVE_OPENGL = 1
 HAVE_OPENGLES = 1
 HAVE_OPENGLES3 = 1
+HAVE_OPENGLES3_1 ?= 1
+HAVE_OPENGLES3_2 ?= 1
 HAVE_VULKAN = 1
 # the Vulkan driver is built on the slang shader runtime; rslc compiles slang
 # without glslang or SPIRV-Cross
@@ -95,6 +98,10 @@ HAVE_SLANG = 1
 HAVE_RSLC = 1
 HAVE_LANGEXTRA = 1
 HAVE_GFX_WIDGETS = 1
+
+ifeq ($(HAVE_NETWORKGAMEPAD), 1)
+   DEFINES += -DHAVE_NETWORKGAMEPAD
+endif
 
 ifeq ($(HAVE_OPENGL), 1)
   HAVE_EGL = 1
@@ -112,10 +119,23 @@ else
   HAVE_OZONE = 0
 endif
 
+ifeq ($(HAVE_OPENGLES3_1),1)
+  DEFINES += -DHAVE_OPENGLES3_1
+endif
+ifeq ($(HAVE_OPENGLES3_2),1)
+  DEFINES += -DHAVE_OPENGLES3_2
+endif
+
 include Makefile.common
 BLACKLIST :=
 
 OBJ := $(filter-out $(BLACKLIST),$(OBJ))
+
+# Switch 2 crash handler
+ifeq ($(DEBUG),1)
+  DEFINES += -DDEBUG
+  OBJ += os/libnx/crash_handler.o
+endif
 
 BUILD := build
 SOURCES := $(CURDIR)/source
@@ -166,7 +186,10 @@ endif
 # add things from Makefile.common
 CFLAGS += $(DEF_FLAGS)
 
-LIBS := -lswresample -lavformat -lavcodec -lavutil -lswscale -lstdc++ -lbz2 -lpng -lz -lnx -lvpx -lopus -llzma -lnx -lm
+# libkaihen is only weakly referenced, which never pulls an archive member,
+# so it is linked whole; it sits ahead of the last -lnx so its own libnx
+# references resolve.
+LIBS := -lswresample -lavformat -lavcodec -lavutil -lswscale -lstdc++ -lbz2 -lpng -lz -lnx -lvpx -lopus -llzma -Wl,--whole-archive -lkaihen -Wl,--no-whole-archive -lnx -lm
 
 ifeq ($(HAVE_OPENGL), 1)
   LIBS := -lGLESv2 -lEGL -lglapi -ldrm_nouveau $(LIBS)

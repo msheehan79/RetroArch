@@ -22,6 +22,7 @@
 #include <boolean.h>
 #include <retro_common_api.h>
 #include <formats/image.h>
+#include <formats/video_player.h>
 
 #include "video_driver.h"
 #ifdef HAVE_THREADS
@@ -403,6 +404,14 @@ unsigned gfx_surface_submit_named(gfx_surface_t **slots, unsigned n,
 bool gfx_surface_submit_path(gfx_surface_t *s, const char *path,
       bool supports_rgba);
 
+/* gfx_surface_submit_path for an image shown no larger than @cap on
+ * its longer edge: one larger is decoded straight to that size where
+ * its decoder streams rows, and reduced where not (the thumbnails'
+ * task_push_image_load cap), so the full-size image is never made or
+ * uploaded. 0: the image whole. */
+bool gfx_surface_submit_path_capped(gfx_surface_t *s, const char *path,
+      bool supports_rgba, unsigned cap);
+
 /* Upload @src. For a surface made by gfx_surface_new_static. The
  * pixels must stay valid until the call has returned (DONE, FAILED,
  * BUSY) or, for QUEUED, until the completion: hand them over through
@@ -533,6 +542,85 @@ bool gfx_surface_free_adopt_payload(gfx_surface_t *s, void *payload,
  * a new one, or the surface freed - so a handle taken with
  * GFX_SURFACE_HANDLE() and kept is to be taken again once it moves. */
 unsigned gfx_surface_retired(void);
+
+/* A video_player whose frames go to a gfx_surface: decoded into the
+ * surface's slots and submitted from there, a dropped frame sent again
+ * when the surface gives its slot back. The surface stays the
+ * consumer's - it makes it, draws it and frees it - and the player
+ * finds it through the consumer's pointer, so a replaced surface is
+ * picked up. Main thread. */
+
+/* gfx_surface_player_new flag, beside the video_player ones: frames
+ * decoded on the GPU are taken, into a surface asked for with no slots
+ * in IMAGE_PIXFMT_NV12 (gfx_surface_new_import). */
+#define GFX_SURFACE_PLAYER_GPU (1u << 16)
+/* The consumer retains the decoder until stop succeeds, including a
+ * queued canvas upload, and forwards releases after retirement. */
+#define GFX_SURFACE_PLAYER_HOLD_CANVAS (1u << 17)
+
+typedef struct gfx_surface_player_cbs
+{
+   void *user;
+   void *feed_user;
+   /* The surface for @num_slots slots of @dims in @pixfmt, made or
+    * reused; NULL: asked again on a later frame. No slots in
+    * IMAGE_PIXFMT_NV12: an imported surface (GFX_SURFACE_PLAYER_GPU). */
+   gfx_surface_t *(*surface)(void *user, unsigned dims,
+         unsigned num_slots, uint32_t pixfmt);
+   /* A frame has reached the texture. */
+   void (*shown)(void *user, gfx_surface_t *s);
+   /* Optional, on the decoding thread before each decode; false ends
+    * the playback. */
+   bool (*feed)(void *user);
+} gfx_surface_player_cbs_t;
+
+typedef struct gfx_surface_player
+{
+   video_player_t *vp;
+   void *stream;              /* borrowed, as the player's */
+   void **surface;            /* the consumer's gfx_surface_t pointer */
+   gfx_surface_player_cbs_t cb;
+   enum image_type_enum type;
+   uint32_t hw_output_pixfmt;
+   unsigned hw_slot;          /* the player's job a queued GPU frame is */
+   bool hold_canvas;
+   bool rgba;
+   bool threaded;             /* two slots, decoded on the worker */
+   bool hw_confirmed;         /* renderer accepted at least one GPU picture */
+   bool hw_resent;            /* the frame in flight was sent again */
+   /* gfx_surface_player_set_cap: the longest side the frames are
+    * drawn at, 0 none.  With it, a larger 8-bit 4:2:0 frame is decoded
+    * as its planes into downscale_yuv[] and made the drawn size - into
+    * pixels through downscale_out_planes, or into planes for a driver
+    * that takes them (downscale_src_dims the frame's size, 0 otherwise). */
+   unsigned downscale_cap;
+   unsigned downscale_src_dims;
+   uint8_t *downscale_yuv[2];
+   uint8_t *downscale_out_planes; /* the planes at the drawn size */
+} gfx_surface_player_t;
+
+/* Plays @stream (borrowed) into the surface *@surface names. Main thread;
+ * snapshots the hardware-decode setting for this player's lifetime. */
+gfx_surface_player_t *gfx_surface_player_new(void *stream,
+      enum image_type_enum type, int loop_count, void **surface,
+      const gfx_surface_player_cbs_t *cb, unsigned flags);
+void gfx_surface_player_free(gfx_surface_player_t *gsp);
+
+/* Before the first poll: the frames are never drawn larger than @cap
+ * on their longest side.  An 8-bit 4:2:0 frame larger than that is
+ * made that size before it goes up - into pixels where the driver
+ * converts no planes itself, into planes that size where it does -
+ * not uploaded at its own; the surface the frames go to is that size.
+ * 0 (the default): each frame at its own size.  Main thread. */
+void gfx_surface_player_set_cap(gfx_surface_player_t *gsp, unsigned cap);
+
+/* The surface's release hook forwards here (@gsp NULL once the player
+ * is gone). A frame the driver dropped is sent again, so the texture
+ * is not left a frame behind; returns true then, and the slot stays
+ * the surface's. A GPU frame dropped and not sent again goes back to
+ * its decoder. */
+bool gfx_surface_player_release(gfx_surface_player_t *gsp,
+      gfx_surface_t *s, unsigned slot);
 
 RETRO_END_DECLS
 

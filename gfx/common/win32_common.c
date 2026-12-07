@@ -436,8 +436,13 @@ static void d3dkmt_init(void)
 static retro_eventcount_t d3dkmt_vb_tick;
 static retro_eventcount_t d3dkmt_vb_wake;
 static retro_atomic_int_t d3dkmt_vb_count   = RETRO_ATOMIC_INT_INITIALIZER(0);
-/* low 32 bits of the latest one's time */
+#ifdef RETRO_ATOMIC_HAS_64
+/* the latest one's time, whole */
+static retro_atomic_64_t  d3dkmt_vb_at64;
+#else
+/* low 32 bits of the latest one's time, widened by a reading */
 static retro_atomic_int_t d3dkmt_vb_at      = RETRO_ATOMIC_INT_INITIALIZER(0);
+#endif
 static retro_atomic_int_t d3dkmt_vb_asked   = RETRO_ATOMIC_INT_INITIALIZER(0);
 static retro_atomic_int_t d3dkmt_vb_ticking = RETRO_ATOMIC_INT_INITIALIZER(0);
 /* The caller's: 0 not started, 1 running, -1 cannot */
@@ -476,8 +481,12 @@ static void d3dkmt_vblank_thread(void *userdata)
                ? quick + 1 : 0;
             if (quick < 2)
             {
+#ifdef RETRO_ATOMIC_HAS_64
+               retro_atomic_store_release_64(&d3dkmt_vb_at64, (int64_t)now);
+#else
                retro_atomic_store_release_int(&d3dkmt_vb_at,
                      (int)(uint32_t)now);
+#endif
                retro_atomic_store_release_int(&d3dkmt_vb_count,
                      n ? n : 1);
                retro_atomic_store_release_int(&d3dkmt_vb_ticking, 1);
@@ -504,7 +513,10 @@ unsigned d3dkmt_vblank_wait(unsigned seen, unsigned timeout_us,
 {
 #ifdef HAVE_THREADS
    unsigned n;
-   retro_time_t now, left;
+   retro_time_t left;
+#ifndef RETRO_ATOMIC_HAS_64
+   retro_time_t now;
+#endif
    cpu_features_bound_t bound;
    if (d3dkmt_vb_state <= 0)
    {
@@ -541,10 +553,14 @@ unsigned d3dkmt_vblank_wait(unsigned seen, unsigned timeout_us,
       }
       retro_eventcount_commit_wait_timeout(&d3dkmt_vb_tick, key, left);
    }
-   /* The one clock reading: the vblank's 32-bit stamp widened to it */
+#ifdef RETRO_ATOMIC_HAS_64
+   *at = (retro_time_t)retro_atomic_load_acquire_64(&d3dkmt_vb_at64);
+#else
+   /* The vblank's 32-bit stamp widened to a reading */
    now = cpu_features_get_time_usec();
    *at = now - (retro_time_t)(uint32_t)((uint32_t)now
          - (uint32_t)retro_atomic_load_acquire_int(&d3dkmt_vb_at));
+#endif
    return n;
 #else
    return 0;
@@ -2474,14 +2490,24 @@ bool win32_video_window_open(HWND hwnd)
           && GetPropA(hwnd, WIN32_VIDEO_WINDOW_OPEN);
 }
 
-/* Windows moves windows as the displays change: not the user's */
+/* Windows moves windows as the displays change: not the user's. Each
+ * is placed again at the next poll, as its settings have it on the
+ * displays as they are now: a fullscreen one covers its rotated or
+ * resized monitor, a windowed one comes back onto a work area. A
+ * maximised one Windows keeps filling its monitor itself. */
 static void win32_video_windows_unsettled(void)
 {
    unsigned i;
    retro_time_t now = cpu_features_get_time_usec();
    for (i = 1; i < RETRO_VIDEO_VIEWS_MAX; i++)
-      if (win32_video_windows[i] && !win32_video_windows[i]->common.closed)
-         video_window_unsettled(&win32_video_windows[i]->common, now);
+   {
+      win32_video_window_t *state = win32_video_windows[i];
+      if (!state || state->common.closed)
+         continue;
+      video_window_unsettled(&state->common, now);
+      if (!state->destroyed && !IsZoomed(state->hwnd))
+         state->apply = true;
+   }
 }
 
 /* The main window's rule for the IME, on the same thread */
@@ -2714,6 +2740,66 @@ static BOOL CALLBACK win32_video_window_monitor(HMONITOR hm,
    return TRUE;
 }
 
+/* GetPointerDevices() (Windows 8): POINTER_DEVICE_INFO, as the SDK has
+ * it, where older ones have none */
+typedef struct
+{
+   DWORD    displayOrientation;
+   HANDLE   device;
+   DWORD    pointerDeviceType;
+   HMONITOR monitor;
+   ULONG    startingCursorId;
+   USHORT   maxActiveContacts;
+   WCHAR    productString[520];
+} win32_pointer_device_info_t;
+typedef BOOL (WINAPI *win32_get_pointer_devices_t)(UINT32*,
+      win32_pointer_device_info_t*);
+/* POINTER_DEVICE_TYPE_INTEGRATED_PEN and _TOUCH: on a monitor */
+#define WIN32_POINTER_DEVICE_INTEGRATED_PEN 1
+#define WIN32_POINTER_DEVICE_TOUCH          3
+#define WIN32_POINTER_DEVICES_MAX           16
+
+/* Each of @count monitors in @all that a touch screen or a pen
+ * digitizer is on marked touch in @list; none before Windows 8 */
+static void win32_video_monitors_touch(video_window_display_t *list,
+      const HMONITOR *all, unsigned count)
+{
+   static win32_get_pointer_devices_t get_devices;
+   static bool tried;
+   win32_pointer_device_info_t *devices;
+   UINT32 n = 0;
+   UINT32 d;
+   unsigned i;
+   if (!tried)
+   {
+      HMODULE user32 = GetModuleHandle("user32.dll");
+      tried          = true;
+      if (user32)
+         get_devices = (win32_get_pointer_devices_t)GetProcAddress(user32,
+               "GetPointerDevices");
+   }
+   if (!get_devices || !get_devices(&n, NULL) || !n)
+      return;
+   if (n > WIN32_POINTER_DEVICES_MAX)
+      n = WIN32_POINTER_DEVICES_MAX;
+   /* Not on the stack: over a kilobyte each */
+   if (!(devices = (win32_pointer_device_info_t*)
+            calloc(n, sizeof(*devices))))
+      return;
+   if (get_devices(&n, devices))
+      for (d = 0; d < n; d++)
+      {
+         if (     devices[d].pointerDeviceType != WIN32_POINTER_DEVICE_TOUCH
+               && devices[d].pointerDeviceType
+                  != WIN32_POINTER_DEVICE_INTEGRATED_PEN)
+            continue;
+         for (i = 0; i < count; i++)
+            if (all[i] == devices[d].monitor)
+               list[i].touch = true;
+      }
+   free(devices);
+}
+
 /* The monitors for the screens' Display setting, in the order the
  * windows' monitor setting counts them (win32_video_window_place()).
  * Enumerated only when dirty; else only the main window's is found
@@ -2775,10 +2861,13 @@ static void win32_video_monitors_publish(void)
             w = info.rcMonitor.right  - info.rcMonitor.left;
             h = info.rcMonitor.bottom - info.rcMonitor.top;
             strlcpy(display->name, info.szDevice, sizeof(display->name));
+            display->pos = VIDEO_POS_PACK(info.rcMonitor.left,
+                  info.rcMonitor.top);
          }
          if (VIDEO_SCALE_FITS(w, h))
             display->dims = VIDEO_SCALE_PACK(w, h);
       }
+      win32_video_monitors_touch(list, monitors.all, count);
       win32_display_config_connectors(list, count);
       if (     win32_video_monitors_published
             && count == was_count
@@ -4235,8 +4324,8 @@ void win32_setup_pixel_format(HDC hdc, bool supports_gl)
     * (1.0 = 80 nits). */
    if (supports_gl)
    {
-      settings_t *settings = config_get_ptr();
-      if (settings && settings->uints.video_hdr_mode > 0)
+      unsigned hdr_mode = video_driver_hdr_main()->mode;
+      if (hdr_mode > 0)
       {
          if (win32_display_hdr_active(WindowFromDC(hdc)))
          {
@@ -4253,7 +4342,7 @@ void win32_setup_pixel_format(HDC hdc, bool supports_gl)
                {
                   win32_scrgb_backbuffer = true;
                   RARCH_LOG("[Win32] Using FP16 scRGB backbuffer for HDR.\n");
-                  if (settings->uints.video_hdr_mode == 1)
+                  if (hdr_mode == 1)
                      RARCH_LOG("[Win32] OpenGL HDR output is scRGB-only; HDR10 setting maps to scRGB.\n");
                   return;
                }
@@ -4296,7 +4385,6 @@ void win32_setup_pixel_format(HDC hdc, bool supports_gl)
 static bool win32_window_pixel_format_fits(HWND hwnd)
 {
    PIXELFORMATDESCRIPTOR pfd = {0};
-   settings_t *settings      = config_get_ptr();
    HDC hdc                   = GetDC(hwnd);
    int cur, want             = 0;
 
@@ -4306,8 +4394,7 @@ static bool win32_window_pixel_format_fits(HWND hwnd)
    if (cur)
    {
 #if !defined(_XBOX) && (defined(HAVE_OPENGL) || defined(HAVE_OPENGL_CORE) || defined(HAVE_OPENGL1))
-      if (     settings
-            && settings->uints.video_hdr_mode > 0
+      if (     video_driver_hdr_main()->mode > 0
             && win32_display_hdr_active(hwnd))
          want          = win32_try_scrgb_pixel_format(hdc);
 #endif

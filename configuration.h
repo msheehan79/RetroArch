@@ -307,12 +307,15 @@ typedef struct settings
       unsigned video_rotation;
       unsigned video_stereo_mode;
       unsigned video_screen_layout;
+      unsigned video_split_screens;
+      unsigned video_split_gap;
 #ifdef HAVE_VIDEO_WINDOWS
       unsigned video_screen_window_pos[RETRO_VIDEO_VIEWS_MAX];
       unsigned video_screen_window_dims[RETRO_VIDEO_VIEWS_MAX];
       unsigned video_menu_follows;
       unsigned video_notifications_window;
       unsigned video_blank_unused_screens;
+      unsigned video_hdr_display_mode[VIDEO_HDR_DISPLAYS_MAX];
 #endif
       unsigned video_openxr_refresh_rate;
       unsigned video_openxr_controllers;
@@ -369,6 +372,7 @@ typedef struct settings
       unsigned menu_thumbnail_preview_threads;
       unsigned media_player_seek_seconds;
       unsigned media_player_controls_timeout;
+      unsigned media_player_visualizer_resolution;
       unsigned menu_rgui_thumbnail_downscaler;
       unsigned menu_rgui_thumbnail_delay;
       unsigned menu_rgui_color_theme;
@@ -378,6 +382,7 @@ typedef struct settings
       unsigned menu_xmb_layout;
       unsigned menu_xmb_shader_pipeline;
       unsigned menu_xmb_alpha_factor;
+      unsigned menu_xmb_ribbon_opacity;
       unsigned menu_xmb_current_menu_icon;
       unsigned menu_xmb_theme;
       unsigned menu_xmb_color_theme;
@@ -635,6 +640,11 @@ typedef struct settings
       float video_hdr_menu_nits;
       float video_hdr_paper_white_nits;
       float video_hdr_max_nits;
+#ifdef HAVE_VIDEO_WINDOWS
+      /* 0 follows Video > HDR */
+      float video_hdr_display_paper_white_nits[VIDEO_HDR_DISPLAYS_MAX];
+      float video_hdr_display_menu_nits[VIDEO_HDR_DISPLAYS_MAX];
+#endif
       float video_openxr_distance;
       float video_openxr_width;
 
@@ -697,6 +707,7 @@ typedef struct settings
       float input_analog_sensitivity;
       float input_sensor_accelerometer_sensitivity;
       float input_sensor_gyroscope_sensitivity;
+      float desktop_menu_quick_menu_opacity;
 #ifdef _3DS
       float bottom_font_scale;
 #endif
@@ -854,6 +865,7 @@ typedef struct settings
       bool input_overlay_enable;
       bool input_overlay_enable_autopreferred;
       bool input_overlay_behind_menu;
+      bool input_overlay_touch_screen;
       bool input_overlay_hide_in_menu;
       bool input_overlay_hide_when_gamepad_connected;
       bool input_overlay_show_mouse_cursor;
@@ -997,6 +1009,7 @@ typedef struct settings
       bool menu_xmb_ribbon_particles_enable;
       bool menu_xmb_show_horizontal_list;
       bool menu_xmb_show_title_header;
+      bool menu_xmb_title_icons;
       bool menu_xmb_entry_icons;
       bool menu_xmb_switch_icons;
       bool menu_xmb_vertical_thumbnails;
@@ -1031,6 +1044,7 @@ typedef struct settings
       bool settings_show_file_browser;
       bool settings_show_frame_throttle;
       bool settings_show_recording;
+      bool settings_show_camera;
       bool settings_show_onscreen_display;
       bool settings_show_user_interface;
       bool settings_show_ai_service;
@@ -1112,6 +1126,7 @@ typedef struct settings
       bool desktop_menu_enable;
       bool desktop_menu_suggest_loaded_core_first;
       bool desktop_menu_save_last_tab;
+      bool desktop_menu_toggle_cycle;
       bool desktop_menu_save_geometry;
       bool desktop_menu_save_dock_positions;
       bool desktop_menu_show_welcome_screen;
@@ -1159,6 +1174,7 @@ typedef struct settings
       bool media_player_crt_switch;
       bool media_player_refresh_rate;
       bool media_player_subtitles;
+      bool media_player_visualizer_lod;
 
       /* Bundle */
       bool bundle_finished;
@@ -1468,6 +1484,11 @@ typedef struct settings
       char video_screen_display[RETRO_VIDEO_VIEWS_MAX][64];
       /* The menu's display when it follows no screen; empty for Auto */
       char video_menu_display[64];
+      /* Each HDR slot's display, by video_windows_display_key(); empty
+       * when the slot is free */
+      char video_hdr_display_name[VIDEO_HDR_DISPLAYS_MAX][64];
+      /* The main window's display, as last seen */
+      char video_hdr_main_display[64];
 #endif
 
       char youtube_stream_key[PATH_MAX_LENGTH];

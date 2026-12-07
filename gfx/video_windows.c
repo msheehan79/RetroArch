@@ -17,6 +17,7 @@
 
 #include <retro_miscellaneous.h>
 
+#include "video_defines.h"
 #include "video_windows.h"
 
 void video_windows_plan(const video_views_map_t *map,
@@ -39,7 +40,13 @@ void video_windows_plan(const video_views_map_t *map,
       else if (mode == VIDEO_WINDOW_HIDDEN)
          out->hidden_mask |= bit;
       else if (separate && supported && !(forced_attached & bit))
+      {
          out->separate_mask |= bit;
+         /* Both: in the main window too */
+         if (route ? (route->main_screens & bit) != 0
+               : (settings && settings[s].both))
+            out->main_mask |= bit;
+      }
       else
          out->main_mask |= bit;
    }
@@ -223,6 +230,32 @@ static unsigned video_windows_place_auto(const video_windows_place_in_t *in,
    return def ? def : own;
 }
 
+/* Screen @s's display when Both: Auto's unless that is RetroArch's own
+ * (@own), else the first other one it may go on, a built-in panel before
+ * a monitor; @own where there is none */
+static unsigned video_windows_place_both(const video_windows_place_in_t *in,
+      unsigned own, unsigned first, unsigned s)
+{
+   unsigned i;
+   unsigned panel = 0;
+   unsigned other = 0;
+   unsigned d     = video_windows_place_auto(in, own, first, s);
+   if (d != own)
+      return d;
+   for (i = 0; i < in->count && i < VIDEO_WINDOW_DISPLAYS_MAX; i++)
+   {
+      const video_window_display_t *e = &in->displays[i];
+      if (!video_windows_place_eligible(e) || e->ordinal == own)
+         continue;
+      if (     !panel && e->physical
+            && e->type == VIDEO_WINDOW_TYPE_INTERNAL)
+         panel = e->ordinal;
+      if (!other)
+         other = e->ordinal;
+   }
+   return panel ? panel : other ? other : own;
+}
+
 /* Screen @s's display by its setting, 0 when Off */
 static unsigned video_windows_place_screen(
       const video_windows_place_in_t *in, unsigned own, unsigned first,
@@ -232,6 +265,8 @@ static unsigned video_windows_place_screen(
    unsigned d      = 0;
    if (!strcmp(key, VIDEO_WINDOW_DISPLAY_OFF))
       return 0;
+   if (!strcmp(key, VIDEO_WINDOW_DISPLAY_BOTH))
+      return video_windows_place_both(in, own, first, s);
    if (*key)
       d = video_windows_named(in->displays, in->count, key);
    return d ? d : video_windows_place_auto(in, own, first, s);
@@ -289,6 +324,18 @@ void video_windows_resolve(const video_window_display_t *displays,
          out->main_screens |= bit;
          continue;
       }
+      /* Both: a window of its own on Auto's monitor, and the main
+       * window */
+      if (!strcmp(key, VIDEO_WINDOW_DISPLAY_BOTH))
+      {
+         bool saved     = settings && settings[s].dims
+            && settings[s].pos_set;
+         out->screens      |= bit;
+         out->main_screens |= bit;
+         out->both         |= bit;
+         out->target[s]     = saved ? 0 : automatic;
+         continue;
+      }
       if (*key && count)
          named = video_windows_named(displays, count, key);
       if (named)
@@ -323,10 +370,66 @@ unsigned video_windows_spare_window(unsigned separate_mask,
    return 0;
 }
 
+/* The monitor screen @s's own window is on, as routed in @r: its
+ * Display's or Auto's, else the one its saved bounds' centre is on; 0
+ * where none is known */
+static unsigned video_windows_monitor_of(
+      const video_window_display_t *displays, unsigned count,
+      const video_window_settings_t *settings,
+      const video_windows_route_t *r, unsigned s)
+{
+   unsigned i;
+   int cx, cy;
+   if (r->target[s])
+      return r->target[s];
+   if (!settings || !settings[s].pos_set || !settings[s].dims)
+      return 0;
+   cx = VIDEO_POS_X(settings[s].pos)
+      + (int)VIDEO_SCALE_W(settings[s].dims) / 2;
+   cy = VIDEO_POS_Y(settings[s].pos)
+      + (int)VIDEO_SCALE_H(settings[s].dims) / 2;
+   for (i = 0; i < count; i++)
+   {
+      int x = VIDEO_POS_X(displays[i].pos);
+      int y = VIDEO_POS_Y(displays[i].pos);
+      if (     displays[i].dims
+            && cx >= x && cx < x + (int)VIDEO_SCALE_W(displays[i].dims)
+            && cy >= y && cy < y + (int)VIDEO_SCALE_H(displays[i].dims))
+         return displays[i].ordinal;
+   }
+   return 0;
+}
+
+unsigned video_windows_overlay_window(const video_window_display_t *displays,
+      unsigned count, const video_window_settings_t *settings,
+      const video_windows_route_t *r, unsigned num_screens)
+{
+   unsigned i, s;
+   unsigned own = 0;
+   if (!displays || !r->monitors)
+      return 0;
+   for (i = 0; i < count; i++)
+      if (displays[i].own)
+         own = displays[i].ordinal;
+   for (s = 1; s < num_screens && s < RETRO_VIDEO_VIEWS_MAX; s++)
+   {
+      unsigned m;
+      if (!(r->screens & (1u << s)))
+         continue;
+      m = video_windows_monitor_of(displays, count, settings, r, s);
+      if (!m || m == own)
+         continue;
+      for (i = 0; i < count; i++)
+         if (displays[i].ordinal == m && displays[i].touch)
+            return s;
+   }
+   return 0;
+}
+
 bool video_windows_offer_main(const video_window_display_t *displays,
       unsigned count)
 {
-#ifdef ANDROID
+#ifdef VIDEO_WINDOWS_PLACED
    return false;
 #else
    return !count || !displays || displays[0].monitor;
@@ -339,7 +442,7 @@ bool video_windows_display_own(const video_window_display_t *displays,
    if (     !strcmp(key, VIDEO_WINDOW_DISPLAY_OFF)
          || !strcmp(key, VIDEO_WINDOW_DISPLAY_MAIN))
       return false;
-   if (screen)
+   if (screen || !strcmp(key, VIDEO_WINDOW_DISPLAY_BOTH))
       return true;
    /* Game Screen 1 on a monitor not listed stays in the main window */
    return key[0] && displays
@@ -362,7 +465,12 @@ static bool video_windows_place_targets(const video_windows_place_in_t *in,
    if (!r->own)
       return false;
    for (s = 0; s < RETRO_VIDEO_VIEWS_MAX; s++)
+   {
       want[s] = video_windows_place_screen(in, r->own, s ? want[0] : 0, s);
+      if (     in->screen_display
+            && !strcmp(in->screen_display[s], VIDEO_WINDOW_DISPLAY_BOTH))
+         r->both |= 1u << s;
+   }
    for (s = 0; s < screens; s++)
       r->target[s] = want[s];
    /* A game without a map is shown even when its screen is Off */
@@ -371,8 +479,9 @@ static bool video_windows_place_targets(const video_windows_place_in_t *in,
    if (in->menu_follows < VIDEO_MENU_FOLLOWS_SEPARATE)
    {
       s       = in->menu_follows;
-      r->menu = want[s] ? want[s]
-         : video_windows_place_auto(in, r->own, want[0], s);
+      /* A Both screen's menu stays with the main window's display */
+      r->menu = (want[s] && !(r->both & (1u << s))) ? want[s]
+         : video_windows_place_auto(in, r->own, s ? want[0] : 0, s);
    }
    else
    {
@@ -393,20 +502,45 @@ static bool video_windows_place_free(const video_windows_place_in_t *in,
       && !video_windows_refused(in->displays, in->count, d);
 }
 
+/* Display @d is a built-in touch panel the Presentation may go on:
+ * never a monitor, a cast or Android's default display */
+static bool video_windows_touch_panel(const video_windows_place_in_t *in,
+      unsigned d)
+{
+   unsigned i;
+   for (i = 0; i < in->count && i < VIDEO_WINDOW_DISPLAYS_MAX; i++)
+      if (in->displays[i].ordinal == d)
+         return in->displays[i].physical
+            && in->displays[i].type == VIDEO_WINDOW_TYPE_INTERNAL
+            && video_windows_place_eligible(&in->displays[i])
+            && !in->displays[i].is_default;
+   return false;
+}
+
 /* The Presentation's display: the lowest screen's, else the menu's when
- * @menu is in use */
+ * @menu is in use, else for the overlay (in->overlay) the first free
+ * built-in touch panel */
 static unsigned video_windows_place_pick(const video_windows_place_in_t *in,
       const video_windows_route_t *r, unsigned unable, unsigned host,
       bool menu)
 {
-   unsigned s;
+   unsigned s, i;
    /* A game without a map draws in the main window only */
    if (!in->mapless)
       for (s = 0; s < RETRO_VIDEO_VIEWS_MAX; s++)
          if (video_windows_place_free(in, unable, host, r->target[s]))
             return r->target[s];
-   return (menu && video_windows_place_free(in, unable, host, r->menu))
-      ? r->menu : 0;
+   if (menu && video_windows_place_free(in, unable, host, r->menu))
+      return r->menu;
+   if (in->overlay)
+      for (i = 0; i < in->count && i < VIDEO_WINDOW_DISPLAYS_MAX; i++)
+      {
+         unsigned d = in->displays[i].ordinal;
+         if (     video_windows_place_free(in, unable, host, d)
+               && video_windows_touch_panel(in, d))
+            return d;
+      }
+   return 0;
 }
 
 /* The Presentation, what each window shows and the logo, with the main
@@ -430,7 +564,12 @@ static void video_windows_place_route(const video_windows_place_in_t *in,
       if (lowest == RETRO_VIDEO_VIEWS_MAX)
          lowest = s;
       if (!in->mapless && r->display && r->target[s] == r->display)
+      {
          r->screens      |= 1u << s;
+         /* Both: in the main window too */
+         if (r->both & (1u << s))
+            r->main_screens |= 1u << s;
+      }
       else
          r->main_screens |= 1u << s;
    }
@@ -439,7 +578,8 @@ static void video_windows_place_route(const video_windows_place_in_t *in,
       r->ui |= VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_MENU);
    menu_main = !(r->ui & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_MENU));
    /* Notifications go with the menu while it is open or RetroArch has
-    * a window on its display, else with the game's lowest screen */
+    * a window on its display, else with the game's lowest screen, kept
+    * in the main window while that shows it too (Both) */
    if (     no_game
          || (   in->notifications == VIDEO_NOTIFICATIONS_WITH_MENU
              && (   in->menu_open
@@ -449,8 +589,13 @@ static void video_windows_place_route(const video_windows_place_in_t *in,
       if (!menu_main)
          r->ui |= VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_NOTIFICATIONS);
    }
-   else if (lowest < RETRO_VIDEO_VIEWS_MAX && (r->screens & (1u << lowest)))
+   else if (lowest < RETRO_VIDEO_VIEWS_MAX
+         && (r->screens & ~r->main_screens & (1u << lowest)))
       r->ui |= VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_NOTIFICATIONS);
+   /* The overlay goes with the Presentation on a touch panel */
+   if (     in->overlay && r->display
+         && video_windows_touch_panel(in, r->display))
+      r->ui |= VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_OVERLAY);
    r->logo = !no_game && !in->mapless && !r->main_screens
       && !(in->menu_open && menu_main);
 }
@@ -496,26 +641,103 @@ static unsigned video_windows_place_decide(
 {
    unsigned s;
    if (in->num_screens && in->mapless)
-      return r->target[0];
+      return (r->both & 1u)
+         ? video_windows_place_auto(in, r->own, 0, 0) : r->target[0];
+   /* A Both screen's target is the Presentation's; the main window
+    * shows it wherever it is */
    for (s = 0; s < RETRO_VIDEO_VIEWS_MAX; s++)
-      if (refused & VIDEO_WINDOWS_ORDINAL_BIT(r->target[s]))
+      if (     !(r->both & (1u << s))
+            && (refused & VIDEO_WINDOWS_ORDINAL_BIT(r->target[s])))
          return r->target[s];
    if (refused & VIDEO_WINDOWS_ORDINAL_BIT(r->menu))
       return r->menu;
    for (s = 0; s < RETRO_VIDEO_VIEWS_MAX; s++)
-      if (r->target[s])
+      if (r->target[s] && !(r->both & (1u << s)))
          return r->target[s];
    return r->menu;
 }
 
-void video_windows_place(video_windows_host_t *host,
+/* Whether @in is what the last settled route was placed from */
+static bool video_windows_placed_same(const video_windows_host_t *host,
+      const video_windows_place_in_t *in)
+{
+   unsigned s;
+   if (     !host->placed.valid
+         || in->failed_move
+         || in->count         != host->placed.count
+         || in->num_screens   != host->placed.num_screens
+         || in->shown         != host->placed.shown
+         || in->menu_follows  != host->placed.menu_follows
+         || in->notifications != host->placed.notifications
+         || in->mapless       != host->placed.mapless
+         || in->menu_open     != host->placed.menu_open
+         || in->overlay       != host->placed.overlay
+         || in->fixed         != host->placed.fixed
+         || in->switching     != host->placed.switching
+         || !in->displays
+         || in->count > VIDEO_WINDOW_DISPLAYS_MAX
+         || memcmp(in->displays, host->placed.displays,
+               in->count * sizeof(*in->displays)))
+      return false;
+   if (strcmp(in->menu_display ? in->menu_display : "",
+            host->placed.menu_display))
+      return false;
+   for (s = 0; s < RETRO_VIDEO_VIEWS_MAX; s++)
+      if (strcmp(in->screen_display ? in->screen_display[s] : "",
+               host->placed.screen_display[s]))
+         return false;
+   return true;
+}
+
+/* @src into @dst of VIDEO_WINDOW_DISPLAY_NAME_SIZE, cut to fit; pure
+ * string.h, as the rest of this file */
+static void video_windows_name_copy(char *dst, const char *src)
+{
+   size_t len = src ? strlen(src) : 0;
+   if (len > VIDEO_WINDOW_DISPLAY_NAME_SIZE - 1)
+      len = VIDEO_WINDOW_DISPLAY_NAME_SIZE - 1;
+   memcpy(dst, src ? src : "", len);
+   dst[len] = '\0';
+}
+
+/* Keeps @in as what a settled route was placed from */
+static void video_windows_placed_keep(video_windows_host_t *host,
+      const video_windows_place_in_t *in)
+{
+   unsigned s;
+   host->placed.valid = false;
+   if (!in->displays || in->count > VIDEO_WINDOW_DISPLAYS_MAX)
+      return;
+   memcpy(host->placed.displays, in->displays,
+         in->count * sizeof(*in->displays));
+   video_windows_name_copy(host->placed.menu_display, in->menu_display);
+   for (s = 0; s < RETRO_VIDEO_VIEWS_MAX; s++)
+      video_windows_name_copy(host->placed.screen_display[s],
+            in->screen_display ? in->screen_display[s] : NULL);
+   host->placed.count         = in->count;
+   host->placed.num_screens   = in->num_screens;
+   host->placed.shown         = in->shown;
+   host->placed.menu_follows  = in->menu_follows;
+   host->placed.notifications = in->notifications;
+   host->placed.mapless       = in->mapless;
+   host->placed.menu_open     = in->menu_open;
+   host->placed.overlay       = in->overlay;
+   host->placed.fixed         = in->fixed;
+   host->placed.switching     = in->switching;
+   host->placed.valid         = true;
+}
+
+bool video_windows_place(video_windows_host_t *host,
       const video_windows_place_in_t *in, video_windows_route_t *out)
 {
    unsigned names, settings, refused;
    unsigned move = 0;
    bool event    = false;
+   if (video_windows_placed_same(host, in))
+      return false;
+   host->placed.valid = false;
    if (!video_windows_place_targets(in, out))
-      return;
+      return true;
    names    = video_windows_names_hash(in->displays, in->count);
    settings = video_windows_settings_hash(in);
    refused  = video_windows_refusals(in);
@@ -585,7 +807,7 @@ void video_windows_place(video_windows_host_t *host,
    if (event && !host->moving)
    {
       unsigned d = video_windows_place_decide(in, out, host->refused);
-      if (host->unable & VIDEO_WINDOWS_ORDINAL_BIT(d))
+      if (in->fixed || (host->unable & VIDEO_WINDOWS_ORDINAL_BIT(d)))
          d = out->own;
       host->host = d;
       host->make = 0;
@@ -653,6 +875,10 @@ void video_windows_place(video_windows_host_t *host,
    }
    out->move     = move;
    out->move_seq = move ? host->move_seq : 0;
+   /* Settled: the same inputs place the same route */
+   if (!move && !host->moving && !host->make && !host->keep)
+      video_windows_placed_keep(host, in);
+   return true;
 }
 
 unsigned video_window_title_screen(const video_window_request_t *request)

@@ -59,6 +59,7 @@
 #endif
 
 #include "../common/vulkan_common.h"
+#include "../common/vulkan_surface_format.h"
 #include "../common/spirv_shaders.h"
 #ifdef HAVE_VAAPI
 #include "../common/vaapi_hevc_vulkan_cache.h"
@@ -427,6 +428,14 @@ enum vk_window_flags
    VK_WINDOW_FLAG_CHAINS   = (1 << 7)
 };
 
+/* The HDR pass for one output format: the pass its framebuffers are
+ * made for, a LOAD twin of it, and its pipelines against them */
+struct vk_hdr_handles
+{
+   VkRenderPass clear, keep;
+   VkPipeline hdr_opaque, hdr, stock_rect_hdr;
+};
+
 /* A screen window: the context's record and the output drawn into it */
 struct vk_window
 {
@@ -437,20 +446,29 @@ struct vk_window
    video_views_layout_t *layout;
    /* The views it draws this frame, each with its own chain */
    vulkan_filter_chain_t *chains[RETRO_VIDEO_VIEWS_MAX];
-   /* With HDR output its screens draw here first, in FP16 under
-    * sdr_render_pass as the view chains are built for */
+   /* Its screens draw here first with HDR output, or where its own
+    * output encodes, in the target the view chains are built for
+    * (vulkan_window_image_target()) */
    struct vk_image hdr;
    video_views_target_t hdr_target;
    void *surface;      /* native.surface the output was made from */
    unsigned dims;      /* native.dims the output was made at */
    unsigned passes_freed; /* views.passes_freed the output was made at */
+   unsigned hdr_wanted; /* the HDR mode the output is kept for */
    uint8_t flags;      /* VK_WINDOW_FLAG_* */
+   uint8_t hdr_listed; /* output.hdr_listed, which a retire clears */
+   bool hdr_fp16;      /* hdr was made in FP16 */
+   /* Its output's HDR pass as this frame's prepare found it, for an
+    * output in hdr_pass_format; VK_FORMAT_UNDEFINED for none */
+   struct vk_hdr_handles hdr_pass;
+   VkFormat hdr_pass_format;
 };
 #endif
 
 #if defined(HAVE_VIDEO_WINDOWS) || defined(HAVE_OPENXR)
 /* views.render_pass in a second output's or the headset's own format,
- * and alpha_premult made against it */
+ * and alpha_premult made against it; for an output that encodes HDR,
+ * made the first time it does, a LOAD twin and the HDR pass's pipelines */
 struct vk_target_pass
 {
    VkRenderPass pass;
@@ -458,7 +476,12 @@ struct vk_target_pass
    /* stock_rect against it; VK_NULL_HANDLE when it could not be made */
    VkPipeline stock_rect;
    VkFormat format;
+   VkRenderPass keep;
+   VkPipeline hdr_opaque, hdr;
+   /* VK_NULL_HANDLE when it could not be made */
+   VkPipeline stock_rect_hdr;
 };
+
 
 #define VK_VIEWS_TARGETS 4
 #endif
@@ -515,8 +538,12 @@ typedef struct vk
        * last such value logged. */
       unsigned hdr_stock;
       unsigned hdr_stock_logged;
+      /* A screen window's direct encode: its display's paper white over
+       * the HDR pass's, which is the main window's; 0 for the pass's */
+      float hdr_stock_nits;
       /* While stock views draw straight into a second output in another
-       * format: stock_rect made against its pass; else VK_NULL_HANDLE */
+       * format: stock_rect, or stock_rect_hdr when encoded, made against
+       * its pass; else VK_NULL_HANDLE */
       VkPipeline stock_pipeline;
       /* Whether views may be drawn, for get_flags on the main thread.
        * Written only on the video thread, where HDR output and the
@@ -578,6 +605,10 @@ typedef struct vk
       /* This frame: views an up window with no free image shows,
        * copied all the same for a later repeat */
       unsigned copy;
+#ifdef VULKAN_HDR_SWAPCHAIN
+      /* What video_driver_set_window_hdr_seen() was last told */
+      bool hdr_seen;
+#endif
    } windows;
 #endif
 #ifdef HAVE_OPENXR
@@ -670,11 +701,13 @@ typedef struct vk
    unsigned out_vp_dims;
    unsigned rotation;
    unsigned rotation_raw;
-   /* settings->uints.video_hdr_mode, latched at init: every change
-    * to the setting triggers CMD_EVENT_REINIT, so it cannot move
-    * under a live driver, and the swapchain-recreate chain rebuild
-    * on the video thread reads this instead of live settings. */
+   /* The main window's HDR mode, latched at init for the chain builds
+    * on the video thread; a mode the swapchain serves as made is taken
+    * live and leaves this at the init's. */
    unsigned hdr_mode_latched;
+   /* The HDR mode last asked of the swapchain: made, or made again, for
+    * it, or serving it as made. */
+   unsigned hdr_mode_asked;
    /* The scanlines/subpixel pokes only pushed into the live chains;
     * a chain rebuilt on swapchain recreate re-read live settings for
     * them (and forgot nothing only by that accident). Latched here
@@ -685,6 +718,17 @@ typedef struct vk
    unsigned num_swapchain_images;
    unsigned num_frame_resources;
    unsigned last_valid_index;
+   /* The software frame the texture at last_valid_index holds: a
+    * redraw of it is drawn from there, not uploaded again. Without
+    * the threaded wrapper only, whose buffers a frame the driver never
+    * drew can refill. src NULL for none. */
+   struct
+   {
+      const void *src;
+      size_t      pitch;
+      unsigned    dims;
+      VkFormat    fmt;
+   } upload;
    /* Format and HDR state of retained renderer resources. */
    VkFormat built_format;
    uint32_t built_hdr_flags;
@@ -828,8 +872,10 @@ typedef struct vk
       unsigned effect_count;
       /* gfx_display meshes: [0] triangle list, [1] strip, blended */
       VkPipeline mesh_pipelines[2];
+      VkPipeline music_pipeline;
 #ifdef VULKAN_HDR_SWAPCHAIN
       VkPipeline mesh_pipelines_sdr[2];
+      VkPipeline music_pipeline_sdr;
 #endif
       struct vk_texture blank_texture;
    } display;
@@ -1636,7 +1682,11 @@ static bool vulkan_media_pool_held(const struct vk_texture *texture);
 static void vulkan_media_pool_free(vk_t *vk, struct vk_texture *texture);
 static void vulkan_media_pool_destroy(VkDevice device, struct vk_texture *texture);
 
-static bool vulkan_draw_bind(vk_t *vk, const struct vk_draw_triangles *call)
+/* @lent: the call's uniforms, already written into the UBO chain by
+ * the caller; NULL copies them from call->uniform */
+static bool vulkan_draw_bind_lent(vk_t *vk,
+      const struct vk_draw_triangles *call,
+      const struct vk_buffer_range *lent)
 {
    struct vk_texture *texture = vulkan_media_sample_texture(call->texture);
    if (texture && texture->media_version)
@@ -1693,14 +1743,17 @@ static bool vulkan_draw_bind(vk_t *vk, const struct vk_draw_triangles *call)
    /* Upload descriptors */
    {
       VkDescriptorSet set;
-      /* Upload UBO */
       struct vk_buffer_range range;
 
-      if (!vulkan_buffer_chain_alloc(vk->context, &vk->chain->ubo,
-               call->uniform_size, &range))
-         return false;
-
-      memcpy(range.data, call->uniform, call->uniform_size);
+      if (lent)
+         range = *lent;
+      else
+      {
+         if (!vulkan_buffer_chain_alloc(vk->context, &vk->chain->ubo,
+                  call->uniform_size, &range))
+            return false;
+         memcpy(range.data, call->uniform, call->uniform_size);
+      }
 
       set = vulkan_descriptor_manager_alloc(
             vk->context->device,
@@ -1728,6 +1781,11 @@ static bool vulkan_draw_bind(vk_t *vk, const struct vk_draw_triangles *call)
    }
 
    return true;
+}
+
+static bool vulkan_draw_bind(vk_t *vk, const struct vk_draw_triangles *call)
+{
+   return vulkan_draw_bind_lent(vk, call, NULL);
 }
 
 static void vulkan_draw_triangles(vk_t *vk, const struct vk_draw_triangles *call)
@@ -4014,15 +4072,19 @@ static bool gfx_display_vk_mesh_draw(void *data, unsigned video_dims,
       const gfx_display_mesh_t *mesh, const float *mvp,
       uintptr_t texture, const float *tint)
 {
-   /* The vertex stage's UBO, std140: a mat4, then a vec4 */
-   struct
+   /* The vertex stage's UBO, std140, written into the UBO chain */
+   struct mesh_ubo
    {
       math_matrix_4x4 mvp;
       float tint[4];
-   } ubo;
+      float music[8];
+   } *ubo;
    math_matrix_4x4 user;
    struct vk_draw_triangles call;
    VkDeviceSize offset      = 0;
+   VkBuffer buffer;
+   struct vk_buffer_range range;
+   struct vk_buffer_range ubo_range;
    vk_t *vk                 = (vk_t*)data;
    struct vk_texture *tex   = (struct vk_texture*)texture;
    bool strip;
@@ -4030,9 +4092,26 @@ static bool gfx_display_vk_mesh_draw(void *data, unsigned video_dims,
 
    if (!vk || !mesh || !tex)
       return false;
-   if ((slot = vulkan_mesh_slot(vk, mesh)) < 0)
+   if (!mesh->id)
+   {
+      const gfx_display_mesh_stream_t *stream = (const gfx_display_mesh_stream_t*)mesh->vertices;
+      if (!stream || !stream->write || !vulkan_buffer_chain_alloc(vk->context, &vk->chain->vbo,
+               (size_t)mesh->vertex_count * sizeof(gfx_display_mesh_vertex_t), &range)) return false;
+      if (!gfx_display_mesh_stream_fill(stream, mesh->vertex_count, (gfx_display_mesh_vertex_t*)range.data))
+         return false;
+      buffer = range.buffer; offset = range.offset;
+      slot = -1;
+   }
+   else
+   {
+      if ((slot = vulkan_mesh_slot(vk, mesh)) < 0) return false;
+      vk->meshes[slot].last_frame = vk->mesh_frame;
+      buffer = vk->meshes[slot].buffer;
+   }
+   if (!vulkan_buffer_chain_alloc(vk->context, &vk->chain->ubo,
+            sizeof(*ubo), &ubo_range))
       return false;
-   vk->meshes[slot].last_frame = vk->mesh_frame;
+   ubo = (struct mesh_ubo*)ubo_range.data;
 
    /* The display's 0..1 space is bottom-up, as draw() bakes it: y
     * becomes w - y, the homogeneous 1 - y, before the display's MVP */
@@ -4042,7 +4121,7 @@ static bool gfx_display_vk_mesh_draw(void *data, unsigned video_dims,
       for (c = 0; c < 4; c++)
          user.data[c * 4 + 1] = mvp[c * 4 + 3] - mvp[c * 4 + 1];
    }
-   matrix_4x4_multiply(ubo.mvp, vk->mvp_no_rot, user);
+   matrix_4x4_multiply(ubo->mvp, vk->mvp_no_rot, user);
 
    /* The whole display, as draw() sets it for a strip at the origin;
     * the viewport a quad before this one left is its own */
@@ -4054,7 +4133,13 @@ static bool gfx_display_vk_mesh_draw(void *data, unsigned video_dims,
    vk->vk_vp.minDepth = 0.0f;
    vk->vk_vp.maxDepth = 1.0f;
    vk->tracker.dirty |= VULKAN_DIRTY_DYNAMIC_BIT;
-   memcpy(ubo.tint, tint, sizeof(ubo.tint));
+   memcpy(ubo->tint, tint, sizeof(ubo->tint));
+   memset(ubo->music, 0, sizeof(ubo->music));
+   if (mesh->music)
+   {
+      memcpy(ubo->music, mesh->music, sizeof(ubo->music));
+      ubo->music[7] = tex->format == VK_FORMAT_B8G8R8A8_UNORM ? 1.0f : 0.0f;
+   }
 
    strip             = (mesh->topology == GFX_MESH_TRIANGLE_STRIP);
 #ifdef VULKAN_HDR_SWAPCHAIN
@@ -4064,6 +4149,14 @@ static bool gfx_display_vk_mesh_draw(void *data, unsigned video_dims,
 #else
    call.pipeline     = vk->display.mesh_pipelines[strip];
 #endif
+   if (mesh->music)
+   {
+#ifdef VULKAN_HDR_SWAPCHAIN
+      call.pipeline = (vk->flags & VK_FLAG_SDR_PIPELINE) ? vk->display.music_pipeline_sdr : vk->display.music_pipeline;
+#else
+      call.pipeline = vk->display.music_pipeline;
+#endif
+   }
    if (call.pipeline == VK_NULL_HANDLE)
       return false;
    call.texture      = tex;
@@ -4072,15 +4165,15 @@ static bool gfx_display_vk_mesh_draw(void *data, unsigned video_dims,
       : ((tex->flags & VK_TEX_FLAG_DEFAULT_SMOOTH)
       ? vk->samplers.linear
       : vk->samplers.nearest);
-   call.uniform      = &ubo;
-   call.uniform_size = sizeof(ubo);
+   call.uniform      = ubo;
+   call.uniform_size = sizeof(*ubo);
    call.vbo          = NULL;
    call.vertices     = 0;
-   if (!vulkan_draw_bind(vk, &call))
+   if (!vulkan_draw_bind_lent(vk, &call, &ubo_range))
       return true;
 
-   vkCmdBindVertexBuffers(vk->cmd, 0, 1, &vk->meshes[slot].buffer, &offset);
-   if (mesh->indices)
+   vkCmdBindVertexBuffers(vk->cmd, 0, 1, &buffer, &offset);
+   if (mesh->id && mesh->indices)
    {
       vkCmdBindIndexBuffer(vk->cmd, vk->meshes[slot].buffer,
             vk->meshes[slot].index_offset, VK_INDEX_TYPE_UINT16);
@@ -5652,7 +5745,7 @@ static void vulkan_init_pipeline_layout(
    bindings[1].binding            = 1;
    bindings[1].descriptorType     = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
    bindings[1].descriptorCount    = 1;
-   bindings[1].stageFlags         = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+   bindings[1].stageFlags         = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
    bindings[1].pImmutableSamplers = NULL;
 
    bindings[2].binding            = 2;
@@ -5729,6 +5822,99 @@ static void vulkan_effect_capture(struct vk_effect_template *t,
    t->dynamic          = *dynamic;
    t->valid            = true;
 }
+
+#ifdef VULKAN_HDR_SWAPCHAIN
+/* The HDR pass's pipelines against @pass, in the menu effects' state:
+ * hdr.frag opaque for the game pass and blended for the composite, and
+ * stock_rect_hdr, opaque. False, with none made, when hdr.frag's can't
+ * be; *@stock_rect_hdr is VK_NULL_HANDLE when only it can't be. */
+static bool vulkan_hdr_pipelines_make(vk_t *vk, VkRenderPass pass,
+      VkPipeline *hdr_opaque, VkPipeline *hdr, VkPipeline *stock_rect_hdr)
+{
+   static const uint32_t stock_rect_hdr_frag[] =
+#include "vulkan_shaders/stock_rect_hdr.frag.inc"
+      ;
+   VkShaderModuleCreateInfo module_info;
+   VkPipelineShaderStageCreateInfo stages[2];
+   struct vk_effect_template tpl;
+   VkDevice device = vk->context->device;
+   VkResult res    = VK_ERROR_INITIALIZATION_FAILED;
+
+   *hdr_opaque     = VK_NULL_HANDLE;
+   *hdr            = VK_NULL_HANDLE;
+   *stock_rect_hdr = VK_NULL_HANDLE;
+   if (!vk->display.effect_tpl[0].valid)
+      return false;
+   tpl = vk->display.effect_tpl[0];
+   tpl.vertex_input.pVertexBindingDescriptions   = &tpl.binding;
+   tpl.vertex_input.pVertexAttributeDescriptions = tpl.attributes;
+   tpl.blend.pAttachments                        = &tpl.blend_attachment;
+   tpl.pipe.pVertexInputState                    = &tpl.vertex_input;
+   tpl.pipe.pInputAssemblyState                  = &tpl.input_assembly;
+   tpl.pipe.pRasterizationState                  = &tpl.raster;
+   tpl.pipe.pColorBlendState                     = &tpl.blend;
+   tpl.pipe.pMultisampleState                    = &tpl.multisample;
+   tpl.pipe.pViewportState                       = &tpl.vp;
+   tpl.pipe.pDepthStencilState                   = &tpl.depth_stencil;
+   tpl.pipe.pDynamicState                        = &tpl.dynamic;
+   tpl.pipe.stageCount                           = 2;
+   tpl.pipe.pStages                              = stages;
+   tpl.pipe.renderPass                           = pass;
+
+   memset(&module_info, 0, sizeof(module_info));
+   module_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+   memset(stages, 0, sizeof(stages));
+   stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+   stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+   stages[0].pName = "main";
+   stages[1]       = stages[0];
+   stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+   module_info.codeSize = spirv_alpha_blend_vert_size;
+   module_info.pCode    = spirv_alpha_blend_vert;
+   if (vkCreateShaderModule(device, &module_info, NULL,
+            &stages[0].module) != VK_SUCCESS)
+      return false;
+   module_info.codeSize = spirv_hdr_frag_size;
+   module_info.pCode    = spirv_hdr_frag;
+   if (vkCreateShaderModule(device, &module_info, NULL,
+            &stages[1].module) == VK_SUCCESS)
+   {
+      /* A shader may preserve the unused XRGB alpha byte. The game's
+       * transfer pass replaces RGB; only the later UI pass blends. */
+      tpl.blend_attachment.blendEnable = VK_FALSE;
+      res = vkCreateGraphicsPipelines(device, vk->pipelines.cache, 1,
+            &tpl.pipe, NULL, hdr_opaque);
+      if (res == VK_SUCCESS)
+      {
+         tpl.blend_attachment.blendEnable = VK_TRUE;
+         res = vkCreateGraphicsPipelines(device, vk->pipelines.cache, 1,
+               &tpl.pipe, NULL, hdr);
+      }
+      vkDestroyShaderModule(device, stages[1].module, NULL);
+   }
+   module_info.codeSize = sizeof(stock_rect_hdr_frag);
+   module_info.pCode    = stock_rect_hdr_frag;
+   if (     res == VK_SUCCESS
+         && vkCreateShaderModule(device, &module_info, NULL,
+            &stages[1].module) == VK_SUCCESS)
+   {
+      tpl.blend_attachment.blendEnable = VK_FALSE;
+      if (vkCreateGraphicsPipelines(device, vk->pipelines.cache, 1,
+               &tpl.pipe, NULL, stock_rect_hdr) != VK_SUCCESS)
+         *stock_rect_hdr = VK_NULL_HANDLE;
+      vkDestroyShaderModule(device, stages[1].module, NULL);
+   }
+   vkDestroyShaderModule(device, stages[0].module, NULL);
+   if (res != VK_SUCCESS)
+   {
+      vkDestroyPipeline(device, *hdr_opaque, NULL);
+      *hdr_opaque = VK_NULL_HANDLE;
+      *hdr        = VK_NULL_HANDLE;
+      return false;
+   }
+   return true;
+}
+#endif
 
 #ifdef HAVE_SHADERPIPELINE
 /* Menu effect @i (0..5: ribbon, simple ribbon, simple snow, snow,
@@ -5968,9 +6154,6 @@ static void vulkan_init_pipelines(vk_t *vk)
 #ifdef VULKAN_HDR_SWAPCHAIN
    static const uint32_t hdr_tonemap_frag[] =
 #include "vulkan_shaders/hdr_tonemap.frag.inc"
-      ;
-   static const uint32_t stock_rect_hdr_frag[] =
-#include "vulkan_shaders/stock_rect_hdr.frag.inc"
       ;
 #endif /* VULKAN_HDR_SWAPCHAIN */
 
@@ -6273,54 +6456,11 @@ static void vulkan_init_pipelines(vk_t *vk)
 #ifdef VULKAN_HDR_SWAPCHAIN
    if (vk->context->flags & VK_CTX_FLAG_HDR_SUPPORT)
    {
-      /* HDR pipeline. */
+      /* HDR->SDR tonemapping readback pipeline. */
       blend_attachment.blendEnable = VK_FALSE;
 
       blend_attachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
       blend_attachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-
-      /* HDR pipeline. */
-      module_info.codeSize         = spirv_hdr_frag_size;
-      module_info.pCode            = spirv_hdr_frag;
-      shader_stages[1].stage       = VK_SHADER_STAGE_FRAGMENT_BIT;
-      shader_stages[1].pName       = "main";
-      vkCreateShaderModule(vk->context->device,
-            &module_info, NULL, &shader_stages[1].module);
-
-      pipe.renderPass             = vk->render_pass;
-      /* A shader may preserve the unused XRGB alpha byte. The game's
-       * transfer pass replaces RGB; only the later UI pass blends. */
-      vkCreateGraphicsPipelines(vk->context->device, vk->pipelines.cache,
-            1, &pipe, NULL, &vk->pipelines.hdr_opaque);
-      blend_attachment.blendEnable = VK_TRUE;
-      vkCreateGraphicsPipelines(vk->context->device, vk->pipelines.cache,
-            1, &pipe, NULL, &vk->pipelines.hdr);
-
-      vkDestroyShaderModule(vk->context->device, shader_stages[1].module, NULL);
-      blend_attachment.blendEnable = VK_FALSE;
-      module_info.codeSize         = sizeof(stock_rect_hdr_frag);
-      module_info.pCode            = stock_rect_hdr_frag;
-      shader_stages[1].module      = VK_NULL_HANDLE;
-      if (vkCreateShaderModule(vk->context->device,
-               &module_info, NULL, &shader_stages[1].module) == VK_SUCCESS)
-         vkCreateGraphicsPipelines(vk->context->device, vk->pipelines.cache,
-               1, &pipe, NULL, &vk->pipelines.stock_rect_hdr);
-
-      /* The previous code built two additional display pipelines
-       * here (in old slots 4 and 5) using the spirv_hdr_frag shader.  Both
-       * iterations of that loop produced identical pipeline objects
-       * (no varying state between them), and no consumer ever
-       * indexed slots 4 or 5 -- they were copy-paste residue from
-       * the SDR-side loop above and went unused even with HDR
-       * enabled.  The dedicated `vk->pipelines.hdr` field built
-       * just above is the actual HDR composition pipeline; it is
-       * still used by vulkan_run_hdr_pipeline at the swapchain
-       * presentation path. */
-
-      vkDestroyShaderModule(vk->context->device, shader_stages[1].module, NULL);
-
-      /* HDR->SDR tonemapping readback pipeline. */
-      blend_attachment.blendEnable = VK_FALSE;
 
       module_info.codeSize         = sizeof(hdr_tonemap_frag);
       module_info.pCode            = hdr_tonemap_frag;
@@ -6361,6 +6501,15 @@ static void vulkan_init_pipelines(vk_t *vk)
 
    vk->display.effect_tpl[1] = vk->display.effect_tpl[0];
    vk->display.effect_tpl[1].pipe.renderPass = vk->sdr_render_pass;
+
+#ifdef VULKAN_HDR_SWAPCHAIN
+   /* From the template, as each other format's are, so every output's
+    * HDR pipelines share one captured state */
+   if (vk->context->flags & VK_CTX_FLAG_HDR_SUPPORT)
+      vulkan_hdr_pipelines_make(vk, vk->render_pass,
+            &vk->pipelines.hdr_opaque, &vk->pipelines.hdr,
+            &vk->pipelines.stock_rect_hdr);
+#endif
 
 #ifdef VULKAN_HDR_SWAPCHAIN
    /* When HDR is supported, the menu is rendered into an SDR
@@ -6571,6 +6720,26 @@ static void vulkan_init_pipelines(vk_t *vk)
    }
    vkDestroyShaderModule(vk->context->device, shader_stages[0].module, NULL);
    vkDestroyShaderModule(vk->context->device, shader_stages[1].module, NULL);
+   input_assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   module_info.codeSize = spirv_music_mesh_vert_size; module_info.pCode = spirv_music_mesh_vert;
+   shader_stages[0].module = VK_NULL_HANDLE; shader_stages[1].module = VK_NULL_HANDLE;
+   vkCreateShaderModule(vk->context->device, &module_info, NULL, &shader_stages[0].module);
+   module_info.codeSize = spirv_music_mesh_frag_size; module_info.pCode = spirv_music_mesh_frag;
+   vkCreateShaderModule(vk->context->device, &module_info, NULL, &shader_stages[1].module);
+   if (shader_stages[0].module && shader_stages[1].module)
+   {
+      pipe.renderPass = vk->render_pass;
+      vkCreateGraphicsPipelines(vk->context->device, vk->pipelines.cache, 1, &pipe, NULL, &vk->display.music_pipeline);
+#ifdef VULKAN_HDR_SWAPCHAIN
+      pipe.renderPass = vk->sdr_render_pass;
+      vulkan_sdr_alpha_blend(vk, &blend_attachment, true);
+      vkCreateGraphicsPipelines(vk->context->device, vk->pipelines.cache, 1, &pipe, NULL, &vk->display.music_pipeline_sdr);
+      vulkan_sdr_alpha_blend(vk, &blend_attachment, false);
+#endif
+   }
+   vkDestroyShaderModule(vk->context->device, shader_stages[0].module, NULL);
+   vkDestroyShaderModule(vk->context->device, shader_stages[1].module, NULL);
+
 
    cpipe.layout           = vk->pipelines.layout;
    cpipe.stage.sType      = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -6828,6 +6997,7 @@ static void vulkan_deinit_textures(vk_t *vk)
    /* The cache may point into a swapchain texture we are about to
     * unmap. Retire it and wait out any reader before doing so. */
    video_driver_cached_frame_retire();
+   vk->upload.src = NULL;
 
    vkDestroySampler(vk->context->device, vk->samplers.nearest,        NULL);
    vkDestroySampler(vk->context->device, vk->samplers.linear,         NULL);
@@ -7010,6 +7180,12 @@ if (vk->context->flags & VK_CTX_FLAG_HDR_SUPPORT)
    }
    vk->blur.failed = false;
    vk->bloom.failed = false;
+   vkDestroyPipeline(vk->context->device, vk->display.music_pipeline, NULL);
+   vk->display.music_pipeline = VK_NULL_HANDLE;
+#ifdef VULKAN_HDR_SWAPCHAIN
+   vkDestroyPipeline(vk->context->device, vk->display.music_pipeline_sdr, NULL);
+   vk->display.music_pipeline_sdr = VK_NULL_HANDLE;
+#endif
    for (i = 0; i < (int)ARRAY_SIZE(vk->display.mesh_pipelines); i++)
    {
       vkDestroyPipeline(vk->context->device,
@@ -7089,8 +7265,8 @@ static void vulkan_xr_free(vk_t *vk)
 #endif
 
 #ifdef HAVE_VIDEO_WINDOWS
-/* @win's FP16 image, destroyed at once: only where no frame in flight
- * can still read it */
+/* @win's image, destroyed at once: only where no frame in flight can
+ * still read it */
 static void vulkan_window_hdr_free(vk_t *vk, struct vk_window *win)
 {
    if (win->hdr.image)
@@ -7121,7 +7297,15 @@ static void vulkan_views_targets_free(vk_t *vk)
             NULL);
       vkDestroyPipeline(vk->context->device,
             vk->views.targets[i].stock_rect, NULL);
+      vkDestroyPipeline(vk->context->device,
+            vk->views.targets[i].hdr_opaque, NULL);
+      vkDestroyPipeline(vk->context->device, vk->views.targets[i].hdr,
+            NULL);
+      vkDestroyPipeline(vk->context->device,
+            vk->views.targets[i].stock_rect_hdr, NULL);
       vkDestroyRenderPass(vk->context->device, vk->views.targets[i].pass,
+            NULL);
+      vkDestroyRenderPass(vk->context->device, vk->views.targets[i].keep,
             NULL);
    }
    memset(vk->views.targets, 0, sizeof(vk->views.targets));
@@ -7417,7 +7601,7 @@ static bool vulkan_init_default_filter_chain(vk_t *vk)
    {
       bool emits_hdr10 = vulkan_chain_emits_hdr10(vk, vk->filter_chain_default);
       bool emits_hdr16 = vulkan_chain_emits_hdr16(vk, vk->filter_chain_default);
-      unsigned hdr_mode = vk->hdr_mode_latched;
+      unsigned hdr_mode = (vk->context->flags & VK_CTX_FLAG_HDR_SCRGB) ? 2 : 1;
 
       vulkan_filter_chain_set_paper_white_nits(vk->filter_chain_default, vk->hdr.ubo_values.paper_white_nits);
       vulkan_filter_chain_set_expand_gamut(vk->filter_chain_default, vk->hdr.ubo_values.expand_gamut);
@@ -7427,8 +7611,6 @@ static bool vulkan_init_default_filter_chain(vk_t *vk)
       if (hdr_mode == 2)
       {
          /* scRGB mode: swapchain is always RGBA16F + extended linear sRGB */
-         vk->context->flags |= VK_CTX_FLAG_HDR_SCRGB;
-
          if (emits_hdr16)
          {
             /* Shader outputs RGBA16F (scRGB): passthrough to swapchain */
@@ -7451,8 +7633,6 @@ static bool vulkan_init_default_filter_chain(vk_t *vk)
       }
       else /* hdr_mode == 1, HDR10 */
       {
-         vk->context->flags &= ~VK_CTX_FLAG_HDR_SCRGB;
-
          if (emits_hdr10 || emits_hdr16)
          {
             /* Shader outputs HDR10 PQ (10-bit or RGBA16F): passthrough.
@@ -7533,6 +7713,7 @@ static bool vulkan_views_hdr_direct(vk_t *vk)
       || vulkan_chain_emits_hdr16(vk, vk->filter_chain);
 }
 
+#if defined(HAVE_VIDEO_WINDOWS) || defined(HAVE_OPENXR)
 /* Whether the views' preset writes HDR, in either encoding, under HDR
  * output; screen windows and the headset then draw its screens with
  * the stock chains. */
@@ -7544,6 +7725,7 @@ static bool vulkan_views_preset_hdr(vk_t *vk)
    return vulkan_chain_emits_hdr10(vk, vk->filter_chain)
       || vulkan_chain_emits_hdr16(vk, vk->filter_chain);
 }
+#endif
 
 /* A view chain's target: with HDR output an FP16 image under
  * sdr_render_pass, which the HDR game pass encodes, but the swapchain
@@ -7569,7 +7751,10 @@ static void vulkan_views_fp16_update(vk_t *vk)
 {
    bool direct    = vulkan_views_hdr_direct(vk);
    vk->views.fp16 = (vk->context->flags & VK_CTX_FLAG_HDR_ENABLE) && !direct;
-   if (!vulkan_views_preset_hdr(vk))
+   /* By the preset alone: under SDR output, windows that encode log it */
+   if (     !*vk->views.preset
+         || !(   vulkan_chain_emits_hdr10(vk, vk->filter_chain)
+              || vulkan_chain_emits_hdr16(vk, vk->filter_chain)))
       vk->views.preset_hdr_logged = false;
 }
 
@@ -7898,7 +8083,7 @@ static bool vulkan_init_filter_chain_preset(vk_t *vk, const char *shader_path)
    {
       bool emits_hdr10 = vulkan_chain_emits_hdr10(vk, vk->filter_chain);
       bool emits_hdr16 = vulkan_chain_emits_hdr16(vk, vk->filter_chain);
-      unsigned hdr_mode = vk->hdr_mode_latched;
+      unsigned hdr_mode = (vk->context->flags & VK_CTX_FLAG_HDR_SCRGB) ? 2 : 1;
 
       vulkan_filter_chain_set_paper_white_nits(vk->filter_chain, vk->hdr.ubo_values.paper_white_nits);
       vulkan_filter_chain_set_expand_gamut(vk->filter_chain, vk->hdr.ubo_values.expand_gamut);
@@ -7908,8 +8093,6 @@ static bool vulkan_init_filter_chain_preset(vk_t *vk, const char *shader_path)
       if (hdr_mode == 2)
       {
          /* scRGB mode: swapchain is always RGBA16F + extended linear sRGB */
-         vk->context->flags |= VK_CTX_FLAG_HDR_SCRGB;
-
          if (emits_hdr16)
          {
             /* Shader outputs RGBA16F (scRGB): passthrough to swapchain */
@@ -7953,8 +8136,6 @@ static bool vulkan_init_filter_chain_preset(vk_t *vk, const char *shader_path)
       }
       else /* hdr_mode == 1, HDR10 */
       {
-         vk->context->flags &= ~VK_CTX_FLAG_HDR_SCRGB;
-
          if (emits_hdr10 || emits_hdr16)
          {
             /* Shader outputs HDR10 PQ (10-bit or RGBA16F): passthrough.
@@ -8011,8 +8192,6 @@ static bool vulkan_init_filter_chain(vk_t *vk)
             vulkan_set_hdr_inverse_tonemap(vk, vk->filter_chain_default, true);
             vulkan_set_hdr10(vk, vk->filter_chain_default, true);
          }
-         /* Stock shader does not need 16-bit float swapchain. */
-         vk->context->flags &= ~VK_CTX_FLAG_HDR_SCRGB;
       }
 #endif /* VULKAN_HDR_SWAPCHAIN */
 
@@ -9082,7 +9261,7 @@ static void vulkan_init_frame_resources(vk_t *vk, unsigned first)
       vk->swapchain[i].vbo       = vulkan_buffer_chain_init(
             VULKAN_BUFFER_BLOCK_SIZE,
             16,
-            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
       vk->swapchain[i].ubo       = vulkan_buffer_chain_init(
             VULKAN_BUFFER_BLOCK_SIZE,
             vk->context->gpu_properties.limits.minUniformBufferOffsetAlignment,
@@ -9133,7 +9312,8 @@ static void *vulkan_init(const video_info_t *video)
    /* Seed the raw rotation latch inside the blocking CMD_INIT;
     * set_rotation keeps it current from here on. */
    vk->rotation_raw    = retroarch_get_rotation();
-   vk->hdr_mode_latched = config_get_ptr()->uints.video_hdr_mode;
+   vk->hdr_mode_latched = video_driver_hdr_main()->mode;
+   vk->hdr_mode_asked   = vk->hdr_mode_latched;
    ctx_driver                         = vulkan_get_context(vk, settings);
    if (!ctx_driver)
    {
@@ -9347,8 +9527,8 @@ static void *vulkan_init(const video_info_t *video)
 
 #ifdef VULKAN_HDR_SWAPCHAIN
    vk->hdr.ubo_values.mvp                 = vk->mvp_no_rot;
-   vk->hdr.menu_nits           = settings->floats.video_hdr_menu_nits;
-   vk->hdr.ubo_values.paper_white_nits    = settings->floats.video_hdr_paper_white_nits;
+   vk->hdr.menu_nits           = video_driver_hdr_main()->menu_nits;
+   vk->hdr.ubo_values.paper_white_nits    = video_driver_hdr_main()->paper_white_nits;
 
    vk->hdr.ubo_values.expand_gamut        = settings->uints.video_hdr_expand_gamut;
    vk->hdr_scanlines_latched              = settings->bools.video_hdr_scanlines ? 1.0f : 0.0f;
@@ -9845,14 +10025,10 @@ static bool vulkan_shader_load_begin(void *data,
       ? GLSLANG_FILTER_CHAIN_LINEAR
       : GLSLANG_FILTER_CHAIN_NEAREST;
 
-   {
-      settings_t *settings       = config_get_ptr();
-
-      vulkan_filter_chain_info_init(vk, &info);
+   vulkan_filter_chain_info_init(vk, &info);
 #ifdef VULKAN_HDR_SWAPCHAIN
-      info.hdr_enabled           = settings->uints.video_hdr_mode > 0;
+   info.hdr_enabled = vk->hdr_mode_latched > 0;
 #endif
-   }
 
    ds->new_chain = vulkan_filter_chain_create_deferred(
          &info, deferred->preset_path, ds->filter,
@@ -9960,11 +10136,11 @@ static bool vulkan_shader_load_step(void *data,
          settings_t *settings = config_get_ptr();
          bool emits_hdr10 = vulkan_chain_emits_hdr10(vk, vk->filter_chain);
          bool emits_hdr16 = vulkan_chain_emits_hdr16(vk, vk->filter_chain);
-         unsigned hdr_mode = settings->uints.video_hdr_mode;
+         unsigned hdr_mode = (vk->context->flags & VK_CTX_FLAG_HDR_SCRGB) ? 2 : 1;
 
          vulkan_filter_chain_set_paper_white_nits(
                vk->filter_chain,
-               settings->floats.video_hdr_paper_white_nits);
+               vk->hdr.ubo_values.paper_white_nits);
          vulkan_filter_chain_set_expand_gamut(
                vk->filter_chain,
                settings->uints.video_hdr_expand_gamut);
@@ -9977,7 +10153,6 @@ static bool vulkan_shader_load_step(void *data,
 
          if (hdr_mode == 2)
          {
-            vk->context->flags |= VK_CTX_FLAG_HDR_SCRGB;
             vulkan_set_hdr_inverse_tonemap(vk, vk->filter_chain, false);
             vulkan_set_hdr10(vk, vk->filter_chain, false);
 
@@ -10005,8 +10180,6 @@ static bool vulkan_shader_load_step(void *data,
          }
          else /* hdr_mode == 1, HDR10 */
          {
-            vk->context->flags &= ~VK_CTX_FLAG_HDR_SCRGB;
-
             if (emits_hdr10 || emits_hdr16)
             {
                vulkan_set_hdr_inverse_tonemap(vk, vk->filter_chain, false);
@@ -11232,7 +11405,7 @@ static void vulkan_hdr_ubo_mode(vulkan_hdr_uniform_t *ubo, unsigned hdr_mode)
    }
 }
 
-static void vulkan_run_hdr_pipeline(VkPipeline pipeline, VkRenderPass render_pass, const struct vk_image* source_image, VkFramebuffer framebuffer, unsigned dims, vk_t* vk, unsigned hdr_mode, bool is_menu_composite)
+static void vulkan_run_hdr_pipeline(VkPipeline pipeline, VkRenderPass render_pass, const struct vk_image* source_image, VkFramebuffer framebuffer, unsigned dims, vk_t* vk, unsigned hdr_mode, float paper_white_nits, float menu_nits, bool is_menu_composite)
 {
    VkRenderPassBeginInfo rp_info;
    VkClearValue clear_color;
@@ -11244,8 +11417,8 @@ static void vulkan_run_hdr_pipeline(VkPipeline pipeline, VkRenderPass render_pas
    vulkan_hdr_ubo_mode(&ubo_values, hdr_mode);
 
    /* Menu/overlay composite: use menu_nits for SDR menu brightness */
-   if (is_menu_composite)
-      ubo_values.paper_white_nits         = vk->hdr.menu_nits;
+   ubo_values.paper_white_nits            = is_menu_composite
+      ? menu_nits : paper_white_nits;
 
    rp_info.sType                    = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
    rp_info.pNext                    = NULL;
@@ -11392,46 +11565,31 @@ static void vulkan_apply_pending_resize(vk_t *vk,
       const video_frame_info_t *video_info)
 {
 #ifdef VULKAN_HDR_SWAPCHAIN
-   bool video_hdr_enable;
-#endif
-#ifdef VULKAN_HDR_SWAPCHAIN
-   video_hdr_enable = (video_driver_get_disp_flags() & VIDEO_FLAG_HDR_SUPPORT) && (video_info->hdr_mode > 0);
-   if (       (vk->flags & VK_FLAG_SHOULD_RESIZE)
-         || (((vk->context->flags & VK_CTX_FLAG_HDR_ENABLE) > 0)
-         != video_hdr_enable))
-#else
-   if (vk->flags & VK_FLAG_SHOULD_RESIZE)
-#endif /* VULKAN_HDR_SWAPCHAIN */
+   /* HDR is the format pick's to turn on or off: a change of the mode
+    * asked has the swapchain made again, once, unless it would be made
+    * as it is; then its fallback is warned of here. */
+   if (video_info->hdr_mode != vk->hdr_mode_asked)
    {
-#ifdef VULKAN_HDR_SWAPCHAIN
-      /* The off-screen buffers are not thrown away here any more:
-       * vulkan_hdr_buffers_init() below remakes them if the swapchain
-       * that comes out of this has another size, and only then. */
-      if (video_hdr_enable)
-         vk->context->flags |= VK_CTX_FLAG_HDR_ENABLE;
-      else
-         vk->context->flags &= ~VK_CTX_FLAG_HDR_ENABLE;
-
-#endif /* VULKAN_HDR_SWAPCHAIN */
-
-#ifdef VULKAN_HDR_SWAPCHAIN
-      /* Force swapchain recreation if the HDR format mode changed.
-       * Without this, vulkan_create_swapchain's early-return check
-       * (same width/height/interval) would skip the recreation. */
+      gfx_ctx_vulkan_data_t *ctx_data =
+         VULKAN_CTX_DATA_FROM_CONTEXT(vk->context);
+      vk->hdr_mode_asked  = video_info->hdr_mode;
+      if (!(ctx_data->hdr_serves & (1u << video_info->hdr_mode)))
       {
-         bool need_16bit = (vk->context->flags & VK_CTX_FLAG_HDR_SCRGB) != 0;
-         bool have_16bit = vk->context->swapchain_format
-            == VK_FORMAT_R16G16B16A16_SFLOAT;
-         if (need_16bit != have_16bit)
-            vk->context->flags |= VK_CTX_FLAG_INVALID_SWAPCHAIN;
+         vk->context->flags |= VK_CTX_FLAG_INVALID_SWAPCHAIN;
+         vk->flags          |= VK_FLAG_SHOULD_RESIZE;
       }
-#endif
-
-      /* Same hazard as the HDR case above, for the SDR path: changing
-       * the requested bit depth does not change width/height/interval,
-       * so vulkan_create_swapchain would early-return and keep the old
-       * format.  Force recreation when the depth we want and the depth
-       * we have disagree. */
+      else
+         vulkan_hdr_fallback_warn(ctx_data, video_info->hdr_mode,
+               !(vk->context->flags & VK_CTX_FLAG_HDR_ENABLE) ? 0
+               : (vk->context->flags & VK_CTX_FLAG_HDR_SCRGB) ? 2 : 1);
+   }
+#endif /* VULKAN_HDR_SWAPCHAIN */
+   if (vk->flags & VK_FLAG_SHOULD_RESIZE)
+   {
+      /* On the SDR path, changing the requested bit depth does not
+       * change width/height/interval, so vulkan_create_swapchain would
+       * early-return and keep the old format.  Force recreation when the
+       * depth we want and the depth we have disagree. */
       {
          bool want_10bit        = (video_info->swapchain_bit_depth == 2);
          bool have_10bit        =
@@ -11783,6 +11941,8 @@ static void vulkan_views_draw_stock(vk_t *vk, struct vk_texture *src,
       hdr_ubo.not_used1.height   = ubo.clamp[1];
       hdr_ubo.not_used1.pad0     = ubo.clamp[2];
       hdr_ubo.not_used1.pad1     = ubo.clamp[3];
+      if (vk->views.hdr_stock_nits > 0.0f)
+         hdr_ubo.paper_white_nits = vk->views.hdr_stock_nits;
       vulkan_hdr_ubo_mode(&hdr_ubo, vk->views.hdr_stock - 1);
    }
 #endif
@@ -11799,7 +11959,8 @@ static void vulkan_views_draw_stock(vk_t *vk, struct vk_texture *src,
 #ifdef VULKAN_HDR_SWAPCHAIN
    if (vk->views.hdr_stock)
    {
-      call.pipeline     = vk->pipelines.stock_rect_hdr;
+      call.pipeline     = vk->views.stock_pipeline
+         ? vk->views.stock_pipeline : vk->pipelines.stock_rect_hdr;
       call.uniform      = &hdr_ubo;
       call.uniform_size = sizeof(hdr_ubo);
    }
@@ -11918,9 +12079,29 @@ static bool vulkan_views_retire(vk_t *vk, struct vk_image *img)
    return true;
 }
 
+#ifdef HAVE_VIDEO_WINDOWS
+/* A screen window's image in *@format under *@pass, as the windows'
+ * chains target: true for FP16 under sdr_render_pass with HDR output,
+ * also where the views' preset writes HDR (its windows draw stock
+ * chains), else the main window's format under views.render_pass */
+static bool vulkan_window_image_target(const vk_t *vk, VkFormat *format,
+      VkRenderPass *pass)
+{
+   if (vk->context->flags & VK_CTX_FLAG_HDR_ENABLE)
+   {
+      *format = VK_FORMAT_R16G16B16A16_SFLOAT;
+      *pass   = vk->sdr_render_pass;
+      return true;
+   }
+   *format = vk->context->swapchain_format;
+   *pass   = vk->views.render_pass;
+   return false;
+}
+#endif
+
 /* Makes img a target sized dims: the UI layers in their format and
- * render pass, the canvas in the window's, a screen window's FP16
- * image as the view chains draw under HDR output. */
+ * render pass, the canvas in the window's, a screen window's image as
+ * vulkan_window_image_target() gives it. */
 static bool vulkan_views_make(vk_t *vk, struct vk_image *img, unsigned dims)
 {
    const VkPhysicalDeviceLimits *lim = &vk->context->gpu_properties.limits;
@@ -11938,10 +12119,7 @@ static bool vulkan_views_make(vk_t *vk, struct vk_image *img, unsigned dims)
    }
 #ifdef HAVE_VIDEO_WINDOWS
    else if (img != &vk->views.ui && img != &vk->windows.ui)
-   {
-      format = VK_FORMAT_R16G16B16A16_SFLOAT;
-      pass   = vk->sdr_render_pass;
-   }
+      vulkan_window_image_target(vk, &format, &pass);
 #endif
    /* A canvas twice the window's width can pass the device's limits. */
    if (     w <= lim->maxImageDimension2D && h <= lim->maxImageDimension2D
@@ -12719,6 +12897,9 @@ static void vulkan_window_quad(vk_t *vk, const struct vk_image *img,
    vk->tracker.dirty |= VULKAN_DIRTY_DYNAMIC_BIT;
 }
 
+static bool vulkan_window_ui_direct_ok(const vk_t *vk,
+      const vulkan_output_t *out, unsigned dims);
+
 /* This frame's UI layers drawn in another window, as
  * VIDEO_WINDOW_UI_BIT()s; 0 when every layer stays in the main window,
  * also when the image cannot be made. In *@draw those the image is
@@ -12765,7 +12946,8 @@ static unsigned vulkan_window_ui_prepare(vk_t *vk,
    }
    if (!vulkan_views_allowed(vk) || !vk->pipelines.alpha_premult)
       return 0;
-   drawn = VIDEO_WINDOW_UI_DRAWN(layers, menu, msg,
+   drawn = VIDEO_WINDOW_UI_DRAWN(layers, menu,
+         (vk->flags & VK_FLAG_OVERLAY_ENABLE) ? true : false, msg,
          video_info->statistics_show, video_info->widgets_visible);
    if (!drawn)
       return layers;
@@ -12777,9 +12959,10 @@ static unsigned vulkan_window_ui_prepare(vk_t *vk,
    if (!ready && (vk->windows.win[w].flags & VK_WINDOW_FLAG_UP))
       return layers;
    /* Laid out at the window's size: drawn in its own pass, no image.
-    * Not with HDR output, whose UI pipelines are for FP16 targets. */
-   direct = ready && dims == vk->windows.win[w].output.dims
-      && !(vk->context->flags & VK_CTX_FLAG_HDR_ENABLE);
+    * Not where its screens go through an image, whose UI pipelines are
+    * for FP16 targets and whose pass may encode. */
+   direct = ready && vulkan_window_ui_direct_ok(vk,
+         &vk->windows.win[w].output, dims);
    if (direct)
       vulkan_vv_target_drop(vk, &vk->windows.ui_target, &vk->windows.ui);
    else if (!vulkan_vv_target_ensure(vk, &vk->windows.ui_target,
@@ -12801,11 +12984,30 @@ static unsigned vulkan_window_ui_prepare(vk_t *vk,
    return layers;
 }
 
+#ifdef HAVE_OVERLAY
+/* The overlay across the whole target of @dims, as the touch screen's
+ * touches are read */
+static void vulkan_window_ui_overlay(vk_t *vk, unsigned dims)
+{
+   uint32_t full = vk->flags & VK_FLAG_OVERLAY_FULLSCREEN;
+   vk->flags    |= VK_FLAG_OVERLAY_FULLSCREEN;
+   vulkan_render_overlay(vk, dims);
+   if (!full)
+      vk->flags &= ~VK_FLAG_OVERLAY_FULLSCREEN;
+}
+#endif
+
 /* Layers @layers, VIDEO_WINDOW_UI_BIT()s, in the pass begun on a
  * target laid out at @dims */
 static void vulkan_window_ui_layers(vk_t *vk, video_frame_info_t *video_info,
       const char *msg, unsigned layers, unsigned dims)
 {
+#ifdef HAVE_OVERLAY
+   bool overlay = (layers & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_OVERLAY))
+      && (vk->flags & VK_FLAG_OVERLAY_ENABLE);
+   if (overlay && video_info->overlay_behind_menu)
+      vulkan_window_ui_overlay(vk, dims);
+#endif
 #if defined(HAVE_MENU)
    if (     (layers & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_MENU))
          && (vk->flags & VK_FLAG_MENU_ENABLE))
@@ -12828,6 +13030,10 @@ static void vulkan_window_ui_layers(vk_t *vk, video_frame_info_t *video_info,
          gfx_widgets_frame(video_info);
 #endif
    }
+#ifdef HAVE_OVERLAY
+   if (overlay && !video_info->overlay_behind_menu)
+      vulkan_window_ui_overlay(vk, dims);
+#endif
 }
 
 /* The direct layers in window ui_window's pass, begun on its image of
@@ -12892,27 +13098,20 @@ static void vulkan_window_ui_end(vk_t *vk, video_frame_info_t *video_info,
 #endif
 
 #if defined(HAVE_VIDEO_WINDOWS) || defined(HAVE_OPENXR)
-/* @t: a render pass as views.render_pass in @format, and alpha_premult
- * made against it; false, with neither made, when either can't be */
-static bool vulkan_views_target_make(vk_t *vk, struct vk_target_pass *t,
-      VkFormat format)
+/* *@pass: a render pass as views.render_pass in @format, its colour
+ * loaded by @load_op; false, with none made, when it can't be */
+static bool vulkan_target_render_pass(vk_t *vk, VkFormat format,
+      VkAttachmentLoadOp load_op, VkRenderPass *pass)
 {
    VkRenderPassCreateInfo rp_info;
    VkAttachmentDescription attachment;
    VkAttachmentReference color_ref;
    VkSubpassDescription subpass;
-   VkPipelineShaderStageCreateInfo stages[2];
-   struct vk_effect_template tpl;
-   VkShaderModuleCreateInfo module_info;
-   VkDevice device = vk->context->device;
-   VkResult res    = VK_ERROR_INITIALIZATION_FAILED;
 
-   if (!vk->display.effect_tpl[0].valid)
-      return false;
    memset(&attachment, 0, sizeof(attachment));
    attachment.format          = format;
    attachment.samples         = VK_SAMPLE_COUNT_1_BIT;
-   attachment.loadOp          = VK_ATTACHMENT_LOAD_OP_CLEAR;
+   attachment.loadOp          = load_op;
    attachment.storeOp         = VK_ATTACHMENT_STORE_OP_STORE;
    attachment.stencilLoadOp   = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
    attachment.stencilStoreOp  = VK_ATTACHMENT_STORE_OP_DONT_CARE;
@@ -12930,11 +13129,30 @@ static bool vulkan_views_target_make(vk_t *vk, struct vk_target_pass *t,
    rp_info.pAttachments         = &attachment;
    rp_info.subpassCount         = 1;
    rp_info.pSubpasses           = &subpass;
-   if (vkCreateRenderPass(device, &rp_info, NULL, &t->pass) != VK_SUCCESS)
+   if (vkCreateRenderPass(vk->context->device, &rp_info, NULL, pass)
+         != VK_SUCCESS)
    {
-      t->pass = VK_NULL_HANDLE;
+      *pass = VK_NULL_HANDLE;
       return false;
    }
+   return true;
+}
+
+/* @t: a render pass as views.render_pass in @format, and alpha_premult
+ * made against it; false, with neither made, when either can't be */
+static bool vulkan_views_target_make(vk_t *vk, struct vk_target_pass *t,
+      VkFormat format)
+{
+   VkPipelineShaderStageCreateInfo stages[2];
+   struct vk_effect_template tpl;
+   VkShaderModuleCreateInfo module_info;
+   VkDevice device = vk->context->device;
+   VkResult res    = VK_ERROR_INITIALIZATION_FAILED;
+
+   if (     !vk->display.effect_tpl[0].valid
+         || !vulkan_target_render_pass(vk, format,
+            VK_ATTACHMENT_LOAD_OP_CLEAR, &t->pass))
+      return false;
 
    /* alpha_premult's state, as the menu effects captured it */
    tpl = vk->display.effect_tpl[0];
@@ -13070,19 +13288,84 @@ static VkPipeline vulkan_views_target_stock(vk_t *vk, VkFormat format)
          return vk->views.targets[i].stock_rect;
    return VK_NULL_HANDLE;
 }
+
+#if defined(HAVE_VIDEO_WINDOWS) && defined(VULKAN_HDR_SWAPCHAIN)
+/* *@h: the HDR pass for an output in @format. The main window's in its
+ * format; in another, made beside that format's views.targets pass the
+ * first time it is asked for, and kept until the targets are freed.
+ * False without HDR support, or when hdr.frag's pipelines can't be made;
+ * h->stock_rect_hdr is VK_NULL_HANDLE when only it can't be. */
+static bool vulkan_views_target_hdr(vk_t *vk, VkFormat format,
+      struct vk_hdr_handles *h)
+{
+   unsigned i;
+   VkRenderPass pass;
+   struct vk_target_pass *t = NULL;
+
+   memset(h, 0, sizeof(*h));
+   if (!(vk->context->flags & VK_CTX_FLAG_HDR_SUPPORT))
+      return false;
+   if (format == vk->context->swapchain_format)
+   {
+      h->clear          = vk->render_pass;
+      h->keep           = vk->keep_render_pass;
+      h->hdr_opaque     = vk->pipelines.hdr_opaque;
+      h->hdr            = vk->pipelines.hdr;
+      h->stock_rect_hdr = vk->pipelines.stock_rect_hdr;
+      return h->hdr_opaque != VK_NULL_HANDLE && h->hdr != VK_NULL_HANDLE;
+   }
+   if ((pass = vulkan_views_target_pass(vk, format, true)) == VK_NULL_HANDLE)
+      return false;
+   for (i = 0; i < VK_VIEWS_TARGETS && !t; i++)
+      if (vk->views.targets[i].pass == pass)
+         t = &vk->views.targets[i];
+   if (!t)
+      return false;
+   if (t->keep == VK_NULL_HANDLE)
+   {
+      if (!vulkan_target_render_pass(vk, format,
+               VK_ATTACHMENT_LOAD_OP_LOAD, &t->keep))
+         return false;
+      if (!vulkan_hdr_pipelines_make(vk, t->pass, &t->hdr_opaque,
+               &t->hdr, &t->stock_rect_hdr))
+      {
+         vkDestroyRenderPass(vk->context->device, t->keep, NULL);
+         t->keep = VK_NULL_HANDLE;
+         return false;
+      }
+   }
+   h->clear          = t->pass;
+   h->keep           = t->keep;
+   h->hdr_opaque     = t->hdr_opaque;
+   h->hdr            = t->hdr;
+   h->stock_rect_hdr = t->stock_rect_hdr;
+   return true;
+}
+
+/* stock_rect_hdr for that output, once its HDR pass is made;
+ * VK_NULL_HANDLE when there is none. Makes nothing. */
+static VkPipeline vulkan_views_target_stock_hdr(vk_t *vk, VkFormat format)
+{
+   unsigned i;
+   if (format == vk->context->swapchain_format)
+      return vk->pipelines.stock_rect_hdr;
+   for (i = 0; i < VK_VIEWS_TARGETS; i++)
+      if (     vk->views.targets[i].pass != VK_NULL_HANDLE
+            && vk->views.targets[i].format == format)
+         return vk->views.targets[i].stock_rect_hdr;
+   return VK_NULL_HANDLE;
+}
+#endif
 #endif
 
 #ifdef HAVE_VIDEO_WINDOWS
 #ifdef VULKAN_HDR_SWAPCHAIN
-/* True when @out took the main window's HDR pair, with *@mode the HDR
- * pass's for an SDR source in that encoding; false for an SDR output,
- * which takes a copy of the window's FP16 image */
-static bool vulkan_window_encodes(const vk_t *vk, const vulkan_output_t *out,
+/* True when @out took an HDR pair, in whatever format, with *@mode the
+ * HDR pass's for an SDR source in that encoding; false for an SDR
+ * output, which takes a copy of the window's FP16 image */
+static bool vulkan_window_encodes(const vulkan_output_t *out,
       unsigned *mode)
 {
-   /* The HDR passes and pipelines are made for the main window's format */
-   if (out->format != vk->context->swapchain_format)
-      return false;
    if (out->color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT)
       *mode = 1;
    else if (out->color_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT)
@@ -13099,7 +13382,7 @@ static bool vulkan_window_sdr(const vk_t *vk, const vulkan_output_t *out)
 #ifdef VULKAN_HDR_SWAPCHAIN
    unsigned mode;
    return (vk->context->flags & VK_CTX_FLAG_HDR_ENABLE)
-      && !vulkan_window_encodes(vk, out, &mode);
+      && !vulkan_window_encodes(out, &mode);
 #else
    return false;
 #endif
@@ -13114,7 +13397,7 @@ static VkPipeline vulkan_window_stock_sdr(vk_t *vk,
 #ifdef VULKAN_HDR_SWAPCHAIN
    unsigned mode;
    if (     !direct || !(vk->context->flags & VK_CTX_FLAG_HDR_ENABLE)
-         || vulkan_window_encodes(vk, out, &mode))
+         || vulkan_window_encodes(out, &mode))
       return VK_NULL_HANDLE;
    return vulkan_views_target_stock(vk, out->format);
 #else
@@ -13123,18 +13406,82 @@ static VkPipeline vulkan_window_stock_sdr(vk_t *vk,
 }
 
 /* Whether @out takes the stock views straight from the frame, encoded
- * as the main window's swapchain, with no FP16 image between */
-static bool vulkan_window_stock_encodes(const vk_t *vk,
+ * in its own format, with no image between, whatever the main window's
+ * output: once its HDR pass is made, when stock_rect_hdr could be made
+ * with it */
+static bool vulkan_window_stock_encodes(vk_t *vk,
       const vulkan_output_t *out, bool direct)
 {
 #ifdef VULKAN_HDR_SWAPCHAIN
    unsigned mode;
-   return direct && vk->pipelines.stock_rect_hdr != VK_NULL_HANDLE
-      && (vk->context->flags & VK_CTX_FLAG_HDR_ENABLE)
-      && vulkan_window_encodes(vk, out, &mode);
+   return direct && vulkan_window_encodes(out, &mode)
+      && vulkan_views_target_stock_hdr(vk, out->format) != VK_NULL_HANDLE;
 #else
    return false;
 #endif
+}
+
+/* Whether a window's screens draw into its image first: with HDR
+ * output, which the chains draw in FP16 for, or where @out encodes. An
+ * SDR output beside an SDR main window takes them straight in. */
+static bool vulkan_window_needs_image(const vk_t *vk,
+      const vulkan_output_t *out)
+{
+#ifdef VULKAN_HDR_SWAPCHAIN
+   unsigned mode;
+   if (vulkan_window_encodes(out, &mode))
+      return true;
+#else
+   (void)out;
+#endif
+   return (vk->context->flags & VK_CTX_FLAG_HDR_ENABLE) != 0;
+}
+
+/* Whether window UI laid out at @dims goes straight into @out's pass:
+ * at its size, where its screens go straight in too */
+static bool vulkan_window_ui_direct_ok(const vk_t *vk,
+      const vulkan_output_t *out, unsigned dims)
+{
+   return dims == out->dims && !vulkan_window_needs_image(vk, out);
+}
+
+/* Whether a window draws its screens with the stock chains: @stock, as
+ * picked for every window, or where @out encodes and the views' preset
+ * writes HDR, which an SDR main window keeps and the pass would encode
+ * again */
+static bool vulkan_window_stock(vk_t *vk, const vulkan_output_t *out,
+      bool stock)
+{
+#ifdef VULKAN_HDR_SWAPCHAIN
+   unsigned mode;
+   if (!stock && *vk->views.preset && vulkan_window_encodes(out, &mode))
+      return vulkan_chain_emits_hdr10(vk, vk->filter_chain)
+         || vulkan_chain_emits_hdr16(vk, vk->filter_chain);
+#else
+   (void)vk;
+   (void)out;
+#endif
+   return stock;
+}
+
+/* @win's image at @dims, made again for another target; false while
+ * the old one can't be let go of yet */
+static bool vulkan_window_image_ensure(vk_t *vk, struct vk_window *win,
+      unsigned dims)
+{
+   VkFormat format;
+   VkRenderPass pass;
+   bool fp16 = vulkan_window_image_target(vk, &format, &pass);
+   if (win->hdr_target.made && win->hdr_fp16 != fp16)
+   {
+      vulkan_vv_target_drop(vk, &win->hdr_target, &win->hdr);
+      if (win->hdr_target.made)
+         return false;
+   }
+   if (!vulkan_vv_target_ensure(vk, &win->hdr_target, &win->hdr, dims))
+      return false;
+   win->hdr_fp16 = fp16;
+   return true;
 }
 
 /* Whether each of @chains can draw its final pass straight into @out's
@@ -13171,9 +13518,27 @@ static VkRenderPass vulkan_window_pass_for(void *data, VkFormat format)
    return vulkan_views_target_pass((vk_t*)data, format, true);
 }
 
-/* @win's output was made for another surface, or its framebuffers for
- * a pass a swapchain rebuild destroyed, which a new pass's equal handle
- * does not show */
+#ifdef VULKAN_HDR_SWAPCHAIN
+/* The HDR mode @win's output is kept for, and its buffers go by, when
+ * its display asks @asked: the one it is kept for while the list its
+ * surface last gave makes the same pair for both, so neither the output
+ * nor an Android surface is made again */
+static unsigned vulkan_window_kept_wanted(const struct vk_window *win,
+      unsigned asked)
+{
+   int hdr10 = (win->hdr_listed & VULKAN_OUTPUT_LISTS_HDR10) != 0;
+   int scrgb = (win->hdr_listed & VULKAN_OUTPUT_LISTS_SCRGB) != 0;
+   if (     (win->flags & VK_WINDOW_FLAG_OUTPUT)
+         && vulkan_hdr_surface_mode(asked, hdr10, scrgb)
+            == vulkan_hdr_surface_mode(win->hdr_wanted, hdr10, scrgb))
+      return win->hdr_wanted;
+   return asked;
+}
+#endif
+
+/* @win's output was made for another surface, or its framebuffers
+ * for a pass a swapchain rebuild destroyed, which a new pass's equal
+ * handle does not show */
 static bool vulkan_window_output_stale(const vk_t *vk,
       const struct vk_window *win)
 {
@@ -13181,13 +13546,21 @@ static bool vulkan_window_output_stale(const vk_t *vk,
       || win->passes_freed != vk->views.passes_freed;
 }
 
-/* @win's output for the surface it has now: made the first time,
- * remade for a new surface or format, resized for new dims. 1 when it
+/* @win's output for the surface it has now, in the HDR mode its display
+ * asks, @asked, where the surface lists it: made the first time, remade
+ * for a new surface or freed passes, its swapchain made again for new
+ * dims or a mode vulkan_window_kept_wanted() does not keep. 1 when it
  * may draw, 0 not this frame, -1 when it can't be made or kept. */
 static int vulkan_window_output(vk_t *vk, struct vk_window *win,
-      const video_frame_info_t *video_info)
+      const video_frame_info_t *video_info, unsigned asked)
 {
+   int state;
    vulkan_output_t *out = &win->output;
+#ifdef VULKAN_HDR_SWAPCHAIN
+   unsigned wanted      = vulkan_window_kept_wanted(win, asked);
+#else
+   unsigned wanted      = asked;
+#endif
 
    if (win->flags & VK_WINDOW_FLAG_DROP)
    {
@@ -13206,11 +13579,14 @@ static int vulkan_window_output(vk_t *vk, struct vk_window *win,
       memset(out, 0, sizeof(*out));
 #ifdef VULKAN_HDR_SWAPCHAIN
    /* For the swapchains it makes in HDR10 from now on */
-   out->set_hdr_metadata = vulkan_hdr_metadata_entry(
+   out->set_hdr_metadata = vulkan_hdr_metadata_device_entry(
          VULKAN_CTX_DATA_FROM_CONTEXT(vk->context));
    out->peak_nits        = (video_info->hdr_use_display_peak
             && win->native.peak_nits > 0.0f)
       ? win->native.peak_nits : video_info->hdr_display_peak;
+   /* The mode kept only says whether to make it again; each build picks
+    * by the one asked */
+   out->hdr_mode_wanted  = asked;
 #endif
    if (!(win->flags & VK_WINDOW_FLAG_OUTPUT))
    {
@@ -13223,22 +13599,59 @@ static int vulkan_window_output(vk_t *vk, struct vk_window *win,
       win->surface      = win->native.surface;
       win->dims         = win->native.dims;
       win->passes_freed = vk->views.passes_freed;
-      return vulkan_output_create(out, vk->context,
+      win->hdr_wanted   = wanted;
+      state             = vulkan_output_create(out, vk->context,
             VULKAN_CTX_DATA_FROM_CONTEXT(vk->context)->wsi_type,
             win->native.display, win->native.surface, win->native.dims)
          ? 1 : -1;
    }
-   if (     win->dims != win->native.dims
-         && vulkan_output_resize(out, win->native.dims))
-      win->dims = win->native.dims;
-   return (out->flags & VK_OUTPUT_FLAG_LOST) ? -1 : 1;
+   else
+   {
+      /* Another mode makes the swapchain again on the same surface,
+       * handing the old one over, so the display keeps showing it
+       * until the new one presents */
+      if (     (win->dims != win->native.dims || win->hdr_wanted != wanted)
+            && vulkan_output_resize(out, win->native.dims))
+      {
+         win->dims       = win->native.dims;
+         win->hdr_wanted = wanted;
+      }
+      state = (out->flags & VK_OUTPUT_FLAG_LOST) ? -1 : 1;
+   }
+#ifdef VULKAN_HDR_SWAPCHAIN
+   win->hdr_listed = out->hdr_listed;
+#endif
+   return state;
+}
+
+/* vulkan_output_acquire() and _present() for @win: either can make
+ * its swapchain again and read its surface's list anew, which the
+ * window's copy then follows */
+static bool vulkan_window_acquire(struct vk_window *win)
+{
+   bool ok = vulkan_output_acquire(&win->output);
+#ifdef VULKAN_HDR_SWAPCHAIN
+   win->hdr_listed = win->output.hdr_listed;
+#endif
+   return ok;
+}
+
+static bool vulkan_window_present(struct vk_window *win)
+{
+   bool ok = vulkan_output_present(&win->output);
+#ifdef VULKAN_HDR_SWAPCHAIN
+   win->hdr_listed = win->output.hdr_listed;
+#endif
+   return ok;
 }
 
 /* A window's buffers (video_window_native_t): what vulkan_output_pick()
- * picks by, so one value is one pick on one surface; never 0, nor a
- * multiple of 8, which are a GL context's */
-static unsigned vulkan_window_buffers(const vk_t *vk)
+ * picks by, with the HDR mode @wanted, so one value is one pick on one
+ * surface; odd, so never 0 nor a multiple of 8, which are a GL
+ * context's */
+static unsigned vulkan_window_buffers(const vk_t *vk, unsigned wanted)
 {
+   unsigned pick;
    const vulkan_context_t *ctx = vk->context;
    unsigned space              = 0; /* SDR, HDR10, scRGB */
 #ifdef VULKAN_HDR_SWAPCHAIN
@@ -13246,9 +13659,66 @@ static unsigned vulkan_window_buffers(const vk_t *vk)
       space = (ctx->swapchain_colour_space
             == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT) ? 2 : 1;
 #endif
-   return 1 + ((unsigned)ctx->swapchain_format * 4 + space) * 2
-      + (space && ctx->swapchain_settings.bit_depth == 2);
+   pick = ((unsigned)ctx->swapchain_format * 3 + space) * 3 + wanted;
+   return 1 + (pick * 2
+         + (space && ctx->swapchain_settings.bit_depth == 2)) * 2;
 }
+
+/* The HDR mode window @w's display asks for, by @f */
+static unsigned vulkan_window_asked(const vk_t *vk,
+      const video_windows_frame_t *f, unsigned w)
+{
+#ifdef VULKAN_HDR_SWAPCHAIN
+   return video_windows_held_hdr_values(f, &vk->windows.held, w)->mode;
+#else
+   (void)vk;
+   (void)f;
+   (void)w;
+   return 0;
+#endif
+}
+
+/* The HDR mode window @w goes by: by @f, its display's, as
+ * vulkan_window_kept_wanted() keeps it; without @f the one its output
+ * is kept for */
+static unsigned vulkan_window_wanted(const vk_t *vk,
+      const video_windows_frame_t *f, unsigned w)
+{
+#ifdef VULKAN_HDR_SWAPCHAIN
+   if (f)
+      return vulkan_window_kept_wanted(&vk->windows.win[w],
+            vulkan_window_asked(vk, f, w));
+   return vk->windows.win[w].hdr_wanted;
+#else
+   (void)vk;
+   (void)f;
+   (void)w;
+   return 0;
+#endif
+}
+
+#ifdef VULKAN_HDR_SWAPCHAIN
+/* Tells the menu whether any window's surface lists an HDR pair, each
+ * time that changes */
+static void vulkan_windows_hdr_seen(vk_t *vk)
+{
+   unsigned w;
+   bool seen = false;
+   if (!vk->windows.held.live && !vk->windows.hdr_seen)
+      return;
+   for (w = 1; w < RETRO_VIDEO_VIEWS_MAX; w++)
+      if (     (vk->windows.held.live & (1u << w))
+            && (vk->windows.win[w].flags & VK_WINDOW_FLAG_OUTPUT)
+            && !(vk->windows.win[w].flags & VK_WINDOW_FLAG_CLOSE)
+            && vk->windows.win[w].output.hdr_listed)
+         seen = true;
+   if (seen != vk->windows.hdr_seen)
+   {
+      vk->windows.hdr_seen = seen;
+      video_driver_set_window_hdr_seen(seen);
+   }
+}
+#endif
 
 /* The windows' part of a frame, before its views are settled: each one
  * made or let go of, polled, and given an output and a free image.
@@ -13271,8 +13741,6 @@ static VIDEO_NOINLINE void vulkan_windows_prepare(vk_t *vk,
    const video_windows_frame_t *f     = video_info->windows;
    const gfx_ctx_window_driver_t *ctx = vk->ctx_driver
       ? vk->ctx_driver->windows : NULL;
-   bool hdr                           =
-      (vk->context->flags & VK_CTX_FLAG_HDR_ENABLE) != 0;
    /* A preset's chains that write HDR draw for the main window only */
    bool window_stock                  = stock || vulkan_views_preset_hdr(vk);
 
@@ -13283,10 +13751,10 @@ static VIDEO_NOINLINE void vulkan_windows_prepare(vk_t *vk,
    {
       unsigned count;
       video_window_event_t events[VK_WINDOW_EVENTS];
-      unsigned buffers = vulkan_window_buffers(vk);
       for (w = 1; w < RETRO_VIDEO_VIEWS_MAX; w++)
          if (vk->windows.held.live & (1u << w))
-            vk->windows.win[w].native.buffers = buffers;
+            vk->windows.win[w].native.buffers = vulkan_window_buffers(vk,
+                  vulkan_window_wanted(vk, f, w));
       count = ctx->poll(vk->ctx_data, events, VK_WINDOW_EVENTS);
       for (i = 0; i < count; i++)
       {
@@ -13329,7 +13797,12 @@ static VIDEO_NOINLINE void vulkan_windows_prepare(vk_t *vk,
       if (retire & (1u << w))
          vulkan_window_retire(vk, w, false);
    if (!f)
+   {
+#ifdef VULKAN_HDR_SWAPCHAIN
+      vulkan_windows_hdr_seen(vk);
+#endif
       return;
+   }
    /* Marked after steps(), which clears the marks when this frame's
     * counts moved, so a closed window waits for the next one */
    for (w = 1; w < RETRO_VIDEO_VIEWS_MAX; w++)
@@ -13362,6 +13835,9 @@ static VIDEO_NOINLINE void vulkan_windows_prepare(vk_t *vk,
    {
       int state;
       bool screens;
+#ifdef VULKAN_HDR_SWAPCHAIN
+      unsigned mode;
+#endif
       struct vk_window *win = &vk->windows.win[w];
       vulkan_output_t *out  = &win->output;
 
@@ -13391,7 +13867,8 @@ static VIDEO_NOINLINE void vulkan_windows_prepare(vk_t *vk,
        * repeat keeps the last image unless the UI is drawn there */
       screens = views && f->window_screens[w]
          && (new_frame || f->window_ui[w]);
-      state   = vulkan_window_output(vk, win, video_info);
+      state   = vulkan_window_output(vk, win, video_info,
+            vulkan_window_asked(vk, f, w));
       if (state > 0 && !screens && !f->window_ui[w])
          state = 0;
       /* Once a frame, not again from the BFI, sub-frame and swap
@@ -13399,7 +13876,19 @@ static VIDEO_NOINLINE void vulkan_windows_prepare(vk_t *vk,
       if (     state > 0
             && (vk->context->flags & VK_CTX_FLAG_SWAP_INTERVAL_EMULATION_LOCK))
          state = 0;
-      if (state > 0 && !vulkan_output_acquire(out))
+#ifdef VULKAN_HDR_SWAPCHAIN
+      /* Looked up once a frame: the draw takes these while the format
+       * the acquire leaves is the same */
+      win->hdr_pass_format = VK_FORMAT_UNDEFINED;
+      if (state > 0 && vulkan_window_encodes(out, &mode))
+      {
+         if (vulkan_views_target_hdr(vk, out->format, &win->hdr_pass))
+            win->hdr_pass_format = out->format;
+         else
+            state = -1;
+      }
+#endif
+      if (state > 0 && !vulkan_window_acquire(win))
          state = (out->flags & VK_OUTPUT_FLAG_LOST) ? -1 : 0;
       if (state < 0)
       {
@@ -13410,9 +13899,9 @@ static VIDEO_NOINLINE void vulkan_windows_prepare(vk_t *vk,
       }
       /* No free image is no failure: its last image stays */
       win->flags |= VK_WINDOW_FLAG_UP;
-      win->layout = video_driver_lend_window_layout(w);
       if (!state)
       {
+         win->layout = video_driver_lend_window_layout(w);
          if (screens && new_frame)
             for (i = 0; i < video_info->views.num_views; i++)
                if (f->window_screens[w]
@@ -13421,27 +13910,35 @@ static VIDEO_NOINLINE void vulkan_windows_prepare(vk_t *vk,
          continue;
       }
 
+      /* Laid out in the slot it is published in, and not again while it
+       * is laid out from the same */
+      win->layout = screens
+         ? video_driver_window_layout_lent(f, w, f->window_screens[w],
+               out->dims)
+         : video_driver_lend_window_layout(w);
       if (screens)
       {
-         video_driver_window_layout_screens(f, f->window_screens[w],
-               out->dims, win->layout);
+         bool own_stock = vulkan_window_stock(vk, out, window_stock);
          screens = vulkan_vv_pick_chains(vk, &vk->views.chains,
-               &video_info->views, win->layout, window_stock,
+               &video_info->views, win->layout, own_stock,
                !win->layout->offscreen, out->dims, win->chains, rects);
-         if (screens && window_stock && !stock
+         if (screens && own_stock && !stock
                && !vk->views.preset_hdr_logged)
          {
             RARCH_LOG("[Vulkan] Views' preset writes HDR: screen windows "
-                  "and the headset show those screens without it.\n");
+                  "(under SDR output, those that encode HDR) and the "
+                  "headset (under HDR output) show those screens "
+                  "without it.\n");
             vk->views.preset_hdr_logged = true;
          }
       }
-      /* With HDR output the screens draw in FP16, as the view chains
-       * are built for, then onto the window's own swapchain; stock
-       * views straight into one in the main window's encoding */
-      if (     !hdr
-            || (screens && (vulkan_window_stock_encodes(vk, out, direct)
-                  || vulkan_window_stock_sdr(vk, out, direct))))
+      /* Stock views into a window that encodes, and under HDR output
+       * stock views or a preset's final passes into an SDR window,
+       * straight into its swapchain; else, where it needs one, into its
+       * image in the target the view chains are built for, then onto
+       * its own swapchain, copied or encoded */
+      if (screens && (vulkan_window_stock_encodes(vk, out, direct)
+               || vulkan_window_stock_sdr(vk, out, direct)))
          vulkan_vv_target_drop(vk, &win->hdr_target, &win->hdr);
       else if (screens && !direct && vulkan_window_sdr(vk, out)
             && vulkan_window_chains_direct(win->chains, out))
@@ -13450,10 +13947,11 @@ static VIDEO_NOINLINE void vulkan_windows_prepare(vk_t *vk,
          vulkan_vv_target_drop(vk, &win->hdr_target, &win->hdr);
          win->flags |= VK_WINDOW_FLAG_CHAINS;
       }
+      else if (!vulkan_window_needs_image(vk, out))
+         vulkan_vv_target_drop(vk, &win->hdr_target, &win->hdr);
       else if (screens)
          screens = vulkan_views_target_premult(vk, out->format)
-            && vulkan_vv_target_ensure(vk, &win->hdr_target, &win->hdr,
-                  out->dims);
+            && vulkan_window_image_ensure(vk, win, out->dims);
       if (screens)
       {
          for (i = 0; i < RETRO_VIDEO_VIEWS_MAX; i++)
@@ -13480,6 +13978,9 @@ static VIDEO_NOINLINE void vulkan_windows_prepare(vk_t *vk,
       }
       win->flags |= VK_WINDOW_FLAG_PREPARED;
    }
+#ifdef VULKAN_HDR_SWAPCHAIN
+   vulkan_windows_hdr_seen(vk);
+#endif
 }
 
 /* View @i, through @chain, out of the window that would draw it this
@@ -13524,11 +14025,12 @@ static float vulkan_windows_view_peak(const vk_t *vk, unsigned view)
  * signals. */
 #ifdef VULKAN_HDR_SWAPCHAIN
 /* @win's stock views straight from the frame into its swapchain image's
- * framebuffer @fb, encoded with HDR pass mode @mode, in a pass of its
- * own over cleared black */
+ * framebuffer @fb, encoded with HDR pass mode @mode at @paper_white_nits
+ * by its format's @h, in a pass of its own over cleared black */
 static void vulkan_window_stock_hdr(vk_t *vk,
       const struct vulkan_views_draw_ctx *d, struct vk_window *win,
-      VkFramebuffer fb, unsigned mode)
+      VkFramebuffer fb, unsigned mode, const struct vk_hdr_handles *h,
+      float paper_white_nits)
 {
    VkClearValue clear;
    VkRenderPassBeginInfo rp;
@@ -13538,7 +14040,7 @@ static void vulkan_window_stock_hdr(vk_t *vk,
    clear.color.float32[3]      = 0.0f;
    rp.sType                    = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
    rp.pNext                    = NULL;
-   rp.renderPass               = vk->render_pass;
+   rp.renderPass               = h->clear;
    rp.framebuffer              = fb;
    rp.renderArea.offset.x      = 0;
    rp.renderArea.offset.y      = 0;
@@ -13549,10 +14051,14 @@ static void vulkan_window_stock_hdr(vk_t *vk,
    vkCmdBeginRenderPass(vk->cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
    vk->tracker.dirty   |= VULKAN_DIRTY_DYNAMIC_BIT;
    vk->tracker.pipeline = VK_NULL_HANDLE;
-   vk->views.hdr_stock  = mode + 1;
+   vk->views.hdr_stock      = mode + 1;
+   vk->views.hdr_stock_nits = paper_white_nits;
+   vk->views.stock_pipeline = h->stock_rect_hdr;
    vulkan_vv_draw_placements(vk, d, win->layout, win->chains,
          !win->layout->offscreen, win->output.dims, true);
-   vk->views.hdr_stock  = 0;
+   vk->views.hdr_stock      = 0;
+   vk->views.hdr_stock_nits = 0.0f;
+   vk->views.stock_pipeline = VK_NULL_HANDLE;
    vkCmdEndRenderPass(vk->cmd);
 }
 #endif
@@ -13580,8 +14086,11 @@ static bool vulkan_windows_draw(vk_t *vk, video_frame_info_t *video_info)
       bool screens;
       bool stock_hdr;
       bool chains_sdr;
+      bool image;
 #ifdef VULKAN_HDR_SWAPCHAIN
       unsigned mode;
+      struct vk_hdr_handles h;
+      const struct vk_hdr_handles *hp;
 #endif
       struct vk_window *win = &vk->windows.win[w];
       vulkan_output_t *out  = &win->output;
@@ -13594,18 +14103,19 @@ static bool vulkan_windows_draw(vk_t *vk, video_frame_info_t *video_info)
          && d.direct == NULL;
       win->flags &= ~(VK_WINDOW_FLAG_PREPARED | VK_WINDOW_FLAG_SCREENS
             | VK_WINDOW_FLAG_CHAINS);
-      /* Stock views straight into a swapchain in the main window's
-       * encoding; else into its FP16 image, which its swapchain takes as
-       * a copy, or encoded as the main window's in HDR: the view chains
-       * are shared with the main window and built for FP16 there */
-      stock_hdr = screens && hdr
+      /* Stock views straight into a swapchain in an HDR pair, encoded in
+       * its own format; else into its image, in the target the view
+       * chains are shared with the main window for, which its swapchain
+       * takes as a copy or encoded by its own HDR pass */
+      stock_hdr = screens
          && vulkan_window_stock_encodes(vk, out, d.direct != NULL);
       stock_sdr = (screens && hdr && !stock_hdr)
          ? vulkan_window_stock_sdr(vk, out, d.direct != NULL)
          : VK_NULL_HANDLE;
-      if (     screens && hdr && !stock_hdr && !stock_sdr && !chains_sdr
-            && !win->hdr_target.made)
-         screens = false;
+      image     = screens && !stock_hdr && !stock_sdr && !chains_sdr
+         && vulkan_window_needs_image(vk, out);
+      if (image && !win->hdr_target.made)
+         screens = image = false;
       /* The image stays acquired for the next frame that draws */
       if (     !screens
             && (!(f && f->window_ui[w]) || vk->windows.ui_window != w))
@@ -13613,13 +14123,14 @@ static bool vulkan_windows_draw(vk_t *vk, video_frame_info_t *video_info)
       if (!screens)
       {
          /* Its touches map off-screen */
-         memset(win->layout, 0, sizeof(*win->layout));
-         win->layout->canvas_dims = out->dims;
+         win->layout = video_driver_window_layout_blank(w, out->dims);
       }
-      if (screens && hdr && !stock_hdr && !stock_sdr && !chains_sdr)
+      if (image)
       {
-         vulkan_views_begin(vk, &win->hdr, out->dims, vk->sdr_render_pass);
-         vk->flags |= VK_FLAG_SDR_PIPELINE;
+         vulkan_views_begin(vk, &win->hdr, out->dims, win->hdr_fp16
+               ? vk->sdr_render_pass : vk->views.render_pass);
+         if (win->hdr_fp16)
+            vk->flags |= VK_FLAG_SDR_PIPELINE;
          vulkan_vv_draw_placements(vk, &d, win->layout, win->chains,
                !win->layout->offscreen, out->dims, d.direct != NULL);
          vk->flags &= ~VK_FLAG_SDR_PIPELINE;
@@ -13635,17 +14146,31 @@ static bool vulkan_windows_draw(vk_t *vk, video_frame_info_t *video_info)
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
 #ifdef VULKAN_HDR_SWAPCHAIN
-      /* The main window's game pass and composite, at the window's size:
-       * its swapchain is in the main window's format */
-      if (hdr && vulkan_window_encodes(vk, out, &mode))
+      /* The prepare's, unless the acquire made it in another format */
+      hp = NULL;
+      if (vulkan_window_encodes(out, &mode))
       {
-         VkFramebuffer fb = out->framebuffers[out->index];
+         if (win->hdr_pass_format == out->format)
+            hp = &win->hdr_pass;
+         else if (vulkan_views_target_hdr(vk, out->format, &h))
+            hp = &h;
+      }
+      if (hp)
+      {
+         VkFramebuffer fb              = out->framebuffers[out->index];
+         const video_hdr_values_t *own = f
+            ? video_windows_held_hdr_values(f, &vk->windows.held, w)
+            : NULL;
+         float paper_white             = own ? own->paper_white_nits
+            : vk->hdr.ubo_values.paper_white_nits;
+         float menu_nits               = own ? own->menu_nits
+            : vk->hdr.menu_nits;
          if (stock_hdr)
-            vulkan_window_stock_hdr(vk, &d, win, fb, mode);
+            vulkan_window_stock_hdr(vk, &d, win, fb, mode, hp,
+                  paper_white);
          else if (screens)
-            vulkan_run_hdr_pipeline(vk->pipelines.hdr_opaque,
-                  vk->render_pass, &win->hdr, fb, out->dims, vk, mode,
-                  false);
+            vulkan_run_hdr_pipeline(hp->hdr_opaque, hp->clear, &win->hdr,
+                  fb, out->dims, vk, mode, paper_white, menu_nits, false);
          if (vk->windows.ui_window == w)
          {
             if (screens)
@@ -13658,9 +14183,9 @@ static bool vulkan_windows_draw(vk_t *vk, video_frame_info_t *video_info)
                      | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                      VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                      VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-            vulkan_run_hdr_pipeline(vk->pipelines.hdr,
-                  screens ? vk->keep_render_pass : vk->render_pass,
-                  &vk->windows.ui, fb, out->dims, vk, mode, true);
+            vulkan_run_hdr_pipeline(hp->hdr, screens ? hp->keep : hp->clear,
+                  &vk->windows.ui, fb, out->dims, vk, mode, paper_white,
+                  menu_nits, true);
          }
       }
       else
@@ -13697,9 +14222,10 @@ static bool vulkan_windows_draw(vk_t *vk, video_frame_info_t *video_info)
                   !win->layout->offscreen, out->dims, false);
             vulkan_window_chains_target(win->chains, VK_NULL_HANDLE);
          }
-         else if (screens && hdr)
-            vulkan_window_quad(vk, &win->hdr, out->dims,
-                  VK_FORMAT_R16G16B16A16_SFLOAT, out->dims, premult);
+         else if (image)
+            vulkan_window_quad(vk, &win->hdr, out->dims, win->hdr_fp16
+                  ? VK_FORMAT_R16G16B16A16_SFLOAT
+                  : vk->context->swapchain_format, out->dims, premult);
          else if (screens)
             vulkan_vv_draw_placements(vk, &d, win->layout, win->chains,
                   !win->layout->offscreen, out->dims, d.direct != NULL);
@@ -13772,7 +14298,7 @@ static void vulkan_windows_present(vk_t *vk,
       if (!(win->flags & VK_WINDOW_FLAG_DRAWN))
          continue;
       win->flags &= ~VK_WINDOW_FLAG_DRAWN;
-      if (!vulkan_output_present(&win->output))
+      if (!vulkan_window_present(win))
       {
          if (win->output.flags & VK_OUTPUT_FLAG_LOST)
          {
@@ -14130,7 +14656,8 @@ static vulkan_filter_chain_t *vulkan_xr_chain(vk_t *vk,
          && vulkan_views_preset_hdr(vk))
    {
       RARCH_LOG("[Vulkan] Views' preset writes HDR: screen windows "
-            "and the headset show those screens without it.\n");
+            "(under SDR output, those that encode HDR) and the headset "
+            "(under HDR output) show those screens without it.\n");
       vk->views.preset_hdr_logged = true;
    }
    if (!*chain || stock)
@@ -14938,6 +15465,9 @@ static bool vulkan_frame(void *data, const void *frame,
    /* The menu and the notifications are drawn in the main window */
    bool menu_here                                = true;
    bool notes_here                               = true;
+#ifdef HAVE_OVERLAY
+   bool overlay_here                             = true;
+#endif
 #ifdef HAVE_OPENXR
    vulkan_filter_chain_t *xr_chains[RETRO_VIDEO_VIEWS_MAX];
    vulkan_filter_chain_t *xr_frame               = NULL;
@@ -15193,7 +15723,19 @@ static bool vulkan_frame(void *data, const void *frame,
 #ifdef HAVE_RECORD_PYROWAVE_VULKAN
    if (video_info->recording_pyrowave_receive) frame = NULL;
 #endif
-   if (     frame && VIDEO_SCALE_W(dims) && VIDEO_SCALE_H(dims)
+   if (     frame && video_info->frame_repeat
+         && frame == vk->upload.src
+         && dims  == vk->upload.dims
+         && pitch == vk->upload.pitch
+         && vk->tex_fmt == vk->upload.fmt
+         && !(vk->flags & VK_FLAG_HW_ENABLE)
+         && !vulkan_views_write_wanted(vk, video_info))
+   {
+      /* The cached frame redrawn: already in the texture it was
+       * uploaded to, which is what gets sampled */
+      GFX_INSTR_INC(GFX_INSTR_FRAME_KEPT);
+   }
+   else if (     frame && VIDEO_SCALE_W(dims) && VIDEO_SCALE_H(dims)
          && !(vk->flags & VK_FLAG_HW_ENABLE)
          && (frame_mem = vulkan_frame_mem_find(vk, frame, dims, pitch,
                &frame_mem_x, &frame_mem_y)) >= 0)
@@ -15208,6 +15750,7 @@ static bool vulkan_frame(void *data, const void *frame,
       views_buf_x          = frame_mem_x;
       views_buf_y          = frame_mem_y;
       vk->last_valid_index = frame_index;
+      vk->upload.src       = NULL;
    }
    else if (frame && VIDEO_SCALE_W(dims) && VIDEO_SCALE_H(dims)
          && (!(vk->flags & VK_FLAG_HW_ENABLE)))
@@ -15365,6 +15908,11 @@ static bool vulkan_frame(void *data, const void *frame,
          video_driver_cached_frame_retire();
 
       vk->last_valid_index = frame_index;
+      vk->upload.src       = (retire_cached
+            || video_driver_thread_wrapper_active()) ? NULL : frame;
+      vk->upload.pitch     = pitch;
+      vk->upload.dims      = dims;
+      vk->upload.fmt       = vk->tex_fmt;
    }
 
 #ifdef HAVE_OPENXR
@@ -15992,6 +16540,10 @@ static bool vulkan_frame(void *data, const void *frame,
          & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_MENU));
    notes_here     = !(window_ui_away
          & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_NOTIFICATIONS));
+#ifdef HAVE_OVERLAY
+   overlay_here   = !(window_ui_away
+         & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_OVERLAY));
+#endif
 #endif
    /* The UI layer is drawn and composited only when there is UI in
     * this window, by the same test the HDR composite makes. Overlays
@@ -16166,7 +16718,9 @@ static bool vulkan_frame(void *data, const void *frame,
             vulkan_hdr_log_mode(vk, game_hdr_mode, false);
             vulkan_run_hdr_pipeline(vk->pipelines.hdr_opaque, vk->render_pass,
                   &vk->offscreen_buffer, backbuffer->framebuffer,
-                  vk->context->swapchain_dims, vk, game_hdr_mode, false);
+                  vk->context->swapchain_dims, vk, game_hdr_mode,
+                  vk->hdr.ubo_values.paper_white_nits, vk->hdr.menu_nits,
+                  false);
          }
 
          VULKAN_IMAGE_LAYOUT_TRANSITION(vk->cmd, vk->offscreen_buffer.image,
@@ -16234,7 +16788,7 @@ static bool vulkan_frame(void *data, const void *frame,
        * layer a headset shows. */
 #ifdef HAVE_OVERLAY
       if (     (vk->flags & VK_FLAG_OVERLAY_ENABLE) && overlay_behind_menu
-            && !views_per_eye)
+            && !views_per_eye && overlay_here)
          vulkan_render_overlay(vk, video_info->dims);
 #endif
 
@@ -16277,7 +16831,7 @@ static bool vulkan_frame(void *data, const void *frame,
 
 #ifdef HAVE_OVERLAY
       if (     (vk->flags & VK_FLAG_OVERLAY_ENABLE) && !overlay_behind_menu
-            && !views_per_eye && !views_ui)
+            && !views_per_eye && !views_ui && overlay_here)
          vulkan_render_overlay(vk, video_info->dims);
 #endif
 
@@ -16310,7 +16864,7 @@ static bool vulkan_frame(void *data, const void *frame,
 
 #ifdef HAVE_OVERLAY
       if (     (vk->flags & VK_FLAG_OVERLAY_ENABLE) && !overlay_behind_menu
-            && !views_per_eye && views_ui)
+            && !views_per_eye && views_ui && overlay_here)
          vulkan_render_overlay(vk, video_info->dims);
 #endif
 
@@ -16373,7 +16927,9 @@ static bool vulkan_frame(void *data, const void *frame,
             vulkan_hdr_log_mode(vk, composite_hdr_mode, true);
             vulkan_run_hdr_pipeline(vk->pipelines.hdr, vk->keep_render_pass,
                   &vk->offscreen_buffer, backbuffer->framebuffer,
-                  vk->context->swapchain_dims, vk, composite_hdr_mode, true);
+                  vk->context->swapchain_dims, vk, composite_hdr_mode,
+                  vk->hdr.ubo_values.paper_white_nits, vk->hdr.menu_nits,
+                  true);
          }
       }
 #endif /* VULKAN_HDR_SWAPCHAIN */
@@ -16488,7 +17044,9 @@ static bool vulkan_frame(void *data, const void *frame,
             }
             vulkan_run_hdr_pipeline(vk->pipelines.hdr_to_sdr, vk->readback_render_pass,
                   readback_source, vk->readback_image.framebuffer,
-                  vk->context->swapchain_dims, vk, readback_hdr_mode, false);
+                  vk->context->swapchain_dims, vk, readback_hdr_mode,
+                  vk->hdr.ubo_values.paper_white_nits, vk->hdr.menu_nits,
+                  false);
 
             /* The readback render pass declares its finalLayout as
              * TRANSFER_SRC_OPTIMAL, but with no subpass dependency it
@@ -18522,7 +19080,187 @@ static struct vk_stream_state *vulkan_import_state_get(vk_t *vk,
 #if defined(ANDROID) \
       && (defined(HAVE_RMP4) || defined(HAVE_RVP9) || defined(HAVE_RAV1) \
             || defined(HAVE_RECORD_MEDIACODEC))
-#include "vulkan_android_video.h"
+static void vulkan_android_renderer_destroy_destination(
+      VkDevice device, void *destination)
+{
+   struct vk_texture *texture = (struct vk_texture *)destination;
+   bool retained = (texture->flags & VK_TEX_FLAG_RETAIN_HANDLE) != 0;
+   vulkan_media_pool_destroy(device, texture);
+   if (!retained)
+      free(texture);
+}
+static void vulkan_android_renderer_flush(vk_t *vk)
+{
+   while (vk->android_textures)
+   {
+      struct vk_texture *texture = vk->android_textures;
+      vulkan_android_cache_t *cache = texture->android_cache;
+      vk->android_textures = texture->android_next;
+      texture->android_next = NULL;
+      texture->android_cache = NULL;
+      texture->flags |= VK_TEX_FLAG_RETAIN_HANDLE;
+      vulkan_android_cache_close(cache);
+      if (!vulkan_android_cache_free(cache))
+         vulkan_android_cache_defer(cache);
+      else
+         vulkan_media_pool_destroy(vk->context->device, texture);
+   }
+}
+static vulkan_android_cache_t *vulkan_android_renderer_cache(
+      vk_t *vk, struct vk_texture *texture, bool fp16)
+{
+   vulkan_android_entry_config_t config;
+   VkCommandPoolCreateInfo pool;
+   vulkan_android_cache_t *cache;
+   VkDevice device = vk->context->device;
+   vulkan_android_cache_device_collect(device);
+   if (!(vk->context->flags & VK_CTX_FLAG_ANDROID_IMAGES))
+      return NULL;
+   memset(&config, 0, sizeof(config));
+   config.device = device;
+   config.queue = vk->context->queue;
+   config.family = vk->context->graphics_queue_index;
+   config.memory = &vk->context->memory_properties;
+   config.destroy_deferred_destination
+         = vulkan_android_renderer_destroy_destination;
+   config.deferred_destination = texture;
+   config.sampler_descriptors = vk->context->android_sampler_descriptors;
+#define VK_ANDROID_RESOLVE(field, name)                                        \
+   config.field = (PFN_vk##name)vkGetDeviceProcAddr(device, "vk" #name);       \
+   if (!config.field)                                                          \
+   return NULL
+   VK_ANDROID_RESOLVE(
+         image.properties, GetAndroidHardwareBufferPropertiesANDROID);
+   VK_ANDROID_RESOLVE(image.create_image, CreateImage);
+   VK_ANDROID_RESOLVE(image.destroy_image, DestroyImage);
+   VK_ANDROID_RESOLVE(image.allocate, AllocateMemory);
+   VK_ANDROID_RESOLVE(image.free_memory, FreeMemory);
+   VK_ANDROID_RESOLVE(image.bind, BindImageMemory);
+   VK_ANDROID_RESOLVE(image.create_conversion, CreateSamplerYcbcrConversion);
+   VK_ANDROID_RESOLVE(image.destroy_conversion, DestroySamplerYcbcrConversion);
+   VK_ANDROID_RESOLVE(image.create_sampler, CreateSampler);
+   VK_ANDROID_RESOLVE(image.destroy_sampler, DestroySampler);
+   VK_ANDROID_RESOLVE(image.create_view, CreateImageView);
+   VK_ANDROID_RESOLVE(image.destroy_view, DestroyImageView);
+   VK_ANDROID_RESOLVE(pipeline.create_set_layout, CreateDescriptorSetLayout);
+   VK_ANDROID_RESOLVE(pipeline.destroy_set_layout, DestroyDescriptorSetLayout);
+   VK_ANDROID_RESOLVE(pipeline.create_layout, CreatePipelineLayout);
+   VK_ANDROID_RESOLVE(pipeline.destroy_layout, DestroyPipelineLayout);
+   VK_ANDROID_RESOLVE(pipeline.create_pool, CreateDescriptorPool);
+   VK_ANDROID_RESOLVE(pipeline.destroy_pool, DestroyDescriptorPool);
+   VK_ANDROID_RESOLVE(pipeline.allocate_sets, AllocateDescriptorSets);
+   VK_ANDROID_RESOLVE(pipeline.update_sets, UpdateDescriptorSets);
+   VK_ANDROID_RESOLVE(pipeline.create_shader, CreateShaderModule);
+   VK_ANDROID_RESOLVE(pipeline.destroy_shader, DestroyShaderModule);
+   VK_ANDROID_RESOLVE(pipeline.create_pipeline, CreateComputePipelines);
+   VK_ANDROID_RESOLVE(pipeline.destroy_pipeline, DestroyPipeline);
+   VK_ANDROID_RESOLVE(sync.create, CreateSemaphore);
+   VK_ANDROID_RESOLVE(sync.destroy, DestroySemaphore);
+   VK_ANDROID_RESOLVE(sync.import_fd, ImportSemaphoreFdKHR);
+   VK_ANDROID_RESOLVE(sync.export_fd, GetSemaphoreFdKHR);
+   VK_ANDROID_RESOLVE(submit.fence_status, GetFenceStatus);
+   VK_ANDROID_RESOLVE(submit.reset_fences, ResetFences);
+   VK_ANDROID_RESOLVE(submit.reset_command, ResetCommandBuffer);
+   VK_ANDROID_RESOLVE(submit.begin, BeginCommandBuffer);
+   VK_ANDROID_RESOLVE(submit.end, EndCommandBuffer);
+   VK_ANDROID_RESOLVE(submit.barrier, CmdPipelineBarrier);
+   VK_ANDROID_RESOLVE(submit.bind_pipeline, CmdBindPipeline);
+   VK_ANDROID_RESOLVE(submit.bind_sets, CmdBindDescriptorSets);
+   VK_ANDROID_RESOLVE(submit.push, CmdPushConstants);
+   VK_ANDROID_RESOLVE(submit.dispatch, CmdDispatch);
+   VK_ANDROID_RESOLVE(entry.allocate_commands, AllocateCommandBuffers);
+   VK_ANDROID_RESOLVE(entry.free_commands, FreeCommandBuffers);
+   VK_ANDROID_RESOLVE(entry.create_fence, CreateFence);
+   VK_ANDROID_RESOLVE(entry.destroy_fence, DestroyFence);
+   VK_ANDROID_RESOLVE(destroy_owned_pool, DestroyCommandPool);
+#undef VK_ANDROID_RESOLVE
+   config.submit.submit = vulkan_android_queue_push;
+   config.submit.submit_context = &vk->android_submissions;
+   memset(&pool, 0, sizeof(pool));
+   pool.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+   pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+   pool.queueFamilyIndex = config.family;
+   if (vkCreateCommandPool(device, &pool, NULL, &config.command_pool)
+         != VK_SUCCESS)
+      return NULL;
+   cache = vulkan_android_cache_new(&config, 32, fp16);
+   if (!cache)
+      vkDestroyCommandPool(device, config.command_pool, NULL);
+   return cache;
+}
+static bool vulkan_android_renderer_source(struct vk_texture *texture,
+      const video_frame_import_t *input, video_hw_frame_t *frame)
+{
+   android_frame_view_t source;
+   bool matches;
+   memset(frame, 0, sizeof(*frame));
+   frame->image = input->image;
+   frame->done = input->done;
+   frame->done_value = input->done_value;
+   frame->owner = input->owner;
+   frame->abandon = input->abandon;
+   frame->color = input->color;
+   if (!android_frame_claim(frame->owner, frame->done, frame->done_value,
+             frame->image, &source))
+      return false;
+   matches = source.pixfmt == input->pixfmt
+         && source.image.right - source.image.left
+               == VIDEO_SCALE_W(texture->dims)
+         && source.image.bottom - source.image.top
+               == VIDEO_SCALE_H(texture->dims)
+         && android_frame_resolve_color(&source, &input->color);
+   return android_frame_unclaim(frame->owner, frame->done, frame->done_value)
+         && matches;
+}
+
+static enum video_texture_update vulkan_android_renderer_prepare(
+      vk_t *vk, struct vk_texture *texture, const video_frame_import_t *input)
+{
+   video_hw_frame_t frame;
+   int result;
+   if (!vulkan_android_renderer_source(texture, input, &frame))
+      return VIDEO_TEXTURE_UPDATE_REFUSED;
+   if (!texture->android_cache)
+   {
+      texture->android_cache = vulkan_android_renderer_cache(
+            vk, texture, texture->format == VK_FORMAT_R16G16B16A16_SFLOAT);
+      if (texture->android_cache)
+      {
+         texture->android_next = vk->android_textures;
+         vk->android_textures = texture;
+      }
+   }
+   if (!texture->android_cache)
+      return VIDEO_TEXTURE_UPDATE_REFUSED;
+   result = vulkan_android_cache_prepare(texture->android_cache, &frame);
+   return result > 0                   ? VIDEO_TEXTURE_UPDATE_DONE
+         : result == 0 || result == -2 ? VIDEO_TEXTURE_UPDATE_DROPPED
+                                       : VIDEO_TEXTURE_UPDATE_REFUSED;
+}
+
+static enum video_texture_update vulkan_android_renderer_import(
+      vk_t *vk, struct vk_texture *texture, const video_frame_import_t *input)
+{
+   video_hw_frame_t frame;
+   struct vk_texture *destination;
+   int result;
+   if (!texture->android_cache
+         || !vulkan_android_renderer_source(texture, input, &frame))
+      return VIDEO_TEXTURE_UPDATE_REFUSED;
+   destination = vulkan_media_writable(vk, texture);
+   if (!destination)
+      return VIDEO_TEXTURE_UPDATE_DROPPED;
+   result = vulkan_android_cache_present(texture->android_cache, &frame,
+         destination->image, destination->view, destination->layout, NULL);
+   if (result == 1)
+   {
+      vulkan_media_publish(texture, destination);
+      vulkan_media_texture_changed(vk, (uintptr_t)texture, true);
+      return VIDEO_TEXTURE_UPDATE_DONE;
+   }
+   return result == 0 || result == -2 ? VIDEO_TEXTURE_UPDATE_DROPPED
+                                      : VIDEO_TEXTURE_UPDATE_REFUSED;
+}
 #endif
 #ifdef HAVE_VAAPI
 #include "vulkan_vaapi_video.h"
@@ -21185,6 +21923,36 @@ static bool gfx_display_vk_media_shader_draw(void *data, uintptr_t image,
    return true;
 }
 
+static enum video_texture_update gfx_display_vk_music_upload(void *data,
+      uintptr_t handle, unsigned row, const void *pixels)
+{
+   vk_t *vk = (vk_t*)data;
+   struct vk_texture *texture = (struct vk_texture*)handle;
+   struct vk_buffer_range range;
+   VkBufferImageCopy copy;
+   VkCommandBuffer cmd;
+   if (!vk || !vk->chain || !texture || !pixels || !vk->display.music_pipeline
+         || texture->dims != VIDEO_SCALE_PACK(484,256) || row >= 256
+         || (texture->format != VK_FORMAT_B8G8R8A8_UNORM
+            && texture->format != VK_FORMAT_R8G8B8A8_UNORM)) return VIDEO_TEXTURE_UPDATE_REFUSED;
+   if (!vulkan_buffer_chain_alloc(vk->context, &vk->chain->vbo, 484 * 4, &range)) return VIDEO_TEXTURE_UPDATE_DROPPED;
+   cmd = vulkan_upload_batch_cmd(vk);
+   if (!cmd) return VIDEO_TEXTURE_UPDATE_DROPPED;
+   memcpy(range.data, pixels, 484 * 4);
+   memset(&copy, 0, sizeof(copy)); copy.bufferOffset = range.offset;
+   copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; copy.imageSubresource.layerCount = 1;
+   copy.imageOffset.y = (int32_t)row; copy.imageExtent.width = 484; copy.imageExtent.height = copy.imageExtent.depth = 1;
+   VULKAN_IMAGE_LAYOUT_TRANSITION(cmd, texture->image, texture->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+         VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+         VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+   vkCmdCopyBufferToImage(cmd, range.buffer, texture->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+   VULKAN_IMAGE_LAYOUT_TRANSITION(cmd, texture->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+         VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+   texture->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+   return VIDEO_TEXTURE_UPDATE_DONE;
+}
+
 gfx_display_ctx_driver_t gfx_display_ctx_vulkan = {
    gfx_display_vk_draw,
 #ifdef HAVE_SHADERPIPELINE
@@ -21214,5 +21982,6 @@ gfx_display_ctx_driver_t gfx_display_ctx_vulkan = {
    NULL,                                  /* effect_install */
 #endif
    gfx_display_vk_media_shader_draw,
-   gfx_display_vk_blur_rect
+   gfx_display_vk_blur_rect,
+   gfx_display_vk_music_upload,
 };

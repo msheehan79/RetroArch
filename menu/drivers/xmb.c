@@ -1244,11 +1244,23 @@ static void xmb_draw_icon(
          0.0f, 0.0f, 0.0f, 0.0f,
          0.0f, 0.0f, 0.0f, 0.0f,
       };
-      gfx_display_set_alpha(shadow_color, color[3] * GFX_SHADOW_ALPHA * 0.18f);
 
-      coords.color      = shadow_color;
-      draw.pos          = VIDEO_POS_PACK(VIDEO_PX(x),
-            VIDEO_PX(height - y + shadow_offset));
+      if (plastic)
+      {
+         gfx_display_set_alpha(shadow_color, color[3] * GFX_SHADOW_ALPHA * 0.18f);
+
+         coords.color      = shadow_color;
+         draw.pos          = VIDEO_POS_PACK(VIDEO_PX(x),
+               VIDEO_PX(height - y + shadow_offset));
+      }
+      else
+      {
+         gfx_display_set_alpha(shadow_color, color[3] * GFX_SHADOW_ALPHA);
+
+         coords.color      = shadow_color;
+         draw.pos          = VIDEO_POS_PACK(VIDEO_PX(x + shadow_offset),
+               VIDEO_PX(height - y - shadow_offset));
+      }
 
 #if defined(VITA) || defined(WIIU) || defined(__PS3__)
       if (scale_factor < 1)
@@ -2013,7 +2025,7 @@ XMB_NOINLINE static void xmb_render_messagebox_internal(
                   0,
                   1,
                   col,
-                  xmb->shadow_offset / 2,
+                  xmb->shadow_offset,
                   mymat);
             gfx_display_set_alpha(col, 0.5f);
          }
@@ -2133,18 +2145,18 @@ static void xmb_update_dynamic_wallpaper(xmb_handle_t *xmb, bool reset)
          {
             xmb_context_bg_destroy(xmb);
 
-            if (!gfx_surface_submit_file(gfx_surface_still(&xmb->textures.bg,
-                  gfx_display_texture_filter()),
+            if (!menu_display_submit_wallpaper_file(gfx_surface_still(
+                  &xmb->textures.bg, gfx_display_texture_filter()),
                   path, gfx_surface_wants_rgba()))
                task_push_image_load(path,
                      gfx_surface_wants_rgba(), 0,
-                     0,
+                     menu_display_wallpaper_cap(),
                      menu_display_handle_wallpaper_upload, NULL);
          }
          else
             task_push_image_load(path,
                   gfx_surface_wants_rgba(), 0,
-                  0,
+                  menu_display_wallpaper_cap(),
                   menu_display_handle_wallpaper_upload, NULL);
 
          free(xmb->bg_file_path);
@@ -4637,6 +4649,7 @@ static uintptr_t xmb_icon_get_id(xmb_handle_t *xmb,
       case MENU_ENUM_LABEL_DISK_TRAY_INSERT:
          return GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_RELOAD]);
       case MENU_ENUM_LABEL_DISK_IMAGE_APPEND:
+      case MENU_ENUM_LABEL_INPUT_PLAYS_AS_ADD:
          return GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_MENU_ADD]);
       case MENU_ENUM_LABEL_SHADER_OPTIONS:
       case MENU_ENUM_LABEL_QUICK_MENU_SHOW_SHADERS:
@@ -4929,6 +4942,7 @@ static uintptr_t xmb_icon_get_id(xmb_handle_t *xmb,
       case MENU_ENUM_LABEL_RECORDING_SETTINGS:
       case MENU_ENUM_LABEL_SETTINGS_SHOW_RECORDING:
       case MENU_ENUM_LABEL_CAMERA_SETTINGS:
+      case MENU_ENUM_LABEL_SETTINGS_SHOW_CAMERA:
       case MENU_ENUM_LABEL_CAMERA_PREVIEW:
          return GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_RECORD]);
       case MENU_ENUM_LABEL_QUICK_MENU_START_STREAMING:
@@ -6189,7 +6203,7 @@ XMB_NOINLINE static int xmb_draw_item(
             0,
             scale_factor,
             &color[0],
-            xmb->shadow_offset / 2,
+            xmb->shadow_offset,
             ctx->mymat);
    }
 
@@ -6268,7 +6282,7 @@ XMB_NOINLINE static int xmb_draw_item(
                (entry.flags & MENU_ENTRY_FLAG_CHECKED) ? 0 : M_PI,
                0.5f,
                &color[0],
-               xmb->shadow_offset / 2,
+               xmb->shadow_offset,
                ctx->mymat);
       }
       else if (xmb->assets_missing)
@@ -6889,7 +6903,7 @@ static void xmb_layout_common(xmb_handle_t *xmb, float scale_factor, unsigned ne
    xmb->items_passive_alpha      = 0.75f;
 
    xmb->shadow_offset            = 4.0f           * scale_factor;
-   if (xmb->shadow_offset < 1.0)
+   if (xmb->shadow_offset < 2.0)
       xmb->shadow_offset         = 1.0f;
    if (xmb->shadow_offset > 2.0)
       xmb->shadow_offset         = 2.0f;
@@ -8342,6 +8356,7 @@ XMB_NOINLINE static void xmb_draw_bg(
       unsigned menu_shader_pipeline,
       unsigned xmb_color_theme,
       float menu_wallpaper_opacity,
+      float ribbon_opacity,
       bool libretro_running,
       bool bloom,
       bool particles,
@@ -8403,6 +8418,7 @@ XMB_NOINLINE static void xmb_draw_bg(
    {
       gfx_display_mesh_draw_t md;
       const gfx_display_mesh_t *mesh = gfx_display_mesh_fullscreen();
+      float effect_alpha = draw.color[3];
 
       md.vertex_count = 0;
       md.program      = GFX_MESH_PROGRAM_EFFECT;
@@ -8411,6 +8427,9 @@ XMB_NOINLINE static void xmb_draw_bg(
       switch (menu_shader_pipeline)
       {
          case XMB_SHADER_PIPELINE_RIBBON:
+            /* Nothing to draw, nor to glow, at no opacity */
+            if (ribbon_opacity <= 0.0f)
+               break;
             md.effect  = effects[XMB_EFFECT_RIBBON];
             mesh       = ribbon_mesh;
             /* The dust follows the sheet in the mesh */
@@ -8443,7 +8462,10 @@ XMB_NOINLINE static void xmb_draw_bg(
       md.color   = draw.color;
       md.texture = draw.texture;
       md.bloom   = bloom;
+      if (menu_shader_pipeline == XMB_SHADER_PIPELINE_RIBBON)
+         gfx_display_set_alpha(md.color, effect_alpha * ribbon_opacity);
       gfx_display_mesh_draw(p_disp, userdata, video_dims, mesh, &md);
+      gfx_display_set_alpha(md.color, effect_alpha);
    }
 #endif
 
@@ -8535,7 +8557,7 @@ static void xmb_draw_no_thumbnail_available(
                0,
                1,
                &color[0],
-               xmb->shadow_offset / 2,
+               xmb->shadow_offset,
                mymat);
       gfx_display_blend_end(dispctx, userdata);
    }
@@ -8987,6 +9009,8 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
    float thumbnail_scale_factor        = (float)video_info->menu.xmb_thumbnail_scale_factor / 100.0f;
    bool menu_core_enable               = ((video_info->menu.flags & VIDEO_MENU_FLAG_CORE_ENABLE) ? true : false);
    bool show_title_header              = ((video_info->menu.flags & VIDEO_MENU_FLAG_XMB_SHOW_TITLE_HEADER) ? true : false);
+   bool show_title_icons               = ((video_info->menu.flags & VIDEO_MENU_FLAG_XMB_TITLE_ICONS) ? true : false);
+   bool plastic_enable                 = ((video_info->menu.flags & VIDEO_MENU_FLAG_XMB_PLASTIC_EFFECT_ENABLE) ? true : false);
    bool vertical_thumbnails            = ((video_info->menu.flags & VIDEO_MENU_FLAG_XMB_VERTICAL_THUMBNAILS) ? true : false);
    unsigned vertical_fade_factor       = video_info->menu.xmb_vertical_fade_factor;
    unsigned current_menu_icon          = video_info->menu.xmb_current_menu_icon;
@@ -9155,6 +9179,7 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
             menu_shader_pipeline,
             color_theme,
             MIN(xmb->alpha, menu_wallpaper_opacity),
+            video_info->xmb_ribbon_opacity,
             libretro_running,
             (video_info->menu.flags
              & VIDEO_MENU_FLAG_XMB_RIBBON_BLOOM_ENABLE) != 0,
@@ -9338,7 +9363,7 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
                0,
                0.5f,
                &xmb_item_color[0],
-               xmb->shadow_offset / 2,
+               xmb->shadow_offset,
                &mymat);
       }
    }
@@ -9826,7 +9851,10 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
          float icon_size    = (!xmb->assets_missing) ? xmb->icon_size * 0.90f : 0;
          size_t x_pos       = (float)(icon_size / 4 * scale_factor);
 
-         if (!xmb->assets_missing)
+         if (!show_title_icons)
+            icon_size = x_pos = 0;
+
+         if (!xmb->assets_missing && show_title_icons)
          {
             float margin_offset = -(icon_size / 2) - (7 * xmb->last_scale_factor);
 
@@ -9837,7 +9865,7 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
                   dispctx,
                   video_info->dims,
                   shadows_enable,
-                  false,
+                  plastic_enable,
                   icon_size,
                   icon_size,
                   tex_list[
@@ -9877,21 +9905,27 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
    {
       const char *timedate;
       size_t _len        = 0;
-      unsigned gen       = 0;
       size_t x_pos       = 0;
+      unsigned gen       = 0;
       float scale_factor = xmb->scale_cap;
       float icon_size    = (!xmb->assets_missing) ? xmb->icon_size * 0.90f : 0;
 
+      if (!show_title_icons)
+         icon_size = 0;
+
+      /* Offset for battery if visible */
       if (percent_width)
       {
-         x_pos += percent_width + (float)(icon_size / 2 * scale_factor);
+         x_pos += percent_width;
 
          /* Use font size based padding with missing assets instead of icon size */
          if (!icon_size)
-            x_pos += font_driver_get_message_width(xmb->font, "0", 2, 1.0f);
+            x_pos += font_driver_get_message_width(xmb->font, "00", 2, 1.0f);
+         else
+            x_pos += (float)(icon_size / 2 * scale_factor);
       }
 
-      if (!xmb->assets_missing)
+      if (!xmb->assets_missing && show_title_icons)
       {
          float margin_offset = -(icon_size / 2) - (7 * xmb->last_scale_factor);
 
@@ -9902,7 +9936,7 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
                dispctx,
                video_info->dims,
                shadows_enable,
-               false,
+               plastic_enable,
                icon_size,
                icon_size,
                tex_list[XMB_TEXTURE_CLOCK],
@@ -9933,9 +9967,11 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
       }
       title_header_max_width = x_pos + xmb->timedate_width;
 
+      if (show_title_icons)
+         x_pos += (float)(icon_size / 4 * scale_factor);
+
       xmb_draw_text(shadows_enable, xmb, video_info, timedate,
-            video_width - xmb->margins_title_left - x_pos
-                  - (!xmb->assets_missing ? xmb->icon_size / 4 * scale_factor : 0),
+            video_width - xmb->margins_title_left - x_pos,
             xmb->margins_title_top, 1, 1, TEXT_ALIGN_RIGHT,
             video_info->dims, xmb->font);
    }

@@ -245,6 +245,7 @@ endif
 OBJ += frontend/frontend_driver.o \
        retroarch.o \
        runloop.o \
+       core_instance.o \
        calendar_time.o \
        ui/ui_companion_driver.o \
        camera/camera_driver.o \
@@ -331,8 +332,6 @@ OBJ += \
        audio/audio_upmix.o \
        audio/audio_stretch.o \
        audio/audio_speed_lpf.o \
-       audio/audio_pipeline_stretch.o \
-       audio/audio_binaural.o \
        input/input_driver.o \
        input/input_driver_choice.o \
        input/input_overlay_textures.o \
@@ -346,14 +345,10 @@ OBJ += \
        gfx/gfx_animation.o \
        gfx/gfx_instrument.o \
        gfx/gfx_surface.o \
-       gfx/gfx_surface_player.o \
        gfx/gfx_thumbnail.o \
        gfx/gfx_thumbnail_match.o \
        gfx/gfx_thumbnail_results.o \
-       gfx/gfx_media_controls.o \
-       gfx/gfx_media_display.o \
-       gfx/gfx_media_player.o \
-       gfx/gfx_media_cpu.o \
+       gfx/gfx_media.o \
        gfx/gfx_anim_preview.o \
        configuration.o \
        $(LIBRETRO_COMM_DIR)/dynamic/dylib.o \
@@ -464,6 +459,7 @@ OBJ += \
        playlist.o \
        $(LIBRETRO_COMM_DIR)/features/features_cpu.o \
        $(LIBRETRO_COMM_DIR)/memory/mem_stats.o \
+       $(LIBRETRO_COMM_DIR)/memory/memdesc.o \
        $(LIBRETRO_COMM_DIR)/memory/mempool.o \
        verbosity.o \
        $(LIBRETRO_COMM_DIR)/playlists/label_sanitization.o \
@@ -506,7 +502,7 @@ ifeq ($(HAVE_AUDIOMIXER), 1)
           $(LIBRETRO_COMM_DIR)/audio/audio_mix.o \
           $(LIBRETRO_COMM_DIR)/audio/audio_mixer.o
    ifeq ($(HAVE_MENU), 1)
-      OBJ += gfx/gfx_music_visualizer.o gfx/gfx_music_player.o
+      OBJ += gfx/gfx_music_visualizer.o gfx/gfx_music_player.o gfx/gfx_music_gpu.o
       ifneq ($(HAVE_STATIC_AUDIO_FILTERS), 1)
          OBJ += $(LIBRETRO_COMM_DIR)/audio/dsp_filters/fft/fft.o
       endif
@@ -968,10 +964,6 @@ DEFINES += -DHAVE_RLPCM -DHAVE_RDTS
 OBJ += $(LIBRETRO_COMM_DIR)/formats/lpcm/rlpcm.o \
        $(LIBRETRO_COMM_DIR)/formats/dts/rdts.o
 
-# The bitstream source: where a stream that arrived already coded
-# plugs into the output path, which the PCM pipeline has no place for.
-OBJ += audio/audio_bitstream.o
-
 ifeq ($(HAVE_RWAV), 1)
 DEFINES += -DHAVE_RWAV
 OBJ += $(LIBRETRO_COMM_DIR)/formats/wav/rwav.o
@@ -1113,9 +1105,6 @@ ifeq ($(HAVE_MENU_COMMON), 1)
           tasks/task_subtitle.o \
           $(LIBRETRO_COMM_DIR)/formats/subtitle/rsubtitle_srt.o \
           $(LIBRETRO_COMM_DIR)/formats/subtitle/rsubtitle_vtt.o \
-          $(LIBRETRO_COMM_DIR)/formats/subtitle/rsubtitle_vtt_css.o \
-          $(LIBRETRO_COMM_DIR)/formats/subtitle/rsubtitle_vtt_css_tree.o \
-          $(LIBRETRO_COMM_DIR)/formats/subtitle/rsubtitle_vtt_selector.o \
           menu/menu_media_browser.o \
           menu/menu_str.o \
           menu/cbs/menu_cbs_ok.o \
@@ -1897,34 +1886,15 @@ ifeq ($(HAVE_VULKAN), 1)
    ifeq ($(HAVE_VAAPI), 1)
       DEFINES += -DHAVE_VAAPI
       OBJ += gfx/common/vaapi_frame.o \
-             gfx/common/vaapi_hevc_decoder.o \
-             gfx/common/vaapi_hevc_owner.o \
-             gfx/common/vaapi_hevc_backend.o \
-             gfx/common/vaapi_hevc_session.o \
-             gfx/common/vaapi_hevc_runtime.o \
-             gfx/common/vaapi_hevc_submit.o \
-             gfx/common/vaapi_hevc_pool.o \
-             gfx/common/vaapi_hevc_export.o \
+             gfx/common/vaapi_hevc.o \
              gfx/common/vulkan_prime_image.o \
-             gfx/common/vaapi_hevc_vulkan_frame.o \
-             gfx/common/vaapi_hevc_vulkan_submit.o \
-             gfx/common/vaapi_hevc_vulkan_lease.o \
-             gfx/common/vaapi_hevc_vulkan_resources.o \
-             gfx/common/vaapi_hevc_vulkan_cache.o \
+             gfx/common/vaapi_hevc_vulkan.o \
              gfx/common/vulkan_android_queue.o
       ifeq ($(HAVE_RVP9), 1)
-         OBJ += gfx/common/vaapi_vp9_backend.o \
-                gfx/common/vaapi_vp9_owner.o \
-                gfx/common/vaapi_vp9_decoder.o \
-                gfx/common/vaapi_vp9_submit.o \
-                gfx/common/vaapi_vp9_pool.o
+         OBJ += gfx/common/vaapi_vp9.o
       endif
       ifeq ($(HAVE_RAV1), 1)
-         OBJ += gfx/common/vaapi_av1_submit.o \
-                gfx/common/vaapi_av1_pool.o \
-                gfx/common/vaapi_av1_decoder.o \
-                gfx/common/vaapi_av1_owner.o \
-                gfx/common/vaapi_av1_backend.o
+         OBJ += gfx/common/vaapi_av1.o
       endif
    endif
 
@@ -1935,16 +1905,10 @@ ifeq ($(HAVE_VULKAN), 1)
 
    ifneq ($(filter 1,$(HAVE_RMP4) $(HAVE_RVP9) $(HAVE_RAV1) $(HAVE_RECORD_MEDIACODEC)),)
       ifeq ($(ANDROID), 1)
-         OBJ += gfx/common/vulkan_android_device.o \
+         OBJ += gfx/common/vulkan_android.o \
                 gfx/common/android_image_queue.o \
                 gfx/common/android_frame.o \
-                gfx/common/vulkan_android_image.o \
-                gfx/common/vulkan_android_sync.o \
-                gfx/common/vulkan_android_pipeline.o \
-                gfx/common/vulkan_android_submit.o \
-                gfx/common/vulkan_android_queue.o \
-                gfx/common/vulkan_android_cache_entry.o \
-                gfx/common/vulkan_android_cache.o
+                gfx/common/vulkan_android_queue.o
          ifeq ($(HAVE_THREADS), 1)
             OBJ += gfx/common/mediacodec_inventory.o \
                    gfx/common/android_image_ndk.o \
@@ -1952,17 +1916,13 @@ ifeq ($(HAVE_VULKAN), 1)
                    gfx/common/mediacodec_color.o \
                    gfx/common/mediacodec_frame_export.o
             ifeq ($(HAVE_RMP4), 1)
-               OBJ += gfx/common/mediacodec_hevc_packet.o \
-                      gfx/common/mediacodec_hevc_decoder.o \
-                      gfx/common/mediacodec_hevc_backend.o
+               OBJ += gfx/common/mediacodec_hevc.o
             endif
             ifeq ($(HAVE_RVP9), 1)
-               OBJ += gfx/common/mediacodec_vp9_decoder.o \
-                      gfx/common/mediacodec_vp9_backend.o
+               OBJ += gfx/common/mediacodec_vp9.o
             endif
             ifeq ($(HAVE_RAV1), 1)
-               OBJ += gfx/common/mediacodec_av1_decoder.o \
-                      gfx/common/mediacodec_av1_backend.o
+               OBJ += gfx/common/mediacodec_av1.o
             endif
          endif
       endif
@@ -2095,13 +2055,9 @@ ifeq ($(HAVE_D3D12), 1)
    OBJ += gfx/drivers/d3d12.o \
           gfx/common/nvenc_d3d12.o \
           record/record_gpu_queue.o \
-          record/record_gpu_capture_d3d12.o \
-          record/record_gpu_worker_d3d12.o \
+          record/record_gpu_d3d12.o \
           record/record_mux_mp4.o \
-          record/record_file_win32.o \
-          record/record_gpu_output_d3d12.o \
-          record/record_gpu_session_d3d12.o \
-          record/record_gpu_dispatch_d3d12.o
+          record/record_file_win32.o
    DEFINES += -DHAVE_D3D12
 endif
 
@@ -2244,12 +2200,7 @@ endif
 ifeq ($(HAVE_OPENXR), 1)
    NEED_CXX_LINKER = 1
    DEFINES += -DHAVE_OPENXR
-   OBJ += gfx/common/openxr_runtime.o \
-          gfx/common/openxr_session.o \
-          gfx/common/openxr_tracking.o \
-          gfx/common/openxr_host.o \
-          gfx/common/openxr_swapchain.o \
-          gfx/common/openxr_frame.o \
+   OBJ += gfx/common/openxr.o \
           gfx/video_xr.o \
           input/common/input_openxr.o
 
@@ -2711,13 +2662,7 @@ ifeq ($(HAVE_RMPEG1), 1)
    DEFINES += -DHAVE_RMPEG1
    OBJ += $(LIBRETRO_COMM_DIR)/formats/mpeg1/rmpeg1_ps.o \
           $(LIBRETRO_COMM_DIR)/formats/mpeg1/rmpeg1_video.o \
-          $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd_lpcm.o \
-          $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd_ac3.o \
-          $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd_demux.o \
-          $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd_packet.o \
-          $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd_spu.o \
-          $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd_ifo.o \
-          $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd_source.o \
+          $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd.o \
           $(LIBRETRO_COMM_DIR)/streams/rdvd_stream.o \
           $(LIBRETRO_COMM_DIR)/streams/rdvd_vfs.o
    # MPEG-1 audio is layer II, which rmp3 already decodes; a consumer that
@@ -2856,10 +2801,7 @@ ifeq ($(HAVE_NETWORKING), 1)
          $(LIBRETRO_COMM_DIR)/formats/pyrowave/rpyrowave_gpu.o \
          $(LIBRETRO_COMM_DIR)/formats/pyrowave/rpyrowave_stream.o \
          $(LIBRETRO_COMM_DIR)/net/rpyrowave_socket.o \
-         record/record_gpu_queue.o record/record_pyrowave_pcm.o \
-         record/record_pyrowave_clock.o record/record_pyrowave_audio_clock.o \
-         record/record_pyrowave_session.o \
-         record/record_pyrowave_connection.o record/record_pyrowave_dispatch.o
+         record/record_gpu_queue.o record/record_pyrowave_core.o
       PYROWAVE_OBJ += $(LIBRETRO_COMM_DIR)/net/net_mdns.o $(LIBRETRO_COMM_DIR)/net/net_mdns_socket.o record/record_pyrowave_lan.o
       PYROWAVE_OBJ += record/record_pyrowave_video_link.o
       ifneq ($(HAVE_RECORD_MEDIACODEC), 1)
@@ -2894,16 +2836,7 @@ ifeq ($(HAVE_NETWORKING), 1)
    endif
    ifeq ($(HAVE_RTMP), 1)
       DEFINES += -DHAVE_RTMP
-      OBJ += $(LIBRETRO_COMM_DIR)/net/net_rtmp_chunk.o \
-             $(LIBRETRO_COMM_DIR)/net/net_rtmp_command.o \
-             $(LIBRETRO_COMM_DIR)/net/net_rtmp_control.o \
-             $(LIBRETRO_COMM_DIR)/net/net_rtmp_handshake.o \
-             $(LIBRETRO_COMM_DIR)/net/net_rtmp_publish.o \
-             $(LIBRETRO_COMM_DIR)/net/net_rtmp_receive.o \
-             $(LIBRETRO_COMM_DIR)/net/net_rtmp_reply.o \
-             $(LIBRETRO_COMM_DIR)/net/net_rtmp_session.o \
-             $(LIBRETRO_COMM_DIR)/net/net_rtmp_socket.o \
-             $(LIBRETRO_COMM_DIR)/net/net_rtmp_client.o
+      OBJ += $(LIBRETRO_COMM_DIR)/net/net_rtmp.o
    endif
    OBJ += $(LIBRETRO_COMM_DIR)/net/net_compat.o \
           $(LIBRETRO_COMM_DIR)/net/net_http.o \
@@ -3179,11 +3112,7 @@ endif
 ifeq ($(HAVE_MODELINE), 1)
    DEFINES += -DHAVE_MODELINE
    OBJ += gfx/video_crt_switch.o \
-          gfx/modeline/modeline_core.o \
-          gfx/modeline/modeline_monitor.o \
-          gfx/modeline/modeline_list.o \
-          gfx/modeline/modeline_ini.o \
-          gfx/modeline/modeline_edid.o
+          gfx/modeline/modeline.o
    ifneq ($(findstring Win32,$(OS)),)
       OBJ += gfx/display_servers/win32_modeline_resync.o \
              gfx/display_servers/win32_modeline_adl.o \
@@ -3509,19 +3438,15 @@ ifeq ($(HAVE_RECORD_MEDIACODEC), 1)
       $(error MediaCodec recording requires Android, Vulkan, threads and config files)
    endif
    DEFINES += -DHAVE_RECORD_MEDIACODEC
-   MEDIA_RECORD_OBJ := record/record_mediacodec_encoder.o \
+   MEDIA_RECORD_OBJ := record/record_mediacodec.o \
       record/record_audio_tap.o \
-      record/record_mux_mediacodec.o record/record_mediacodec_worker.o \
+      record/record_mux_mediacodec.o \
       record/record_aac_probe.o \
-      record/record_mp4_audio_edit.o record/record_mediacodec_file_edit.o \
-      record/record_mediacodec_surface.o record/record_mediacodec_file.o \
+      record/record_mp4_audio_edit.o \
+      record/record_mediacodec_file.o \
       record/record_session_mediacodec.o record/record_dispatch_mediacodec.o \
-      record/record_gpu_dispatch_mediacodec.o record/record_mediacodec_gpu_worker.o \
-      record/record_android_capture_config.o record/record_android_capture_request.o \
-      record/record_android_capture_images.o record/record_android_capture_submit.o \
-      record/record_android_capture_pipe.o record/record_android_capture_pool.o \
-      record/record_android_capture_ops.o record/record_android_capture_egl.o \
-      record/record_android_capture_gl.o record/record_android_capture_draw.o \
+      record/record_gpu_dispatch_mediacodec.o \
+      record/record_android_capture.o \
       record/record_gpu_queue.o record/record_audio_queue.o
    MEDIA_RECORD_OBJ := $(filter-out $(OBJ),$(MEDIA_RECORD_OBJ))
    OBJ += $(MEDIA_RECORD_OBJ)
@@ -3539,15 +3464,10 @@ ifeq ($(HAVE_RECORD_VULKAN), 1)
    endif
    DEFINES += -DHAVE_RECORD_VULKAN
    VULKAN_RECORD_OBJ := record/drivers/record_vulkan.o \
-      gfx/common/vulkan_encode_h264.o gfx/common/vulkan_encode_h264_session.o \
-      gfx/common/vulkan_encode_h264_submit.o gfx/common/vulkan_encode_pool.o \
-      gfx/common/vulkan_encode_hevc.o gfx/common/vulkan_encode_hevc_session.o \
-      gfx/common/vulkan_encode_hevc_submit.o record/record_gpu_dispatch_vulkan_hevc.o \
-      record/record_gpu_session_vulkan_hevc.o record/record_gpu_worker_vulkan_hevc.o \
+      gfx/common/vulkan_encode_h264.o gfx/common/vulkan_encode_pool.o \
+      gfx/common/vulkan_encode_hevc.o \
       gfx/common/vulkan_encode_capture.o gfx/common/vulkan_encode_capture_shader.o \
-      record/record_gpu_dispatch_vulkan.o record/record_gpu_renderer_vulkan.o \
-      record/record_gpu_session_vulkan.o record/record_gpu_worker_vulkan.o \
-      record/record_gpu_output_vulkan.o record/record_gpu_queue.o \
+      record/record_gpu_vulkan.o record/record_gpu_queue.o \
       record/record_mux_mp4.o record/record_file_posix.o record/record_mediacodec_file.o
    OBJ += $(filter-out $(OBJ),$(VULKAN_RECORD_OBJ))
    $(addprefix $(OBJDIR)/,$(LIBRETRO_COMM_DIR)/gfx/shaders/rslc_front.o \

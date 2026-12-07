@@ -500,6 +500,18 @@ static void purge(struct out *o, const uint8_t *lists, size_t lists_len,
       emit(o, d + at, end - at);
       at = end;
    }
+   /* now and then a range again, behind the segments before it and over
+    * them: segments apply in order */
+   if (len > 16 && (rnd() & 1))
+   {
+      uint8_t h[8];
+      size_t  a = rnd() % (len - 8), n = len - a < 0x1000 ? len - a : 0x1000;
+      n = 1 + rnd() % n;
+      put32(h, (uint32_t)a);
+      put32(h + 4, (uint32_t)n);
+      emit(o, h, 8);
+      emit(o, d + a, n);
+   }
    {
       uint8_t hash[20];
       SHA1Digest(o->d + from, o->len - from, hash);
@@ -1119,6 +1131,15 @@ static void check_decrypted(const struct config *cfg, const struct image *img)
    /* the disc image reads as before after decrypted reads */
    if (read_mem(z, img, 0, buf, 0x40000) != 0x40000 || memcmp(buf, img->iso, 0x40000))
       fail("reading the image after decrypted reads", cfg->name);
+   /* a hash block held, then its groups' slots taken by decrypted reads */
+   if (     read_mem(z, img, img->pdata_at, buf, 0x10000) != 0x10000
+         || memcmp(buf, img->iso + img->pdata_at, 0x10000))
+      fail("reading a hash block before decrypted reads", cfg->name);
+   for (i = 0; i < 4; i++)
+      read_dec(z, img, img->pdata_len - 1 - (uint64_t)i * 0x40000, buf, 1);
+   if (     read_mem(z, img, img->pdata_at, buf, 0x10000) != 0x10000
+         || memcmp(buf, img->iso + img->pdata_at, 0x10000))
+      fail("reading a hash block after decrypted reads", cfg->name);
    /* past the partition's data */
    if (read_dec(z, img, img->pdata_len, buf, 16) != -1)
       fail("a decrypted read past the partition's data", cfg->name);
@@ -1259,6 +1280,63 @@ static void check_damage(const struct config *cfg, const struct image *img)
    }
 }
 
+static uint32_t get32(const uint8_t *p)
+{
+   return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+static uint64_t get64(const uint8_t *p)
+{
+   return (uint64_t)get32(p) << 32 | get32(p + 4);
+}
+
+/* The heads' hashes over the partition table, the disc struct and the
+ * head, after a change to the tables */
+static void rehash(uint8_t *d)
+{
+   uint8_t *dt = d + 0x48;
+   SHA1Digest(d + get64(dt + 0x98), 48, dt + 0xa0);
+   SHA1Digest(dt, 0xdc, d + 0x10);
+   SHA1Digest(d, 0x34, d + 0x34);
+}
+
+/* An image whose regions share a group does not open: a group decoded
+ * short for one region would be read long for the other. Needs a Wii
+ * image in two segments, its raw table stored as it is. */
+static void check_shared_groups(const struct config *cfg, const struct image *img)
+{
+   uint8_t *d    = (uint8_t*)malloc(img->file_len);
+   uint8_t *dt   = d + 0x48;
+   uint8_t *part, *raw;
+   uint32_t g0;
+   unsigned k;
+   memcpy(d, img->file, img->file_len);
+   part = d + get64(dt + 0x98);
+   raw  = d + get64(dt + 0xb8);
+   g0   = get32(part + 24);
+   for (k = 0; k < 3; k++)
+   {
+      rvz_t   *z;
+      uint32_t was = k == 2 ? get32(raw + 24 + 16) : get32(part + 40);
+      if (k == 1)  /* the second segment's groups from the first's */
+         put32(part + 40, g0);
+      if (k == 2)  /* the raw data after the partition from its first group */
+         put32(raw + 24 + 16, g0);
+      rehash(d);
+      z = open_mem(d, img->file_len);
+      if (!z != (k != 0))
+         fail(k == 0 ? "opened after the heads were hashed again"
+               : k == 1 ? "opened with segments sharing a group"
+               : "opened with raw data and a segment sharing a group", cfg->name);
+      rvz_free(z);
+      if (k == 2)
+         put32(raw + 24 + 16, was);
+      else
+         put32(part + 40, was);
+   }
+   free(d);
+}
+
 int main(int argc, char **argv)
 {
    static const struct config cfgs[] = {
@@ -1321,6 +1399,8 @@ int main(int argc, char **argv)
       check_decrypted(cfg, &img);
       if (c == 0 || c == 6 || c == 18 || c == 24)
          check_damage(cfg, &img);
+      if (c == 7)
+         check_shared_groups(cfg, &img);
       free(img.iso);
       free(img.file);
       free(img.pdata);

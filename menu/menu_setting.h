@@ -26,6 +26,7 @@
 #include <lists/file_list.h>
 
 #include "../setting_list.h"
+#include "../gfx/video_windows.h"
 
 RETRO_BEGIN_DECLS
 
@@ -114,6 +115,7 @@ enum setting_type menu_setting_get_browser_selection_type(
       rarch_setting_t *setting);
 
 void setting_generic_handle_change(rarch_setting_t *setting);
+bool menu_setting_reset_to_default(rarch_setting_t *setting);
 
 /**
  * menu_setting_new:
@@ -140,6 +142,17 @@ void menu_setting_video_screen_display_values(void);
 /* The screens the menu lists: Game Screens 1 and 2, and each further one
  * the core has */
 unsigned menu_setting_video_screens(void);
+
+/* " (model WxH)", or what of it is known, for the display @displays
+ * lists under @key; nothing for one not listed */
+size_t menu_setting_video_display_suffix(
+      const video_window_display_t *displays, unsigned count,
+      const char *key, char *s, size_t len);
+
+/* A display's HDR page follows @key, a listed display's, and keeps it if
+ * that display goes; false, and "", for a key not listed. App thread. */
+bool menu_setting_video_hdr_display_open(const char *key);
+const char *menu_setting_video_hdr_display_key(void);
 
 #ifndef ANDROID
 /* Game Screen @screen has a window of its own by its Display setting

@@ -4868,6 +4868,190 @@ static void lane_window_thread_present(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* Lane: focus follows the window while paused                         */
+/*   A pause draws no frames, and the frames are what publish focus.   */
+/*   The alive() the paused runloop asks each pass has to carry it:    */
+/*   a pause entered unfocused otherwise reads unfocused until a frame */
+/*   is drawn, and x11/udev drop the keys that would unpause it.       */
+/* ------------------------------------------------------------------ */
+
+static video_driver_t        pfocus_driver;
+static const video_driver_t *pfocus_inner;
+static retro_atomic_int_t    pfocus_focused;
+
+static bool pfocus_focus(void *data)
+{
+   (void)data;
+   return retro_atomic_load_acquire_int(&pfocus_focused) != 0;
+}
+
+static uintptr_t pfocus_flush(void *data)
+{
+   (void)data;
+   return 0;
+}
+
+/* One paused pass: the alive() query, then a command behind it, which
+ * the video thread takes only after the deferred query has run. */
+static bool pfocus_paused_pass(void)
+{
+   video_driver_state_t *video_st = video_state_get_ptr();
+   (void)video_st->current_video->alive(video_st->data);
+   video_thread_run_blocking(pfocus_flush, NULL);
+   return video_driver_has_focus();
+}
+
+static void lane_paused_focus(void)
+{
+   unsigned had                   = failures;
+   video_driver_state_t *video_st = video_state_get_ptr();
+   runloop_state_t *runloop_st    = runloop_state_get_ptr();
+   thread_video_t *thr;
+
+   set_threaded_via_setting(true);
+   run_frames(3);
+   expect_wrapper(true, "paused focus lane");
+   thr = (thread_video_t*)video_st->data;
+
+   video_thread_wait_idle();
+   pfocus_inner         = thr->driver;
+   pfocus_driver        = *thr->driver;
+   pfocus_driver.focus  = pfocus_focus;
+   retro_atomic_int_init(&pfocus_focused, 0);
+   set_driver(thr, &pfocus_driver);
+
+   /* The last frames are drawn unfocused */
+   run_frames(2);
+   video_thread_wait_idle();
+   CHECK(!video_driver_has_focus(),
+         "paused focus lane: unfocused frames published focus");
+
+   runloop_st->flags |= RUNLOOP_FLAG_PAUSED;
+
+   retro_atomic_store_release_int(&pfocus_focused, 1);
+   CHECK(pfocus_paused_pass(),
+         "paused focus lane: focus regained while paused was not seen");
+
+   retro_atomic_store_release_int(&pfocus_focused, 0);
+   CHECK(!pfocus_paused_pass(),
+         "paused focus lane: focus lost while paused was not seen");
+
+   runloop_st->flags &= ~RUNLOOP_FLAG_PAUSED;
+
+   set_driver(thr, pfocus_inner);
+   set_threaded_via_setting(false);
+
+   if (failures == had)
+      fprintf(stderr, "[pass] paused focus lane\n");
+}
+
+/* ------------------------------------------------------------------ */
+/* Lane: a paused alive() never waits                                  */
+/*   Paused, alive() asks the video thread to look at the window and   */
+/*   reads the answer a pass later. With the video thread held up in   */
+/*   the driver, asks keep coming every pass: none may wait for it,    */
+/*   none may queue a packet, and they come to one look once it is     */
+/*   free. A queued ask per pass filled the deferred ring, and the one */
+/*   after it waited out the whole stall.                              */
+/* ------------------------------------------------------------------ */
+
+#define PALIVE_ASKS     300
+#define PALIVE_STALL_MS 2000
+
+static video_driver_t        palive_driver;
+static const video_driver_t *palive_inner;
+static retro_atomic_int_t    palive_hold;
+static retro_atomic_int_t    palive_calls;
+
+static bool palive_alive(void *data)
+{
+   retro_atomic_inc_int(&palive_calls);
+   while (retro_atomic_load_acquire_int(&palive_hold))
+      retro_sleep(1);
+   return palive_inner->alive(data);
+}
+
+static void palive_release(void *data)
+{
+   (void)data;
+   retro_sleep(PALIVE_STALL_MS);
+   retro_atomic_store_release_int(&palive_hold, 0);
+}
+
+static uintptr_t palive_flush(void *data)
+{
+   (void)data;
+   return 0;
+}
+
+static void lane_paused_alive_nowait(void)
+{
+   unsigned had                   = failures;
+   video_driver_state_t *video_st = video_state_get_ptr();
+   runloop_state_t *runloop_st    = runloop_state_get_ptr();
+   thread_video_t *thr;
+   sthread_t *releaser;
+   retro_time_t t0, took;
+   int queued, calls;
+   unsigned i;
+
+   set_threaded_via_setting(true);
+   run_frames(3);
+   expect_wrapper(true, "paused alive lane");
+   thr = (thread_video_t*)video_st->data;
+
+   video_thread_wait_idle();
+   palive_inner        = thr->driver;
+   palive_driver       = *thr->driver;
+   palive_driver.alive = palive_alive;
+   retro_atomic_int_init(&palive_calls, 0);
+   retro_atomic_int_init(&palive_hold, 1);
+   set_driver(thr, &palive_driver);
+
+   runloop_st->flags |= RUNLOOP_FLAG_PAUSED;
+   releaser = sthread_create(palive_release, NULL);
+   CHECK(releaser != NULL, "paused alive lane: no releaser thread");
+
+   /* The video thread held up in the driver's alive() first */
+   (void)video_st->current_video->alive(video_st->data);
+   for (i = 0; i < 1000 && !retro_atomic_load_acquire_int(&palive_calls); i++)
+      retro_sleep(1);
+   CHECK(retro_atomic_load_acquire_int(&palive_calls) == 1,
+         "paused alive lane: the first ask never reached the driver");
+
+   t0 = cpu_features_get_time_usec();
+   for (i = 0; i < PALIVE_ASKS; i++)
+      (void)video_st->current_video->alive(video_st->data);
+   took   = cpu_features_get_time_usec() - t0;
+   queued = retro_atomic_load_acquire_int(&thr->deferred_head)
+      - retro_atomic_load_acquire_int(&thr->deferred_tail);
+
+   CHECK(retro_atomic_load_acquire_int(&palive_hold),
+         "paused alive lane: %u asks took %lld ms, waiting on a video "
+         "thread held for %d ms", PALIVE_ASKS, (long long)(took / 1000),
+         PALIVE_STALL_MS);
+   CHECK(queued == 0, "paused alive lane: the asks queued %d packets",
+         queued);
+
+   if (releaser)
+      sthread_join(releaser);
+   retro_atomic_store_release_int(&palive_hold, 0);
+   video_thread_run_blocking(palive_flush, NULL);
+   calls = retro_atomic_load_acquire_int(&palive_calls);
+   CHECK(calls == 2,
+         "paused alive lane: %u asks made %d looks at the window",
+         PALIVE_ASKS, calls);
+
+   runloop_st->flags &= ~RUNLOOP_FLAG_PAUSED;
+   set_driver(thr, palive_inner);
+   set_threaded_via_setting(false);
+
+   if (failures == had)
+      fprintf(stderr, "[pass] paused alive lane (%u asks in %lld us, "
+            "%d looks)\n", PALIVE_ASKS, (long long)took, calls);
+}
+
+/* ------------------------------------------------------------------ */
 /* Lane: async completions stay on the main thread while the window    */
 /*   thread presents                                                   */
 /*   A cached-frame present issued from the video thread re-enters     */
@@ -5296,6 +5480,13 @@ static void menutex_set_texture_frame(void *data, const void *frame,
    retro_atomic_fetch_add_int(&menutex_seen, 1);
 }
 
+/* The menu, as this lane runs it: it composes and publishes nothing.
+ * RGUI renders every frame here and publishes from render(), ahead of
+ * the frame, so its texture would be the newest when the worker draws
+ * and the lane's pushes would never reach the driver. */
+static menu_ctx_driver_t        menutex_menu;
+static const menu_ctx_driver_t *menutex_menu_inner;
+
 static void menutex_get_poke(void *data, const video_poke_interface_t **iface)
 {
    menutex_inner->poke_interface(data, &menutex_inner_poke);
@@ -5311,6 +5502,23 @@ static void lane_menu_texture(void)
    thread_video_t *thr;
    static uint16_t buf[MENUTEX_W * MENUTEX_H];
    unsigned gen, i, not_drained = 0;
+   struct menu_state *menu_st     = menu_state_get_ptr();
+
+   /* Swapped only while no video thread exists, as the past-top lane
+    * does: the thread's creation and join order it against the frames
+    * that read it. */
+   set_threaded_via_setting(false);
+   menutex_menu_inner      = menu_st->driver_ctx;
+   if (menutex_menu_inner)
+   {
+      menutex_menu             = *menutex_menu_inner;
+      menutex_menu.render      = NULL;
+      menutex_menu.set_texture = NULL;
+      menu_st->driver_ctx      = &menutex_menu;
+      /* The runloop renders through the handle's own copy */
+      if (menu_st->driver_data)
+         menu_st->driver_data->driver_ctx = &menutex_menu;
+   }
 
    set_threaded_via_setting(true);
    run_frames(3);
@@ -5473,6 +5681,14 @@ static void lane_menu_texture(void)
    set_driver(thr, menutex_inner);
    set_poke(thr, menutex_inner_poke);
    set_threaded_via_setting(false);
+   if (menutex_menu_inner)
+   {
+      CHECK(menu_st->driver_ctx == &menutex_menu,
+            "menu texture lane: a reinit replaced the menu driver");
+      menu_st->driver_ctx = menutex_menu_inner;
+      if (menu_st->driver_data)
+         menu_st->driver_data->driver_ctx = menutex_menu_inner;
+   }
 
    CHECK(!video_thread_get_menu_framebuffer(
             VIDEO_SCALE_PACK(MENUTEX_W, MENUTEX_H), false, NULL),
@@ -8420,6 +8636,251 @@ static void lane_view_count_shrink(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* Lane: a frame's views are laid out again only when something       */
+/*   changed                                                          */
+/*   video_driver_frame() keeps the map's snapshot and the layout      */
+/*   from the last frame while the map, the frame's size and the      */
+/*   layout's settings stay the same, and does both again when any    */
+/*   of them changes. A sentinel left in the kept layout survives an  */
+/*   unchanged frame and is gone after each change.                   */
+/* ------------------------------------------------------------------ */
+
+static uint32_t vkept_flags(void *data)
+{
+   (void)data;
+   return 1u << GFX_CTX_FLAGS_VIDEO_VIEWS;
+}
+
+/* Two screens of w x 32 side by side in a frame of (2 * w) x 32. */
+static void vkept_map(unsigned w)
+{
+   struct retro_video_view v[2];
+   struct retro_video_views views;
+   memset(v, 0, sizeof(v));
+   v[0].width     = w;
+   v[0].height    = 32;
+   v[1]           = v[0];
+   v[1].x         = w;
+   v[1].screen    = 1;
+   memset(&views, 0, sizeof(views));
+   views.views     = v;
+   views.num_views = 2;
+   video_driver_set_views(&views);
+}
+
+#define VKEPT_SENTINEL 0x5a5a5a5au
+
+/* One frame of (2 * w) x 32; whether the kept layout was laid out
+ * again (the sentinel is gone), and it has the map's two screens. */
+static bool vkept_frame(const char *what, uint32_t *pixels, unsigned w)
+{
+   video_driver_state_t *video_st = video_state_get_ptr();
+   bool again;
+   video_st->views_layout.areas[1].dims = VKEPT_SENTINEL;
+   video_driver_frame(pixels, 2 * w, 32, 2 * w * sizeof(uint32_t));
+   again = video_st->views_layout.areas[1].dims != VKEPT_SENTINEL;
+   CHECK(video_st->views_presented && video_st->views_layout.num_placements == 2,
+         "views kept lane, %s: %u placements, presented %d", what,
+         video_st->views_layout.num_placements,
+         (int)video_st->views_presented);
+   return again;
+}
+
+static void lane_views_layout_kept(void)
+{
+   static uint32_t pixels[128 * 32];
+   settings_t *settings           = config_get_ptr();
+   video_driver_state_t *video_st = video_state_get_ptr();
+   uint32_t (*get_flags)(void*)   = video_st->current_video_context.get_flags;
+   unsigned layout                = settings->uints.video_screen_layout;
+   unsigned out_dims              = video_driver_get_output_dims();
+   unsigned gen;
+   uint32_t row0, row1;
+   unsigned had = failures;
+
+   set_threaded_via_setting(false);
+   if (!menu_is_up())
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   run_frames(2);
+   memset(pixels, 0, sizeof(pixels));
+   video_driver_set_output_dims(VIDEO_SCALE_PACK(640, 480));
+   video_st->current_video_context.get_flags = vkept_flags;
+   settings->uints.video_screen_layout       = VIDEO_SCREEN_LAYOUT_VERTICAL;
+
+   vkept_map(32);
+   CHECK(vkept_frame("first", pixels, 32),
+         "views kept lane: the first frame kept a stale layout");
+   gen  = video_st->views_core_gen;
+   row0 = video_st->views_layout.placements[1].dst.pos;
+   CHECK(!vkept_frame("unchanged", pixels, 32),
+         "views kept lane: an unchanged frame was laid out again");
+   CHECK(video_st->views_core_gen == gen,
+         "views kept lane: an unchanged frame snapshotted the map again");
+   vkept_map(32);
+   CHECK(!vkept_frame("map sent again", pixels, 32),
+         "views kept lane: the same map sent again was laid out again");
+
+   /* A layout setting */
+   settings->uints.video_screen_layout = VIDEO_SCREEN_LAYOUT_HORIZONTAL;
+   CHECK(vkept_frame("layout setting", pixels, 32),
+         "views kept lane: Screen Layout's change kept the old layout");
+   row1 = video_st->views_layout.placements[1].dst.pos;
+   CHECK(row1 != row0,
+         "views kept lane: Horizontal placed screen 1 where Vertical did");
+   CHECK(video_st->views_core_gen == gen,
+         "views kept lane: a setting snapshotted the map again");
+
+   /* A new map */
+   vkept_map(16);
+   CHECK(vkept_frame("new map", pixels, 16),
+         "views kept lane: a new map kept the old layout");
+   CHECK(video_st->views_core_gen != gen,
+         "views kept lane: a new map was not snapshotted");
+   gen = video_st->views_core_gen;
+
+   /* A new frame size the map still fits */
+   video_driver_frame(pixels, 64, 32, 64 * sizeof(uint32_t));
+   CHECK(video_st->views_core_gen != gen
+         && video_st->views_frame_dims == VIDEO_SCALE_PACK(64, 32),
+         "views kept lane: a new frame size was not snapshotted");
+
+   /* A new window size */
+   video_driver_set_output_dims(VIDEO_SCALE_PACK(320, 480));
+   CHECK(vkept_frame("window size", pixels, 32),
+         "views kept lane: a new window size kept the old layout");
+
+   settings->uints.video_screen_layout       = layout;
+   video_st->current_video_context.get_flags = get_flags;
+   video_driver_set_output_dims(out_dims);
+   vkept_map(0);
+   video_driver_clear_views();
+   run_frames(2);
+   if (failures == had)
+      fprintf(stderr, "[pass] views kept lane (a frame lays its views out again only on a change)\n");
+}
+
+#ifdef HAVE_VIDEO_WINDOWS
+/* ------------------------------------------------------------------ */
+/* Lane: a screen window's lent slot is laid out again only on a      */
+/*   change                                                           */
+/*   video_driver_window_layout_lent() hands back a slot laid out     */
+/*   from the same frame parameters, screens, size and core map as   */
+/*   it is, and holds the frame's core map so the publish copies     */
+/*   none. A sentinel left in each slot survives that, and is gone   */
+/*   after a change, a plain lend or a blank.                         */
+/* ------------------------------------------------------------------ */
+
+#define WLENT_SENTINEL 0x5a5a5a5au
+
+/* One frame's lend and publish of window 1; whether the slot was laid
+ * out again (its sentinel gone), and whether its core map was copied
+ * again (the map's sentinel gone). */
+static void wlent_round(const video_windows_frame_t *f, unsigned screens,
+      unsigned dims, bool *laid, bool *copied)
+{
+   video_driver_state_t *video_st = video_state_get_ptr();
+   video_window_layouts_t *box    = &video_st->window_layouts[0];
+   video_window_layout_t *slot    = &box->slot[box->next];
+   video_views_layout_t *l        = video_driver_window_layout_lent(f, 1,
+         screens, dims);
+   *laid   = l->areas[1].dims != WLENT_SENTINEL;
+   *copied = slot->core_map.views[RETRO_VIDEO_VIEWS_MAX - 1].x
+      != WLENT_SENTINEL;
+   l->areas[1].dims = WLENT_SENTINEL;
+   video_driver_publish_window_layout(1, 1, 0, l, &f->core, f->core_dims,
+         dims);
+   *copied = *copied
+      || slot->core_map.views[RETRO_VIDEO_VIEWS_MAX - 1].x != WLENT_SENTINEL;
+   slot->core_map.views[RETRO_VIDEO_VIEWS_MAX - 1].x = WLENT_SENTINEL;
+}
+
+/* Three rounds, one a slot: whether any slot was laid out (copied)
+ * again. */
+static void wlent_rounds(const video_windows_frame_t *f, unsigned screens,
+      unsigned dims, bool *laid, bool *copied)
+{
+   unsigned i;
+   *laid   = false;
+   *copied = false;
+   for (i = 0; i < 3; i++)
+   {
+      bool l, c;
+      wlent_round(f, screens, dims, &l, &c);
+      *laid   = *laid   || l;
+      *copied = *copied || c;
+   }
+}
+
+static void lane_window_layout_lent(void)
+{
+   static video_windows_frame_t f;
+   struct retro_video_view v[2];
+   unsigned dims = VIDEO_SCALE_PACK(640, 480);
+   unsigned had  = failures;
+   bool laid, copied;
+
+   memset(v, 0, sizeof(v));
+   v[0].width  = 32;
+   v[0].height = 32;
+   v[1]        = v[0];
+   v[1].x      = 32;
+   v[1].screen = 1;
+   memset(&f, 0, sizeof(f));
+   video_views_validate(v, 2, &f.core);
+   f.core_dims   = VIDEO_SCALE_PACK(64, 32);
+   f.core_gen    = 1;
+   f.stereo_mode = VIDEO_STEREO_MODE_2D;
+
+   /* Every slot laid out once, and the map taken into each */
+   wlent_rounds(&f, 3, dims, &laid, &copied);
+   wlent_rounds(&f, 3, dims, &laid, &copied);
+   wlent_rounds(&f, 3, dims, &laid, &copied);
+   CHECK(!laid, "window lent lane: an unchanged frame was laid out again");
+   CHECK(!copied, "window lent lane: an unchanged map was copied again");
+
+   wlent_rounds(&f, 2, dims, &laid, &copied);
+   CHECK(laid, "window lent lane: other screens kept the old layout");
+   wlent_rounds(&f, 2, VIDEO_SCALE_PACK(320, 480), &laid, &copied);
+   CHECK(laid, "window lent lane: another size kept the old layout");
+   f.screen_layout = VIDEO_SCREEN_LAYOUT_HORIZONTAL;
+   wlent_rounds(&f, 3, dims, &laid, &copied);
+   wlent_rounds(&f, 3, dims, &laid, &copied);
+   CHECK(!laid && !copied,
+         "window lent lane: a settled frame was laid out again");
+   f.screen_layout = VIDEO_SCREEN_LAYOUT_AUTO;
+   wlent_rounds(&f, 3, dims, &laid, &copied);
+   CHECK(laid && !copied,
+         "window lent lane: Screen Layout's change (laid %d, copied %d)",
+         (int)laid, (int)copied);
+
+   /* A new core map: laid out and copied */
+   f.core.views[1].width = 16;
+   f.core_gen++;
+   wlent_rounds(&f, 3, dims, &laid, &copied);
+   CHECK(laid && copied,
+         "window lent lane: a new map (laid %d, copied %d)",
+         (int)laid, (int)copied);
+
+   /* A plain lend and a blank are written as their caller likes: the
+    * next lent lays the slot out again */
+   wlent_rounds(&f, 3, dims, &laid, &copied);
+   video_driver_lend_window_layout(1)->areas[1].dims = WLENT_SENTINEL;
+   video_driver_publish_window_layout(1, 1, 0,
+         video_driver_lend_window_layout(1), &f.core, f.core_dims, dims);
+   video_driver_window_layout_blank(1, dims)->areas[1].dims =
+      WLENT_SENTINEL;
+   video_driver_publish_window_layout(1, 1, 0,
+         video_driver_lend_window_layout(1), &f.core, f.core_dims, dims);
+   wlent_rounds(&f, 3, dims, &laid, &copied);
+   CHECK(laid, "window lent lane: a lent slot's layout was trusted");
+
+   video_driver_publish_window_layout(1, 0, 0, NULL, NULL, 0, 0);
+   if (failures == had)
+      fprintf(stderr, "[pass] window lent lane (a window's slot is laid out again only on a change)\n");
+}
+#endif
+
+/* ------------------------------------------------------------------ */
 /* Lane: a size pair survives its packed word                         */
 /*   Several width/height pairs travel as one machine word in         */
 /*   VIDEO_SCALE_PACK's layout. A store and a load that disagree on   */
@@ -8798,6 +9259,145 @@ static void lane_zero_copy_mode(int mode, const char *name)
             name, g1 - g0, zc1 - zc0);
 }
 
+/* ------------------------------------------------------------------ */
+/* Lane: the cached frame redrawn while paused                         */
+/*   Each paused redraw pushes the cached frame again; every one has   */
+/*   to reach the driver as the frame pushed, and none is copied once  */
+/*   the wrapper has it. A cropped window into a lent slot is already  */
+/*   in the wrapper's memory: copied, it was copied over itself. The   */
+/*   core's own buffer is copied by the first redraw only.             */
+/* ------------------------------------------------------------------ */
+
+#define PLREP_W      320
+#define PLREP_CROP_X 8
+#define PLREP_CROP_Y 4
+
+static video_driver_t        plrep_driver;
+static const video_driver_t *plrep_inner;
+static uint32_t              plrep_want_first;
+static uint32_t              plrep_want_last;
+static unsigned              plrep_frames;
+static unsigned              plrep_bad;
+static bool                  plrep_rgb32;
+
+static uint32_t plrep_px(const uint8_t *p)
+{
+   return plrep_rgb32 ? *(const uint32_t*)p : *(const uint16_t*)p;
+}
+
+static bool plrep_frame(void *data, const void *frame,
+      unsigned dims, uint64_t frame_count,
+      unsigned pitch, const char *msg, video_frame_info_t *video_info)
+{
+   if (     frame && frame != RETRO_HW_FRAME_BUFFER_VALID
+         && video_info && video_info->frame_repeat)
+   {
+      const uint8_t *f = (const uint8_t*)frame;
+      unsigned w       = VIDEO_SCALE_W(dims);
+      unsigned h       = VIDEO_SCALE_H(dims);
+      plrep_frames++;
+      if (     !w || !h
+            || plrep_px(f) != plrep_want_first
+            || plrep_px(f + (size_t)(h - 1) * pitch
+               + (size_t)(w - 1) * (plrep_rgb32 ? 4 : 2)) != plrep_want_last)
+         plrep_bad++;
+   }
+   return plrep_inner->frame(data, frame, dims, frame_count, pitch,
+         msg, video_info);
+}
+
+static void lane_paused_repeat_mode(int mode, const char *name)
+{
+   unsigned had = failures;
+   dylib_t lib = runloop_state_get_ptr()->lib_handle;
+   void (*use_fb)(int) = lib ? (void (*)(int))dylib_proc(lib, "harness_core_use_framebuffer") : NULL;
+   unsigned (*last)(void) = lib ? (unsigned (*)(void))dylib_proc(lib, "harness_core_last_pushed") : NULL;
+   unsigned (*written)(void) = lib ? (unsigned (*)(void))dylib_proc(lib, "harness_core_last_written") : NULL;
+   unsigned (*lent)(void) = lib ? (unsigned (*)(void))dylib_proc(lib, "harness_core_last_lent") : NULL;
+   thread_video_t *thr;
+   unsigned n, out_w, out_h, crop_x, crop_y, i;
+   uint64_t zc;
+
+   CHECK(use_fb && last && written && lent,
+         "harness core lacks the framebuffer exports");
+   if (!use_fb || !last || !written || !lent)
+      return;
+
+   set_threaded_via_setting(true);
+   if (menu_is_up())
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   run_frames(10);
+   expect_wrapper(true, name);
+   thr = (thread_video_t*)video_state_get_ptr()->data;
+
+   video_thread_wait_idle();
+   plrep_inner        = thr->driver;
+   plrep_driver       = *thr->driver;
+   plrep_driver.frame = plrep_frame;
+   set_driver(thr, &plrep_driver);
+
+   use_fb(mode);
+   run_frames(8);
+   /* The cached frame has to be a loan's: the core's oversize frame,
+    * and one whose loan was declined, are pushed from its own buffer. */
+   for (i = 0; mode && !lent() && i < 64; i++)
+      run_frames(1);
+   CHECK(!mode || lent(), "%s: no frame pushed from a loan", name);
+   video_thread_wait_idle();
+
+   /* The pattern the core wrote: pixel i of the loan is run + i. Its
+    * own buffer holds the last run's, a dupe's too: the cached frame
+    * points there. */
+   plrep_rgb32      = thr->info.rgb32;
+   n                = mode == 0 ? written() : last();
+   crop_x           = mode == 2 ? PLREP_CROP_X : 0;
+   crop_y           = mode == 2 ? PLREP_CROP_Y : 0;
+   out_w            = PLREP_W - 2 * crop_x;
+   out_h            = 240 - 2 * crop_y;
+   plrep_want_first = n + crop_y * PLREP_W + crop_x;
+   plrep_want_last  = n + (crop_y + out_h - 1) * PLREP_W
+      + crop_x + out_w - 1;
+   if (!plrep_rgb32)
+   {
+      plrep_want_first &= 0xffff;
+      plrep_want_last  &= 0xffff;
+   }
+   plrep_frames     = 0;
+   plrep_bad        = 0;
+   zc               = thr->frame.zero_copy_count;
+
+   command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   CHECK(menu_is_up(), "%s: menu did not open", name);
+   run_frames(24);
+   video_thread_wait_idle();
+   zc               = thr->frame.zero_copy_count - zc;
+
+   CHECK(plrep_frames >= 8, "%s: only %u redraws reached the driver",
+         name, plrep_frames);
+   CHECK(plrep_bad == 0, "%s: %u of %u redraws differ from the frame "
+         "pushed", name, plrep_bad, plrep_frames);
+   CHECK(zc + (mode == 2 ? 0 : 1) >= plrep_frames,
+         "%s: %u of %u redraws copied the frame", name,
+         plrep_frames - (unsigned)zc, plrep_frames);
+
+   use_fb(0);
+   command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   set_driver(thr, plrep_inner);
+   set_threaded_via_setting(false);
+   if (!menu_is_up())
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+
+   if (failures == had)
+      fprintf(stderr, "[pass] %s (%u redraws, %u in place)\n",
+            name, plrep_frames, (unsigned)zc);
+}
+
+static void lane_paused_lent_repeat(void)
+{
+   lane_paused_repeat_mode(2, "paused repeat lane, cropped loan");
+   lane_paused_repeat_mode(0, "paused repeat lane, core's own buffer");
+}
+
 static bool capacity_accept_format;
 
 static bool capacity_set_format(void *data, bool rgb32, unsigned scale)
@@ -8895,6 +9495,26 @@ static void framebuffer_capacity_cases(video_driver_state_t *video_st,
    thr->frame.pixel_capacity = saved_capacity;
 }
 
+
+/* The slot a loan goes to holds mem[@m]; the other one a buffer of its
+ * own, busy, so it is never a candidate. Both on one buffer would be a
+ * buffer they share, which is never lent. */
+static void pool_slots(thread_video_t *thr, int m, void *buffer)
+{
+   /* Where the loan goes, as thread_get_current_software_framebuffer()
+    * picks it: the ring is idle here */
+   int st        = retro_atomic_load_acquire_int(&thr->frame.state);
+   unsigned tail = VIDEO_THREAD_RING_TAIL_OF(st);
+   int other     = VIDEO_THREAD_FRAME_MEM - 1;
+   if (VIDEO_THREAD_RING_PENDING_OF(st) == 1 && !VIDEO_THREAD_RING_BUSY_OF(st))
+      tail ^= 1;
+   thr->frame.slot[tail].mem        = m;
+   thr->frame.slot[tail].buffer     = (uint8_t*)buffer;
+   thr->frame.slot[tail ^ 1].mem    = other;
+   thr->frame.slot[tail ^ 1].buffer = thr->frame.mem[other].ptr;
+   retro_atomic_store_release_int(&thr->frame.mem[other].busy, 1);
+}
+
 static void lane_cached_framebuffer(void)
 {
    video_driver_state_t *video_st = video_state_get_ptr();
@@ -8925,9 +9545,8 @@ static void lane_cached_framebuffer(void)
    {
       saved_buffer[i] = thr->frame.slot[i].buffer;
       saved_index[i] = thr->frame.slot[i].mem;
-      thr->frame.slot[i].mem = 0;
-      thr->frame.slot[i].buffer = &uncached;
    }
+   pool_slots(thr, 0, &uncached);
    thr->frame.spare_mem = -1;
    thr->frame.spare = NULL;
    for (i = 0; i < VIDEO_THREAD_FRAME_MEM; i++)
@@ -8955,11 +9574,7 @@ static void lane_cached_framebuffer(void)
    CHECK(fb.data == &cached && (fb.memory_flags & RETRO_MEMORY_TYPE_CACHED),
          "read/write loan ignored available cached driver memory");
 
-   for (i = 0; i < 2; i++)
-   {
-      thr->frame.slot[i].mem = 2;
-      thr->frame.slot[i].buffer = &host;
-   }
+   pool_slots(thr, 2, &host);
    retro_atomic_store_release_int(&thr->frame.mem[2].busy, 0);
    retro_atomic_store_release_int(&thr->frame.mem[3].busy, 1);
    thr->frame.mem[1].cached = false;
@@ -8972,20 +9587,12 @@ static void lane_cached_framebuffer(void)
    CHECK(video_st->poke->get_current_software_framebuffer(video_st->data, &fb),
          "cached driver upgrade was declined");
    CHECK(fb.data == &cached, "cached driver memory lost its zero-copy preference");
-   for (i = 0; i < 2; i++)
-   {
-      thr->frame.slot[i].mem = 2;
-      thr->frame.slot[i].buffer = &host;
-   }
+   pool_slots(thr, 2, &host);
    fb.access_flags = RETRO_MEMORY_ACCESS_WRITE;
    CHECK(video_st->poke->get_current_software_framebuffer(video_st->data, &fb),
          "write-only framebuffer was declined");
    CHECK(fb.data == &uncached, "write-only loan lost driver-memory preference");
-   for (i = 0; i < 2; i++)
-   {
-      thr->frame.slot[i].mem = 0;
-      thr->frame.slot[i].buffer = &uncached;
-   }
+   pool_slots(thr, 0, &uncached);
    thr->frame.mem[1].cached = false;
    retro_atomic_store_release_int(&thr->frame.mem[2].busy, 1);
    fb.access_flags |= RETRO_MEMORY_ACCESS_READ;
@@ -9063,16 +9670,17 @@ static void lane_lent_window_paused(void)
    unsigned (*granted)(void) = lib ? (unsigned (*)(void))dylib_proc(lib, "harness_core_fb_granted") : NULL;
    unsigned (*uncached)(void) = lib ? (unsigned (*)(void))dylib_proc(lib, "harness_core_fb_uncached") : NULL;
    void (*fb_access)(unsigned) = lib ? (void (*)(unsigned))dylib_proc(lib, "harness_core_fb_access") : NULL;
+   unsigned (*declined)(void) = lib ? (unsigned (*)(void))dylib_proc(lib, "harness_core_fb_declined_pushes") : NULL;
    const char *drv = getenv("HARNESS_VIDEO_DRIVER");
    /* GL's loan is a persistent mapping the GL may keep write-combined:
     * lent only to a core that does not read its frame */
    bool write_only = drv && (!strcmp(drv, "gl") || !strcmp(drv, "glcore"));
-   unsigned g0, g1, u0 = 0;
+   unsigned g0, g1, d0, d1, u0 = 0;
    uint64_t f0, f1;
 
-   CHECK(use_fb && granted && fb_access,
+   CHECK(use_fb && granted && fb_access && declined,
          "harness core lacks the framebuffer exports");
-   if (!use_fb || !granted || !fb_access)
+   if (!use_fb || !granted || !fb_access || !declined)
       return;
 
    set_threaded_via_setting(false);
@@ -9098,11 +9706,13 @@ static void lane_lent_window_paused(void)
    gfx_instrument_reset();
 #endif
    g0 = granted();
+   d0 = declined();
    if (uncached)
       u0 = uncached();
    f0 = core_frames();
    run_frames(60);
    g1 = granted();
+   d1 = declined();
    f1 = core_frames();
    /* Uncached loans are a device's own choice where it has no cached
     * host memory, so this is reported, not judged; check-vulkan-rebar
@@ -9110,10 +9720,9 @@ static void lane_lent_window_paused(void)
    if (uncached && g1 != g0)
       fprintf(stderr, "[info] lent-window lane: %u of %u grants in uncached memory\n",
             uncached() - u0, g1 - g0);
-   /* A driver that has no framebuffer to lend (d3d11), or declines
-    * this one (d3d12 lends only a row pitch on a 256-byte boundary,
-    * which RGB565 at 320 wide is not), has no loan to push a window
-    * into: nothing here to test. */
+   /* A driver that declines this loan (d3d12 lends only a row pitch
+    * on a 256-byte boundary, which RGB565 at 320 wide is not) has no
+    * loan to push a window into: nothing here to test. */
    if (g1 == g0)
    {
       CHECK(!driver_must_have_frame_mem(drv),
@@ -9142,18 +9751,23 @@ static void lane_lent_window_paused(void)
       CHECK(windows >= (int)((g1 - g0) * 2 / 3) - 4,
             "lent-window lane: %u grants but only %d frames read out of the loan",
             g1 - g0, windows);
-      CHECK(copies <= 2,
-            "lent-window lane: %d frames copied by the host out of a loan", copies);
+      /* A loan declined because the GPU still reads every slot (d3d11
+       * maps without waiting) leaves the core its own buffer, copied
+       * as the oversize frame is. */
+      CHECK(copies <= 2 + (int)(d1 - d0),
+            "lent-window lane: %d frames copied by the host out of a loan (%u pushed after a declined loan)",
+            copies, d1 - d0);
       /* One loan-sized texture and one window-sized target per
        * swapchain image, once; not one per frame. */
       CHECK(creates <= 2 * LENT_LANE_MAX_IMAGES,
             "lent-window lane: %d frame textures created over %llu frames",
             creates, (unsigned long long)(f1 - f0));
-      fprintf(stderr, "[baseline] lent-window lane: %u grants, %d windows, %d host copies, %d textures created over %llu frames\n",
-            g1 - g0, windows, copies, creates, (unsigned long long)(f1 - f0));
+      fprintf(stderr, "[baseline] lent-window lane: %u grants, %u pushed after a decline, %d windows, %d host copies, %d textures created over %llu frames\n",
+            g1 - g0, d1 - d0, windows, copies, creates,
+            (unsigned long long)(f1 - f0));
    }
 #else
-   (void)f0; (void)f1;
+   (void)f0; (void)f1; (void)d0; (void)d1;
 #endif
 
    /* Pause: the menu over a paused core redraws the cached frame,
@@ -9209,6 +9823,93 @@ static uint8_t *frame_mem_lane_read(unsigned *dims)
       return NULL;
    }
    return buf;
+}
+
+/* ------------------------------------------------------------------ */
+/* Lane: a paused redraw is drawn from the texture that holds it        */
+/*   Without the wrapper, each paused pass hands the driver the cached  */
+/*   frame again, out of the core's own buffer. The texture the frame   */
+/*   went to still holds it: Vulkan, glcore and D3D draw redraws from   */
+/*   there, no copy, no upload, and they look as the frame did while    */
+/*   it ran. Vulkan's and glcore's other textures hold earlier frames,  */
+/*   so drawn from the wrong one they would not.                        */
+/* ------------------------------------------------------------------ */
+
+static void lane_paused_kept_frame(void)
+{
+   unsigned had = failures;
+   dylib_t lib = runloop_state_get_ptr()->lib_handle;
+   void (*freeze)(unsigned) = lib ? (void (*)(unsigned))dylib_proc(lib, "harness_core_freeze") : NULL;
+   void (*use_fb)(int) = lib ? (void (*)(int))dylib_proc(lib, "harness_core_use_framebuffer") : NULL;
+   unsigned (*last)(void) = lib ? (unsigned (*)(void))dylib_proc(lib, "harness_core_last_pushed") : NULL;
+   unsigned ref_dims = 0, got_dims = 0, i;
+   uint8_t *ref, *got;
+
+   CHECK(freeze && use_fb && last, "kept frame lane: harness core lacks its exports");
+   if (!freeze || !use_fb || !last)
+      return;
+
+   set_threaded_via_setting(false);
+   if (menu_is_up())
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   use_fb(0);
+   freeze(0);
+   run_frames(8);
+   expect_wrapper(false, "kept frame lane");
+
+   /* One frame of its own, the last pushed: only its texture holds it */
+   freeze(77777);
+   for (i = 0; i < 3 && last() != 77777; i++)
+      run_frames(1);
+   CHECK(last() == 77777, "kept frame lane: the core pushed no frame");
+
+   command_event(CMD_EVENT_PAUSE, NULL);
+   CHECK(runloop_state_get_ptr()->flags & RUNLOOP_FLAG_PAUSED,
+         "kept frame lane: did not pause");
+#ifdef HAVE_GFX_INSTRUMENT
+   gfx_instrument_reset();
+#endif
+   run_frames(30);
+#ifdef HAVE_GFX_INSTRUMENT
+   {
+      int kept   = gfx_instrument_get(GFX_INSTR_FRAME_KEPT);
+      int copies = gfx_instrument_get(GFX_INSTR_FRAME_COPY_HOST);
+      CHECK(copies == 0,
+            "kept frame lane: %d of 30 paused redraws copied the frame", copies);
+      CHECK(kept >= 25,
+            "kept frame lane: only %d of 30 paused redraws kept the texture", kept);
+      fprintf(stderr, "[baseline] kept frame lane: %d kept, %d copied\n",
+            kept, copies);
+   }
+#endif
+
+   got = frame_mem_lane_read(&got_dims);
+   CHECK(got != NULL, "kept frame lane: no read while paused");
+
+   /* The same frame as drawn while the core runs, in every texture */
+   command_event(CMD_EVENT_UNPAUSE, NULL);
+   run_frames(8);
+   ref = frame_mem_lane_read(&ref_dims);
+   CHECK(ref != NULL, "kept frame lane: no reference read");
+   if (ref && got)
+   {
+      /* Bottom-up rows; the top quarter, where the paused indicator
+       * draws, is left out */
+      size_t len = (size_t)VIDEO_SCALE_W(ref_dims)
+         * (VIDEO_SCALE_H(ref_dims) * 3 / 4) * 3;
+      CHECK(got_dims == ref_dims && len && !memcmp(ref, got, len),
+            "kept frame lane: the paused redraws do not look like the frame");
+   }
+   free(ref);
+   free(got);
+
+   freeze(0);
+   run_frames(2);
+   if (!menu_is_up())
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+
+   if (failures == had)
+      fprintf(stderr, "[pass] kept frame lane\n");
 }
 
 static const char *const frame_mem_lane_names[3] = {
@@ -9807,6 +10508,56 @@ static void async_release_cb(void *img)
 {
    (void)img;
    async_released++;
+}
+
+static retro_atomic_int_t retire_job_runs, retire_job_bad_owner;
+static unsigned retire_job_done;
+static uintptr_t retire_job_main;
+static uintptr_t retire_job_run(void *data, const video_poke_interface_t *poke, void *user)
+{
+   (void)data; (void)poke;
+   if (user != &retire_job_runs || sthread_get_current_thread_id() == retire_job_main)
+      retro_atomic_store_release_int(&retire_job_bad_owner, 1);
+   retro_atomic_fetch_add_int(&retire_job_runs, 1);
+   return 1;
+}
+static void retire_job_completed(void *user, uintptr_t result)
+{
+   (void)result;
+   CHECK(user == &retire_job_runs && sthread_get_current_thread_id() == retire_job_main,
+         "retired job completion returns to the main owner");
+   retire_job_done++;
+}
+static void lane_retire_job(void)
+{
+   video_thread_async_load_t node;
+   video_thread_async_job_t job;
+   unsigned i, had = failures;
+   set_threaded_via_setting(true);
+   run_frames(2);
+   retire_job_main = sthread_get_current_thread_id();
+   retire_job_done = 0;
+   retro_atomic_int_init(&retire_job_runs, 0);
+   retro_atomic_int_init(&retire_job_bad_owner, 0);
+   memset(&node, 0, sizeof(node));
+   job.run = retire_job_run; job.user = &retire_job_runs;
+   node.img = &job; node.user = &retire_job_runs;
+   node.kind = VIDEO_THREAD_ASYNC_JOB; node.done = retire_job_completed;
+   CHECK(video_thread_async_retire(&node), "retirement accepts an owner job");
+   video_thread_async_poll();
+   CHECK(!retro_atomic_load_acquire_int(&retire_job_runs),
+         "retirement cannot run before a handed-over frame carries it");
+   for (i = 0; i < 120 && !retire_job_done; i++) run_frames(1);
+   CHECK(retire_job_done == 1 && retro_atomic_load_acquire_int(&retire_job_runs) == 1,
+         "a handed-over frame retires a job exactly once");
+   node.img = &job;
+   CHECK(video_thread_async_retire(&node), "a second job waits for teardown");
+   set_threaded_via_setting(false);
+   CHECK(retire_job_done == 2 && retro_atomic_load_acquire_int(&retire_job_runs) == 2,
+         "teardown runs retirement with no subsequent frame");
+   CHECK(!video_thread_async_retire(&node), "an absent wrapper declines retirement");
+   CHECK(!retro_atomic_load_acquire_int(&retire_job_bad_owner), "retirement runs on its render owner");
+   if (failures == had) fprintf(stderr, "[pass] frame-carried render-owner job retirement\n");
 }
 
 static void lane_async_texture_load(void)
@@ -15556,6 +16307,7 @@ int main(int argc, char *argv[])
    lane_headset_target_rate();
    lane_shader_params();
    lane_async_texture_load();
+   lane_retire_job();
    if (!real_driver())
       lane_present_repeat();
    lane_every_command_replies();
@@ -15579,6 +16331,8 @@ int main(int argc, char *argv[])
    lane_geometry_burst();
    lane_reentrant_from_frame();
    lane_window_thread_present();
+   lane_paused_focus();
+   lane_paused_alive_nowait();
    lane_async_done_main_thread();
    lane_async_compressed_load();
    if (!real_driver())
@@ -15605,8 +16359,15 @@ int main(int argc, char *argv[])
       lane_cached_framebuffer();
    lane_zero_copy();
    lane_zero_copy_ring_full();
+   lane_paused_lent_repeat();
    if (real_driver())
       lane_lent_window_paused();
+   if (     real_driver()
+         && (  !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "vulkan")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "glcore")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "d3d11")
+            || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "d3d12")))
+      lane_paused_kept_frame();
    if (     real_driver()
          && (  !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "vulkan")
             || !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "d3d12")
@@ -15685,6 +16446,10 @@ int main(int argc, char *argv[])
       lane_pacing_clock();
 #endif
       lane_view_count_shrink();
+      lane_views_layout_kept();
+#ifdef HAVE_VIDEO_WINDOWS
+      lane_window_layout_lent();
+#endif
       lane_movie_ring();
       lane_suppress_screensaver();
       lane_window_answers();

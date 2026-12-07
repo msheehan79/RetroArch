@@ -1066,6 +1066,7 @@ static const struct
    char s_d3574e33[13];
    char s_9d0bdde1[15];
    char s_eded64b9[17];
+   char s_20999a54[20];
    char s_d86adca1[30];
    char s_a17f6a67[72];
    char s_9da5609f[16];
@@ -1568,7 +1569,6 @@ static const struct
    char s_0e57428f[8];
    char s_167928a7[16];
    char s_acce6b35[27];
-   char s_b580a42f[21];
    char s_e5a649a5[18];
    char s_5633a523[63];
    char s_6d0ae29b[6];
@@ -2169,6 +2169,8 @@ static const struct
    char s_e92f8e07[20];
    char s_e9bca139[29];
    char s_59dc5d76[50];
+   char s_5003b375[12];
+   char s_3def6a45[12];
    char s_78198818[13];
    char s_a12ce1bf[8];
    char s_bfa23080[7];
@@ -2307,6 +2309,7 @@ static const struct
    char s_ebf10493[21];
    char s_a64b3a0b[31];
    char s_83e8dc72[33];
+   char s_a4524a62[9];
    char s_7cf985f0[45];
    char s_0f5266ce[23];
    char s_ea2674d3[33];
@@ -5322,6 +5325,7 @@ static const struct
    "Icona Doppia",
    "Elenco (Medio)",
    "Elenco (Piccolo)",
+   "Risoluzione Interna",
    "Mostra Utilizzo della Memoria",
    "Intervallo di Aggiornamento dell'utilizzo della Memoria (In fotogrammi)",
    "Menu Principale",
@@ -5824,7 +5828,6 @@ static const struct
    "Resetta",
    "Reimposta Tutto",
    "Reimposta Tutti I Passaggi",
-   "Ripristina Parametro",
    "Resetta Passaggio",
    "Riavviare il programma affinch\303\251 le modifiche abbiano effetto.",
    "Salva",
@@ -6432,6 +6435,8 @@ static const struct
    "Screenshot: Usa GPU",
    "Sincronizzazione GPU forzata",
    "Sincronizzazione dei fotogrammi della GPU forzata",
+   "Predefinito",
+   "Luminosit\303\240",
    "Boost Colori",
    "Preciso",
    "Esteso",
@@ -6570,6 +6575,7 @@ static const struct
    "Modalit\303\240 a finestra",
    "Altezza massima della finestra",
    "Larghezza massima della finestra",
+   "Entrambi",
    "Usa Dimensione Personalizzata della Finestra",
    "Altezza della finestra",
    "Offset orizzontale dello schermo",
@@ -8846,7 +8852,7 @@ static const struct
  * compiler that pads this struct fails here instead of
  * misindexing at runtime. */
 typedef char msg_hash_it_blob_check[
-      (sizeof(msg_hash_it_blob) == (181697u
+      (sizeof(msg_hash_it_blob) == (181729u
 #ifdef ANDROID
        + 376u
 #endif
@@ -10339,6 +10345,7 @@ static const msg_hash_id_t msg_hash_it_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MATERIALUI_THUMBNAIL_VIEW_PORTRAIT_DUAL_ICON,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MATERIALUI_THUMBNAIL_VIEW_PORTRAIT_LIST_MEDIUM,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MATERIALUI_THUMBNAIL_VIEW_PORTRAIT_LIST_SMALL,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEDIA_PLAYER_VISUALIZER_RESOLUTION,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEMORY_SHOW,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MEMORY_UPDATE_INTERVAL,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_MENU_ADD_CONTENT_ENTRY_DISPLAY_MAIN_TAB,
@@ -10841,7 +10848,6 @@ static const msg_hash_id_t msg_hash_it_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_ALL,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_ALL_PASSES,
-   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_PARAMETER,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESET_PASS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_RESTART_TO_TAKE_EFFECT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_SAVE,
@@ -11441,6 +11447,8 @@ static const msg_hash_id_t msg_hash_it_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_GPU_SCREENSHOT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HARD_SYNC,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HARD_SYNC_FRAMES,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_DEFAULT,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_DISPLAY_PAPER_WHITE_NITS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_EXPAND_GAMUT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_EXPAND_GAMUT_ACCURATE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_HDR_EXPAND_GAMUT_EXPANDED,
@@ -11579,6 +11587,7 @@ static const msg_hash_id_t msg_hash_it_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOWED_MODE_SETTINGS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_AUTO_HEIGHT_MAX,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_AUTO_WIDTH_MAX,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_BOTH,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_CUSTOM_SIZE_ENABLE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_HEIGHT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_OFFSET_X,
