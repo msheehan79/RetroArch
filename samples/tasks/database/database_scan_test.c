@@ -58,6 +58,7 @@
 #include <string/stdstring.h>
 #include <retro_atomic.h>
 #include <features/features_cpu.h>
+#include <encodings/crc32.h>
 #include <streams/interface_stream.h>
 #include <file/archive_file.h>
 #ifdef HAVE_THREADS
@@ -326,6 +327,13 @@ struct smbc_dirent *retro_vfs_readdir_smb(smb_dir_handle *dh)
 {
    (void)dh;
    return NULL;
+}
+
+int retro_vfs_dirent_stat_smb(smb_dir_handle *dh, int64_t *size,
+      int64_t *mtime)
+{
+   (void)dh; (void)size; (void)mtime;
+   return 0;
 }
 
 int retro_vfs_closedir_smb(smb_dir_handle *dh)
@@ -648,6 +656,25 @@ static retro_atomic_int_t hold_late;
 #ifdef HAVE_THREADS
 static uintptr_t          main_tid;
 #endif
+
+/* Linked with --wrap: every seventh read at an offset the scanner's
+ * image readers ask for is refused, as on a platform or VFS without
+ * them, so that a reader falls back to seek and read partway through a
+ * file, from wherever the stream stands, and must read the same. */
+static retro_atomic_int_t direct_asked;
+static retro_atomic_int_t direct_refused;
+int64_t __real_intfstream_read_at_direct(intfstream_internal_t *intf,
+      void *s, uint64_t len, int64_t offset);
+int64_t __wrap_intfstream_read_at_direct(intfstream_internal_t *intf,
+      void *s, uint64_t len, int64_t offset)
+{
+   if (retro_atomic_fetch_add_int(&direct_asked, 1) % 7 == 6)
+   {
+      retro_atomic_fetch_add_int(&direct_refused, 1);
+      return -1;
+   }
+   return __real_intfstream_read_at_direct(intf, s, len, offset);
+}
 
 int64_t __real_intfstream_crc_step(intfstream_internal_t *intf,
       uint32_t *accumulator, size_t max_bytes);
@@ -2774,6 +2801,273 @@ end:
    free(d);
 }
 
+/* A PARAM.SFO of 0x3C bytes into @sfo, its one entry TITLE_ID naming
+ * @title_id; with @wrap, the value's offset is one that wraps a 32-bit
+ * sum back inside the file. */
+static void write_sfo(uint8_t *sfo, const char *title_id, int wrap)
+{
+   memset(sfo, 0, 0x3C);
+   memcpy(sfo, "\0PSF", 4);
+   xbox_put32(sfo + 0x08, 0x24);
+   xbox_put32(sfo + 0x0C, 0x30);
+   xbox_put32(sfo + 0x10, 1);
+   sfo[0x16] = 0x04;
+   sfo[0x17] = 0x02;
+   xbox_put32(sfo + 0x18, 10);
+   xbox_put32(sfo + 0x1C, 12);
+   memcpy(sfo + 0x24, "TITLE_ID", 8);
+   if (wrap)
+      xbox_put32(sfo + 0x20, 0xFFFFFFE0u);
+   memcpy(sfo + 0x30, title_id, strlen(title_id) < 9 ? strlen(title_id) : 9);
+}
+
+/* An EBOOT.PBP whose PARAM.SFO, naming @title_id, starts at @sfo_off
+ * (0x28 right after the header, or further on with zeroes between) */
+static int write_pbp(const char *path, const char *title_id,
+      uint32_t sfo_off)
+{
+   uint8_t  out[0x1000];
+   uint32_t i;
+
+   if (sfo_off + 0x3C + 0x10 > sizeof(out))
+      return 0;
+   memset(out, 0, sizeof(out));
+   memcpy(out, "\0PBP", 4);
+   xbox_put32(out + 0x04, 0x10000);
+   xbox_put32(out + 0x08, sfo_off);
+   /* every later section starts, empty, where the SFO ends */
+   for (i = 0x0C; i < 0x28; i += 4)
+      xbox_put32(out + i, sfo_off + 0x3C);
+   write_sfo(out + sfo_off, title_id, 0);
+   return write_bytes(path, out, sfo_off + 0x3C + 0x10);
+}
+
+/* A Vita package: a zip of stored members, eboot.bin and, with
+ * @title_id, a sce_sys/param.sfo naming it; with @wrap, the TITLE_ID
+ * value's offset is one that wraps a 32-bit sum back inside the file.
+ * @crc and @size get the file's. */
+static int write_vpk(const char *path, const char *title_id, int wrap,
+      uint32_t *crc, uint32_t *size)
+{
+   static const char *const names[] = { "eboot.bin", "sce_sys/param.sfo" };
+   uint8_t  sfo[0x3C];
+   uint8_t  out[512];
+   uint32_t offs[2];
+   uint32_t crcs[2];
+   uint32_t lens[2];
+   size_t   at    = 0;
+   size_t   cd;
+   unsigned count = title_id ? 2 : 1;
+   unsigned i;
+
+   memset(out, 0, sizeof(out));
+   write_sfo(sfo, title_id ? title_id : "", wrap);
+
+   for (i = 0; i < count; i++)
+   {
+      const uint8_t *d  = i ? sfo : (const uint8_t*)"vitaboot";
+      uint32_t       n  = i ? (uint32_t)sizeof(sfo) : 8;
+      uint32_t       nl = (uint32_t)strlen(names[i]);
+
+      offs[i] = (uint32_t)at;
+      crcs[i] = encoding_crc32(0, d, n);
+      lens[i] = n;
+      xbox_put32(out + at, 0x04034b50u);
+      out[at + 4] = 20;
+      xbox_put32(out + at + 14, crcs[i]);
+      xbox_put32(out + at + 18, n);
+      xbox_put32(out + at + 22, n);
+      out[at + 26] = (uint8_t)nl;
+      memcpy(out + at + 30, names[i], nl);
+      memcpy(out + at + 30 + nl, d, n);
+      at += 30 + nl + n;
+   }
+   cd = at;
+   for (i = 0; i < count; i++)
+   {
+      uint32_t nl = (uint32_t)strlen(names[i]);
+
+      xbox_put32(out + at, 0x02014b50u);
+      out[at + 4] = 20;
+      out[at + 6] = 20;
+      xbox_put32(out + at + 16, crcs[i]);
+      xbox_put32(out + at + 20, lens[i]);
+      xbox_put32(out + at + 24, lens[i]);
+      out[at + 28] = (uint8_t)nl;
+      xbox_put32(out + at + 42, offs[i]);
+      memcpy(out + at + 46, names[i], nl);
+      at += 46 + nl;
+   }
+   xbox_put32(out + at, 0x06054b50u);
+   out[at + 8]  = (uint8_t)count;
+   out[at + 10] = (uint8_t)count;
+   xbox_put32(out + at + 12, (uint32_t)(at - cd));
+   xbox_put32(out + at + 16, (uint32_t)cd);
+   at += 22;
+
+   *crc  = encoding_crc32(0, out, at);
+   *size = (uint32_t)at;
+   return write_bytes(path, out, at);
+}
+
+/* A PSN package of content type @type whose content ID names
+ * @title_id.  @crc and @size get the file's. */
+static int write_pkg(const char *path, const char *title_id, uint32_t type,
+      uint32_t *crc, uint32_t *size)
+{
+   uint8_t out[0x100];
+
+   memset(out, 0, sizeof(out));
+   memcpy(out, "\177PKG", 4);
+   xbox_put_be32(out + 0x08, 0xC0);
+   xbox_put_be32(out + 0x0C, 2);
+   memcpy(out + 0x30, "UP0000-", 7);
+   memcpy(out + 0x37, title_id, 9);
+   memcpy(out + 0x40, "_00-TESTTESTTEST0000", 20);
+   /* a block to step over, then the content type */
+   xbox_put_be32(out + 0xC0, 1);
+   xbox_put_be32(out + 0xC4, 4);
+   xbox_put_be32(out + 0xCC, 2);
+   xbox_put_be32(out + 0xD0, 4);
+   xbox_put_be32(out + 0xD4, type);
+
+   *crc  = encoding_crc32(0, out, sizeof(out));
+   *size = (uint32_t)sizeof(out);
+   return write_bytes(path, out, sizeof(out));
+}
+
+/* A Vita package takes the serial lookup by the title ID its
+ * param.sfo names, whatever the package's own CRC; one whose title no
+ * database has, or that names none, still matches by CRC.  A PSN
+ * package does by its content ID when it is the game: add-on content
+ * names its game there, and matches as itself by CRC. */
+static void vita_lane(const char *root, const char *pl_dir,
+      const char *db_dir)
+{
+   db_rec_t  recs[8];
+   uint32_t  crc  = 0;
+   uint32_t  size = 0;
+   char     *v_db = (char*)malloc(512);
+   char     *v_in = (char*)malloc(512);
+   char     *p    = (char*)malloc(1024);
+   bool      started;
+
+   if (!v_db || !v_in || !p)
+   {
+      check(0, "vita lane", "out of memory");
+      goto end;
+   }
+
+   sprintf(v_db, "%s/scan_db_vita", root);
+   sprintf(v_in, "%s/scan_vita",    root);
+   path_mkdir(v_db);
+   path_mkdir(v_in);
+
+   memset(recs, 0, sizeof(recs));
+   recs[0].name   = "Vita The Game";
+   recs[0].serial = "PCSE-00300";
+   recs[0].crc    = 0x3B370001u;
+   recs[0].size   = 0x1000;
+   recs[1].name   = "Unlisted Title The Game";
+   recs[1].serial = "PCSE-00301";
+   recs[2].name   = "No Sfo The Game";
+   recs[2].serial = "PCSE-00302";
+   recs[3].name   = "Pkg The Game";
+   recs[3].serial = "PCSE-00303";
+   recs[3].crc    = 0x3B370002u;
+   recs[3].size   = 0x1000;
+   recs[4].name   = "Costume The Pack";
+   recs[4].serial = "PCSE-00304";
+   recs[5].name   = "Wrapped Sfo The Game";
+   recs[5].serial = "PCSE-00305";
+   recs[6].name   = "Pbp Inline The Game";
+   recs[6].serial = "NPUZ-00306";
+   recs[7].name   = "Pbp Far The Game";
+   recs[7].serial = "NPUZ-00307";
+
+   sprintf(p, "%s/80_game.vpk", v_in);
+   if (!write_vpk(p, "PCSE00300", 0, &crc, &size))
+   { check(0, "fixture", "could not write package"); goto end; }
+   sprintf(p, "%s/81_unlisted.vpk", v_in);
+   if (!write_vpk(p, "PCSE00999", 0, &recs[1].crc, &recs[1].size))
+   { check(0, "fixture", "could not write package"); goto end; }
+   sprintf(p, "%s/82_nosfo.vpk", v_in);
+   if (!write_vpk(p, NULL, 0, &recs[2].crc, &recs[2].size))
+   { check(0, "fixture", "could not write package"); goto end; }
+   sprintf(p, "%s/86_inline.pbp", v_in);
+   if (!write_pbp(p, "NPUZ00306", 0x28))
+   { check(0, "fixture", "could not write eboot"); goto end; }
+   sprintf(p, "%s/87_far.pbp", v_in);
+   if (!write_pbp(p, "NPUZ00307", 0xC00))
+   { check(0, "fixture", "could not write eboot"); goto end; }
+   sprintf(p, "%s/85_wrapped.vpk", v_in);
+   if (!write_vpk(p, "PCSE00305", 1, &recs[5].crc, &recs[5].size))
+   { check(0, "fixture", "could not write package"); goto end; }
+   sprintf(p, "%s/83_game.pkg", v_in);
+   if (!write_pkg(p, "PCSE00303", 0x15, &crc, &size))
+   { check(0, "fixture", "could not write package"); goto end; }
+   sprintf(p, "%s/84_dlc.pkg", v_in);
+   if (!write_pkg(p, "PCSE00303", 0x16, &recs[4].crc, &recs[4].size))
+   { check(0, "fixture", "could not write package"); goto end; }
+   sprintf(p, "%s/Test Vita.rdb", v_db);
+   if (!write_db_set(p, recs, ARRAY_SIZE(recs)))
+   { check(0, "fixture", "could not write database"); goto end; }
+
+   strlcpy(config_get_ptr()->paths.path_content_database, v_db,
+         sizeof(config_get_ptr()->paths.path_content_database));
+   started = run_scan(v_in);
+   strlcpy(config_get_ptr()->paths.path_content_database, db_dir,
+         sizeof(config_get_ptr()->paths.path_content_database));
+   if (!started)
+   {
+      check(0, "vita scan started", "task_push_dbscan refused");
+      goto end;
+   }
+
+   check(scan_completed, "vita scan completed",
+         scan_completed ? "callback fired" : "timed out");
+   sprintf(p, "%s/Test Vita.lpl", pl_dir);
+   check(   crc != recs[0].crc
+         && file_contains(p, "80_game.vpk")
+         && file_contains(p, "Vita The Game")
+         && file_contains(p, "PCSE-00300|serial"),
+         "VPK matches by its title ID", "80_game.vpk");
+   check(   file_contains(p, "81_unlisted.vpk")
+         && file_contains(p, "Unlisted Title The Game"),
+         "VPK of an unlisted title matches by CRC", "81_unlisted.vpk");
+   check(   file_contains(p, "82_nosfo.vpk")
+         && file_contains(p, "No Sfo The Game"),
+         "VPK without a param.sfo matches by CRC", "82_nosfo.vpk");
+   check(   crc != recs[3].crc
+         && file_contains(p, "83_game.pkg")
+         && file_contains(p, "Pkg The Game")
+         && file_contains(p, "PCSE-00303|serial"),
+         "PKG of a game matches by its content ID", "83_game.pkg");
+   check(   file_contains(p, "84_dlc.pkg")
+         && file_contains(p, "Costume The Pack"),
+         "PKG of add-on content matches as itself", "84_dlc.pkg");
+   check(   file_contains(p, "85_wrapped.vpk")
+         && file_contains(p, "Wrapped Sfo The Game")
+         && !file_contains(p, "PCSE-00305|serial"),
+         "VPK whose param.sfo offset wraps matches by CRC",
+         "85_wrapped.vpk");
+   check(   file_contains(p, "86_inline.pbp")
+         && file_contains(p, "Pbp Inline The Game")
+         && file_contains(p, "NPUZ-00306|serial"),
+         "PBP with its PARAM.SFO in the first read matches by serial",
+         "86_inline.pbp");
+   check(   file_contains(p, "87_far.pbp")
+         && file_contains(p, "Pbp Far The Game")
+         && file_contains(p, "NPUZ-00307|serial"),
+         "PBP with its PARAM.SFO past the first read matches by serial",
+         "87_far.pbp");
+
+end:
+   free(v_db);
+   free(v_in);
+   free(p);
+}
+
 /* A Wii U disc of @sectors 32 KiB sectors whose header says @code;
  * with @wux, as a WUX that keeps the empty sectors once */
 static int write_wiiu_disc(const char *path, const char *code,
@@ -3384,6 +3678,82 @@ static void delete_playlists(const char *dir)
    for (i = 0; i < l->size; i++)
       filestream_delete(l->elems[i].data);
    string_list_free(l);
+}
+
+/* A file whose extension a core runs, but whose cores claim no
+ * database the scan holds, is not hashed: every database would pass
+ * it over by the core gate once its CRC was in. One beside it that a
+ * core claims the database for is hashed and matched as before. */
+static void unclaimed_lane(const char *root, const char *pl_dir,
+      const char *db_dir)
+{
+   db_rec_t  recs[2];
+   char     *u_db = (char*)malloc(512);
+   char     *u_in = (char*)malloc(512);
+   char     *p    = (char*)malloc(1024);
+   bool      started;
+
+   if (!u_db || !u_in || !p)
+   {
+      check(0, "unclaimed lane", "out of memory");
+      goto end;
+   }
+
+   sprintf(u_db, "%s/scan_db_unclaimed", root);
+   sprintf(u_in, "%s/scan_unclaimed",    root);
+   path_mkdir(u_db);
+   path_mkdir(u_in);
+
+   memset(recs, 0, sizeof(recs));
+   recs[0].name = "Orphan The Game";
+   recs[0].crc  = 0x0A0A0001u;
+   recs[0].size = 0x1000;
+   recs[1].name = "Claimed The Game";
+   recs[1].crc  = 0x0A0A0002u;
+   recs[1].size = 0x1000;
+
+   sprintf(p, "%s/90_orphan.orp", u_in);
+   if (!write_content(p, recs[0].crc, recs[0].size))
+   { check(0, "fixture", "could not write content"); goto end; }
+   sprintf(p, "%s/91_claimed.orc", u_in);
+   if (!write_content(p, recs[1].crc, recs[1].size))
+   { check(0, "fixture", "could not write content"); goto end; }
+   sprintf(p, "%s/Test Orphan.rdb", u_db);
+   if (!write_db_set(p, recs, ARRAY_SIZE(recs)))
+   { check(0, "fixture", "could not write database"); goto end; }
+   sprintf(p, "%s/Test Orphan.lpl", pl_dir);
+   filestream_delete(p);
+
+   strlcpy(config_get_ptr()->paths.path_content_database, u_db,
+         sizeof(config_get_ptr()->paths.path_content_database));
+   started = run_scan(u_in);
+   strlcpy(config_get_ptr()->paths.path_content_database, db_dir,
+         sizeof(config_get_ptr()->paths.path_content_database));
+   if (!started)
+   {
+      check(0, "unclaimed scan started", "task_push_dbscan refused");
+      goto end;
+   }
+
+   check_result("a file no database's cores claim matches nothing",
+         1, 0, 1, 0, false);
+   {
+      char detail[64];
+      int  wholes = retro_atomic_load_acquire_int(&scan_wholes);
+      sprintf(detail, "%d files hashed", wholes);
+      check(wholes == 1, "a file no database's cores claim is not hashed",
+            detail);
+   }
+   sprintf(p, "%s/Test Orphan.lpl", pl_dir);
+   check(   file_contains(p, "91_claimed.orc")
+         && file_contains(p, "Claimed The Game")
+         && !file_contains(p, "90_orphan.orp"),
+         "the claimed file beside it matches by CRC", "91_claimed.orc");
+
+end:
+   free(u_db);
+   free(u_in);
+   free(p);
 }
 
 /* A scan counts each file by what became of it, across every playlist
@@ -5839,7 +6209,8 @@ static void tz_reader_lane(const char *root)
       for (j = 0; j < 2; j++)
       {
          zip_comment = j ? NULL : TZ_COMMENT;
-         sprintf(p, "%s/tzr%u.zip", dir[j], k);
+         fill_pathname_join_special(p, dir[j], "tzr", sizeof(p));
+         snprintf(p + strlen(p), sizeof(p) - strlen(p), "%u.zip", k);
          if (!write_zip_entries(p, e, 2))
             goto fixture;
       }
@@ -6280,7 +6651,8 @@ static void folder_first_lane(const char *root, const char *pl_dir,
       goto fixture;
    for (j = 0; j < 2; j++)
    {
-      sprintf(p, "%s/Test Cart Gate.rdb", db[j]);
+      fill_pathname_join_special(p, db[j], "Test Cart Gate.rdb",
+            sizeof(p));
       if (!write_db_set(p, &cart, 1))
          goto fixture;
    }
@@ -12586,8 +12958,8 @@ static void refresh_lane(const char *root, const char *pl_dir,
    char                fresh[512], other[512], case_pl[512];
    char                dup_pl[512];
    char                out[1024], err[1024];
-   char                p[1024], stale[1024], want[1536], what[128];
-   char                detail[160];
+   char                p[1024], stale[1024], want[1600], what[128];
+   char                detail[2112];
    const char         *q = threaded ? "(threaded)" : "(regular)";
    task_dbscan_item_t *items;
    bool                ran, off_main = false;
@@ -13986,7 +14358,7 @@ static void refresh_group_lane(const char *root, const char *pl_dir,
    static char         dot_label[640];
    static char         out[1024], err[1024], lpl[4][1024], stale[4][1024];
    static char         p[1024], want[1536];
-   char                what[128], detail[192];
+   char                what[128], detail[1600];
    db_rec_t            rec;
    task_dbscan_item_t *items;
    const char         *q = threaded ? "(threaded)" : "(regular)";
@@ -14512,7 +14884,7 @@ static void smb_down_lane(const char *root, const char *pl_dir,
    static char         pl[512], live_pl[512], two_pl[512], mix_pl[512];
    static char         a[512], log[512];
    static char         out[1024], err[1024], p[1024], stale[1024];
-   static char         want[1536], detail[640];
+   static char         want[1536], detail[2112];
    char                what[128];
    const char         *q = threaded ? "(threaded)" : "(regular)";
    task_dbscan_item_t *items;
@@ -14741,7 +15113,9 @@ int main(int argc, char **argv)
 {
    const char *root = (argc > 1) ? argv[1] : "/tmp";
 #ifndef _WIN32
-   static char root_real[512];
+   /* Half a path: every folder below is root plus a short name, built
+    * into 512 bytes. */
+   static char root_real[256];
 #endif
    char db_dir[512], core_dir[512], info_dir[512];
    char in_dir[512], pl_dir[512], p[1024];
@@ -14767,6 +15141,11 @@ int main(int argc, char **argv)
    const uint32_t sz_g  = 3072;
 
    setvbuf(stdout, NULL, _IONBF, 0);
+   if (strlen(root) >= 256)
+   {
+      fprintf(stderr, "test folder path too long: %s\n", root);
+      return 1;
+   }
 #ifdef HAVE_THREADS
    main_tid = sthread_get_current_thread_id();
 #endif
@@ -14962,6 +15341,48 @@ int main(int argc, char **argv)
       fclose(f);
    }
    sprintf(p, "%s/x360_libretro.so", core_dir);
+   { FILE *f = fopen(p, "wb"); if (f) { fputs("\177ELF", f); fclose(f); } }
+   sprintf(p, "%s/vita_libretro.info", info_dir);
+   {
+      FILE *f = fopen(p, "w");
+      if (!f)
+      { check(0, "fixture", "could not write core info"); return 1; }
+      fprintf(f,
+            "display_name = \"Vita Test\"\n"
+            "corename = \"VitaTest\"\n"
+            "supported_extensions = \"vpk|pkg|pbp\"\n"
+            "database = \"Test Vita\"\n");
+      fclose(f);
+   }
+   sprintf(p, "%s/orphan_libretro.info", info_dir);
+   {
+      FILE *f = fopen(p, "w");
+      if (!f)
+      { check(0, "fixture", "could not write core info"); return 1; }
+      fprintf(f,
+            "display_name = \"Orphan Test\"\n"
+            "corename = \"OrphanTest\"\n"
+            "supported_extensions = \"orp\"\n"
+            "database = \"Test Nowhere\"\n");
+      fclose(f);
+   }
+   sprintf(p, "%s/orphan_libretro.so", core_dir);
+   { FILE *f = fopen(p, "wb"); if (f) { fputs("\177ELF", f); fclose(f); } }
+   sprintf(p, "%s/orc_libretro.info", info_dir);
+   {
+      FILE *f = fopen(p, "w");
+      if (!f)
+      { check(0, "fixture", "could not write core info"); return 1; }
+      fprintf(f,
+            "display_name = \"Orc Test\"\n"
+            "corename = \"OrcTest\"\n"
+            "supported_extensions = \"orc\"\n"
+            "database = \"Test Orphan\"\n");
+      fclose(f);
+   }
+   sprintf(p, "%s/orc_libretro.so", core_dir);
+   { FILE *f = fopen(p, "wb"); if (f) { fputs("\177ELF", f); fclose(f); } }
+   sprintf(p, "%s/vita_libretro.so", core_dir);
    { FILE *f = fopen(p, "wb"); if (f) { fputs("\177ELF", f); fclose(f); } }
    sprintf(p, "%s/wiiu_libretro.info", info_dir);
    {
@@ -15927,6 +16348,8 @@ int main(int argc, char **argv)
    ciso_lane(root, pl_dir, db_dir);
    xbox_lane(root, pl_dir, db_dir);
    x360_lane(root, pl_dir, db_dir);
+   vita_lane(root, pl_dir, db_dir);
+   unclaimed_lane(root, pl_dir, db_dir);
    wiiu_lane(root, pl_dir, db_dir);
    single_lane(root, pl_dir, crc_a, sz_a);
    dotted_names_lane(root, pl_dir, db_dir, crc_a, sz_a);
@@ -16088,6 +16511,16 @@ int main(int argc, char **argv)
    }
 
 done:
+   {
+      char detail[64];
+      sprintf(detail, "%d of %d refused",
+            retro_atomic_load_acquire_int(&direct_refused),
+            retro_atomic_load_acquire_int(&direct_asked));
+      check(   retro_atomic_load_acquire_int(&direct_refused) > 0
+            && retro_atomic_load_acquire_int(&direct_asked)
+               > retro_atomic_load_acquire_int(&direct_refused),
+            "image readers read at offsets and fall back partway", detail);
+   }
    printf("\n%d checks, %d failures\n", checks, failures);
    return failures ? 1 : 0;
 }

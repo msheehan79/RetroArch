@@ -40,7 +40,7 @@ typedef struct ALIGN(16)
    unsigned          expand_gamut;        /* 0       */
    float             inverse_tonemap;     /* 1.0f    */
    float             hdr10;               /* 1.0f    */
-   unsigned          hdr_mode;            /* 0 = off, 1 = HDR10, 2 = scRGB, 3 = PQ->scRGB */
+   unsigned          hdr_mode;            /* 0 = off, 1 = HDR10, 2 = scRGB, 3 = PQ->scRGB, 4 = scRGB->PQ */
 } dxgi_hdr_uniform_t;
 
 enum dxgi_swapchain_bit_depth
@@ -537,6 +537,16 @@ bool dxgi_check_display_hdr_support(DXGIFactory1 factory, HWND hwnd);
 #endif
 void dxgi_swapchain_color_space(DXGISwapChain handle, DXGI_COLOR_SPACE_TYPE
 *chain_color_space, DXGI_COLOR_SPACE_TYPE color_space);
+/* Whether the output @handle presents to is in HDR, its peak in
+ * *@peak_nits; reads and changes nothing else */
+bool dxgi_swapchain_output_hdr(DXGISwapChain handle, float *peak_nits);
+/* Whether @handle takes a colour space (IDXGISwapChain3) */
+bool dxgi_swapchain_has_color_space(DXGISwapChain handle);
+/* Publishes the main window's HDR outcome: @made, the colour space the
+ * chain took for @wanted in HDR mode @asked; @hdr_on, Windows HDR on
+ * for the window's display */
+void dxgi_hdr_outcome_publish(bool hdr_on, DXGI_COLOR_SPACE_TYPE wanted,
+      DXGI_COLOR_SPACE_TYPE made, unsigned asked);
 void dxgi_set_hdr_metadata(
       DXGISwapChain                 handle,
       bool                          hdr_supported,

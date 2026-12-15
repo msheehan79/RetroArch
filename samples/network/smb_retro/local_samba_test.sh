@@ -6,7 +6,8 @@
 set -e
 cd "$(dirname "$0")"
 # directory pages and names from hostile replies: needs no server
-make -s smb_dir_bounds_test smb_cfg_race_test
+make -s smb_dir_bounds_test smb_cfg_race_test vfs_test
+SMB_DISCOVERY_TEST=1 ${RUNNER:-} ./vfs_test${EXE:-}
 ${RUNNER:-} ./smb_dir_bounds_test${EXE:-}
 # settings handed over while threads resolve: needs no server
 ${RUNNER:-} ./smb_cfg_race_test${EXE:-}
@@ -54,6 +55,14 @@ fi
 trap 'stop; rm -rf $D' EXIT
 id rsmbtest >/dev/null 2>&1 || useradd -M -s /usr/sbin/nologin rsmbtest
 chown rsmbtest $D/share
+# More than one 64 KiB directory page, even with short entry headers.
+i=0
+while [ $i -lt 512 ]; do
+   name=$(printf 'rsmb_page_%04d_%0150d' "$i" 0)
+   touch "$D/share/$name"
+   i=$((i + 1))
+done
+export SMB_LARGE_DIRECTORY=1
 conf() { # max_protocol encrypt
 cat > $D/smb.conf << EOC
 [global]

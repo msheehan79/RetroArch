@@ -134,6 +134,16 @@ void menu_setting_free(rarch_setting_t *setting);
  * name of the keyboard listed there. */
 size_t menu_setting_keyboard_index_name(unsigned idx, char *s, size_t len);
 
+/* What an output with outcome @word shows for the resolved @ask (0 Off,
+ * 1 HDR10, 2 scRGB), @held when content holds the main window's mode;
+ * "" for 0. Any thread. */
+size_t menu_setting_video_hdr_outcome(unsigned word, unsigned ask,
+      bool held, char *s, size_t len);
+/* The mode menu_setting_video_hdr_outcome() would show as its bare
+ * name, with no reason; -1 where it shows a reason or @word is 0 */
+int menu_setting_video_hdr_outcome_plain(unsigned word, unsigned ask,
+      bool held);
+
 #ifdef HAVE_VIDEO_WINDOWS
 /* Rebuilds the display rows' values: Auto, then each listed display's
  * key. App thread; the list is built from it. */
@@ -153,6 +163,10 @@ size_t menu_setting_video_display_suffix(
  * that display goes; false, and "", for a key not listed. App thread. */
 bool menu_setting_video_hdr_display_open(const char *key);
 const char *menu_setting_video_hdr_display_key(void);
+
+/* In a Video > HDR display row's entry_idx, beside its display's
+ * ordinal: the main window is on that display */
+#define MENU_HDR_DISPLAY_ROW_OWN 0x100
 
 #ifndef ANDROID
 /* Game Screen @screen has a window of its own by its Display setting

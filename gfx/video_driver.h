@@ -550,6 +550,7 @@ typedef struct video_frame_menu_settings
    unsigned font_color_red;
    unsigned font_color_green;
    unsigned font_color_blue;
+   unsigned changed_setting_color;
    unsigned playlist_show_history_icons;
    unsigned left_thumbnails;
    unsigned ozone_header_icon;
@@ -1144,6 +1145,8 @@ typedef struct video_device_info
    /* image_pixfmt bits import_texture takes; 0 when it takes none. */
    uint32_t import_formats;
    uint32_t recording_caps;
+   /* Bit positions from enum video_hw_decode, frozen at device creation. */
+   uint32_t decode_backends;
 } video_device_info_t;
 
 /* A frame that lives on the driver's device; handles are given as
@@ -1945,6 +1948,18 @@ typedef struct video_windows_routes
 #define VIDEO_VP_PARAM_SLOTS 8
 #endif
 
+/* A session's consoles: each hands its frame to the iteration's one
+ * present */
+#define VIDEO_SESSION_CONSOLES 4
+
+typedef struct video_session_frame
+{
+   const void *data;
+   size_t pitch;
+   unsigned width;
+   unsigned height;
+} video_session_frame_t;
+
 typedef struct
 {
 #ifdef HAVE_MODELINE
@@ -1967,6 +1982,32 @@ typedef struct
     * reported present times (true) or the frame loop (false). Stats. */
    bool frame_time_from_display;
    uint8_t *record_gpu_buffer;
+   /* By console, the frame it last handed over: a borrow of its core's
+    * memory until it hands over another, resets or unloads (a duplicate
+    * reads it again); main thread */
+   video_session_frame_t session_frames[VIDEO_SESSION_CONSOLES];
+   /* From video_driver_session_begin(); 0 outside a session */
+   unsigned session_consoles;
+   /* From video_driver_session_size(): a console's cell, the frame the
+    * cells pack into and each cell's origin; 0 outside a session */
+   unsigned session_cell_dims;
+   unsigned session_frame_dims;
+   unsigned session_origins[VIDEO_SESSION_CONSOLES];
+   /* By console, its own view map, merged into views at the present
+    * after one changes or a frame changes size */
+   video_views_map_t session_maps[VIDEO_SESSION_CONSOLES];
+   /* By console, the aspect its frame shows at without a map */
+   float session_aspects[VIDEO_SESSION_CONSOLES];
+   /* Bit k: console k handed over a frame since the last present */
+   unsigned session_fresh;
+   /* The session frame where no lend is taken: console 0's pixel
+    * format, zeroed at begin */
+   void *session_fallback;
+   unsigned session_fallback_pitch;
+   /* Bit k: console k's cell of the fallback holds its current frame,
+    * so a duplicate packs nothing there */
+   unsigned session_fallback_held;
+   bool session_map_dirty;
 #ifdef HAVE_VIDEO_FILTER
    rarch_softfilter_t *state_filter;
    void               *state_buffer;
@@ -2219,7 +2260,6 @@ typedef struct
    char window_title_lent[VIDEO_WINDOW_TITLE_LEN];
 #endif
 #endif
-   char gpu_api_version_string[128];
    char title_buf[64];
    char cached_driver_id[32];
 
@@ -2357,6 +2397,13 @@ typedef struct
    video_windows_routes_t windows_routes;
    /* RetroArch's moves between displays; app thread */
    video_windows_host_t windows_host;
+#ifdef ANDROID
+   /* What the log last showed, hashed, and the refusals it showed, a
+    * bit an ordinal; app thread */
+   unsigned windows_list_logged;
+   unsigned windows_route_logged;
+   unsigned windows_refused_logged;
+#endif
    /* Each UI layer's target as this frame laid it out, and the next */
    video_window_ui_target_t windows_ui[VIDEO_WINDOW_UI_LAYERS];
    /* When a UI layer's window was first wanted and had not shown; 0
@@ -3059,6 +3106,7 @@ void *video_driver_get_menu_framebuffer(unsigned dims, bool rgb32,
  * REFUSED under the thread wrapper, which takes imports as nodes
  * (VIDEO_THREAD_ASYNC_IMPORT). Main thread. */
 bool video_driver_get_device(video_device_info_t *info);
+bool video_driver_hw_decode_offered(unsigned backend);
 
 #ifdef HAVE_GFX_WIDGETS
 /* Whether the video driver draws a widget pass, whether or not the
@@ -3304,10 +3352,6 @@ bool video_driver_supports_10bit_source(void);
 
 bool video_driver_supports_fp16_source(void);
 
-size_t video_driver_set_gpu_api_version_string(const char *str);
-
-const char* video_driver_get_gpu_api_version_string(void);
-
 void video_driver_force_fallback(const char *driver);
 
 /* string list stays owned by the caller and must be available at all times after the video driver is inited */
@@ -3322,6 +3366,19 @@ bool video_driver_get_display_metadata(unsigned cmd, void *data);
 
 void video_driver_set_display_peak_nits(float nits);
 unsigned video_driver_get_display_peak_nits(void);
+
+/* Any thread, each a video_hdr_outcome_table() word, 0 for none: the
+ * main window's, and screen window @window's (ids 1 to
+ * RETRO_VIDEO_VIEWS_MAX - 1; others are not stored and read 0). Its
+ * driver writes each where it makes that output; driver init and
+ * deinit clear them. */
+void video_driver_set_hdr_main_outcome(unsigned word);
+unsigned video_driver_hdr_main_outcome(void);
+void video_driver_set_hdr_window_outcome(unsigned window, unsigned word);
+unsigned video_driver_hdr_window_outcome(unsigned window);
+
+/* Any thread: hdr_main_held as the running driver's init took it */
+bool video_driver_hdr_main_held(void);
 
 /* The peak to tell cores: the display's where Use Display Peak is on
  * and one is known, else the Peak Brightness setting. */
@@ -3352,6 +3409,9 @@ int video_driver_hdr_display_slot(settings_t *settings, const char *key,
  * driver init, while the app thread waits. A call records that the
  * running driver has an HDR path */
 const video_hdr_values_t *video_driver_hdr_main(void);
+
+/* Report the latched mode without registering an HDR path. */
+unsigned video_driver_hdr_main_mode(void);
 
 /* App thread: the main window's values, as a driver init takes them */
 void video_driver_hdr_main_adopt(void);
@@ -3490,6 +3550,34 @@ void video_driver_frame(const void *data, unsigned width,
       unsigned height, size_t pitch);
 /* By instance slot (core_instance.h); slot 0's is the function itself. */
 extern const retro_video_refresh_t video_driver_frame_slot[];
+
+/* While a session of @consoles runs, each console's frame is staged and
+ * video_driver_session_present() shows the iteration's frames once. */
+void video_driver_session_begin(unsigned consoles);
+void video_driver_session_end(void);
+void video_driver_session_present(void);
+/* A pointer reading normalised to the session frame into @console's
+ * own; false off its screens. */
+bool video_driver_session_point(unsigned console, int16_t *x, int16_t *y);
+/* @console's SET_VIDEO_VIEWS; false, its map kept, for a TRACKED map or
+ * one the merge would take past RETRO_VIDEO_VIEWS_MAX views or screens. */
+bool video_driver_session_set_views(unsigned console,
+      const struct retro_video_views *views);
+/* False when the consoles' maps merge past RETRO_VIDEO_VIEWS_MAX. */
+bool video_driver_session_maps_fit(void);
+/* Before @console's image closes: nothing of it is read again. */
+void video_driver_session_drop(unsigned console);
+/* Before @console's retro_reset, which may free its frame: its last
+ * frame is not read again; its cell is empty until its next frame. */
+void video_driver_session_retire(unsigned console);
+/* Packs @consoles cells of @cell_dims into the session frame; the driver
+ * takes it through av_info. */
+void video_driver_session_size(unsigned consoles, unsigned cell_dims);
+/* The session frame as a core's geometry; false while unsized. */
+bool video_driver_session_geometry(struct retro_game_geometry *geom);
+/* @console's geometry, for the aspect its frame shows at without a map */
+void video_driver_session_aspect(unsigned console,
+      const struct retro_game_geometry *geom);
 
 /**
  * video_driver_ff_frameskip_decide:

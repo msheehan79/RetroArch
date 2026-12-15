@@ -2315,18 +2315,6 @@ static bool vulkan_context_init_device(gfx_ctx_vulkan_data_t *vk)
          (vk->flags & VK_DATA_FLAG_EMULATE_MAILBOX)
          ? ", mailbox emulation available" : "");
 
-   {
-      char version_str[128];
-      size_t _len            = snprintf(version_str      , sizeof(version_str)      , "%u", VK_VERSION_MAJOR(vk->context.gpu_properties.apiVersion));
-      version_str[  _len]    = '.';
-      version_str[++_len]    = '\0';
-      _len                  += snprintf(version_str + _len, sizeof(version_str) - _len, "%u", VK_VERSION_MINOR(vk->context.gpu_properties.apiVersion));
-      version_str[  _len]    = '.';
-      version_str[++_len]    = '\0';
-      snprintf(version_str + _len, sizeof(version_str) - _len, "%u", VK_VERSION_PATCH(vk->context.gpu_properties.apiVersion));
-      video_driver_set_gpu_api_version_string(version_str);
-   }
-
    if (vk->context.device == VK_NULL_HANDLE)
    {
       VkQueueFamilyProperties *queue_properties = NULL;
@@ -4127,6 +4115,15 @@ bool vulkan_surface_create(gfx_ctx_vulkan_data_t *vk,
 #endif
 }
 
+#ifdef VULKAN_HDR_SWAPCHAIN
+/* False on X11, which lists no HDR pair for an SDR display and for a
+ * missing HDR path alike */
+static bool vulkan_wsi_tells_sdr(enum vulkan_wsi_type type)
+{
+   return type != VULKAN_WSI_XLIB && type != VULKAN_WSI_XCB;
+}
+#endif
+
 #ifdef HAVE_VIDEO_WINDOWS
 /* How long a teardown waits for the presentation engine to give back an
  * image it was asked for: it may never, for a surface going away. */
@@ -4556,6 +4553,17 @@ bool vulkan_output_resize(vulkan_output_t *output, unsigned dims)
    output->present_mode = present_mode;
    output->dims         = VIDEO_SCALE_PACK(extent.width, extent.height);
    output->flags       &= ~VK_OUTPUT_FLAG_RECREATE;
+#ifdef VULKAN_HDR_SWAPCHAIN
+   output->hdr_outcome  = vulkan_hdr_surface_outcome(
+         (ctx->flags & VK_CTX_FLAG_HDR_SUPPORT) != 0,
+         (output->hdr_listed & VULKAN_OUTPUT_LISTS_HDR10) != 0,
+         (output->hdr_listed & VULKAN_OUTPUT_LISTS_SCRGB) != 0,
+           picked.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT ? 1
+         : picked.colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT
+         ? 2 : 0,
+         output->hdr_mode_wanted, output->sdr_known);
+   output->flags       |= VK_OUTPUT_FLAG_OUTCOME;
+#endif
    return true;
 }
 
@@ -4568,6 +4576,9 @@ bool vulkan_output_create(vulkan_output_t *output,
    VkBool32 supported = VK_FALSE;
 
    output->owner      = owner;
+#ifdef VULKAN_HDR_SWAPCHAIN
+   output->sdr_known  = vulkan_wsi_tells_sdr(type);
+#endif
    if (     !vulkan_wsi_surface_create(owner->instance, type, display,
             surface, &output->surface)
          || output->surface == VK_NULL_HANDLE)
@@ -5461,6 +5472,7 @@ bool vulkan_create_swapchain(gfx_ctx_vulkan_data_t *vk,
                ? 1 : (vk->context.swapchain_colour_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT
                ? 2 : 0));
          video_driver_set_hdr_main_serves(vk->hdr_serves);
+         video_driver_set_hdr_main_outcome(vk->hdr_outcome);
 #else
          video_driver_set_hdr_output_mode(0);
 #endif
@@ -5603,7 +5615,9 @@ bool vulkan_create_swapchain(gfx_ctx_vulkan_data_t *vk,
 
    format.format = VK_FORMAT_UNDEFINED;
 #ifdef VULKAN_HDR_SWAPCHAIN
-   vk->hdr_serves = 0;
+   vk->hdr_serves  = 0;
+   vk->hdr_outcome = vulkan_hdr_surface_outcome(false, 0, 0, 0,
+         ss->hdr_mode, vulkan_wsi_tells_sdr(vk->wsi_type));
 #endif
    if (     format_count == 1
          && (formats[0].format == VK_FORMAT_UNDEFINED))
@@ -5624,6 +5638,7 @@ bool vulkan_create_swapchain(gfx_ctx_vulkan_data_t *vk,
       {
          unsigned video_hdr_mode = ss->hdr_mode;
          uint32_t hdr_flags      = 0;
+         unsigned made;
 
          /* Advertise HDR capabilities to the menu based on which
           * surface formats the driver actually enumerates.
@@ -5707,11 +5722,15 @@ bool vulkan_create_swapchain(gfx_ctx_vulkan_data_t *vk,
             && format.format != VK_FORMAT_R16G16B16A16_SFLOAT)
             vk->context.flags &= ~VK_CTX_FLAG_HDR_ENABLE;
 
-         vk->hdr_serves = vulkan_hdr_surface_serves(
-               !(vk->context.flags & VK_CTX_FLAG_HDR_ENABLE) ? 0
-               : (vk->context.flags & VK_CTX_FLAG_HDR_SCRGB) ? 2 : 1,
+         made = !(vk->context.flags & VK_CTX_FLAG_HDR_ENABLE) ? 0
+               : (vk->context.flags & VK_CTX_FLAG_HDR_SCRGB) ? 2 : 1;
+         vk->hdr_serves  = vulkan_hdr_surface_serves(made,
                (hdr_flags & VIDEO_FLAG_HDR10_SUPPORT) != 0,
                (hdr_flags & VIDEO_FLAG_SCRGB_SUPPORT) != 0);
+         vk->hdr_outcome = vulkan_hdr_surface_outcome(true,
+               (hdr_flags & VIDEO_FLAG_HDR10_SUPPORT) != 0,
+               (hdr_flags & VIDEO_FLAG_SCRGB_SUPPORT) != 0,
+               made, ss->hdr_mode, vulkan_wsi_tells_sdr(vk->wsi_type));
       }
       else
       {
@@ -5870,6 +5889,7 @@ bool vulkan_create_swapchain(gfx_ctx_vulkan_data_t *vk,
             vk->flags &= ~VK_DATA_FLAG_CREATED_NEW_SWAPCHAIN;
 #ifdef VULKAN_HDR_SWAPCHAIN
             video_driver_set_hdr_main_serves(vk->hdr_serves);
+            video_driver_set_hdr_main_outcome(vk->hdr_outcome);
 #endif
             return true;
          }
@@ -5950,6 +5970,7 @@ bool vulkan_create_swapchain(gfx_ctx_vulkan_data_t *vk,
                ? 1 : (vk->context.swapchain_colour_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT
                ? 2 : 0));
          video_driver_set_hdr_main_serves(vk->hdr_serves);
+         video_driver_set_hdr_main_outcome(vk->hdr_outcome);
 #else
          video_driver_set_hdr_output_mode(0);
 #endif
@@ -6216,6 +6237,7 @@ dxgi_unavailable:
          ? 1 : (vk->context.swapchain_colour_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT
          ? 2 : 0));
    video_driver_set_hdr_main_serves(vk->hdr_serves);
+   video_driver_set_hdr_main_outcome(vk->hdr_outcome);
 #else
    video_driver_set_hdr_output_mode(0);
 #endif

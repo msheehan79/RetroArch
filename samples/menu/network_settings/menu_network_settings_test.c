@@ -19,9 +19,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <retro_timers.h>
+#include <retro_atomic.h>
+#include <file/file_path.h>
 
 #include <boolean.h>
 #include <lists/file_list.h>
+#include <lists/dir_list.h>
 #include <string/stdstring.h>
 #include <time/rtime.h>
 #include <file/config_file.h>
@@ -31,6 +35,12 @@
 #include "../../../menu/menu_defines.h"
 #include "../../../menu/menu_driver.h"
 #include "../../../menu/menu_entries.h"
+#include "../../../menu/menu_dirwalk.h"
+#include "../../../menu/menu_cbs.h"
+#if defined(HAVE_SMBCLIENT) && defined(HAVE_THREADS) && defined(RETRO_ATOMIC_HAS_PTR)
+#define PREVIEW_FIXTURE_COUNT 8192
+#include "../dirwalk/preview_fixture.h"
+#endif
 #include "../../../menu/menu_displaylist.h"
 #include "../../../configuration.h"
 #include "../../../retroarch.h"
@@ -46,8 +56,10 @@
 #include "../../../gfx/video_driver.h"
 
 static unsigned failures;
-#define CHECK(cond, what) do { if (cond) fprintf(stderr, "ok:   %s\n", what); \
-   else { fprintf(stderr, "FAIL: %s\n", what); failures++; } } while (0)
+static FILE *test_output;
+#define TEST_OUTPUT (test_output ? test_output : stderr)
+#define CHECK(cond, what) do { if (cond) fprintf(TEST_OUTPUT, "ok:   %s\n", what); \
+   else { fprintf(TEST_OUTPUT, "FAIL: %s\n", what); failures++; } } while (0)
 
 static file_list_t *selection_buf(void)
 {
@@ -105,8 +117,776 @@ static menu_file_list_cbs_t *entry_cbs(const char *label)
    return NULL;
 }
 
+#ifdef HAVE_SMBCLIENT
+static void smb_parent_navigation(const char *server_path)
+{
+   struct menu_state *menu_st = menu_state_get_ptr();
+   file_list_t *stack = MENU_LIST_GET(menu_st->entries.list, 0);
+   file_list_t *buf = selection_buf();
+   menu_file_list_cbs_t *cbs;
+   const char *parent = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_PARENT_DIRECTORY);
+   menu_entries_append(stack, server_path, MENU_ENUM_LABEL_FAVORITES_STR,
+         MENU_ENUM_LABEL_FAVORITES, FILE_TYPE_DIRECTORY, 0, 0, NULL);
+   menu_entries_clear(buf);
+   menu_entries_append(buf, parent, server_path, MENU_ENUM_LABEL_PARENT_DIRECTORY,
+         FILE_TYPE_PARENT_DIRECTORY, 0, 0, NULL);
+   menu_st->selection_ptr = 0;
+   cbs = (menu_file_list_cbs_t*)buf->list[0].actiondata;
+   CHECK(cbs && cbs->action_ok, "SMB Parent Directory has the real OK callback");
+   if (cbs && cbs->action_ok)
+      cbs->action_ok(parent, server_path, FILE_TYPE_PARENT_DIRECTORY, 0, 0);
+   CHECK(stack->size && string_is_equal(stack->list[stack->size - 1].path, "smb://"),
+         "SMB server Parent Directory returns to discovery, not local drives");
+   menu_dirwalk_cancel();
+}
+#if defined(HAVE_THREADS) && defined(RETRO_ATOMIC_HAS_PTR)
+static const menu_ctx_driver_t *rows_test_driver;
+static unsigned rows_test_inserts;
+static struct item_file *rows_test_items;
+
+static void rows_test_insert(void *userdata, file_list_t *list,
+      const char *path, const char *fullpath, const char *label,
+      size_t idx, unsigned type)
+{
+   rows_test_inserts++;
+   rows_test_items = list->list;
+   if (rows_test_driver->list_insert)
+      rows_test_driver->list_insert(userdata, list, path, fullpath, label, idx, type);
+}
+
+static void smb_cache_tick(enum menu_action action)
+{
+   menu_driver_iterate(menu_state_get_ptr(), disp_get_ptr(), anim_get_ptr(),
+         config_get_ptr(), action, cpu_features_get_time_usec());
+}
+
+static bool smb_cache_finish_refresh(void)
+{
+   unsigned n;
+   smb_cache_tick(MENU_ACTION_NOOP);
+   if (!task_queue_wait_timeout(NULL, NULL, 5000000))
+      return false;
+   for (n = 0; n < PREVIEW_FIXTURE_COUNT + 32; n++)
+   {
+      smb_cache_tick(MENU_ACTION_NOOP);
+      if (!menu_dirwalk_pending() && !menu_displaylist_filebrowser_pending())
+         return true;
+   }
+   return false;
+}
+
+static bool smb_cache_has(const char *name)
+{
+   file_list_t *list = selection_buf();
+   size_t i;
+   for (i = 0; list && i < list->size; i++)
+      if (string_is_equal(list->list[i].path, name))
+         return true;
+   return false;
+}
+
+static void smb_cache_pause_next(void)
+{
+   retro_atomic_store_release_int(&preview_fixture_blocked, 0);
+   retro_atomic_store_release_int(&preview_fixture_release, 0);
+   preview_fixture_pause_open = true;
+}
+
+/* kind: 0 cached Back + changed listing; 1 credentials; 2 extension
+ * display; 3 failed refresh; 4 hidden-file filter; 5 credentials mid-refresh. */
+static void smb_cached_back(unsigned kind)
+{
+   settings_t *settings = config_get_ptr();
+   struct menu_state *menu_st = menu_state_get_ptr();
+   bool threaded = task_queue_is_threaded();
+   bool filter = settings->bools.menu_navigation_browser_filter_supported_extensions_enable;
+   bool hidden = settings->bools.show_hidden_files;
+   unsigned extension = settings->uints.menu_file_browser_extension_display;
+   char *username = strdup(settings->arrays.smb_client_username);
+   file_list_t *list;
+   size_t i, selected = 0;
+   bool hit = kind == 0 || kind == 3 || kind == 5;
+   menu_displaylist_filebrowser_deinit();
+   menu_dirwalk_cancel();
+   if (!task_queue_wait_timeout(NULL, NULL, 5000000) || !username)
+   {
+      CHECK(false, "cached Back fixture initialized");
+      free(username);
+      return;
+   }
+   if (!threaded) task_queue_set_threaded();
+   if (!preview_fixture_start())
+   {
+      CHECK(false, "cached Back directory initialized");
+      goto restore;
+   }
+   preview_fixture_nested = true;
+   strlcpy(settings->arrays.smb_client_server_address, "preview.test",
+         sizeof(settings->arrays.smb_client_server_address));
+   settings->arrays.smb_client_share[0] = '\0';
+   settings->bools.menu_navigation_browser_filter_supported_extensions_enable = false;
+   retroarch_smb_init();
+   if (generic_action_ok_displaylist_push(NULL, PREVIEW_FIXTURE_PATH,
+            MENU_ENUM_LABEL_FAVORITES_STR, FILE_TYPE_DIRECTORY, 0, 0,
+            ACTION_OK_DL_CONTENT_LIST) != 0)
+   {
+      CHECK(false, "cached Back parent pushed");
+      goto finish;
+   }
+   smb_cache_tick(MENU_ACTION_NOOP);
+   if (!preview_fixture_wait(&preview_fixture_blocked))
+   {
+      CHECK(false, "cached Back parent opened");
+      goto finish;
+   }
+   preview_fixture_resume();
+   if (!smb_cache_finish_refresh())
+   {
+      CHECK(false, "cached Back parent finished");
+      goto finish;
+   }
+   list = selection_buf();
+   for (i = 0; list && i < list->size; i++)
+      if (string_is_equal(list->list[i].path, "z_0128.rom"))
+         selected = i;
+   CHECK(selected > MENU_FILEBROWSER_CACHE_WINDOW,
+         "cached Back fixture selects a folder beyond the first window");
+   if (!selected) goto finish;
+   menu_st->selection_ptr = selected;
+   /* Invoke the actual directory callback: headless GLUI has no drawn
+    * onscreen range and deliberately suppresses OK on offscreen rows. */
+   {
+      struct item_file *item = &list->list[selected];
+      menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)item->actiondata;
+      if (cbs && cbs->action_ok)
+         cbs->action_ok(item->path, item->label, item->type, selected, item->entry_idx);
+   }
+   if (!smb_cache_finish_refresh())
+   {
+      CHECK(false, "cached Back child finished");
+      goto finish;
+   }
+   CHECK(smb_cache_has("child_0000.rom"), "cached Back enters the selected folder");
+   if (kind == 1)
+   {
+      strlcpy(settings->arrays.smb_client_username, "changed-cache-user",
+            sizeof(settings->arrays.smb_client_username));
+      retroarch_smb_init();
+   }
+   if (kind == 2)
+      settings->uints.menu_file_browser_extension_display = extension
+         == MENU_FILE_BROWSER_EXTENSION_DISPLAY_ALWAYS
+         ? MENU_FILE_BROWSER_EXTENSION_DISPLAY_NEVER : MENU_FILE_BROWSER_EXTENSION_DISPLAY_ALWAYS;
+   if (kind == 4)
+      settings->bools.show_hidden_files = !hidden;
+   smb_cache_pause_next();
+   preview_fixture_fail_open = kind == 3;
+   preview_fixture_changed = true;
+   smb_cache_tick(MENU_ACTION_CANCEL);
+   smb_cache_tick(MENU_ACTION_NOOP);
+   if (!preview_fixture_wait(&preview_fixture_blocked))
+   {
+      CHECK(false, "cached Back refresh is paused before opendir returns");
+      goto finish;
+   }
+   list = selection_buf();
+   CHECK(hit ? smb_cache_has("z_0128.rom") : !smb_cache_has("z_0128.rom"),
+         "cached Back restores compatible data and rejects changed settings");
+   if (hit)
+      CHECK(list && list->size <= MENU_FILEBROWSER_CACHE_WINDOW + 2
+            && menu_st->selection_ptr < list->size
+            && string_is_equal(list->list[menu_st->selection_ptr].path, "z_0128.rom"),
+            "cached Back restores the selected filename in a bounded window without network results");
+   if (kind == 5)
+   {
+      strlcpy(settings->arrays.smb_client_username, "changed-while-refreshing",
+            sizeof(settings->arrays.smb_client_username));
+      retroarch_smb_init();
+      menu_st->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH | MENU_ST_FLAG_PREVENT_POPULATE;
+      smb_cache_tick(MENU_ACTION_NOOP);
+      CHECK(!smb_cache_has("z_0128.rom"),
+            "changing credentials during refresh drops the old cached view and restarts the walk");
+   }
+   preview_fixture_resume();
+   CHECK(smb_cache_finish_refresh(), "cached Back background refresh finishes");
+   if (kind == 3)
+      CHECK(smb_cache_has("z_0128.rom")
+            && smb_cache_has(msg_hash_to_str(MENU_ENUM_LABEL_VALUE_DIRECTORY_NOT_FOUND))
+            && !menu_displaylist_filebrowser_pending(),
+            "a failed refresh keeps cached entries and ends the loading state");
+   else
+   {
+      CHECK(smb_cache_has("fresh.rom"), "background refresh replaces cached data with the new listing");
+      if (hit && kind != 5)
+         CHECK(menu_st->selection_ptr < selection_buf()->size
+               && string_is_equal(selection_buf()->list[menu_st->selection_ptr].path, "z_0128.rom"),
+               "fresh results preserve the cached selection after row indices change");
+   }
+finish:
+   preview_fixture_resume();
+   menu_dirwalk_cancel();
+   CHECK(preview_fixture_finish(), "cached Back fixture closed");
+   menu_displaylist_filebrowser_deinit();
+   settings->arrays.smb_client_server_address[0] = '\0';
+restore:
+   if (username)
+      strlcpy(settings->arrays.smb_client_username, username,
+            sizeof(settings->arrays.smb_client_username));
+   free(username);
+   settings->uints.menu_file_browser_extension_display = extension;
+   settings->bools.show_hidden_files = hidden;
+   settings->bools.menu_navigation_browser_filter_supported_extensions_enable = filter;
+   retroarch_smb_init();
+   if (!threaded) task_queue_unset_threaded();
+}
+
+static void smb_cache_eviction(void)
+{
+   settings_t *settings = config_get_ptr();
+   bool threaded = task_queue_is_threaded();
+   bool filter = settings->bools.menu_navigation_browser_filter_supported_extensions_enable;
+   char path[128];
+   unsigned i;
+   menu_displaylist_filebrowser_deinit();
+   menu_dirwalk_cancel();
+   if (!task_queue_wait_timeout(NULL, NULL, 5000000)) return;
+   if (!threaded) task_queue_set_threaded();
+   if (!preview_fixture_start()) goto restore;
+   preview_fixture_nested = true;
+   strlcpy(settings->arrays.smb_client_server_address, "preview.test",
+         sizeof(settings->arrays.smb_client_server_address));
+   settings->arrays.smb_client_share[0] = '\0';
+   settings->bools.menu_navigation_browser_filter_supported_extensions_enable = false;
+   retroarch_smb_init();
+   for (i = 0; i < MENU_FILEBROWSER_CACHE_FOLDERS + 2; i++)
+   {
+      snprintf(path, sizeof(path), PREVIEW_FIXTURE_PATH "/d%u", i);
+      if (generic_action_ok_displaylist_push(NULL, path, MENU_ENUM_LABEL_FAVORITES_STR,
+               FILE_TYPE_DIRECTORY, 0, 0, ACTION_OK_DL_CONTENT_LIST) != 0
+            || !smb_cache_finish_refresh())
+      {
+         CHECK(false, "cache eviction fixture folder opens");
+         goto finish;
+      }
+   }
+   for (i = 0; i < 2; i++)
+   {
+      smb_cache_pause_next();
+      snprintf(path, sizeof(path), PREVIEW_FIXTURE_PATH "/d%u",
+            i ? 0 : MENU_FILEBROWSER_CACHE_FOLDERS);
+      generic_action_ok_displaylist_push(NULL, path, MENU_ENUM_LABEL_FAVORITES_STR,
+            FILE_TYPE_DIRECTORY, 0, 0, ACTION_OK_DL_CONTENT_LIST);
+      smb_cache_tick(MENU_ACTION_NOOP);
+      if (!preview_fixture_wait(&preview_fixture_blocked))
+      {
+         CHECK(false, "cache eviction refresh paused");
+         goto finish;
+      }
+      CHECK(i ? !smb_cache_has("child_0000.rom") : smb_cache_has("child_0000.rom"),
+            "folder cache retains recent windows and evicts the oldest window");
+      preview_fixture_resume();
+      if (!smb_cache_finish_refresh()) goto finish;
+   }
+finish:
+   preview_fixture_resume();
+   menu_dirwalk_cancel();
+   CHECK(preview_fixture_finish(), "cache eviction fixture closed");
+   menu_displaylist_filebrowser_deinit();
+   settings->arrays.smb_client_server_address[0] = '\0';
+restore:
+   settings->bools.menu_navigation_browser_filter_supported_extensions_enable = filter;
+   retroarch_smb_init();
+   if (!threaded) task_queue_unset_threaded();
+}
+
+static void smb_cache_suite(void)
+{
+   unsigned kind;
+   for (kind = 0; kind < 6; kind++)
+      smb_cached_back(kind);
+   smb_cache_eviction();
+}
+
+static void smb_progressive_browser(enum menu_action completion_action,
+      unsigned extension_mode, bool cancel_build, bool search_rom)
+{
+   struct menu_state *menu_st = menu_state_get_ptr();
+   settings_t *settings = config_get_ptr();
+   file_list_t *buf;
+   bool threaded = task_queue_is_threaded();
+   bool filter_extensions = settings->bools.menu_navigation_browser_filter_supported_extensions_enable;
+   size_t index, old_index = 0;
+   unsigned frames, max_inserts = 0;
+   unsigned old_extension_mode = settings->uints.menu_file_browser_extension_display;
+   menu_ctx_driver_t *driver = NULL;
+   bool selected = false;
+   menu_displaylist_filebrowser_deinit();
+   menu_dirwalk_cancel();
+   if (!task_queue_wait_timeout(NULL, NULL, 5000000))
+   {
+      CHECK(false, "previous tasks drained before preview fixture");
+      return;
+   }
+   if (!threaded) task_queue_set_threaded();
+   if (!preview_fixture_start())
+   {
+      CHECK(false, "progressive SMB fixture initialized");
+      goto restore;
+   }
+   preview_fixture_duplicate_names = true;
+   settings->uints.menu_file_browser_extension_display = extension_mode;
+   strlcpy(settings->arrays.smb_client_server_address, "preview.test",
+         sizeof(settings->arrays.smb_client_server_address));
+   settings->arrays.smb_client_share[0] = '\0';
+   retroarch_smb_init();
+   settings->bools.menu_navigation_browser_filter_supported_extensions_enable = false;
+   if (generic_action_ok_displaylist_push(NULL, PREVIEW_FIXTURE_PATH,
+            MENU_ENUM_LABEL_FAVORITES_STR, FILE_TYPE_DIRECTORY, 0, 0,
+            ACTION_OK_DL_CONTENT_LIST) != 0)
+   {
+      CHECK(false, "progressive SMB browser opened");
+      goto finish;
+   }
+   if (search_rom)
+   {
+      file_list_t *stack = MENU_LIST_GET(menu_st->entries.list, 0);
+      menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)stack->list[stack->size - 1].actiondata;
+      cbs->search = (menu_search_terms_t*)calloc(1, sizeof(*cbs->search));
+      if (!cbs->search)
+         goto finish;
+      cbs->search->size = 1;
+      strlcpy(cbs->search->terms[0], ".rom", sizeof(cbs->search->terms[0]));
+      menu_st->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH | MENU_ST_FLAG_PREVENT_POPULATE;
+   }
+   menu_driver_iterate(menu_st, disp_get_ptr(), anim_get_ptr(), settings,
+         MENU_ACTION_NOOP, cpu_features_get_time_usec());
+   if (!preview_fixture_wait(&preview_fixture_blocked))
+   {
+      CHECK(false, "SMB worker reached the paused directory page");
+      goto finish;
+   }
+   menu_driver_iterate(menu_st, disp_get_ptr(), anim_get_ptr(), settings,
+         MENU_ACTION_NOOP, cpu_features_get_time_usec());
+   buf = selection_buf();
+   CHECK(buf && buf->size == 258 && menu_dirwalk_preview_active(),
+         "SMB browser displays 256 entries before enumeration finishes");
+   for (index = 0; buf && index < buf->size; index++)
+      if (string_is_equal(buf->list[index].path, "z_0017.rom"))
+      {
+         menu_st->selection_ptr = old_index = index;
+         selected = true;
+         break;
+      }
+   CHECK(selected, "an initial SMB result can be selected");
+   menu_st->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH | MENU_ST_FLAG_PREVENT_POPULATE;
+   menu_driver_iterate(menu_st, disp_get_ptr(), anim_get_ptr(), settings,
+         MENU_ACTION_NOOP, cpu_features_get_time_usec());
+   buf = selection_buf();
+   CHECK(buf && buf->size == 258 && menu_st->selection_ptr < buf->size
+         && string_is_equal(buf->list[menu_st->selection_ptr].path, "z_0017.rom"),
+         "SMB preview stays visible and selected across another refresh");
+   preview_fixture_resume();
+   if (!task_queue_wait_timeout(NULL, NULL, 5000000))
+   {
+      CHECK(false, "SMB directory enumeration finished");
+      goto finish;
+   }
+   driver = (menu_ctx_driver_t*)malloc(sizeof(*driver));
+   CHECK(driver != NULL, "row construction observer allocated");
+   if (!driver)
+      goto finish;
+   rows_test_driver = menu_st->driver_ctx;
+   *driver = *rows_test_driver;
+   driver->list_insert = rows_test_insert;
+   menu_st->driver_ctx = driver;
+   rows_test_inserts = 0;
+   menu_driver_iterate(menu_st, disp_get_ptr(), anim_get_ptr(), settings,
+         completion_action, cpu_features_get_time_usec());
+   max_inserts = rows_test_inserts;
+   buf = selection_buf();
+   CHECK(buf && buf->size == 258 && menu_displaylist_filebrowser_busy(),
+         "completed SMB traversal starts row construction while retaining the preview");
+   if (cancel_build)
+   {
+      file_list_t *stack = MENU_LIST_GET(menu_st->entries.list, 0);
+      file_list_pop(stack, NULL);
+      menu_displaylist_filebrowser_poll();
+      CHECK(!menu_displaylist_filebrowser_pending(),
+            "leaving the SMB folder cancels unfinished row construction");
+      goto finish;
+   }
+   for (frames = 0; frames < PREVIEW_FIXTURE_COUNT + 16
+         && menu_displaylist_filebrowser_pending(); frames++)
+   {
+      rows_test_inserts = 0;
+      /* An unrelated refresh must not restart the network walk or discard
+       * the selected preview while the completed menu is being built. */
+      if (frames == 1)
+         menu_st->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH | MENU_ST_FLAG_PREVENT_POPULATE;
+      menu_driver_iterate(menu_st, disp_get_ptr(), anim_get_ptr(), settings,
+            MENU_ACTION_NOOP, cpu_features_get_time_usec());
+      if (rows_test_inserts > max_inserts)
+         max_inserts = rows_test_inserts;
+   }
+   CHECK(max_inserts <= MENU_FILEBROWSER_ROW_FRAME_MAX + 1 && frames > 1,
+         "SMB row construction yields between bounded batches");
+   buf = selection_buf();
+   CHECK(buf && buf->size == PREVIEW_FIXTURE_COUNT + 1 - (search_rom ? 1 : 0)
+         && !menu_dirwalk_pending() && !menu_dirwalk_preview_active(),
+         "SMB preview is replaced by the full listing without a loading row");
+   CHECK(buf && buf->list == rows_test_items,
+         "completed SMB menu is published by ownership transfer without copying rows");
+   CHECK(selected && buf && menu_st->selection_ptr < buf->size
+         && menu_st->selection_ptr != old_index
+         && string_is_equal(buf->list[menu_st->selection_ptr].path,
+               completion_action == MENU_ACTION_DOWN ? "z_0018.rom" : "z_0017.rom"),
+         "SMB completion preserves the selected filename after rows move");
+   {
+      bool correct = true;
+      for (index = 0; buf && index < buf->size; index++)
+      {
+         menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)buf->list[index].actiondata;
+         const char *name = buf->list[index].path;
+         unsigned expected = extension_mode == MENU_FILE_BROWSER_EXTENSION_DISPLAY_ALWAYS
+            ? MENU_FILE_BROWSER_EXTENSION_STATE_FULL : MENU_FILE_BROWSER_EXTENSION_STATE_HIDDEN;
+         if (!cbs || buf->list[index].type == FILE_TYPE_PARENT_DIRECTORY)
+            continue;
+         if (extension_mode == MENU_FILE_BROWSER_EXTENSION_DISPLAY_DUPLICATES_ONLY
+               && !search_rom && name && !strncmp(name, "a_same.", 7))
+            expected = MENU_FILE_BROWSER_EXTENSION_STATE_HINT;
+         if (cbs->file_extension_state != expected)
+            correct = false;
+      }
+      CHECK(correct, "staged SMB rows preserve extension display and duplicate hints");
+   }
+finish:
+   if (driver)
+   {
+      menu_st->driver_ctx = rows_test_driver;
+      free(driver);
+   }
+   menu_displaylist_filebrowser_deinit();
+   menu_dirwalk_cancel();
+   CHECK(preview_fixture_finish(), "SMB preview fixture closes after completion or Back");
+   settings->arrays.smb_client_server_address[0] = '\0';
+   retroarch_smb_init();
+restore:
+   settings->uints.menu_file_browser_extension_display = old_extension_mode;
+   settings->bools.menu_navigation_browser_filter_supported_extensions_enable = filter_extensions;
+   if (!threaded) task_queue_unset_threaded();
+}
+#endif
+
+#endif
+
 #ifdef HAVE_CLOUDSYNC
 /* Opens Settings > Cloud Sync with @driver as the Cloud Sync driver. */
+/* A playlist over twice the row batch opens on its first batch and a
+ * loading row, fills in a time budget a frame, and is published by
+ * moving the built rows into place: the cursor stays on its entry. */
+#define LARGE_PLAYLIST_ENTRIES 6000
+static void large_playlist_progressive(const char *fixture_dir, bool leave)
+{
+   struct menu_state *menu_st = menu_state_get_ptr();
+   settings_t *settings       = config_get_ptr();
+   menu_ctx_driver_t *driver  = NULL;
+   file_list_t *buf;
+   char lpl[600];
+   unsigned i, frames, max_inserts = 0;
+   bool previewed = false, order = true;
+   FILE *f;
+
+   snprintf(lpl, sizeof(lpl), "%s/Large.lpl", fixture_dir);
+   if (!(f = fopen(lpl, "wb")))
+   {
+      CHECK(false, "large playlist fixture written");
+      return;
+   }
+   fprintf(f, "{\n  \"version\": \"1.5\",\n  \"items\": [\n");
+   for (i = 0; i < LARGE_PLAYLIST_ENTRIES; i++)
+      fprintf(f, "    {\"path\": \"/roms/g%05u.sfc\", \"label\": \"Game %05u\","
+            " \"core_path\": \"DETECT\", \"core_name\": \"DETECT\","
+            " \"crc32\": \"DETECT\", \"db_name\": \"Large.lpl\"}%s\n",
+            i, i, i + 1 < LARGE_PLAYLIST_ENTRIES ? "," : "");
+   fprintf(f, "  ]\n}\n");
+   fclose(f);
+
+   driver = (menu_ctx_driver_t*)malloc(sizeof(*driver));
+   if (!driver)
+      return;
+   rows_test_driver    = menu_st->driver_ctx;
+   *driver             = *rows_test_driver;
+   driver->list_insert = rows_test_insert;
+   menu_st->driver_ctx = driver;
+
+   generic_action_ok_displaylist_push(lpl, NULL,
+         MENU_ENUM_LABEL_PLAYLIST_COLLECTION_ENTRY_STR,
+         FILE_TYPE_PLAYLIST_COLLECTION, 0, 0, ACTION_OK_DL_PLAYLIST_COLLECTION);
+   for (frames = 0; frames < 2000; frames++)
+   {
+      rows_test_inserts = 0;
+      menu_driver_iterate(menu_st, disp_get_ptr(), anim_get_ptr(), settings,
+            MENU_ACTION_NOOP, cpu_features_get_time_usec());
+      if (menu_displaylist_staged_pending() && rows_test_inserts > max_inserts)
+         max_inserts = rows_test_inserts;
+      buf = selection_buf();
+      if (!previewed && menu_displaylist_staged_pending() && buf)
+      {
+         previewed = true;
+         CHECK(buf->size == MENU_FILEBROWSER_ROW_BATCH + 1
+               && string_is_equal(buf->list[buf->size - 1].path,
+                  msg_hash_to_str(MSG_LOADING)),
+               "large playlist opens on its first batch and a loading row");
+         menu_st->selection_ptr = 17;
+         if (leave)
+         {
+            file_list_t *stack = MENU_LIST_GET(menu_st->entries.list, 0);
+            file_list_pop(stack, NULL);
+            menu_displaylist_staged_poll();
+            CHECK(!menu_displaylist_staged_pending(),
+                  "leaving a large playlist cancels its unfinished rows");
+            goto finish;
+         }
+      }
+      if (previewed && !menu_displaylist_staged_pending()
+            && !(menu_st->frame_work & MENU_FRAME_WORK_PLAYLIST)
+            && !MENU_ENTRIES_NEEDS_REFRESH(menu_st))
+         break;
+   }
+   buf = selection_buf();
+   CHECK(previewed && frames > 1 && max_inserts <= MENU_FILEBROWSER_ROW_FRAME_MAX + 1,
+         "large playlist rows are built in bounded steps");
+   CHECK(buf && buf->size == LARGE_PLAYLIST_ENTRIES,
+         "large playlist ends with every entry and no loading row");
+   for (i = 0; buf && i < buf->size && order; i++)
+   {
+      char want[32];
+      snprintf(want, sizeof(want), "Game %05u", i);
+      order = string_is_equal(buf->list[i].path, want)
+         && buf->list[i].entry_idx == i;
+   }
+   CHECK(order, "large playlist rows are in playlist order");
+   CHECK(buf && buf->list == rows_test_items,
+         "large playlist is published by ownership transfer without copying rows");
+   CHECK(menu_st->selection_ptr == 17,
+         "large playlist keeps the cursor on its entry when complete");
+finish:
+   menu_st->driver_ctx = (menu_ctx_driver_t*)rows_test_driver;
+   free(driver);
+   menu_displaylist_staged_deinit();
+   remove(lpl);
+}
+
+/* A stored (uncompressed) zip of @count one-byte members, names out of
+ * order and mixed in case. */
+static void zip_le16(FILE *f, unsigned v)
+{
+   fputc((int)(v & 0xff), f);
+   fputc((int)((v >> 8) & 0xff), f);
+}
+static void zip_le32(FILE *f, unsigned long v)
+{
+   zip_le16(f, (unsigned)(v & 0xffff));
+   zip_le16(f, (unsigned)((v >> 16) & 0xffff));
+}
+static void archive_member_name(char *s, size_t len, unsigned i, unsigned count)
+{
+   unsigned k = (unsigned)(((unsigned long)i * 7919u) % count);
+   snprintf(s, len, "%came %05u.sfc", (k & 1) ? 'g' : 'G', k);
+}
+static bool write_stored_zip(const char *path, unsigned count)
+{
+   /* crc32 of the single byte 'x' */
+   const unsigned long crc = 0x8CDC1683ul;
+   unsigned long *offsets, cd_start, cd_size;
+   unsigned i;
+   FILE *f;
+   if (!(offsets = (unsigned long*)malloc(count * sizeof(*offsets))))
+      return false;
+   if (!(f = fopen(path, "wb")))
+   {
+      free(offsets);
+      return false;
+   }
+   for (i = 0; i < count; i++)
+   {
+      char name[32];
+      size_t n;
+      archive_member_name(name, sizeof(name), i, count);
+      n          = strlen(name);
+      offsets[i] = (unsigned long)ftell(f);
+      zip_le32(f, 0x04034b50ul); zip_le16(f, 10); zip_le16(f, 0); zip_le16(f, 0);
+      zip_le16(f, 0); zip_le16(f, 0); zip_le32(f, crc); zip_le32(f, 1); zip_le32(f, 1);
+      zip_le16(f, (unsigned)n); zip_le16(f, 0);
+      fwrite(name, 1, n, f);
+      fputc('x', f);
+   }
+   cd_start = (unsigned long)ftell(f);
+   for (i = 0; i < count; i++)
+   {
+      char name[32];
+      size_t n;
+      archive_member_name(name, sizeof(name), i, count);
+      n = strlen(name);
+      zip_le32(f, 0x02014b50ul); zip_le16(f, 20); zip_le16(f, 10); zip_le16(f, 0);
+      zip_le16(f, 0); zip_le16(f, 0); zip_le16(f, 0); zip_le32(f, crc); zip_le32(f, 1);
+      zip_le32(f, 1); zip_le16(f, (unsigned)n); zip_le16(f, 0); zip_le16(f, 0);
+      zip_le16(f, 0); zip_le16(f, 0); zip_le32(f, 0); zip_le32(f, offsets[i]);
+      fwrite(name, 1, n, f);
+   }
+   cd_size = (unsigned long)ftell(f) - cd_start;
+   zip_le32(f, 0x06054b50ul); zip_le16(f, 0); zip_le16(f, 0);
+   zip_le16(f, count); zip_le16(f, count); zip_le32(f, cd_size);
+   zip_le32(f, cd_start); zip_le16(f, 0);
+   fclose(f);
+   free(offsets);
+   return true;
+}
+
+/* An archive with many members: its listing is read in place, its sort
+ * goes to the dirwalk task, then it opens on a first batch and fills in
+ * steps like a large folder; one with few members opens complete in
+ * its first frame.  Both task queues. */
+#define LARGE_ARCHIVE_MEMBERS 12000
+static void large_archive_progressive(const char *fixture_dir, bool threaded)
+{
+   struct menu_state *menu_st = menu_state_get_ptr();
+   settings_t *settings       = config_get_ptr();
+   menu_ctx_driver_t *driver  = NULL;
+   file_list_t *stack         = MENU_LIST_GET(menu_st->entries.list, 0);
+   struct string_list oracle  = {0};
+   union string_list_elem_attr attr;
+   file_list_t *buf;
+   char zip[600], small[600], at17[32];
+   size_t depth               = stack ? stack->size : 0;
+   unsigned i, frames, max_inserts = 0;
+   bool was_threaded          = task_queue_is_threaded();
+   bool placeholder = false, previewed = false, order = true;
+   bool filter = settings->bools.menu_navigation_browser_filter_supported_extensions_enable;
+
+   snprintf(zip, sizeof(zip), "%s/Large Set.zip", fixture_dir);
+   snprintf(small, sizeof(small), "%s/Small Set.zip", fixture_dir);
+   /* No core is loaded: every member counts, whatever its extension. */
+   settings->bools.menu_navigation_browser_filter_supported_extensions_enable = false;
+   if (!write_stored_zip(zip, LARGE_ARCHIVE_MEMBERS) || !write_stored_zip(small, 3))
+   {
+      CHECK(false, "archive fixtures written");
+      return;
+   }
+#ifdef HAVE_THREADS
+   if (threaded)
+      task_queue_set_threaded();
+   else
+#endif
+      task_queue_unset_threaded();
+   task_queue_check();   /* the queue changes mode here */
+
+   generic_action_ok_displaylist_push(NULL, small,
+         MENU_ENUM_LABEL_FAVORITES_STR, FILE_TYPE_DIRECTORY, 0, 0,
+         ACTION_OK_DL_CONTENT_LIST);
+   menu_driver_iterate(menu_st, disp_get_ptr(), anim_get_ptr(), settings,
+         MENU_ACTION_NOOP, cpu_features_get_time_usec());
+   buf = selection_buf();
+   CHECK(buf && buf->size == 3 && !menu_dirwalk_pending()
+         && !menu_displaylist_filebrowser_pending(),
+         threaded ? "a small archive opens complete in its first frame (threaded queue)"
+                  : "a small archive opens complete in its first frame (stepped queue)");
+   while (stack && stack->size > depth)
+      file_list_pop(stack, NULL);
+
+   driver = (menu_ctx_driver_t*)malloc(sizeof(*driver));
+   if (!driver)
+      goto restore;
+   rows_test_driver    = menu_st->driver_ctx;
+   *driver             = *rows_test_driver;
+   driver->list_insert = rows_test_insert;
+   menu_st->driver_ctx = driver;
+   at17[0]             = '\0';
+
+   generic_action_ok_displaylist_push(NULL, zip,
+         MENU_ENUM_LABEL_FAVORITES_STR, FILE_TYPE_DIRECTORY, 0, 0,
+         ACTION_OK_DL_CONTENT_LIST);
+   for (frames = 0; frames < 20000; frames++)
+   {
+      rows_test_inserts = 0;
+      task_queue_check();   /* as the runloop does each frame */
+      menu_driver_iterate(menu_st, disp_get_ptr(), anim_get_ptr(), settings,
+            MENU_ACTION_NOOP, cpu_features_get_time_usec());
+      if (menu_displaylist_filebrowser_pending() && rows_test_inserts > max_inserts)
+         max_inserts = rows_test_inserts;
+      buf = selection_buf();
+      if (!buf)
+         continue;
+      if (!previewed && menu_dirwalk_pending() && buf->size == 1
+            && string_is_equal(buf->list[0].path, msg_hash_to_str(MSG_LOADING)))
+         placeholder = true;
+      if (!previewed && menu_displaylist_filebrowser_pending()
+            && buf->size == MENU_FILEBROWSER_ROW_BATCH + 1)
+      {
+         previewed = string_is_equal(buf->list[buf->size - 1].path,
+               msg_hash_to_str(MSG_LOADING));
+         menu_st->selection_ptr = 17;
+         strlcpy(at17, buf->list[17].path ? buf->list[17].path : "",
+               sizeof(at17));
+      }
+      if (previewed && !menu_dirwalk_pending()
+            && !menu_displaylist_filebrowser_pending()
+            && !MENU_ENTRIES_NEEDS_REFRESH(menu_st))
+         break;
+#ifdef HAVE_THREADS
+      if (threaded && menu_dirwalk_pending())
+         task_queue_wait_timeout(NULL, NULL, 1000);
+#endif
+   }
+   buf = selection_buf();
+   CHECK(placeholder,
+         threaded ? "a large archive shows a placeholder while its sort runs (threaded queue)"
+                  : "a large archive shows a placeholder while its sort runs (stepped queue)");
+   CHECK(previewed && frames > 1 && max_inserts <= MENU_FILEBROWSER_ROW_FRAME_MAX + 1,
+         "a large archive opens on its first batch and builds in bounded steps");
+   CHECK(buf && buf->size == LARGE_ARCHIVE_MEMBERS,
+         "a large archive ends with every member and no loading row");
+   /* The order is the folder sort's, applied to the same names. */
+   attr.i = RARCH_COMPRESSED_FILE_IN_ARCHIVE;
+   if (string_list_initialize(&oracle))
+   {
+      for (i = 0; i < LARGE_ARCHIVE_MEMBERS; i++)
+      {
+         char name[32];
+         archive_member_name(name, sizeof(name), i, LARGE_ARCHIVE_MEMBERS);
+         string_list_append(&oracle, name, attr);
+      }
+      dir_list_sort(&oracle, true);
+      for (i = 0; buf && i < buf->size && order && i < oracle.size; i++)
+         order = string_is_equal(buf->list[i].path, oracle.elems[i].data);
+      string_list_deinitialize(&oracle);
+   }
+   CHECK(order, "a large archive's rows are in the folder sort's order");
+   CHECK(buf && buf->list == rows_test_items,
+         "a large archive is published by ownership transfer without copying rows");
+   CHECK(menu_st->selection_ptr == 17 && buf && buf->size > 17
+         && string_is_equal(buf->list[17].path, at17),
+         "a large archive keeps the cursor on its member when complete");
+
+   menu_st->driver_ctx = (menu_ctx_driver_t*)rows_test_driver;
+   free(driver);
+restore:
+   while (stack && stack->size > depth)
+      file_list_pop(stack, NULL);
+   menu_displaylist_filebrowser_deinit();
+   menu_dirwalk_cancel();
+#ifdef HAVE_THREADS
+   if (was_threaded)
+      task_queue_set_threaded();
+   else
+#endif
+      task_queue_unset_threaded();
+   task_queue_check();
+   settings->bools.menu_navigation_browser_filter_supported_extensions_enable = filter;
+   remove(zip);
+   remove(small);
+}
+
 static size_t open_cloud_sync(const char *driver)
 {
    strlcpy(config_get_ptr()->arrays.cloud_sync_driver, driver,
@@ -381,19 +1161,33 @@ static void camera_settings(void)
    settings->bools.camera_allow = allow;
 }
 
+#if defined(_WIN32) && !defined(__WINRT__)
+int frontend_win32_main(int argc, char *argv[], int (*entry)(int, char *[], void *));
+static int network_settings_main(int argc, char **argv, void *unused);
+int main(int argc, char **argv)
+{
+   return frontend_win32_main(argc, argv, network_settings_main);
+}
+static int network_settings_main(int argc, char **argv, void *unused)
+#else
 int main(int argc, char *argv[])
+#endif
 {
    static char cfg_path[640];
-   char fixture_dir[128], cmd[300];
+   char fixture_dir[512];
    char *rarch_argv[8];
    int rarch_argc = 0;
    const char *menu_driver = argc > 1 ? argv[1] : "rgui";
    size_t n;
 
 
+#ifdef _WIN32
+   snprintf(fixture_dir, sizeof(fixture_dir), "%s/menu_net_%ld",
+         getenv("TEMP") ? getenv("TEMP") : ".", (long)getpid());
+#else
    snprintf(fixture_dir, sizeof(fixture_dir), "/tmp/menu_net_%ld", (long)getpid());
-   snprintf(cmd, sizeof(cmd), "mkdir -p %s", fixture_dir);
-   if (system(cmd) != 0)
+#endif
+   if (!path_mkdir(fixture_dir))
       return 1;
    snprintf(cfg_path, sizeof(cfg_path), "%s/harness.cfg", fixture_dir);
    {
@@ -403,7 +1197,10 @@ int main(int argc, char *argv[])
       fprintf(cfg, "video_driver = \"null\"\naudio_driver = \"null\"\n"
             "input_driver = \"null\"\ninput_joypad_driver = \"null\"\n"
             "menu_driver = \"%s\"\nvideo_threaded = \"false\"\n"
-            "smb_client_enable = \"true\"\n", menu_driver);
+            "smb_client_enable = \"true\"\n"
+            "menu_pix16_boot_screen = \"false\"\n"
+            "menu_pix16_start_screen = \"false\"\n"
+            "menu_pix16_screen_asked = \"true\"\n", menu_driver);
 #if defined(HAVE_CLOUDSYNC) && defined(HAVE_NFSCLIENT)
       fprintf(cfg, "cloud_sync_nfs_subdir = \"retroarch\"\n");
 #endif
@@ -421,21 +1218,138 @@ int main(int argc, char *argv[])
    frontend_driver_init_first(NULL);
    if (!retroarch_main_init(rarch_argc, rarch_argv))
    {
-      fprintf(stderr, "FAIL: retroarch_main_init failed\n");
+      fprintf(TEST_OUTPUT, "FAIL: retroarch_main_init failed\n");
       return 1;
    }
+#ifdef _WIN32
+   if (getenv("MENU_NETWORK_TEST_LOG"))
+   {
+      test_output = fopen(getenv("MENU_NETWORK_TEST_LOG"), "w");
+      if (test_output)
+         setvbuf(test_output, NULL, _IONBF, 0);
+   }
+#endif
    if (!selection_buf())
    {
-      fprintf(stderr, "FAIL: the menu came up without an entry list\n");
+      fprintf(TEST_OUTPUT, "FAIL: the menu came up without an entry list\n");
       return 1;
    }
 
    CHECK(string_is_equal(menu_driver_ident(), menu_driver), "requested menu initialized");
+#if defined(HAVE_SMBCLIENT) && defined(HAVE_THREADS) && defined(RETRO_ATOMIC_HAS_PTR)
+   if (getenv("MENU_NETWORK_CACHE_ONLY"))
+   {
+      smb_cache_suite();
+      remove(cfg_path);
+      rmdir(fixture_dir);
+      return failures ? 1 : 0;
+   }
+   if (getenv("MENU_NETWORK_PREVIEW_ONLY"))
+   {
+      smb_progressive_browser(MENU_ACTION_NOOP, MENU_FILE_BROWSER_EXTENSION_DISPLAY_DUPLICATES_ONLY, false, false);
+      smb_progressive_browser(MENU_ACTION_DOWN, MENU_FILE_BROWSER_EXTENSION_DISPLAY_NEVER, false, false);
+      smb_progressive_browser(MENU_ACTION_NOOP, MENU_FILE_BROWSER_EXTENSION_DISPLAY_ALWAYS, false, false);
+      smb_progressive_browser(MENU_ACTION_NOOP, MENU_FILE_BROWSER_EXTENSION_DISPLAY_DUPLICATES_ONLY, true, false);
+      smb_progressive_browser(MENU_ACTION_NOOP, MENU_FILE_BROWSER_EXTENSION_DISPLAY_DUPLICATES_ONLY, false, true);
+      remove(cfg_path);
+      rmdir(fixture_dir);
+      return failures ? 1 : 0;
+   }
+#endif
    media_settings(cfg_path);
    camera_settings();
+   large_playlist_progressive(fixture_dir, false);
+   large_playlist_progressive(fixture_dir, true);
+   large_archive_progressive(fixture_dir, false);
+#ifdef HAVE_THREADS
+   large_archive_progressive(fixture_dir, true);
+#endif
 
    /* the labels the deferred lists are pushed with must be identifiers */
 #ifdef HAVE_SMBCLIENT
+   {
+      char root[64];
+      struct string_list *discovered = NULL;
+      retro_time_t started;
+      enum menu_dirwalk_status status;
+      settings_t *settings = config_get_ptr();
+      settings->arrays.smb_client_server_address[0] = '\0';
+      settings->arrays.smb_client_share[0] = '\0';
+      CHECK(menu_displaylist_build_smb_root(root, sizeof(root))
+            && string_is_equal(root, "smb://")
+            && menu_displaylist_is_network_root(root),
+            "blank SMB server opens the discovery root");
+      started = cpu_features_get_time_usec();
+      status = menu_dirwalk_request("smb://", NULL, true, false, false,
+            MENU_DIRWALK_SORT_DIR_FIRST, MENU_DIRWALK_TAG_FILEBROWSER, &discovered);
+      CHECK(status == MENU_DIRWALK_PENDING
+            && cpu_features_get_time_usec() - started < 50000,
+            "SMB discovery request returns pending without waiting for replies");
+      started = cpu_features_get_time_usec();
+      task_queue_check();
+      CHECK(cpu_features_get_time_usec() - started < 50000,
+            "SMB discovery task poll does not wait for replies");
+      menu_dirwalk_cancel();
+      CHECK(!menu_dirwalk_pending(), "Back cancels pending SMB discovery immediately");
+      started = cpu_features_get_time_usec();
+      do
+      {
+         status = menu_dirwalk_request("smb://", NULL, true, false, false,
+               MENU_DIRWALK_SORT_DIR_FIRST, MENU_DIRWALK_TAG_FILEBROWSER, &discovered);
+         task_queue_check();
+         if (status != MENU_DIRWALK_PENDING) break;
+         retro_sleep(1);
+      } while (cpu_features_get_time_usec() - started < 5000000);
+      CHECK(status == MENU_DIRWALK_DONE && discovered,
+            "SMB discovery completes through the scheduled menu task");
+      if (getenv("MENU_NETWORK_REQUIRE_DISCOVERY"))
+         CHECK(discovered && discovered->size > 0,
+               "scheduled menu discovery returns the responder's server");
+      if (discovered) string_list_free(discovered);
+      menu_dirwalk_cancel();
+#ifdef HAVE_THREADS
+      {
+         bool was_threaded = task_queue_is_threaded();
+         task_queue_set_threaded();
+         discovered = NULL;
+         started = cpu_features_get_time_usec();
+         status = menu_dirwalk_request("smb://192.0.2.1/share", NULL, true, false,
+               false, MENU_DIRWALK_SORT_DIR_FIRST, MENU_DIRWALK_TAG_FILEBROWSER,
+               &discovered);
+         CHECK(status == MENU_DIRWALK_PENDING
+               && cpu_features_get_time_usec() - started < 50000,
+               "threaded SMB traversal defers opendir before any network wait");
+         menu_dirwalk_cancel();
+         retroarch_smb_init(); /* this fixture has no server configured */
+         started = cpu_features_get_time_usec();
+         do
+         {
+            task_queue_check();
+            status = menu_dirwalk_request("smb://192.0.2.1/share", NULL, true,
+                  false, false, MENU_DIRWALK_SORT_DIR_FIRST,
+                  MENU_DIRWALK_TAG_FILEBROWSER, &discovered);
+            if (status != MENU_DIRWALK_PENDING) break;
+            retro_sleep(1);
+         } while (cpu_features_get_time_usec() - started < 1000000);
+         CHECK(status == MENU_DIRWALK_FAILED && !menu_dirwalk_pending(),
+               "failed SMB open is delivered once instead of endlessly retried");
+         menu_dirwalk_cancel();
+         if (!was_threaded) task_queue_unset_threaded();
+      }
+#endif
+      fill_pathname_join_special(root, "smb://", "192.0.2.1", sizeof(root));
+      CHECK(string_is_equal(root, "smb://192.0.2.1"),
+            "discovered SMB server keeps the URL scheme");
+   }
+   strlcpy(config_get_ptr()->arrays.smb_client_server_address, "127.0.0.1",
+         sizeof(config_get_ptr()->arrays.smb_client_server_address));
+   smb_parent_navigation("smb://127.0.0.1");
+   smb_parent_navigation("smb://127.0.0.1/");
+#if defined(HAVE_THREADS) && defined(RETRO_ATOMIC_HAS_PTR)
+   smb_progressive_browser(MENU_ACTION_NOOP, MENU_FILE_BROWSER_EXTENSION_DISPLAY_DUPLICATES_ONLY, false, false);
+   smb_progressive_browser(MENU_ACTION_DOWN, MENU_FILE_BROWSER_EXTENSION_DISPLAY_NEVER, false, false);
+   smb_cache_suite();
+#endif
    CHECK(string_is_equal(msg_hash_to_str(MENU_ENUM_LABEL_DEFERRED_SMB_CLIENT_SETTINGS_LIST),
             MENU_ENUM_LABEL_DEFERRED_SMB_CLIENT_SETTINGS_LIST_STR),
          "deferred SMB settings list label resolves");
@@ -631,13 +1545,13 @@ int main(int argc, char *argv[])
    CHECK(!list_has_label(MENU_ENUM_LABEL_NFS_CLIENT_SETTINGS_STR), "NFS Network Settings is not in the Quick Menu");
 #endif
 
-   snprintf(cmd, sizeof(cmd), "rm -rf %s", fixture_dir);
-   if (system(cmd) != 0) { }
+   remove(cfg_path);
+   rmdir(fixture_dir);
    if (failures)
    {
-      fprintf(stderr, "FAIL menu_network_settings_test: %u failures\n", failures);
+      fprintf(TEST_OUTPUT, "FAIL menu_network_settings_test: %u failures\n", failures);
       return 1;
    }
-   fprintf(stderr, "PASS menu_network_settings_test\n");
+   fprintf(TEST_OUTPUT, "PASS menu_network_settings_test\n");
    return 0;
 }

@@ -10,6 +10,124 @@
 #include <vfs/vfs_implementation.h>
 #include <vfs/vfs_implementation_file.h>
 #include "../../../libretro-common/vfs/vfs_implementation_smb.h"
+#if defined(SMB_TEST_STAT_COUNT) || defined(SMB_TEST_CONNECT_COUNT)
+#ifdef HAVE_RETROSMB
+#include <net/net_smb2.h>
+#else
+#include <smb2/smb2.h>
+#include <smb2/libsmb2.h>
+#endif
+#endif
+
+#ifdef SMB_TEST_STAT_COUNT
+static unsigned metadata_stat_calls;
+int __real_rsmb_stat(struct rsmb_ctx *c, const char *path, struct rsmb_stat *st);
+int __wrap_rsmb_stat(struct rsmb_ctx *c, const char *path, struct rsmb_stat *st)
+{
+   metadata_stat_calls++;
+   return __real_rsmb_stat(c, path, st);
+}
+#endif
+
+#ifdef SMB_TEST_CONNECT_COUNT
+static unsigned share_connect_calls;
+#ifdef HAVE_RETROSMB
+int __real_rsmb_connect(struct rsmb_ctx *c, const char *server, const char *share);
+int __wrap_rsmb_connect(struct rsmb_ctx *c, const char *server, const char *share)
+{
+   share_connect_calls++;
+   return __real_rsmb_connect(c, server, share);
+}
+#else
+int __real_smb2_connect_share(struct smb2_context *c, const char *server,
+      const char *share, const char *user);
+int __wrap_smb2_connect_share(struct smb2_context *c, const char *server,
+      const char *share, const char *user)
+{
+   share_connect_calls++;
+   return __real_smb2_connect_share(c, server, share, user);
+}
+#endif
+#endif
+
+#ifdef HAVE_RETROSMB
+static bool directory_cancelled(void *userdata)
+{
+   return *(bool*)userdata;
+}
+
+static int directory_cancel(const char *url)
+{
+   bool cancelled = false;
+   smb_dir_handle *dir;
+#ifdef SMB_TEST_CONNECT_COUNT
+   unsigned before;
+#endif
+   smb_cancel_scope(directory_cancelled, &cancelled);
+   dir = retro_vfs_opendir_smb(url, false);
+   smb_cancel_scope(NULL, NULL);
+   if (!dir)
+      return 1;
+   /* The handle must retain its token after the task's call scope ends. */
+   cancelled = true;
+   retro_vfs_closedir_smb(dir);
+#ifdef SMB_TEST_CONNECT_COUNT
+   before = share_connect_calls;
+#endif
+   /* A new caller has no token. Its pool slot must reconnect, and must
+    * not inherit the previous caller's already-cancelled stack token. */
+   if (!(dir = retro_vfs_opendir_smb(url, false)))
+   {
+      fprintf(stderr, "FAIL: directory inherited a cancelled callback\n");
+      return 1;
+   }
+   retro_vfs_closedir_smb(dir);
+#ifdef SMB_TEST_CONNECT_COUNT
+   if (share_connect_calls != before + 1)
+   {
+      fprintf(stderr, "FAIL: cancelled directory session was reused\n");
+      return 1;
+   }
+#endif
+   printf("ok:   cancelled directory retires its session and releases its token\n");
+   return 0;
+}
+#endif
+
+static int directory_metadata(const char *url)
+{
+   libretro_vfs_implementation_dir *dir = retro_vfs_opendir_impl(url, false);
+   int found = 0;
+   if (!dir) return 1;
+   while (retro_vfs_readdir_impl(dir))
+   {
+      int64_t size = -1, mtime = -1;
+      int flags;
+#ifdef SMB_TEST_STAT_COUNT
+      unsigned before = metadata_stat_calls;
+#endif
+      if (strcmp(retro_vfs_dirent_get_name_impl(dir), "rsmb_test.bin")) continue;
+      flags = retro_vfs_dirent_stat_impl(dir, &size, &mtime);
+      if (!(flags & RETRO_VFS_STAT_IS_VALID) || size != 200000 || mtime <= 0)
+      {
+         fprintf(stderr, "FAIL: directory metadata lost size or modification time\n");
+         retro_vfs_closedir_impl(dir);
+         return 1;
+      }
+#ifdef SMB_TEST_STAT_COUNT
+      if (metadata_stat_calls != before)
+      {
+         fprintf(stderr, "FAIL: directory metadata issued an extra SMB stat\n");
+         retro_vfs_closedir_impl(dir);
+         return 1;
+      }
+#endif
+      found = 1;
+   }
+   retro_vfs_closedir_impl(dir);
+   if (!found) fprintf(stderr, "FAIL: directory metadata fixture missing\n");
+   return !found;
+}
 
 static const char *failure_name(enum smb_failure f)
 {
@@ -164,6 +282,23 @@ static int check_urls(void)
    return 0;
 }
 
+/* Reach discovery through the same VFS dispatch as the file browser. */
+static int discovery_root(void)
+{
+   libretro_vfs_implementation_dir *dir = retro_vfs_opendir_impl("smb://", false);
+   if (!dir)
+   {
+      if (dir)
+         retro_vfs_closedir_impl(dir);
+      fprintf(stderr, "FAIL: VFS did not open the SMB discovery root\n");
+      return 1;
+   }
+   while (retro_vfs_readdir_impl(dir))
+      puts(retro_vfs_dirent_get_name_impl(dir));
+   retro_vfs_closedir_impl(dir);
+   return 0;
+}
+
 int main(int argc, char **argv)
 {
    struct smb_settings cfg;
@@ -178,6 +313,8 @@ int main(int argc, char **argv)
    int found = 0;
    int i;
 
+   if (getenv("SMB_DISCOVERY_TEST"))
+      return discovery_root();
    if (getenv("SMB_CHECK_URLS"))
       return check_urls();
    if (argc < 5)
@@ -248,6 +385,8 @@ int main(int argc, char **argv)
       fprintf(stderr, "FAIL: readdir\n");
       return 1;
    }
+   if (directory_metadata(url)) return 1;
+   printf("ok: directory metadata uses listing size and mtime without extra stat\n");
    /* both pool slots held by open files: a missing path's stat, open
     * and opendir each connect privately, and LSan sees any of those
     * connections a failure does not close */
@@ -276,6 +415,11 @@ int main(int argc, char **argv)
    }
    for (i = 0; i < 2; i++)
       retro_vfs_file_close_smb(&held[i]);
+#ifdef HAVE_RETROSMB
+   snprintf(url, sizeof(url), "smb://%s/%s", argv[1], argv[2]);
+   if (directory_cancel(url))
+      return 1;
+#endif
    /* the share browser: with no share configured, smb://server lists
     * the shares; "share" is there, IPC$ and the hidden one are not */
    smb_shutdown();
@@ -306,6 +450,9 @@ int main(int argc, char **argv)
       return 1;
    }
    /* the same listing through the dispatcher, as the menu browses it */
+#ifdef SMB_TEST_CONNECT_COUNT
+   i = (int)share_connect_calls;
+#endif
    found = 0;
    if (!(rdir = retro_vfs_opendir_impl(url, false)))
    {
@@ -317,11 +464,33 @@ int main(int argc, char **argv)
             && retro_vfs_dirent_is_dir_impl(rdir))
          found = 1;
    retro_vfs_closedir_impl(rdir);
+#ifdef SMB_TEST_CONNECT_COUNT
+   if (share_connect_calls != (unsigned)i)
+   {
+      fprintf(stderr, "FAIL: returning to the share list logged in again\n");
+      return 1;
+   }
+#endif
    if (found != 1)
    {
       fprintf(stderr, "FAIL: dispatcher share browse\n");
       return 1;
    }
+   cfg.password = "rsmb-deliberately-wrong-password";
+   if (!smb_init_cfg(&cfg)) return 1;
+   if ((dh = retro_vfs_opendir_smb(url, false)))
+   {
+      retro_vfs_closedir_smb(dh);
+      fprintf(stderr, "FAIL: share browser reused another password's connection\n");
+      return 1;
+   }
+   cfg.password = argv[4];
+   if (!smb_init_cfg(&cfg) || !(dh = retro_vfs_opendir_smb(url, false)))
+   {
+      fprintf(stderr, "FAIL: share browser did not recover its credentials\n");
+      return 1;
+   }
+   retro_vfs_closedir_smb(dh);
    smb_shutdown();
    printf("ok: VFS over the SMB backend\n");
    return 0;

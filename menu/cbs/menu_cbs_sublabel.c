@@ -1139,7 +1139,7 @@ static int action_bind_sublabel_input_remap_port(
          msg_hash_to_str(MENU_ENUM_SUBLABEL_INPUT_REMAP_PORT),
          display_port);
 
-   /* Remove trailing dot */
+   /* Remove trailing dot and append device display name after port id */
    snprintf(s + _len - 1, len - _len - 1, ": %s",
            input_config_get_device_display_name(user_idx)
          ? input_config_get_device_display_name(user_idx)
@@ -1629,17 +1629,28 @@ static int action_bind_sublabel_core_updater_entry(
 {
    core_updater_list_t *core_list         = core_updater_list_get_cached();
    const core_updater_list_entry_t *entry = NULL;
-   size_t _len =
-      strlcpy(s,
-            msg_hash_to_str(MENU_ENUM_LABEL_VALUE_CORE_INFO_LICENSES), len);
-   s[  _len]   = ':';
-   s[++_len]   = ' ';
-   s[++_len]   = '\0';
+   size_t _len                            = 0;
 
    /* Search for specified core */
-   if (   core_list
-       && core_updater_list_get_filename(core_list, path, &entry)
-       && entry->licenses)
+   if (   !core_list
+       || !core_updater_list_get_filename(core_list, path, &entry))
+      entry = NULL;
+
+   /* The system the core runs, above its licence */
+   if (entry && entry->system_name)
+   {
+      _len  = strlcpy(s,
+            msg_hash_to_str(MENU_ENUM_LABEL_VALUE_CORE_INFO_SYSTEM_NAME), len);
+      _len += strlcpy_lit(s + _len, ": ", len - _len);
+      _len += strlcpy(s + _len, entry->system_name, len - _len);
+      _len += strlcpy_lit(s + _len, "\n", len - _len);
+   }
+
+   _len += strlcpy(s + _len,
+         msg_hash_to_str(MENU_ENUM_LABEL_VALUE_CORE_INFO_LICENSES), len - _len);
+   _len += strlcpy_lit(s + _len, ": ", len - _len);
+
+   if (entry && entry->licenses)
    {
       /* Add license text, the info file's '|' shown as ", " */
       const char *l = entry->licenses;
@@ -2673,6 +2684,14 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_MENU_RGUI_FULL_WIDTH_LAYOUT, MENU_ENUM_SUBLABEL_MENU_RGUI_FULL_WIDTH_LAYOUT },
       { MENU_ENUM_LABEL_MENU_RGUI_ASPECT_RATIO, MENU_ENUM_SUBLABEL_MENU_RGUI_ASPECT_RATIO },
       { MENU_ENUM_LABEL_MENU_RGUI_ASPECT_RATIO_LOCK, MENU_ENUM_SUBLABEL_MENU_RGUI_ASPECT_RATIO_LOCK },
+      { MENU_ENUM_LABEL_MENU_PIX16_WIDESCREEN, MENU_ENUM_SUBLABEL_MENU_PIX16_WIDESCREEN },
+      { MENU_ENUM_LABEL_MENU_PIX16_BOOT_SCREEN, MENU_ENUM_SUBLABEL_MENU_PIX16_BOOT_SCREEN },
+      { MENU_ENUM_LABEL_MENU_PIX16_START_SCREEN, MENU_ENUM_SUBLABEL_MENU_PIX16_START_SCREEN },
+      { MENU_ENUM_LABEL_MENU_PIX16_BUTTON_STYLE, MENU_ENUM_SUBLABEL_MENU_PIX16_BUTTON_STYLE },
+      { MENU_ENUM_LABEL_MENU_PIX16_TRANSITION, MENU_ENUM_SUBLABEL_MENU_PIX16_TRANSITION },
+      { MENU_ENUM_LABEL_MENU_PIX16_BACKGROUND, MENU_ENUM_SUBLABEL_MENU_PIX16_BACKGROUND },
+      { MENU_ENUM_LABEL_MENU_PIX16_PALETTE, MENU_ENUM_SUBLABEL_MENU_PIX16_PALETTE },
+      { MENU_ENUM_LABEL_MENU_PIX16_REDUCED_MOTION, MENU_ENUM_SUBLABEL_MENU_PIX16_REDUCED_MOTION },
       { MENU_ENUM_LABEL_MENU_RGUI_TRANSPARENCY, MENU_ENUM_SUBLABEL_MENU_RGUI_TRANSPARENCY },
       { MENU_ENUM_LABEL_MENU_RGUI_SHADOWS, MENU_ENUM_SUBLABEL_MENU_RGUI_SHADOWS },
       { MENU_ENUM_LABEL_MENU_RGUI_PARTICLE_EFFECT, MENU_ENUM_SUBLABEL_MENU_RGUI_PARTICLE_EFFECT },
@@ -2965,6 +2984,7 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_REPLAY_MAX_KEEP, MENU_ENUM_SUBLABEL_REPLAY_MAX_KEEP },
       { MENU_ENUM_LABEL_SAVESTATE_AUTO_SAVE, MENU_ENUM_SUBLABEL_SAVESTATE_AUTO_SAVE },
       { MENU_ENUM_LABEL_SAVESTATE_AUTO_LOAD, MENU_ENUM_SUBLABEL_SAVESTATE_AUTO_LOAD },
+      { MENU_ENUM_LABEL_SAVESTATE_SLOT_SIZE, MENU_ENUM_SUBLABEL_SAVESTATE_SLOT_SIZE },
       { MENU_ENUM_LABEL_SAVESTATE_THUMBNAIL_ENABLE, MENU_ENUM_SUBLABEL_SAVESTATE_THUMBNAIL_ENABLE },
       { MENU_ENUM_LABEL_SAVE_FILE_COMPRESSION, MENU_ENUM_SUBLABEL_SAVE_FILE_COMPRESSION },
       { MENU_ENUM_LABEL_SAVESTATE_FILE_COMPRESSION, MENU_ENUM_SUBLABEL_SAVESTATE_FILE_COMPRESSION },
@@ -4700,16 +4720,29 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       };
 
       const char* idx_placeholder = "%u";
+      /* A match needs a non-empty prefix before the placeholder: an
+       * empty label (every file browser row) matches none, and need
+       * not look up all of them */
+      if (!label || !*label)
+         return 0;
       for (i = 0; i < ARRAY_SIZE(info_list); i++)
       {
-         int idxpos      = string_find_index_substring_string(msg_hash_to_str((enum msg_hash_enums)info_list[i].label_idx), idx_placeholder);
-         size_t _lbl_len = strlen(msg_hash_to_str((enum msg_hash_enums)info_list[i].label_idx));
+         int idxpos;
+         size_t _lbl_len;
+         const char *pat = msg_hash_to_str(
+               (enum msg_hash_enums)info_list[i].label_idx);
+         /* A match needs a non-empty prefix before the placeholder,
+          * so a differing first character rules the row out. */
+         if (!label || *pat != *label)
+            continue;
+         idxpos   = string_find_index_substring_string(pat, idx_placeholder);
+         _lbl_len = strlen(pat);
          if (   (idxpos > 0)
-              && string_starts_with_size(label, msg_hash_to_str((enum msg_hash_enums)info_list[i].label_idx), idxpos)
+              && string_starts_with_size(label, pat, idxpos)
               && (((size_t)idxpos == _lbl_len - 2)
               || ((size_t)idxpos  <  _lbl_len - 2
               && string_ends_with_size(label,
-                  msg_hash_to_str((enum msg_hash_enums)info_list[i].label_idx) + idxpos + 2,
+                  pat + idxpos + 2,
                   lbl_len,
                   _lbl_len - idxpos - 2))))
          {

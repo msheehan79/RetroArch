@@ -48,6 +48,7 @@
 #include <file/file_path.h>
 
 #include "../../../menu/menu_dirwalk.h"
+#include "preview_fixture.h"
 
 #define SMALL_FILES        200
 #define SMALL_DIRS         8
@@ -113,8 +114,11 @@ static char fixture_root[256];
 /* ------------------------------------------------------------------ */
 
 #include <time.h>
+#include <retro_atomic.h>
 
-static retro_time_t clock_virtual_now = 1000000;
+/* Atomic: in the threaded lane the main thread and the task worker
+ * both observe the virtual clock */
+static retro_atomic_size_t clock_virtual_now;
 static retro_time_t clock_step        = 0;
 static bool clock_frozen              = false;
 
@@ -129,13 +133,10 @@ static retro_time_t real_clock_usec(void)
 retro_time_t cpu_features_get_time_usec(void)
 {
    if (clock_step)
-   {
-      retro_time_t t     = clock_virtual_now;
-      clock_virtual_now += clock_step;
-      return t;
-   }
+      return (retro_time_t)retro_atomic_fetch_add_size(&clock_virtual_now,
+            (size_t)clock_step);
    if (clock_frozen)
-      return clock_virtual_now;
+      return (retro_time_t)retro_atomic_load_acquire_size(&clock_virtual_now);
    return real_clock_usec();
 }
 
@@ -453,6 +454,105 @@ static bool check_parity(const char *dir, const char *lane)
    return true;
 }
 
+static bool test_progressive_walk(void)
+{
+#ifdef RETRO_ATOMIC_HAS_PTR
+   unsigned pass;
+   for (pass = 0; pass < 3; pass++)
+   {
+      struct string_list *preview = NULL, *full = NULL;
+      const char *borrowed = NULL;
+      unsigned fired = refresh_fired;
+      enum menu_dirwalk_status status;
+      bool ok = false;
+      size_t i;
+      if (!preview_fixture_start()) return false;
+      status = menu_dirwalk_request(PREVIEW_FIXTURE_PATH, NULL, true, false,
+            false, MENU_DIRWALK_SORT_DIR_FIRST,
+            MENU_DIRWALK_TAG_FILEBROWSER_PROGRESSIVE, &preview);
+      if (status != MENU_DIRWALK_PENDING
+            || !preview_fixture_wait(&preview_fixture_blocked)) goto finish;
+      menu_dirwalk_poll();
+      if (refresh_fired != fired + 1) goto finish;
+      menu_dirwalk_poll();
+      if (refresh_fired != fired + 1) goto finish;
+      if (pass == 2)
+      {
+         menu_dirwalk_cancel();
+         ok = !menu_dirwalk_preview_active() && !menu_dirwalk_pending();
+         goto finish;
+      }
+      status = menu_dirwalk_request(PREVIEW_FIXTURE_PATH, NULL, true, false,
+            false, MENU_DIRWALK_SORT_DIR_FIRST,
+            MENU_DIRWALK_TAG_FILEBROWSER_PROGRESSIVE, &preview);
+      if (status != MENU_DIRWALK_PREVIEW || !preview || preview->size != 256
+            || !menu_dirwalk_preview_active()) goto finish;
+      borrowed = preview->elems[0].data;
+      if (!strstr(borrowed, "/z_0000.rom")) goto finish;
+      if (menu_dirwalk_request(PREVIEW_FIXTURE_PATH, NULL, true, false, false,
+               MENU_DIRWALK_SORT_DIR_FIRST, MENU_DIRWALK_TAG_FILEBROWSER_PROGRESSIVE,
+               &full) != MENU_DIRWALK_PREVIEW || full != preview) goto finish;
+      if (pass)
+      {
+         menu_dirwalk_cancel();
+         if (menu_dirwalk_preview_active() || menu_dirwalk_pending()) goto finish;
+      }
+      preview_fixture_resume();
+      if (!preview_fixture_wait(&preview_fixture_closed)) goto finish;
+      /* The worker can grow/sort its full list without changing the borrow. */
+      if (!pass && strcmp(preview->elems[0].data, borrowed)) goto finish;
+      ok = true;
+finish:
+      if (!ok) menu_dirwalk_cancel();
+      if (!preview_fixture_finish()) ok = false;
+      if (ok && !pass)
+      {
+         full = NULL;
+         status = menu_dirwalk_request(PREVIEW_FIXTURE_PATH, NULL, true, false,
+               false, MENU_DIRWALK_SORT_DIR_FIRST,
+               MENU_DIRWALK_TAG_FILEBROWSER_PROGRESSIVE, &full);
+         ok = status == MENU_DIRWALK_DONE && full
+               && full->size == PREVIEW_FIXTURE_COUNT && !menu_dirwalk_preview_active();
+         if (ok)
+         {
+            dir_list_sort_cmp_t cmp = dir_list_sort_cmp(true, false);
+            for (i = 1; i < full->size; i++)
+               if (cmp(&full->elems[i - 1], &full->elems[i]) > 0) ok = false;
+            ok = ok && full->elems[768].data == borrowed;
+         }
+         string_list_free(full);
+      }
+      else if (ok && refresh_fired != fired + 1) ok = false;
+      menu_dirwalk_cancel();
+      if (!ok)
+      {
+         fprintf(stderr, "FAIL: progressive walk pass %u\n", pass);
+         return false;
+      }
+   }
+   {
+      struct string_list *full;
+      bool ok;
+      task_queue_unset_threaded();
+      if (!preview_fixture_start()) return false;
+      preview_fixture_resume();
+      full = drive_to_done(PREVIEW_FIXTURE_PATH, NULL, true, false, false,
+            MENU_DIRWALK_SORT_DIR_FIRST, MENU_DIRWALK_TAG_FILEBROWSER_PROGRESSIVE,
+            NULL, NULL);
+      ok = full && full->size == PREVIEW_FIXTURE_COUNT
+            && !menu_dirwalk_preview_active();
+      string_list_free(full);
+      if (!preview_fixture_finish()) ok = false;
+      menu_dirwalk_cancel();
+      task_queue_set_threaded();
+      if (!ok) return false;
+   }
+   return true;
+#else
+   return true;
+#endif
+}
+
 int main(int argc, char *argv[])
 {
    char small_dir[320];
@@ -460,6 +560,21 @@ int main(int argc, char *argv[])
    bool sanitize  = (argc > 1 && !strcmp(argv[1], "sanitize"));
    int rc         = 1;
    retro_time_t blocking_usec = 0;
+
+   retro_atomic_size_init(&clock_virtual_now, 1000000);
+   if (argc > 1 && !strcmp(argv[1], "preview"))
+   {
+      bool ok;
+      clock_step = VIRTUAL_CLOCK_STEP;
+      task_queue_init(true, msgq_push);
+      menu_dirwalk_set_refresh_cb(on_refresh);
+      ok = test_progressive_walk();
+      menu_dirwalk_cancel();
+      menu_dirwalk_set_refresh_cb(NULL);
+      task_queue_deinit();
+      fprintf(stderr, "%s progressive directory preview\n", ok ? "PASS" : "FAIL");
+      return ok ? 0 : 1;
+   }
 
    snprintf(fixture_root, sizeof(fixture_root),
          "/tmp/dirwalk_fixture_%ld", (long)getpid());
@@ -667,6 +782,50 @@ int main(int argc, char *argv[])
       }
    }
    fprintf(stderr, "[pass] cancel lane (virtual clock)\n");
+
+   /* Cancel at every step of a walk: in the walk, in the qsorted runs
+    * and in each merge pass, including those merging back into the
+    * listing's own array. Whatever the listing holds then is freed:
+    * ASan/LSan own the verdict (a merge stopped part way left that
+    * array half overwritten, some strings in it twice). */
+   {
+      unsigned stop, steps_max = 0;
+      for (stop = 1; stop < 5000; stop++)
+      {
+         struct string_list *out = NULL;
+         unsigned spins;
+         unsigned fired = refresh_fired;
+         if (menu_dirwalk_request(small_dir, NULL, true, false, true,
+               MENU_DIRWALK_SORT_DIR_FIRST, 9, &out) != MENU_DIRWALK_PENDING)
+         {
+            fprintf(stderr, "cancel sweep: walk not PENDING\n");
+            goto out_queue;
+         }
+         for (spins = 0; spins < stop && refresh_fired == fired; spins++)
+            task_queue_check();
+         if (refresh_fired != fired)
+         {
+            /* Ran to the end before this stop: every step was covered */
+            steps_max = spins;
+            if (menu_dirwalk_request(small_dir, NULL, true, false, true,
+                  MENU_DIRWALK_SORT_DIR_FIRST, 9, &out) == MENU_DIRWALK_DONE
+                  && out)
+               string_list_free(out);
+            break;
+         }
+         menu_dirwalk_cancel();
+         for (spins = 0; spins < 1000; spins++)
+            task_queue_check();
+         task_queue_wait(NULL, NULL);
+         task_queue_check();
+      }
+      if (!steps_max)
+      {
+         fprintf(stderr, "cancel sweep: the walk never finished\n");
+         goto out_queue;
+      }
+      fprintf(stderr, "[pass] cancel sweep (%u stop points)\n", steps_max);
+   }
    clock_step = 0;
 
    /* Deferred + pacing + bench on the big tree, parity checked on
@@ -825,6 +984,8 @@ int main(int argc, char *argv[])
       if (!equal)
          goto out_queue;
    }
+   if (!test_progressive_walk()) goto out_queue;
+   fprintf(stderr, "[pass] progressive preview, borrowed paths, cancellation\n");
    fprintf(stderr, "[pass] threaded lane\n");
    clock_step = 0;
 

@@ -655,18 +655,38 @@ GENERIC_DEFERRED_PUSH_GENERAL(deferred_push_dropdown_box_list_netplay_mitm_serve
 GENERIC_DEFERRED_PUSH(deferred_push_add_to_playlist_list,          DISPLAYLIST_ADD_TO_PLAYLIST_LIST)
 GENERIC_DEFERRED_PUSH(deferred_push_add_to_playlist_quickmenu,     DISPLAYLIST_ADD_TO_PLAYLIST_QUICKMENU)
 
+typedef struct menu_cbs_deferred_enum
+{
+   uint32_t label;
+   int (*cb)(menu_displaylist_info_t *info);
+} menu_cbs_deferred_enum_t;
+
+static enum msg_hash_enums menu_cbs_deferred_enum_row(const void *rows,
+      size_t i)
+{
+   return (enum msg_hash_enums)((const menu_cbs_deferred_enum_t*)rows)[i].label;
+}
+
+typedef struct menu_cbs_deferred_info
+{
+   enum msg_hash_enums type;
+   int (*cb)(menu_displaylist_info_t *info);
+} menu_cbs_deferred_info_t;
+
+static enum msg_hash_enums menu_cbs_deferred_info_row(const void *rows, size_t i)
+{
+   return ((const menu_cbs_deferred_info_t*)rows)[i].type;
+}
+
 static int menu_cbs_init_bind_deferred_push_compare_label(
       menu_file_list_cbs_t *cbs,
       const char *label)
 {
-   unsigned i;
-   typedef struct deferred_info_list
-   {
-      enum msg_hash_enums type;
-      int (*cb)(menu_displaylist_info_t *info);
-   } deferred_info_list_t;
+   static uint16_t slots[512];
+   static menu_label_index_t ix = MENU_LABEL_INDEX(slots);
+   int row;
 
-   static const deferred_info_list_t info_list[] = {
+   static const menu_cbs_deferred_info_t info_list[] = {
       {MENU_ENUM_LABEL_DEFERRED_DUMP_DISC_LIST, deferred_push_dump_disk_list},
 #ifdef HAVE_LAKKA
       {MENU_ENUM_LABEL_DEFERRED_EJECT_DISC, deferred_push_eject_disc},
@@ -950,16 +970,14 @@ static int menu_cbs_init_bind_deferred_push_compare_label(
    /* Fast path: try O(1) enum_idx switch first before O(n) string scan */
    if (cbs->enum_idx != MSG_UNKNOWN)
    {
-            typedef struct deferred_push_enum_map
-      {
-         uint32_t label;
-         int (*cb)(menu_displaylist_info_t *info);
-      } deferred_push_enum_map_t;
+      static uint16_t buckets[512];
+      static menu_label_index_t ix = MENU_LABEL_INDEX(buckets);
+      int row;
 
       /* The uniform dispatch cases as one const table, platform
        * guards carried inside; read-only, link-resolved storage.
        * Cases with extra logic stay in the switch below. */
-      static const deferred_push_enum_map_t deferred_push_map[] = {
+      static const menu_cbs_deferred_enum_t deferred_push_map[] = {
          { MENU_ENUM_LABEL_MAIN_MENU, deferred_main_menu_list },
          { MENU_ENUM_LABEL_DEFERRED_USER_BINDS_LIST, deferred_user_binds_list },
          { MENU_ENUM_LABEL_DEFERRED_INPUT_PORT_CONTROLLERS_LIST, deferred_push_input_port_controllers_list },
@@ -1089,17 +1107,12 @@ static int menu_cbs_init_bind_deferred_push_compare_label(
          { MENU_ENUM_LABEL_DEFERRED_ADD_TO_PLAYLIST_QUICKMENU, deferred_push_add_to_playlist_quickmenu },
       };
 
+      if ((row = menu_enum_index_find(&ix, deferred_push_map,
+               ARRAY_SIZE(deferred_push_map), menu_cbs_deferred_enum_row,
+               cbs->enum_idx)) >= 0)
       {
-         uint32_t key = (uint32_t)cbs->enum_idx;
-         unsigned m;
-         for (m = 0; m < (unsigned)ARRAY_SIZE(deferred_push_map); m++)
-         {
-            if (deferred_push_map[m].label == key)
-            {
-               BIND_ACTION_DEFERRED_PUSH(cbs, deferred_push_map[m].cb);
-               return 0;
-            }
-         }
+         BIND_ACTION_DEFERRED_PUSH(cbs, deferred_push_map[row].cb);
+         return 0;
       }
 
       switch (cbs->enum_idx)
@@ -1188,13 +1201,11 @@ static int menu_cbs_init_bind_deferred_push_compare_label(
     * not matched by enum_idx (e.g. dynamically generated labels) */
    if (strcmp(label, "null") != 0)
    {
-      for (i = 0; i < ARRAY_SIZE(info_list); i++)
+      if ((row = menu_label_index_find(&ix, info_list,
+               ARRAY_SIZE(info_list), menu_cbs_deferred_info_row, label)) >= 0)
       {
-         if (string_is_equal(label, msg_hash_to_str(info_list[i].type)))
-         {
-            BIND_ACTION_DEFERRED_PUSH(cbs, info_list[i].cb);
-            return 0;
-         }
+         BIND_ACTION_DEFERRED_PUSH(cbs, info_list[row].cb);
+         return 0;
       }
 
       /* MENU_ENUM_LABEL_DEFERRED_RDB_ENTRY_DETAIL requires special

@@ -99,6 +99,7 @@ SOURCES_C := \
 	$(CORE_DIR)/core_info.c \
 	$(CORE_DIR)/msg_hash.c \
 	$(CORE_DIR)/playlist.c \
+	$(CORE_DIR)/libretro-common/lists/file_list.c \
 	$(CORE_DIR)/manual_content_scan.c \
 	$(CORE_DIR)/verbosity.c \
 	$(CORE_DIR)/samples/ui_companion_log_stub.c \
@@ -106,6 +107,7 @@ SOURCES_C := \
 	$(LIBRETRO_COMM_DIR)/formats/xdvdfs/xdvdfs.c \
 	$(LIBRETRO_COMM_DIR)/formats/zar/zar.c \
 	$(LIBRETRO_COMM_DIR)/formats/wux/wux.c \
+	$(LIBRETRO_COMM_DIR)/formats/zip/rzip_archive.c \
 	$(LIBRETRO_COMM_DIR)/formats/m3u/rm3u.c \
 	$(LIBRETRO_COMM_DIR)/formats/logiqx_dat/logiqx_dat.c \
 	$(CORE_DIR)/libretro-db/bintree.c \
@@ -241,6 +243,10 @@ CACHE_TEST        := core_info_cache_test
 CACHE_TEST_MAIN   := $(CORE_DIR)/samples/tasks/database/core_info_cache_test.o
 CACHE_TEST_OBJECTS = $(filter-out $(call sample_objs,$(CORE_DIR)/samples/tasks/database/main.o),$(OBJECTS)) \
 	$(CACHE_TEST_MAIN)
+UPDINFO_TEST        := core_updater_info_test
+UPDINFO_TEST_MAIN   := $(CORE_DIR)/samples/tasks/database/core_updater_info_test.o
+UPDINFO_TEST_OBJECTS = $(filter-out $(call sample_objs,$(CORE_DIR)/samples/tasks/database/main.o),$(OBJECTS)) \
+	$(UPDINFO_TEST_MAIN)
 
 OBJOUT   = -o
 LINKOUT  = -o
@@ -277,6 +283,7 @@ $(INDEX_TEST)$(EXE_EXT): $(INDEX_TEST_OBJECTS)
 # main thread makes, and see the scan begin each entry.
 SCAN_TEST_WRAPS := -Wl,--wrap=libretrodb_open -Wl,--wrap=task_queue_park \
 	-Wl,--wrap=intfstream_crc_step -Wl,--wrap=rm3u_is_m3u \
+	-Wl,--wrap=intfstream_read_at_direct \
 	-Wl,--wrap=task_nbio_slice_open -Wl,--wrap=task_nbio_slice_close \
 	-Wl,--wrap=task_queue_push \
 	-Wl,--wrap=file_archive_get_file_crc32_and_size \
@@ -317,6 +324,10 @@ $(CLAIM_TEST)$(EXE_EXT): $(CLAIM_TEST_OBJECTS)
 $(CACHE_TEST)$(EXE_EXT): $(CACHE_TEST_OBJECTS)
 	$(LD)  $(LINKOUT)$@ $(SHARED) $(CACHE_TEST_OBJECTS) $(LDFLAGS) $(LIBS)
 
+# Needs a writable dir for the info files it reads.
+$(UPDINFO_TEST)$(EXE_EXT): $(UPDINFO_TEST_OBJECTS)
+	$(LD)  $(LINKOUT)$@ $(SHARED) $(UPDINFO_TEST_OBJECTS) $(LDFLAGS) $(LIBS)
+
 # The scan test runs twice in one root: what a run leaves behind must
 # not decide the next one's checks. A sanitized build gives the budget
 # test its sanitizer's allowance, as CI does.
@@ -327,8 +338,10 @@ $(CACHE_TEST)$(EXE_EXT): $(CACHE_TEST_OBJECTS)
 TEST_ROOT = root=$$(mktemp -d) && \
 	{ ! command -v cygpath >/dev/null 2>&1 || root=$$(cygpath -m "$$root"); }
 check: $(INDEX_TEST)$(EXE_EXT) $(SCAN_TEST)$(EXE_EXT) $(BEGIN_TEST)$(EXE_EXT) \
-	$(CLAIM_TEST)$(EXE_EXT) $(CACHE_TEST)$(EXE_EXT)
+	$(CLAIM_TEST)$(EXE_EXT) $(CACHE_TEST)$(EXE_EXT) $(UPDINFO_TEST)$(EXE_EXT)
 	$(TEST_ROOT) && ./$(INDEX_TEST)$(EXE_EXT) "$$root"; r=$$?; \
+	   rm -rf "$$root"; exit $$r
+	$(TEST_ROOT) && ./$(UPDINFO_TEST)$(EXE_EXT) "$$root"; r=$$?; \
 	   rm -rf "$$root"; exit $$r
 	$(TEST_ROOT) && ./$(CLAIM_TEST)$(EXE_EXT) "$$root"; r=$$?; \
 	   rm -rf "$$root"; exit $$r
@@ -355,8 +368,9 @@ $(SAMPLE_OBJDIR)/%.o: $$(call sample_src,$$*).cpp
 clean:
 	rm -rf $(SAMPLE_OBJDIR)
 	rm -f $(OBJECTS) $(INDEX_TEST_MAIN) $(SCAN_TEST_MAIN) $(BEGIN_TEST_MAIN) \
-	      $(CLAIM_TEST_MAIN) $(CACHE_TEST_MAIN) \
+	      $(CLAIM_TEST_MAIN) $(CACHE_TEST_MAIN) $(UPDINFO_TEST_MAIN) \
 	      $(TARGET)$(EXE_EXT) $(INDEX_TEST)$(EXE_EXT) $(SCAN_TEST)$(EXE_EXT) \
-	      $(BEGIN_TEST)$(EXE_EXT) $(CLAIM_TEST)$(EXE_EXT) $(CACHE_TEST)$(EXE_EXT)
+	      $(BEGIN_TEST)$(EXE_EXT) $(CLAIM_TEST)$(EXE_EXT) $(CACHE_TEST)$(EXE_EXT) \
+	      $(UPDINFO_TEST)$(EXE_EXT)
 
 .PHONY: all check clean

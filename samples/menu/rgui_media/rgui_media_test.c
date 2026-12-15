@@ -203,6 +203,7 @@ static bool media_capture_settled(struct menu_state *menu_st, int ordinal)
 #include "../texture_media/folder_playback_test.h"
 #include "../texture_media/media_cadence_test.h"
 #include "../texture_media/history_image_test.h"
+#include "../texture_media/mixed_navigation_test.h"
 #ifdef _WIN32
 static bool media_current_visible(struct menu_state *menu_st)
 {
@@ -245,7 +246,27 @@ static const char *media_history_image(void *data)
    return menu_state_get_ptr()->thumbnail_path_data->content_path;
 }
 
+#include "../texture_media/statusbars_test.h"
+#ifdef MEDIA_TEST_MUSIC
+static bool media_music_art_ready(struct menu_state *menu_st)
+{
+   rgui_t *rgui = (rgui_t*)menu_st->userdata;
+   return !(rgui->flags & RGUI_FLAG_SHOW_FULLSCREEN_THUMBNAIL)
+      && rgui->mini_thumbnail.is_valid;
+}
+#endif
 #include "../texture_media/music_media_test.h"
+
+#include "../texture_media/archive_image_test.h"
+static uint32_t media_archive_picture(struct menu_state *menu_st)
+{
+   rgui_t *rgui = (rgui_t*)menu_st->userdata;
+   thumbnail_t *image = &rgui->fs_thumbnail;
+   uint32_t hash = 0;
+   if (!(rgui->flags & RGUI_FLAG_SHOW_FULLSCREEN_THUMBNAIL) || !image->is_valid) return 0;
+   if (native_gpu) return media_native_capture(&hash, -1) ? hash : 0;
+   return media_archive_hash(image->data, (size_t)VIDEO_SCALE_W(image->dims) * VIDEO_SCALE_H(image->dims) * 2);
+}
 
 int main(int argc, char **argv)
 {
@@ -302,7 +323,24 @@ int main(int argc, char **argv)
    }
 #endif
    retroarch_menu_running();
+   if (getenv("MEDIA_TEST_DECODER_REINIT"))
+   {
+      rarch_setting_t *decoder_setting = menu_setting_find_enum(MENU_ENUM_LABEL_VIDEO_HW_DECODE);
+      MEDIA_CHECK("decoder setting is available", decoder_setting != NULL);
+      if (decoder_setting)
+         menu_action_handle_setting(decoder_setting, 0, MENU_ACTION_RIGHT, false);
+      MEDIA_CHECK("decoder changes through the real menu action",
+            config_get_ptr()->uints.video_hw_decode == VIDEO_HW_DECODE_D3D11VA);
+      if (media_failures) { main_exit(NULL); return 1; }
+   }
    menu_st = menu_state_get_ptr(); display = disp_get_ptr();
+   if (getenv("MEDIA_TEST_DECODER_SELECTION"))
+   {
+      video_device_info_t info;
+      if (video_driver_get_device(&info))
+         printf("decoder selection: mode=%u api=%u backends=%x formats=%x\n",
+               config_get_ptr()->uints.video_hw_decode, info.api, info.decode_backends, info.import_formats);
+   }
    MEDIA_CHECK("actual RGUI initialized", menu_st->driver_ctx
          && !strcmp(menu_st->driver_ctx->ident, "rgui"));
    if (media_failures) { main_exit(NULL); return 1; }
@@ -312,13 +350,19 @@ int main(int argc, char **argv)
    MENU_ENTRY_INITIALIZE((*entry));
    settings = config_get_ptr();
    settings->bools.menu_rgui_inline_thumbnails = false;
+   if (getenv("MEDIA_TEST_ARCHIVE_IMAGES"))
+   {
+      MEDIA_CHECK("ZIP image navigation", media_archive_images(menu_st, argv[1], media_render, media_archive_picture));
+      goto cleanup;
+   }
+
    settings->bools.menu_thumbnail_preview_audio = getenv("MEDIA_TEST_MODAL_MODE") != NULL
       || getenv("MEDIA_TEST_AUDIO_TRACKS") != NULL;
 #ifdef MEDIA_TEST_MUSIC
    if (getenv("MEDIA_TEST_MUSIC"))
    {
       MEDIA_CHECK("music visualizer uses existing menu audio", media_test_music(menu_st,
-               argv[1], media_render, media_current_target));
+               argv[1], media_render, media_current_target, &rgui->media, media_music_art_ready));
       goto cleanup;
    }
 #endif
@@ -328,7 +372,7 @@ int main(int argc, char **argv)
       MEDIA_CHECK("Images entry opens in the viewer and Back returns to the list",
             media_history_image_check(menu_st, argv[1], directory,
                media_folder_shown, media_history_ready, media_history_image,
-               NULL, media_render));
+               NULL, media_render, &rgui->media));
       goto cleanup;
    }
    if (getenv("MEDIA_TEST_EXTERNAL") || getenv("MEDIA_TEST_BROWSER_IMAGE"))
@@ -396,6 +440,7 @@ int main(int argc, char **argv)
          MEDIA_CHECK("every loading frame can be captured", startup_readback);
          MEDIA_CHECK("loading frames do not expose the browser", !startup_nonblack);
       }
+      MEDIA_CHECK("fullscreen statusbar modes", media_statusbars_check(menu_st, &rgui->media, media_render));
       MEDIA_CHECK("external viewer never queues a content-core load", startup_core_untouched);
       MEDIA_CHECK("opened file does not launch a content core",
             runloop_state_get_ptr()->current_core_type == CORE_TYPE_DUMMY
@@ -429,6 +474,12 @@ int main(int argc, char **argv)
                !IsZoomed(win32_get_window()) && ((rgui->flags & RGUI_FLAG_SHOW_FULLSCREEN_THUMBNAIL) != 0));
       }
 #endif
+      if (image && getenv("MEDIA_TEST_STARTUP_WHEEL"))
+      {
+         MEDIA_CHECK("wheel navigation after image startup", media_startup_wheel_check(
+               menu_st, media_folder_shown, media_history_image, media_render));
+         goto cleanup;
+      }
       if (image)
       {
          menu_ctx_pointer_t point;
@@ -547,6 +598,24 @@ int main(int argc, char **argv)
             && ((gfx_surface_player_t*)rgui->media_gpu.anim_player)->hw_output_pixfmt
             && rgui->media_gpu.anim_surface
             && ((gfx_surface_t*)rgui->media_gpu.anim_surface)->imported);
+   if (getenv("MEDIA_TEST_DECODER_SELECTION"))
+   {
+      gfx_surface_t *surface = (gfx_surface_t*)rgui->media_gpu.anim_surface;
+      unsigned mode = config_get_ptr()->uints.video_hw_decode;
+      video_device_info_t device;
+      bool offered = video_driver_hw_decode_offered(mode);
+      memset(&device, 0, sizeof(device));
+      MEDIA_CHECK("decoder availability is queried", video_driver_get_device(&device) || !gpu_surface);
+      if (mode == VIDEO_HW_DECODE_OFF || !offered)
+         MEDIA_CHECK("Off or unavailable decoder uses software", !gpu_surface || (surface && !surface->imported));
+      else if (mode == VIDEO_HW_DECODE_NVDEC || (mode == VIDEO_HW_DECODE_D3D11VA && device.api == VIDEO_DEVICE_VULKAN))
+         MEDIA_CHECK("selected CUDA/D3D decoder frames stay GPU imported", surface && surface->imported
+               && (surface->import.pixfmt == IMAGE_PIXFMT_YUV8_FP16
+                  || surface->import.pixfmt == IMAGE_PIXFMT_YUV10_FP16));
+      else if (mode == VIDEO_HW_DECODE_VULKAN)
+         MEDIA_CHECK("explicit Vulkan Video uses native GPU planes", surface && surface->imported
+               && (surface->import.pixfmt == IMAGE_PIXFMT_NV12 || surface->import.pixfmt == IMAGE_PIXFMT_P010));
+   }
    if (media_failures) goto cleanup;
    if (folder)
    {
@@ -559,6 +628,13 @@ int main(int argc, char **argv)
       goto cleanup;
    }
 
+   if (getenv("MEDIA_TEST_MIXED_NAVIGATION"))
+   {
+      MEDIA_CHECK("mixed media browsing", media_mixed_navigation_check(menu_st,
+            argv[1], &rgui->media, media_folder_shown, media_history_ready,
+            media_history_image, media_render));
+      goto cleanup;
+   }
    if (getenv("MEDIA_TEST_CADENCE_HZ"))
    {
       MEDIA_CHECK("movie timestamps supply stable source cadence",
@@ -673,6 +749,7 @@ int main(int argc, char **argv)
       }
       MEDIA_CHECK("video reinit preserves the paused movie position", restored);
    }
+   MEDIA_CHECK("fullscreen statusbar modes", media_statusbars_check(menu_st, &rgui->media, media_render));
    MEDIA_CHECK("Stop is consumed by the RGUI transport",
          rgui_parse_menu_entry_action(rgui, entry, MENU_ACTION_START) == MENU_ACTION_NOOP);
    seeking = true;

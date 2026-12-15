@@ -380,8 +380,9 @@ bool bsv_movie_reset_playback(bsv_movie_t *handle)
    intfstream_rewind(handle->file);
    if (intfstream_read(handle->file, header, REPLAY_HEADER_LEN_BYTES) < REPLAY_HEADER_LEN_BYTES)
       return false;
-   handle->frame_counter  = 0;
-   handle->cur_save_valid = false;
+   handle->frame_counter   = 0;
+   handle->cur_save_valid  = false;
+   handle->last_save_valid = false;
 
    state_size = swap_if_big32(header[REPLAY_HEADER_STATE_SIZE_INDEX]);
    if (state_size && vsn <= 1)
@@ -497,7 +498,8 @@ static bool bsv_movie_reset_recording_internal(bsv_movie_t *handle,
 #else
    uint8_t encoding       = REPLAY_CHECKPOINT2_ENCODING_RAW;
 #endif
-   handle->cur_save_valid = false;
+   handle->cur_save_valid  = false;
+   handle->last_save_valid = false;
    /* Whatever the file held past here, the next frame cuts it off */
    handle->write_end      = UINT64_MAX;
 
@@ -571,8 +573,9 @@ void bsv_movie_frame_rewind(input_driver_state_t *input_st)
    if (!handle)
       return;
 
-   handle->did_rewind     = true;
-   handle->cur_save_valid = false;
+   handle->did_rewind      = true;
+   handle->cur_save_valid  = false;
+   handle->last_save_valid = false;
    if (((handle->frame_counter & handle->frame_mask) <= 1)
          && (handle->frame_pos[0] == handle->min_file_pos))
    {
@@ -748,6 +751,9 @@ bool bsv_movie_load_checkpoint(bsv_movie_t *handle, uint8_t compression,
       ret = false;
       goto exit;
    }
+   /* An update still decodes a statestream checkpoint: later ones name
+    * the blocks it adds, so the indexes must keep in step with the
+    * file.  A raw checkpoint adds none, and is skipped. */
    if (       checkpoint_behavior == REPLAY_CPBEHAVIOR_SKIP
          || ((checkpoint_behavior == REPLAY_CPBEHAVIOR_UPDATE)
          &&    encoding == REPLAY_CHECKPOINT2_ENCODING_RAW))
@@ -768,6 +774,8 @@ bool bsv_movie_load_checkpoint(bsv_movie_t *handle, uint8_t compression,
          && checkpoint_behavior == REPLAY_CPBEHAVIOR_DESERIALIZE
          && bsv_movie_lend_checkpoint(handle, size))
    {
+      /* The core takes the state from the stream: cur_save is left as
+       * it was, and so is cur_save_valid. */
       handle->checkpoint_ready = true;
       goto exit;
    }
@@ -778,8 +786,10 @@ bool bsv_movie_load_checkpoint(bsv_movie_t *handle, uint8_t compression,
       ret = false;
       goto exit;
    }
-   /* Bytes past the state cur_save held are not that state's */
-   if (size > handle->cur_save_size)
+   /* Bytes past the state cur_save held are not that state's, and a
+    * raw state replaces all of them */
+   if (     size > handle->cur_save_size
+         || encoding == REPLAY_CHECKPOINT2_ENCODING_RAW)
       handle->cur_save_valid = false;
    handle->cur_save_size = size;
    if (  compression == REPLAY_CHECKPOINT2_COMPRESSION_NONE
@@ -818,7 +828,6 @@ bool bsv_movie_load_checkpoint(bsv_movie_t *handle, uint8_t compression,
    {
       case REPLAY_CHECKPOINT2_COMPRESSION_NONE:
          encoded_data = compressed_data;
-         compressed_data = NULL;
          break;
 #ifdef HAVE_ZLIB
       case REPLAY_CHECKPOINT2_COMPRESSION_ZLIB:
@@ -844,12 +853,6 @@ bool bsv_movie_load_checkpoint(bsv_movie_t *handle, uint8_t compression,
       case REPLAY_CHECKPOINT2_COMPRESSION_ZSTD:
          {
             size_t uncompressed_size_big;
-            /* TODO: figure out how to support in-place decompression to
-               avoid allocating a second buffer; would need to allocate
-               the compressed_data buffer to be decompressed size +
-               margin.  but, how could the margin be known without
-               calling the function that takes the compressed frames as
-               an input?  */
             /* A raw state decodes straight into cur_save */
             encoded_data = (encoding == REPLAY_CHECKPOINT2_ENCODING_RAW)
                   ? handle->cur_save
@@ -905,9 +908,10 @@ bool bsv_movie_load_checkpoint(bsv_movie_t *handle, uint8_t compression,
       goto exit;
    handle->checkpoint_ready = true;
  exit:
-   /* Every buffer here is cur_save or a scratch buffer, which the
-    * handle keeps. A checkpoint that failed part way may have been
-    * decoding into cur_save: it no longer holds a state. */
+   /* Nothing here is freed: cur_save and the scratch buffers are the
+    * handle's, and bytes lent by the stream are the stream's, read
+    * only.  A checkpoint that failed part way may have been decoding
+    * into cur_save: it no longer holds a state. */
    if (!ret)
       handle->cur_save_valid = false;
    return ret;
@@ -933,12 +937,13 @@ static int64_t bsv_movie_write_checkpoint_from_state(bsv_movie_t *handle,
    uint32_t encoded_size = 0, compressed_encoded_size, size_ = 0;
    uint8_t *encoded_data = NULL, *compressed_encoded_data = NULL;
    retro_ctx_serialize_info_t serial_info;
+   /* cur_save takes the new state: it matches the superblock sequence
+    * only once the statestream encoder has written it out */
+   handle->cur_save_valid = false;
    if (state && *state)
    {
       uint8_t *lent    = *state;
       size_t lent_size = *size;
-      if (!handle->cur_save || handle->cur_save_size < lent_size)
-         handle->cur_save_valid = false;
       *state                = handle->cur_save;
       *size                 = handle->cur_save ? handle->cur_save_cap : 0;
       handle->cur_save      = lent;
@@ -1084,7 +1089,10 @@ exit:
    swap                   = handle->cur_save;
    handle->cur_save       = handle->last_save;
    handle->last_save      = swap;
-   handle->cur_save_valid = handle->cur_save != NULL;
+   /* The state just written is last_save now, which the next
+    * checkpoint is compared against */
+   handle->last_save_valid = handle->cur_save_valid;
+   handle->cur_save_valid  = false;
    return ret;
 }
 
@@ -1252,6 +1260,7 @@ bool bsv_movie_read_next_events(bsv_movie_t *handle,
                      bsv_movie_set_end();
                   return false;
                }
+               handle->cur_save_valid = false;
                if (intfstream_read(handle->file, handle->cur_save, size) != (int64_t)size)
                {
                   RARCH_ERR("[Replay] Replay checkpoint truncated\n");
@@ -1320,8 +1329,9 @@ void bsv_movie_scan_from_start(bsv_movie_t *movie, int32_t len)
      return; /* Old movies don't store enough information to fixup the frame counters. */
    intfstream_seek(movie->file, movie->min_file_pos, SEEK_SET);
    movie->frame_counter  = 0;
-   movie->frame_pos[0]   = intfstream_tell(movie->file);
-   movie->cur_save_valid = false;
+   movie->frame_pos[0]    = intfstream_tell(movie->file);
+   movie->cur_save_valid  = false;
+   movie->last_save_valid = false;
    bsv_movie_scan_to(movie, len);
 }
 
@@ -1784,7 +1794,8 @@ bool replay_set_serialized_data(input_driver_state_t *input_st, void *buf,
 
    if (!handle)
       return false;
-   handle->cur_save_valid = false;
+   handle->cur_save_valid  = false;
+   handle->last_save_valid = false;
    if (!buffer)
    {
       if (recording)
@@ -2017,7 +2028,7 @@ int64_t bsv_movie_write_deduped_state(bsv_movie_t *movie, uint8_t *state,
    uint8_t *padded_block       = (uint8_t*)superblock_buf + superblock_buf_bytes;
    intfstream_t *out_stream    = bsv_movie_mem_stream(movie, 0, output,
          output_capacity, true);
-   bool can_compare_saves = movie->cur_save_valid && movie->last_save
+   bool can_compare_saves = movie->last_save_valid && movie->last_save
       && movie->last_save_size >= state_size;
    /* A replay being played back may have sized the list for fewer
     * superblocks. */
@@ -2031,6 +2042,7 @@ int64_t bsv_movie_write_deduped_state(bsv_movie_t *movie, uint8_t *state,
    if (!movie->superblock_seq)
    {
       movie->cur_save_valid     = false;
+      movie->last_save_valid    = false;
       movie->superblock_seq     = (uint32_t*)calloc(superblock_count, sizeof(uint32_t));
       movie->superblock_seq_len = movie->superblock_seq ? superblock_count : 0;
    }
@@ -2135,7 +2147,8 @@ fail:
    /* The indices may hold blocks this checkpoint never wrote out, so
     * the recording cannot go on; the caller ends it. */
    RARCH_ERR("[STATESTREAM] out of memory encoding checkpoint\n");
-   movie->cur_save_valid = false;
+   movie->cur_save_valid  = false;
+   movie->last_save_valid = false;
    return -1;
 }
 
@@ -2292,6 +2305,8 @@ bool bsv_movie_read_deduped_state(bsv_movie_t *movie, uint8_t *encoded, size_t e
       goto exit;
    }
    movie->dec_checkpoints++;
+   /* The sequence is about to describe this checkpoint, not last_save */
+   movie->last_save_valid = false;
    if (bsv_dec_read(read_mem, &v, NULL, 0, NULL) < 0 || v.type != BSV_DEC_NUM)
    {
       RARCH_ERR("[STATESTREAM] start token type is wrong\n");
@@ -2421,6 +2436,7 @@ bool bsv_movie_read_deduped_state(bsv_movie_t *movie, uint8_t *encoded, size_t e
             {
                size_t j;
                uint32_t *sb;
+               uint32_t *prev_sb       = NULL;
                uint32_t superblock_idx = v.dst[i];
                /* if this superblock is the same as last time, no need to scan the blocks. */
                if (movie->cur_save_valid && movie->cur_save && superblock_idx == movie->superblock_seq[i])
@@ -2437,6 +2453,13 @@ bool bsv_movie_read_deduped_state(bsv_movie_t *movie, uint8_t *encoded, size_t e
                      uint32s_index_bump_count(movie->blocks, sb[j]);
                   continue;
                }
+               /* The superblock cur_save holds here: a block it has in
+                * the same place is in cur_save already.  Block indexes
+                * are only reused after the indexes are cut back, which
+                * clears cur_save_valid. */
+               if (movie->cur_save_valid)
+                  prev_sb = uint32s_index_get(movie->superblocks,
+                        movie->superblock_seq[i]);
                movie->superblock_seq[i] = superblock_idx;
                sb = uint32s_index_get(movie->superblocks, superblock_idx);
                if (!sb)
@@ -2461,7 +2484,8 @@ bool bsv_movie_read_deduped_state(bsv_movie_t *movie, uint8_t *encoded, size_t e
                      goto exit;
                   }
                   uint32s_index_bump_count(movie->blocks, block_idx);
-                  memcpy(movie->cur_save+block_start, (uint8_t*)block, block_end-block_start);
+                  if (!prev_sb || prev_sb[j] != block_idx)
+                     memcpy(movie->cur_save+block_start, (uint8_t*)block, block_end-block_start);
                }
             }
             /* Superblocks a short sequence leaves out are the zero one */
@@ -2473,6 +2497,9 @@ bool bsv_movie_read_deduped_state(bsv_movie_t *movie, uint8_t *encoded, size_t e
                for (i = len; i < movie->superblock_seq_len; i++)
                   movie->superblock_seq[i] = 0;
             }
+            /* cur_save holds what the sequence describes: the next
+             * checkpoint copies only the superblocks it changes */
+            movie->cur_save_valid = true;
             ret = true;
             goto exit;
          default:

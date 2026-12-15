@@ -15,8 +15,14 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <retro_atomic.h>
 
 #include <compat/strl.h>
+#ifdef HAVE_SMBCLIENT
+#include <features/features_cpu.h>
+#include <file/file_path.h>
+#include "../libretro-common/vfs/vfs_implementation_smb.h"
+#endif
 #include <lists/dir_list.h>
 #include <lists/string_list.h>
 #include <queues/task_queue.h>
@@ -48,6 +54,9 @@
 #ifndef MENU_DIRWALK_SORT_BATCH
 #define MENU_DIRWALK_SORT_BATCH    1024   /* merged elements between budget checks */
 #endif
+#ifndef MENU_DIRWALK_PREVIEW_ENTRIES
+#define MENU_DIRWALK_PREVIEW_ENTRIES 256
+#endif
 
 enum
 {
@@ -68,14 +77,19 @@ typedef struct
    bool include_compressed;
 } menu_dirwalk_ident_t;
 
-/* State a background walk task owns exclusively while it runs.  The
- * handler (worker thread under a threaded queue) touches only this;
- * hand-off back to the module happens in the completion callback,
- * which the task queue always runs on the main thread. */
+/* The handler owns enumeration. An immutable preview is published
+ * atomically; retirement follows the main-thread completion callback. */
 typedef struct
 {
    dir_list_iter_t *iter;           /* NULL for a sort-only task */
+#ifdef HAVE_SMBCLIENT
+   struct smb_discovery *discovery;
+   char *request_dir, *request_ext;
+#endif
    struct string_list *list;
+#ifdef RETRO_ATOMIC_HAS_PTR
+   retro_atomic_ptr_t preview;
+#endif
    dir_list_sort_cmp_t cmp;         /* NULL when sort_mode is NONE */
    struct string_list_elem *scratch;
    size_t run_pos;                  /* SORT_RUNS: next run start */
@@ -84,10 +98,20 @@ typedef struct
    size_t a_pos;                    /* SORT_MERGE: intra-merge cursors */
    size_t b_pos;
    size_t o_pos;
+   size_t sort_shift;               /* dir_list_sort_shift() while sorting */
    unsigned phase;
    unsigned sort_mode;
    unsigned tag;
    unsigned generation;
+#ifdef RETRO_ATOMIC_HAS_PTR
+   bool preview_sent;              /* worker only */
+   bool preview_notified;          /* main thread only */
+#endif
+#ifdef HAVE_SMBCLIENT
+   bool discover;
+   bool open_pending;
+   bool include_dirs, include_hidden, include_compressed;
+#endif
    bool src_is_scratch;             /* which buffer holds the runs */
    bool ok;
 } menu_dirwalk_task_state_t;
@@ -102,6 +126,7 @@ static struct
    unsigned generation;             /* stale-completion guard */
    bool have_ident;
    bool ready;
+   bool preview_active;
 } dirwalk_st;
 
 static void menu_dirwalk_ident_clear(menu_dirwalk_ident_t *ident)
@@ -183,6 +208,9 @@ static bool menu_dirwalk_sort_begin(menu_dirwalk_task_state_t *state)
       return true;
    }
 
+   /* The folder path every entry shares is left out of the compares
+    * until the sort ends */
+   state->sort_shift    = dir_list_sort_shift(state->list);
    state->phase         = MENU_DIRWALK_PHASE_SORT_RUNS;
    state->run_pos       = 0;
    state->width         = 0;
@@ -212,7 +240,12 @@ static bool menu_dirwalk_sort_step(menu_dirwalk_task_state_t *state,
             return false;
       }
       if (n <= MENU_DIRWALK_SORT_RUN)
-         return true;   /* single run: already fully ordered */
+      {
+         /* single run: already fully ordered */
+         dir_list_sort_unshift(state->list, state->sort_shift);
+         state->sort_shift = 0;
+         return true;
+      }
       state->phase     = MENU_DIRWALK_PHASE_SORT_MERGE;
       state->width     = MENU_DIRWALK_SORT_RUN;
       state->pair_base = 0;
@@ -283,6 +316,8 @@ static bool menu_dirwalk_sort_step(menu_dirwalk_task_state_t *state,
       {
          if (state->src_is_scratch)
             memcpy(elems, state->scratch, n * sizeof(*elems));
+         dir_list_sort_unshift(state->list, state->sort_shift);
+         state->sort_shift = 0;
          return true;
       }
 
@@ -295,7 +330,42 @@ static bool menu_dirwalk_sort_step(menu_dirwalk_task_state_t *state,
 /* Background walk task                                               */
 /* ------------------------------------------------------------------ */
 
-static void menu_dirwalk_task_handler(retro_task_t *task)
+static bool menu_dirwalk_task_alive(void *userdata)
+{
+   retro_task_t *task = (retro_task_t*)userdata;
+   if (task_get_flags(task) & RETRO_TASK_FLG_CANCELLED)
+      return false;
+#ifdef RETRO_ATOMIC_HAS_PTR
+   {
+      menu_dirwalk_task_state_t *state = (menu_dirwalk_task_state_t*)task->state;
+      if (state->tag == MENU_DIRWALK_TAG_FILEBROWSER_PROGRESSIVE
+            && !state->preview_sent
+            && state->list->size >= MENU_DIRWALK_PREVIEW_ENTRIES)
+      {
+         struct string_list *preview;
+         size_t count = MENU_DIRWALK_PREVIEW_ENTRIES;
+         state->preview_sent = true;
+         preview = (struct string_list*)malloc(sizeof(*preview)
+               + count * sizeof(*preview->elems));
+         if (preview)
+         {
+            preview->elems = (struct string_list_elem*)(preview + 1);
+            preview->size = count;
+            preview->cap = 0;
+            /* Strings belong to the task until its main-thread callback.
+             * Elements need a snapshot: the worker reallocates and sorts. */
+            memcpy(preview->elems, state->list->elems,
+                  count * sizeof(*preview->elems));
+            menu_dirwalk_sort(preview, state->sort_mode);
+            retro_atomic_store_release_ptr(&state->preview, preview);
+         }
+      }
+   }
+#endif
+   return true;
+}
+
+static void menu_dirwalk_task_run(retro_task_t *task)
 {
    menu_dirwalk_task_state_t *state = NULL;
    int r;
@@ -311,16 +381,80 @@ static void menu_dirwalk_task_handler(retro_task_t *task)
       return;
    }
 
+#ifdef HAVE_SMBCLIENT
+   if (state->open_pending)
+   {
+      state->open_pending = false;
+      state->iter = dir_list_iter_new(state->request_dir, state->request_ext,
+            state->include_dirs, state->include_hidden, state->include_compressed,
+            false, state->list);
+      free(state->request_dir);
+      free(state->request_ext);
+      state->request_dir = state->request_ext = NULL;
+      if (!state->iter)
+      {
+         task_set_flags(task, RETRO_TASK_FLG_FINISHED, true);
+         return;
+      }
+   }
+   if (state->discover)
+   {
+      /* External discovery has a protocol deadline; sample it on this
+       * scheduled task, never wait on the menu's request/render path. */
+      retro_time_t now = cpu_features_get_time_usec();
+      if (!state->discovery)
+         state->discovery = smb_discovery_new();
+      if (!state->discovery)
+      {
+         task_set_flags(task, RETRO_TASK_FLG_FINISHED, true);
+         return;
+      }
+      if (!smb_discovery_poll(state->discovery, (uint64_t)now))
+      {
+         task->when = now + 10000;
+         return;
+      }
+      {
+         unsigned i, count = smb_discovery_count(state->discovery);
+         union string_list_elem_attr attr;
+         attr.i = RARCH_DIRECTORY;
+         state->ok = true;
+         for (i = 0; i < count; i++)
+         {
+            char path[64];
+            strlcpy_lit(path, "smb://", sizeof(path));
+            strlcat(path, smb_discovery_host(state->discovery, i), sizeof(path));
+            if (!string_list_append(state->list, path, attr))
+            {
+               state->ok = false;
+               break;
+            }
+         }
+         menu_dirwalk_sort(state->list, state->sort_mode);
+      }
+      task_set_flags(task, RETRO_TASK_FLG_FINISHED, true);
+      return;
+   }
+#endif
+
    if (task_queue_is_threaded())
    {
       /* Off the main thread: the shared window exists to protect
        * frame pacing, which a worker cannot hurt.  Run to the end,
        * one-shot sort included. */
-      r = state->iter ? dir_list_iter_step(state->iter, NULL, NULL) : 1;
-      if (r > 0)
+      r = state->iter ? dir_list_iter_step(state->iter,
+            menu_dirwalk_task_alive, task) : 1;
+      if (r > 0 && menu_dirwalk_task_alive(task))
       {
          menu_dirwalk_sort(state->list, state->sort_mode);
          state->ok = true;
+      }
+      else
+      {
+         /* Closing an unfinished SMB directory can itself wait for a
+          * reply. Keep that cleanup on the worker, not the UI callback. */
+         dir_list_iter_free(state->iter);
+         state->iter = NULL;
       }
       task_set_flags(task, RETRO_TASK_FLG_FINISHED, true);
       return;
@@ -367,6 +501,25 @@ static void menu_dirwalk_task_handler(retro_task_t *task)
    }
 }
 
+#ifdef HAVE_RETROSMB
+static bool menu_dirwalk_io_cancelled(void *userdata)
+{
+   return (task_get_flags((retro_task_t*)userdata)
+         & RETRO_TASK_FLG_CANCELLED) != 0;
+}
+#endif
+
+static void menu_dirwalk_task_handler(retro_task_t *task)
+{
+#ifdef HAVE_RETROSMB
+   smb_cancel_scope(menu_dirwalk_io_cancelled, task);
+#endif
+   menu_dirwalk_task_run(task);
+#ifdef HAVE_RETROSMB
+   smb_cancel_scope(NULL, NULL);
+#endif
+}
+
 /* Main thread (task_queue_check runs callbacks there for both queue
  * implementations). */
 static void menu_dirwalk_task_callback(retro_task_t *task,
@@ -397,10 +550,12 @@ static void menu_dirwalk_task_callback(retro_task_t *task,
       dirwalk_st.ready     = true;
    }
    else
-      /* The walk failed mid-flight.  Drop the identity so the
-       * refresh-triggered re-request starts over (and can fail fast
-       * into the caller's error path). */
-      menu_dirwalk_ident_clear(&dirwalk_st.ident);
+   {
+      /* Publish the failure for the refresh-triggered request to consume.
+       * Restarting here would loop forever on an unreachable SMB server. */
+      dirwalk_st.done_list = NULL;
+      dirwalk_st.ready = true;
+   }
 
    if (dirwalk_st.refresh_cb)
       dirwalk_st.refresh_cb(state->tag);
@@ -416,10 +571,32 @@ static void menu_dirwalk_task_free(retro_task_t *task)
       return;
 
    dir_list_iter_free(state->iter);
+#ifdef HAVE_SMBCLIENT
+   smb_discovery_free(state->discovery);
+   free(state->request_dir);
+   free(state->request_ext);
+#endif
    if (state->list)
+   {
+      /* A merge pass stopped part way through writing back into the
+       * listing's own array leaves it half overwritten, some strings
+       * in it twice and some not at all; the pass's source, the
+       * scratch array, holds every one exactly once. */
+      if (     state->scratch
+            && state->phase == MENU_DIRWALK_PHASE_SORT_MERGE
+            && state->src_is_scratch)
+         memcpy(state->list->elems, state->scratch,
+               state->list->size * sizeof(*state->list->elems));
+      /* ...and a sort stopped part way, its strings moved past the
+       * folder path */
+      dir_list_sort_unshift(state->list, state->sort_shift);
       string_list_free(state->list);
+   }
    if (state->scratch)
       free(state->scratch);
+#ifdef RETRO_ATOMIC_HAS_PTR
+   free(retro_atomic_load_acquire_ptr(&state->preview));
+#endif
    free(state);
 }
 
@@ -442,6 +619,30 @@ static bool menu_dirwalk_task_push(dir_list_iter_t *iter,
    }
 
    state->iter       = iter;   /* NULL: sort-only task */
+#ifdef HAVE_SMBCLIENT
+   state->discover   = string_is_equal(dirwalk_st.ident.dir, "smb://");
+   /* A listing handed over to be sorted is not a share to open. */
+   if (!iter && !state->discover && !list->size && task_queue_is_threaded()
+         && string_starts_with(dirwalk_st.ident.dir, "smb://"))
+   {
+      /* Cancellation can free the main-thread identity while opendir is
+       * still running. The worker therefore owns its request snapshot. */
+      state->request_dir = strdup(dirwalk_st.ident.dir);
+      state->request_ext = dirwalk_st.ident.ext ? strdup(dirwalk_st.ident.ext) : NULL;
+      if (!state->request_dir || (dirwalk_st.ident.ext && !state->request_ext))
+      {
+         free(state->request_dir);
+         free(state->request_ext);
+         free(state);
+         free(task);
+         return false;
+      }
+      state->include_dirs = dirwalk_st.ident.include_dirs;
+      state->include_hidden = dirwalk_st.ident.include_hidden;
+      state->include_compressed = dirwalk_st.ident.include_compressed;
+      state->open_pending = true;
+   }
+#endif
    state->list       = list;
    state->cmp        = menu_dirwalk_cmp(sort_mode);
    state->phase      = MENU_DIRWALK_PHASE_WALK;
@@ -487,6 +688,7 @@ void menu_dirwalk_cancel(void)
       dirwalk_st.done_list = NULL;
    }
    dirwalk_st.ready = false;
+   dirwalk_st.preview_active = false;
 
    menu_dirwalk_ident_clear(&dirwalk_st.ident);
    dirwalk_st.have_ident = false;
@@ -495,6 +697,32 @@ void menu_dirwalk_cancel(void)
 bool menu_dirwalk_pending(void)
 {
    return (dirwalk_st.task != NULL) || dirwalk_st.ready;
+}
+
+void menu_dirwalk_poll(void)
+{
+#ifdef RETRO_ATOMIC_HAS_PTR
+   menu_dirwalk_task_state_t *state = dirwalk_st.task
+         ? (menu_dirwalk_task_state_t*)dirwalk_st.task->state : NULL;
+   if (state && !state->preview_notified
+         && retro_atomic_load_acquire_ptr(&state->preview))
+   {
+      state->preview_notified = true;
+      if (dirwalk_st.refresh_cb)
+         dirwalk_st.refresh_cb(state->tag);
+   }
+#endif
+}
+
+bool menu_dirwalk_preview_active(void)
+{
+   return dirwalk_st.preview_active;
+}
+
+size_t menu_dirwalk_result_size(void)
+{
+   return dirwalk_st.ready && dirwalk_st.done_list
+      ? dirwalk_st.done_list->size : 0;
 }
 
 void menu_dirwalk_set_refresh_cb(void (*cb)(unsigned tag))
@@ -529,12 +757,28 @@ enum menu_dirwalk_status menu_dirwalk_request(
          *out_list            = dirwalk_st.done_list;
          dirwalk_st.done_list = NULL;
          dirwalk_st.ready     = false;
+         dirwalk_st.preview_active = false;
          menu_dirwalk_ident_clear(&dirwalk_st.ident);
          dirwalk_st.have_ident = false;
-         return MENU_DIRWALK_DONE;
+         return *out_list ? MENU_DIRWALK_DONE : MENU_DIRWALK_FAILED;
       }
       if (dirwalk_st.task)
+      {
+#ifdef RETRO_ATOMIC_HAS_PTR
+         menu_dirwalk_task_state_t *state =
+               (menu_dirwalk_task_state_t*)dirwalk_st.task->state;
+         struct string_list *preview = (struct string_list*)
+               retro_atomic_load_acquire_ptr(&state->preview);
+         if (preview)
+         {
+            state->preview_notified = true;
+            dirwalk_st.preview_active = true;
+            *out_list = preview;
+            return MENU_DIRWALK_PREVIEW;
+         }
+#endif
          return MENU_DIRWALK_PENDING;
+      }
       /* Identity recorded but neither pending nor ready: the task
        * push failed last time.  Fall through and start over. */
    }
@@ -544,6 +788,14 @@ enum menu_dirwalk_status menu_dirwalk_request(
 
    if (!(list = string_list_new()))
       return MENU_DIRWALK_FAILED;
+
+#ifdef HAVE_SMBCLIENT
+   /* Even opendir waits for network replies. Discovery must start on
+    * the scheduled task, including with the non-threaded task queue. */
+   if (string_is_equal(dir, "smb://")
+         || (task_queue_is_threaded() && string_starts_with(dir, "smb://")))
+      goto defer;
+#endif
 
    /* NULL under the same condition dir_list_new() returns NULL:
     * unreadable directory (or allocation failure).  The caller's
@@ -585,6 +837,9 @@ enum menu_dirwalk_status menu_dirwalk_request(
       return MENU_DIRWALK_FAILED;
    }
 
+#ifdef HAVE_SMBCLIENT
+defer:
+#endif
    /* Too large for the window: record the identity and hand the
     * remaining work (walk and/or sort) to a task. */
    dirwalk_st.ident.dir                = strldup(dir, strlen(dir) + 1);
@@ -605,6 +860,82 @@ enum menu_dirwalk_status menu_dirwalk_request(
       menu_dirwalk_ident_clear(&dirwalk_st.ident);
       dirwalk_st.have_ident = false;
       return MENU_DIRWALK_FAILED;
+   }
+
+   return MENU_DIRWALK_PENDING;
+}
+
+enum menu_dirwalk_status menu_dirwalk_request_listing(
+      const char *dir, const char *ext,
+      enum menu_dirwalk_sort sort_mode, unsigned tag,
+      struct string_list *list, struct string_list **out_list)
+{
+   if (!dir || !*dir || !out_list)
+   {
+      if (list)
+         string_list_free(list);
+      return MENU_DIRWALK_FAILED;
+   }
+
+   if (   dirwalk_st.have_ident
+       && menu_dirwalk_ident_matches(&dirwalk_st.ident, dir, ext,
+            false, false, false, (unsigned)sort_mode, tag))
+   {
+      if (list)
+         string_list_free(list);
+      if (dirwalk_st.ready)
+      {
+         *out_list            = dirwalk_st.done_list;
+         dirwalk_st.done_list = NULL;
+         dirwalk_st.ready     = false;
+         menu_dirwalk_ident_clear(&dirwalk_st.ident);
+         dirwalk_st.have_ident = false;
+         return *out_list ? MENU_DIRWALK_DONE : MENU_DIRWALK_FAILED;
+      }
+      if (dirwalk_st.task)
+         return MENU_DIRWALK_PENDING;
+      /* The task push failed last time: the caller lists again. */
+      menu_dirwalk_ident_clear(&dirwalk_st.ident);
+      dirwalk_st.have_ident = false;
+      return MENU_DIRWALK_FAILED;
+   }
+
+   /* A probe for a listing nobody handed over: the caller reads it. */
+   if (!list)
+      return MENU_DIRWALK_FAILED;
+
+   menu_dirwalk_cancel();
+
+   /* The same split as a walk that fit its window: sorted on the spot
+    * up to the inline limit, the rest by the budgeted sort. */
+   if (   sort_mode == MENU_DIRWALK_SORT_NONE
+       || list->size <= MENU_DIRWALK_SORT_SYNC_MAX)
+   {
+      menu_dirwalk_sort(list, (unsigned)sort_mode);
+      *out_list = list;
+      return MENU_DIRWALK_DONE;
+   }
+
+   dirwalk_st.ident.dir                = strldup(dir, strlen(dir) + 1);
+   dirwalk_st.ident.ext                = (ext && *ext)
+         ? strldup(ext, strlen(ext) + 1) : NULL;
+   dirwalk_st.ident.include_dirs       = false;
+   dirwalk_st.ident.include_hidden     = false;
+   dirwalk_st.ident.include_compressed = false;
+   dirwalk_st.ident.sort_mode          = (unsigned)sort_mode;
+   dirwalk_st.ident.tag                = tag;
+   dirwalk_st.have_ident               = true;
+
+   if (   !dirwalk_st.ident.dir
+       || ((ext && *ext) && !dirwalk_st.ident.ext)
+       || !menu_dirwalk_task_push(NULL, list, (unsigned)sort_mode, tag))
+   {
+      menu_dirwalk_ident_clear(&dirwalk_st.ident);
+      dirwalk_st.have_ident = false;
+      /* Sorted here after all: a stall beats a lost listing. */
+      menu_dirwalk_sort(list, (unsigned)sort_mode);
+      *out_list = list;
+      return MENU_DIRWALK_DONE;
    }
 
    return MENU_DIRWALK_PENDING;

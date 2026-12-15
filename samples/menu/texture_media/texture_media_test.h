@@ -68,6 +68,7 @@ static bool test_hdr_import_matches(test_viewer_t *viewer, unsigned cll, unsigne
       &&surface->import.color.matrix==9;
 }
 
+#include "archive_image_test.h"
 static unsigned failures, uploads;
 static uint32_t uploaded_pixels;
 static bool native_gpu;
@@ -82,6 +83,7 @@ static uintptr_t memory_texture(void *video, void *data, bool threaded,
    size_t i;
    (void)video; (void)threaded; (void)filter;
    if (!image || !image->pixels || !image->width || !image->height) return 0;
+   media_archive_upload_hash = media_archive_hash(image->pixels, (size_t)image->width * image->height * 4);
    for (i=0;i<(size_t)image->width*image->height;i++) uploaded_pixels|=image->pixels[i];
    return ++uploads;
 }
@@ -93,7 +95,8 @@ static void render(struct menu_state *menu_st)
    unsigned dims=native_gpu?video_driver_get_ui_dims():VIDEO_SCALE_PACK(640,480);
    if(native_gpu)menu_st->current_time_us=cpu_features_get_time_usec();
    else menu_st->current_time_us+=1000;
-   if(native_gpu)gfx_animation_update(menu_st->current_time_us,false,1.0f,dims);
+   if(native_gpu || getenv("MEDIA_TEST_MUSIC_ART"))
+      gfx_animation_update(menu_st->current_time_us,false,1.0f,dims);
    menu_st->driver_ctx->render(menu_st->userdata,dims,false);
    if(native_gpu)
    {
@@ -115,12 +118,31 @@ static void render_subtitles(struct menu_state *menu_st)
    if (!native_gpu)
    {
       test_viewer_t *viewer = (test_viewer_t*)menu_st->userdata;
+      menu_media_controls_frame(&viewer->media);
       menu_media_controls_draw(&viewer->media, disp_get_ptr(), NULL,
             VIDEO_SCALE_PACK(640, 480), NULL);
    }
 }
 
 #include "native_media_capture.h"
+static uint32_t test_archive_picture(struct menu_state *menu_st)
+{
+   test_viewer_t *v = (test_viewer_t*)menu_st->userdata;
+   gfx_thumbnail_t *thumbnail = test_thumbnail(v);
+   uint32_t hash = 0;
+#if !defined(TEST_MATERIALUI)
+   const char *path = menu_st->thumbnail_path_data->content_path;
+   thumbnail = gfx_thumbnail_has_file(&v->thumbnails.left, path)
+      ? &v->thumbnails.left : &v->thumbnails.right;
+   if (!gfx_thumbnail_has_file(thumbnail, path)) return 0;
+#endif
+   if (retro_atomic_load_acquire_int(&thumbnail->status) == GFX_THUMBNAIL_STATUS_MISSING) return UINT32_MAX;
+   if (!test_showing(v) || (native_gpu && !test_fade_ready(v)) || !thumbnail->texture
+         || retro_atomic_load_acquire_int(&thumbnail->status) != GFX_THUMBNAIL_STATUS_AVAILABLE) return 0;
+   if (native_gpu) return media_native_capture(&hash, -1) ? hash : 0;
+   return media_archive_upload_hash;
+}
+
 #include "shader_media_test.h"
 #include "win32_modal_test.h"
 #include "subtitle_media_test.h"
@@ -129,8 +151,10 @@ static void render_subtitles(struct menu_state *menu_st)
 #include "folder_playback_test.h"
 #include "external_settings_test.h"
 #include "media_cadence_test.h"
+#include "statusbars_test.h"
 #include "wallpaper_pick_test.h"
 #include "history_image_test.h"
+#include "mixed_navigation_test.h"
 #ifdef _WIN32
 static bool test_current_visible(struct menu_state *menu_st)
 {
@@ -156,6 +180,19 @@ static bool test_current_target(struct menu_state *menu_st,
    return target->user && target->state;
 }
 
+#ifdef MEDIA_TEST_MUSIC
+static bool test_music_art_ready(struct menu_state *menu_st)
+{
+   test_viewer_t *v = (test_viewer_t*)menu_st->userdata;
+   gfx_thumbnail_t *t = test_thumbnail(v);
+#if !defined(TEST_MATERIALUI) && !defined(TEST_XMB)
+   /* Null video has no frame callback to publish bar visibility. */
+   if (!native_gpu)
+      v->show_thumbnail_bar = (v->flags & OZONE_FLAG_WANT_THUMBNAIL_BAR) != 0;
+#endif
+   return !test_showing(v) && t->texture && !t->music_player && !t->anim_sess;
+}
+#endif
 #include "music_media_test.h"
 
 static int test_folder_stage(void *data)
@@ -326,13 +363,21 @@ int main(int argc,char **argv)
    video=video_state_get_ptr();old_poke=video->poke;
    if(!native_gpu)
    { poke.load_texture=memory_texture;poke.unload_texture=memory_unload;video->poke=&poke; }
+   if (getenv("MEDIA_TEST_ARCHIVE_IMAGES"))
+   {
+#if defined(TEST_OZONE)
+      viewer->flags &= ~OZONE_FLAG_CURSOR_IN_SIDEBAR;
+#endif
+      CHECK("ZIP image navigation", media_archive_images(menu_st, argv[1], render, test_archive_picture));
+      goto media_test_done;
+   }
    config_get_ptr()->bools.menu_thumbnail_preview_audio = getenv("MEDIA_TEST_MODAL_MODE") != NULL
       || getenv("MEDIA_TEST_AUDIO_TRACKS") != NULL;
 #ifdef MEDIA_TEST_MUSIC
    if (getenv("MEDIA_TEST_MUSIC"))
    {
       CHECK("music visualizer uses existing menu audio", media_test_music(menu_st,
-               argv[1], render, test_current_target));
+               argv[1], render, test_current_target, &viewer->media, test_music_art_ready));
       goto media_test_done;
    }
 #endif
@@ -343,7 +388,7 @@ int main(int argc,char **argv)
             media_history_image_check(menu_st, argv[1], directory,
                test_folder_shown, test_history_ready, test_history_image,
                test_history_tab,
-               render));
+               render, &viewer->media));
       video->poke = old_poke;
       main_exit(NULL);
       printf("history image: %u failure(s)\n", failures);
@@ -419,6 +464,7 @@ int main(int argc,char **argv)
          retro_sleep(1);
       }
       CHECK("opened file reaches internal fullscreen view", tick < 4000);
+      CHECK("fullscreen statusbar modes", media_statusbars_check(menu_st, &viewer->media, render));
       CHECK("fullscreen viewer title is the active filename",
             string_is_equal(viewer->fullscreen_thumbnail_label, path_basename(argv[1])));
       if (first_frame)
@@ -481,6 +527,12 @@ int main(int argc,char **argv)
                !IsZoomed(win32_get_window()) && test_showing(viewer));
       }
 #endif
+      if (image && getenv("MEDIA_TEST_STARTUP_WHEEL"))
+      {
+         CHECK("wheel navigation after image startup", media_startup_wheel_check(
+               menu_st, test_folder_shown, test_history_image, render));
+         goto media_test_done;
+      }
       if (image)
       {
          menu_ctx_pointer_t point;
@@ -581,6 +633,14 @@ int main(int argc,char **argv)
    }
    else CHECK("real movie pixels reach texture boundary",uploads&&uploaded_pixels);
    CHECK("browser media controls are reachable",viewer->media.controls.target.user==test_thumbnail(viewer));
+   CHECK("fullscreen statusbar modes", media_statusbars_check(menu_st, &viewer->media, render));
+   if (getenv("MEDIA_TEST_MIXED_NAVIGATION"))
+   {
+      CHECK("mixed media browsing", media_mixed_navigation_check(menu_st,
+            argv[1], &viewer->media, test_folder_shown, test_history_ready,
+            test_history_image, render));
+      goto media_test_done;
+   }
    if (getenv("MEDIA_TEST_CADENCE_HZ"))
    {
       CHECK("movie timestamps supply stable source cadence",

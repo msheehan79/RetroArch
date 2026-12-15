@@ -162,6 +162,8 @@ struct gl2
    struct gl_media_shader *media_shader;
    struct gl_media_pool *media_pool;
    unsigned media_pool_capabilities;
+   /* 1 << TEXTURE_GPU_FORMAT_BCn for each one uploadable as-is */
+   uint16_t texture_bc_formats;
    uintptr_t media_last_texture;
    uint64_t media_shader_frame;
    bool media_shader_enabled;
@@ -291,7 +293,6 @@ struct gl2
    struct video_tex_info prev_info[GFX_MAX_TEXTURES]; /* unsigned alignment */
    struct video_fbo_rect fbo_rect[GFX_MAX_SHADERS];   /* unsigned alignment */
 
-   char device_str[128];
 #ifdef HAVE_GL_TEXTURE_LEND
    gl_texture_lend_t *lend;
 #endif
@@ -306,6 +307,9 @@ struct gl2
 #endif
 #ifdef HAVE_GL_PLANAR
    gl_planar_t planar;
+#ifdef HAVE_GL_NVDEC
+   struct gl_nvdec *nvdec;
+#endif
    /* A movie frame shown in the core frame's place: converted from
     * the media core's planes, drawn until a core frame comes */
    GLuint movie_texture;

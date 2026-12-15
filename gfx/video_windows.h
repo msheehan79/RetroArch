@@ -346,7 +346,7 @@ typedef struct video_window_display
    bool is_private;
    /* A real panel or monitor: false for casts, and where unknown */
    bool physical;
-   /* A Presentation failed on it since the list last changed */
+   /* Cannot take a Presentation, or one failed since the list changed */
    bool refused;
    /* The platform's default display: Android's DEFAULT_DISPLAY */
    bool is_default;
@@ -451,6 +451,27 @@ typedef struct video_windows_hdr
    unsigned listed;
 } video_windows_hdr_t;
 
+/* Why the main window is on its display, as placement last decided */
+enum video_windows_reason
+{
+   VIDEO_WINDOWS_REASON_NONE = 0,
+   /* A game without a view map: Game Screen 1's display */
+   VIDEO_WINDOWS_REASON_MAPLESS,
+   /* A screen's display takes no Presentation */
+   VIDEO_WINDOWS_REASON_SCREEN_REFUSED,
+   /* The menu's display takes no Presentation */
+   VIDEO_WINDOWS_REASON_MENU_REFUSED,
+   /* The lowest shown screen's display */
+   VIDEO_WINDOWS_REASON_SCREEN,
+   /* No screen shown: the menu's display */
+   VIDEO_WINDOWS_REASON_MENU,
+   /* The display wanted could not take RetroArch */
+   VIDEO_WINDOWS_REASON_UNABLE,
+   /* A list change moves nothing until the next start, close or
+    * setting change; never when RetroArch's window is fixed (the 3DS) */
+   VIDEO_WINDOWS_REASON_LISTED
+};
+
 /* Where the screens, the menu and the notifications go, by display
  * ordinal */
 typedef struct video_windows_route
@@ -496,6 +517,8 @@ typedef struct video_windows_route
    /* From video_windows_resolve(): @screens are those with a window of
     * their own, @target their monitors */
    bool monitors;
+   /* A video_windows_reason: why the main window is on its display */
+   uint8_t reason;
 } video_windows_route_t;
 
 #define VIDEO_WINDOWS_ORDINAL_BIT(o) \
@@ -513,6 +536,9 @@ typedef struct video_windows_host
    retro_time_t asked;
    /* The list's names and on/valid flags, hashed */
    unsigned names;
+   /* The menu's display, by platform id, which a list change holds it
+    * on; -1 for none */
+   int menu_id;
    /* The screens' and the menu's display settings, hashed */
    unsigned settings;
    /* A bit an ordinal, bit 0 for 1: refusals since the names last
@@ -538,6 +564,11 @@ typedef struct video_windows_host
    unsigned num_screens;
    bool switching;
    bool mapless;
+   /* The list changed since the last start, close or setting change;
+    * never set when RetroArch's window is fixed (the 3DS) */
+   bool listed;
+   /* Why the main window is on @host, a video_windows_reason */
+   uint8_t reason;
    /* What the last settled route was placed from: a frame with all of
     * it again keeps that route (video_windows_place()) */
    struct
@@ -926,19 +957,27 @@ typedef struct video_windows_held
    unsigned update;
 } video_windows_held_t;
 
-/* Window @w's values by the display it was made on: the Presentation's,
- * else on monitors held->made[w].monitor where known, else Video > HDR's.
+/* The display window @w was made on: the Presentation's, else on
+ * monitors held->made[w].monitor where known; 0 for none. Any thread. */
+static INLINE unsigned video_windows_held_ordinal(
+      const video_windows_frame_t *frame,
+      const video_windows_held_t *held, unsigned w)
+{
+   if (frame->display)
+      return held->display[w];
+   if (held->made_known & (1u << w))
+      return held->made[w].monitor;
+   return 0;
+}
+
+/* Window @w's values by the display it was made on, else Video > HDR's.
  * Any thread. */
 static INLINE const video_hdr_values_t *video_windows_held_hdr_values(
       const video_windows_frame_t *frame,
       const video_windows_held_t *held, unsigned w)
 {
-   unsigned ordinal = 0;
-   if (frame->display)
-      ordinal = held->display[w];
-   else if (held->made_known & (1u << w))
-      ordinal = held->made[w].monitor;
-   return video_windows_hdr_values(frame, ordinal);
+   return video_windows_hdr_values(frame,
+         video_windows_held_ordinal(frame, held, w));
 }
 
 /* @frame's ids with screens, UI layers or a keep, a bit an id: those

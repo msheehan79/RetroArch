@@ -208,20 +208,7 @@ static gfx_ctx_proc_t gfx_ctx_wgl_get_proc_address(const char *symbol)
 #if (defined(HAVE_OPENGL) || defined(HAVE_OPENGL1) || defined(HAVE_OPENGL_CORE)) && !defined(HAVE_OPENGLES)
 static bool wgl_has_extension(const char *ext, const char *exts)
 {
-   size_t _len;
-   if (!exts || !ext || *ext == '\0' || strchr(ext, ' '))
-      return false;
-   _len = strlen(ext);
-   {
-      const char *start;
-      for (start = exts; (start = strstr(start, ext)); start += _len)
-      {
-         if (   (start       == exts || start[-1]   == ' ')
-             && (start[_len] == ' '  || start[_len] == '\0'))
-            return true;
-      }
-   }
-   return false;
+   return string_has_token(exts, ' ', ext);
 }
 
 void create_gl_context(HWND hwnd, bool *quit)
@@ -454,6 +441,17 @@ void create_gl_context(HWND hwnd, bool *quit)
                VIDEO_FLAG_HDR_SUPPORT | VIDEO_FLAG_SCRGB_SUPPORT,
                VIDEO_FLAG_HDR10_SUPPORT);
          RARCH_LOG("[WGL] Display is in HDR mode; HDR settings available (scRGB).\n");
+      }
+      /* After the flags above: an Off ask's reason reads them */
+      {
+         unsigned made_mode = win32_backbuffer_is_scrgb() ? 2 : 0;
+         unsigned asked     = video_driver_hdr_main_mode();
+         video_driver_set_hdr_main_outcome(video_hdr_outcome_table(
+               made_mode, asked, 2, 2, video_hdr_outcome_why(asked
+                  ? made_mode == 2
+                  : (video_driver_get_disp_flags()
+                     & VIDEO_FLAG_HDR_SUPPORT) != 0,
+                  video_driver_hdr_display())));
       }
 #endif
    }

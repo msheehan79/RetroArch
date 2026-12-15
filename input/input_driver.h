@@ -312,7 +312,12 @@ struct bsv_movie
    uint8_t *ckpt_scratch[3];
    size_t ckpt_scratch_cap[3];
 
+   /* superblock_seq describes the state held in cur_save (playback
+    * decodes into it) or in last_save (recording compares against
+    * it): unchanged superblocks are then reused without copying,
+    * rescanning or comparing their blocks. */
    bool cur_save_valid;
+   bool last_save_valid;
    bool ckpt_lent;
 };
 
@@ -775,6 +780,10 @@ typedef struct
    /* When the devices were last read, on cpu_features_get_time_usec()'s
     * clock; 0 while nothing asks for it. See input_driver_poll(). */
    retro_time_t poll_time_us;
+   /* The run loop's clock reading for the iteration, as input was
+    * collected: what is timed in the collection and the hold that
+    * follows it go by this, not a clock read of their own. */
+   retro_time_t collect_time_us;
    /* The input driver left running across a video driver restart, from
     * the video driver's teardown until its start-up hands it back.
     * input_driver_keep_for_video_restart(). */
@@ -1796,7 +1805,10 @@ unsigned input_pointer_capture_reasons(void);
  * shown has a menu button of its own. A thumb resting on two overlay
  * buttons otherwise opens the menu by accident, on an overlay that
  * has a button for that anyway (issue #19472). An overlay with no
- * menu button is left alone: the combination is its only way in. */
+ * menu button is left alone: the combination is its only way in.
+ * input_overlay_menu_combo_only() names those buttons, read in place;
+ * the gate takes them out. */
+uint16_t input_overlay_menu_combo_only(const input_bits_t *bits);
 void input_driver_menu_combo_source_gate(input_bits_t *bits);
 
 /* What kind of window a video driver put up, for the input driver that
@@ -1895,6 +1907,16 @@ void input_pad_connect(unsigned port, input_device_driver_t *driver);
  **/
 void input_keyboard_event(bool down, unsigned code, uint32_t character,
       uint16_t mod, unsigned device);
+
+/* Text an IME has committed, for the line being typed, from any thread:
+ * input_keyboard_text_claim() gives room for INPUT_TEXT_SLOT_UNITS
+ * units of UTF-16 (input_text_slots.h), or NULL if there is none just
+ * now; the text is written there and handed over with
+ * input_keyboard_text_commit(), as many units as were written - none
+ * gives the room back. It goes in the line where the keys typed before
+ * it went, in place of any composition shown there. */
+uint16_t *input_keyboard_text_claim(unsigned *slot);
+void input_keyboard_text_commit(unsigned slot, size_t units);
 
 /* A key for the core's keyboard callback, on the frontend's thread,
  * after the frontend has had it. @replayed is set for a key a replay

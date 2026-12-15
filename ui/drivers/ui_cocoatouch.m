@@ -648,9 +648,29 @@ API_AVAILABLE(ios(13.0), tvos(13.0))
 @implementation RetroArchSceneDelegate
 
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)connectionOptions {
-   RetroArch_iOS *app = [RetroArch_iOS get];
-   app.window.windowScene = (UIWindowScene *)scene;
-   app.window.frame = ((UIWindowScene *)scene).coordinateSpace.bounds;
+   RetroArch_iOS *app      = [RetroArch_iOS get];
+   UIWindowScene *ws       = (UIWindowScene *)scene;
+   UIWindow      *previous = app.window;
+
+   /* The window made at launch, before any scene existed, does not
+    * follow the scene's interface orientation: in landscape it still
+    * reports the portrait safe area (a bar across the top, nothing
+    * clear at the sides). Give the scene a window of its own and move
+    * the game view onto it, so what was running carries over; the
+    * same happens when the scene reconnects with a new window scene. */
+   if (!previous || previous.windowScene != ws)
+   {
+      UIViewController *root = previous ? previous.rootViewController : nil;
+      UIWindow         *win  = [[UIWindow alloc] initWithWindowScene:ws];
+      RARCH_AUTORELEASE(win);
+      if (previous)
+      {
+         previous.rootViewController = nil;
+         previous.hidden             = YES;
+      }
+      win.rootViewController = root;
+      app.window             = win;
+   }
    [app.window makeKeyAndVisible];
 
    /* A URL that launched the app comes here, not to
@@ -839,11 +859,21 @@ static CGFloat cocoa_margin_points(float percent, CGFloat extent, CGFloat scale)
 - (void)layoutRenderView
 {
    CGRect bounds;
+   UIEdgeInsets safe;
    CGFloat scale, left, right, top, bottom;
    settings_t *settings = config_get_ptr();
+   CocoaView *cv        = [CocoaView get];
    if (!_renderView || !settings)
       return;
-   bounds = [CocoaView get].view.bounds;
+   /* The root view fills the window; the render view keeps clear of
+    * the notch / Dynamic Island, and the screen margins are taken
+    * from what is left */
+   bounds = cv.view.bounds;
+   safe   = [cv renderViewSafeAreaInsets];
+   bounds.origin.x    += safe.left;
+   bounds.origin.y    += safe.top;
+   bounds.size.width  -= safe.left + safe.right;
+   bounds.size.height -= safe.top  + safe.bottom;
    if (bounds.size.width <= 0 || bounds.size.height <= 0)
       return;
    scale  = [_renderView contentScaleFactor];

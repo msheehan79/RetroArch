@@ -9,6 +9,10 @@
 #include "../../../menu/menu_media_browser.h"
 #include "../../../gfx/video_defines.h"
 #include "../../../configuration.h"
+#include "../../../paths.h"
+#include "../../../gfx/gfx_music_player.h"
+#include "../../../playlist.h"
+#include "../../../defaults.h"
 #include "../../../tasks/task_subtitle.h"
 
 static struct menu_state test_menu;
@@ -202,6 +206,35 @@ enum image_type_enum image_texture_get_type(const char *path)
    return IMAGE_TYPE_PNG;
 }
 
+#ifdef HAVE_AUDIOMIXER
+struct defaults g_defaults;
+bool path_is_valid(const char *path) { (void)path; abort(); return false; }
+const char *gfx_music_player_path(const gfx_music_player_t *p) { (void)p; abort(); return NULL; }
+playlist_t *playlist_get_cached(void) { return NULL; }
+char *playlist_get_conf_path(playlist_t *playlist) { (void)playlist; abort(); return NULL; }
+void playlist_get_index(playlist_t *playlist, size_t index, const struct playlist_entry **entry)
+{ (void)playlist; (void)index; (void)entry; abort(); }
+const char *path_basename(const char *path) { (void)path; abort(); return NULL; }
+size_t fill_pathname_basedir(char *out, const char *path, size_t size)
+{ (void)out; (void)path; (void)size; abort(); return 0; }
+const char *path_get_archive_delim(const char *path) { (void)path; abort(); return NULL; }
+const char *path_get_extension(const char *path)
+{
+   const char *dot = strrchr(path, '.');
+   return dot ? dot + 1 : "";
+}
+enum rarch_content_type path_is_media_type(const char *path)
+{
+   const char *ext = path_get_extension(path);
+   return !strcmp(ext, "flac") || !strcmp(ext, "wav") || !strcmp(ext, "mp3")
+      || !strcmp(ext, "aac") ? RARCH_CONTENT_MUSIC : RARCH_CONTENT_NONE;
+}
+bool audio_driver_mixer_extension_supported(const char *ext)
+{ return !strcmp(ext, "flac") || !strcmp(ext, "wav") || !strcmp(ext, "mp3"); }
+bool gfx_thumbnail_request_music_file(const char *path, gfx_thumbnail_t *t)
+{ (void)path; (void)t; if (!viewer_opening) abort(); viewer_requests++; return true; }
+#endif
+
 static unsigned navigations;
 static void navigated(void *user, bool scroll)
 {
@@ -254,6 +287,48 @@ static void folder_queue(void)
    test_menu.entries.list = NULL;
    test_menu.driver_ctx = NULL;
 }
+
+#ifdef HAVE_AUDIOMIXER
+static void music_folder_queue(void)
+{
+   menu_list_t lists;
+   file_list_t *selection[1], *stack[1];
+   menu_media_queue_t *queue;
+   memset(&lists, 0, sizeof(lists));
+   selection[0] = (file_list_t*)calloc(1, sizeof(file_list_t));
+   stack[0] = (file_list_t*)calloc(1, sizeof(file_list_t));
+   CHECK(selection[0] && stack[0]);
+   lists.selection_buf = selection; lists.selection_buf_size = 1;
+   lists.menu_stack = stack; lists.menu_stack_size = 1;
+   test_menu.entries.list = &lists;
+   test_settings.bools.multimedia_builtin_mediaplayer_enable = true;
+   CHECK(file_list_append(stack[0], "/album", "", FILE_TYPE_DIRECTORY, 0, 0));
+   CHECK(file_list_append(selection[0], "track10.flac", "", FILE_TYPE_MUSIC, 0, 0));
+   CHECK(file_list_append(selection[0], "track2.wav", "", FILE_TYPE_MUSIC, 0, 0));
+   CHECK(file_list_append(selection[0], "track1.mp3", "", FILE_TYPE_MUSIC, 0, 0));
+   CHECK(file_list_append(selection[0], "track3.mp4", "", FILE_TYPE_MOVIE, 0, 0));
+   CHECK(file_list_append(selection[0], "track4.flac", "", FILE_TYPE_DIRECTORY, 0, 0));
+   CHECK(file_list_append(selection[0], "track5.aac", "", FILE_TYPE_MUSIC, 0, 0));
+   test_menu.selection_ptr = 1;
+   queue = menu_media_queue_new(&test_menu);
+   CHECK(queue && menu_media_queue_directions(queue) == 3);
+   if (queue)
+   {
+      CHECK(menu_media_queue_step(queue, &test_menu, 1) && test_menu.selection_ptr == 0);
+      CHECK(menu_media_queue_directions(queue) == 1);
+      CHECK(!menu_media_queue_step(queue, &test_menu, 1));
+      CHECK(menu_media_queue_step(queue, &test_menu, -1) && test_menu.selection_ptr == 1);
+      CHECK(menu_media_queue_step(queue, &test_menu, -1) && test_menu.selection_ptr == 2);
+      CHECK(menu_media_queue_directions(queue) == 2);
+      CHECK(!menu_media_queue_step(queue, &test_menu, -1));
+      menu_media_queue_free(queue);
+   }
+   test_settings.bools.multimedia_builtin_mediaplayer_enable = false;
+   CHECK(!menu_media_queue_new(&test_menu));
+   file_list_free(selection[0]); file_list_free(stack[0]);
+   test_menu.entries.list = NULL;
+}
+#endif
 
 /* The viewer's title follows the file shown.  Ozone's viewer opened with
  * OK refreshed its title only when the fullscreen view had been asked for
@@ -482,6 +557,7 @@ static void menu_transport(void)
    menu_media_controls_update(m, &target, 640, 480, &pointer, 1012);
    quads = captions = 0;
    drawing = true;
+   menu_media_controls_frame(m);
    menu_media_controls_draw(m, NULL, NULL, VIDEO_SCALE_PACK(640,480), &font);
    drawing = false;
    CHECK(quads >= 9 && captions == 8);
@@ -489,6 +565,7 @@ static void menu_transport(void)
    menu_media_controls_cancel(m);
    CHECK(!menu_media_controls_release(m, (unsigned)x, (unsigned)y, 1013));
    drawing = true;
+   menu_media_controls_frame(m);
    menu_media_controls_draw(m, NULL, NULL, VIDEO_SCALE_PACK(640,480), &font);
    drawing = false;
    CHECK(quads == old_quads);
@@ -655,6 +732,7 @@ static void menu_preferences(void)
    CHECK(menu_media_controls_action(m, MENU_ACTION_RIGHT, 2));
    CHECK(f.last_seek == 12000000);
    drawing = true;
+   menu_media_controls_frame(m);
    menu_media_controls_draw(m, NULL, NULL, VIDEO_SCALE_PACK(640, 480), &font);
    drawing = false;
    CHECK(seek_captions == 3);
@@ -1236,6 +1314,7 @@ static void audio_toolbar(bool shaders)
       memset(&font, 0, sizeof(font));
       font.size = 20.0f;
       drawing = true;
+      menu_media_controls_frame(menu);
       menu_media_controls_draw(menu, NULL, NULL, VIDEO_SCALE_PACK(640, 480), &font);
       drawing = false;
       CHECK(audio_captions == 3);
@@ -1436,12 +1515,14 @@ static void subtitles_without_transport(void)
    gfx_media_subtitle_publish(&media->subtitle_mailbox, &view);
    before = captions;
    drawing = true;
+   menu_media_controls_frame(media);
    menu_media_controls_draw(media, NULL, NULL, VIDEO_SCALE_PACK(640, 480), &font);
    drawing = false;
    CHECK(!media->view.visible && captions == before + 2);
    gfx_media_subtitle_publish(&media->subtitle_mailbox, NULL);
    before = captions;
    drawing = true;
+   menu_media_controls_frame(media);
    menu_media_controls_draw(media, NULL, NULL, VIDEO_SCALE_PACK(640, 480), &font);
    drawing = false;
    CHECK(captions == before);
@@ -1568,6 +1649,149 @@ static void shader_toolbar(void)
    CHECK(controls.layout.button_count == 4 && controls.focus == 0);
 }
 
+static void media_panel_fill(void)
+{
+   menu_media_controls_t *m = (menu_media_controls_t*)calloc(1, sizeof(*m));
+   gfx_media_target_t target;
+   fake_player_t player;
+   unsigned mode;
+   int right;
+   CHECK(m != NULL); if (!m) return;
+   memset(&target, 0, sizeof(target)); memset(&player, 0, sizeof(player));
+   player.available = player.state.seekable = player.state.paused = true;
+   player.state.duration_us = 100000000;
+   target.user = &player; target.identity = &player;
+   target.state = fake_state; target.pause = fake_pause; target.seek = fake_seek;
+   m->fullscreen = true;
+   m->statusbar_width = 24; m->statusbar_height = 40;
+   for (mode = 1; mode <= 2; mode++)
+   {
+      const gfx_media_layout_t *layout = &m->controls.layout;
+      test_settings.uints.media_player_statusbars = mode;
+      menu_media_controls_update(m, &target, 640, 480, NULL, 1000);
+      if (mode == 1)
+      {
+         CHECK(layout->panel.x > 0);
+         CHECK(layout->panel.x + layout->panel.w < 640 - 24);
+         CHECK(layout->panel.y + layout->panel.h < 480 - 40);
+      }
+      else
+      {
+         CHECK(layout->panel.x == 0 && layout->panel.w == 640);
+         CHECK(layout->panel.y + layout->panel.h == 480);
+         CHECK(layout->timeline.x == 2 * (layout->unit / 3));
+         CHECK(layout->timeline.w == 640 - 2 * layout->timeline.x);
+         CHECK(layout->buttons[0].x > 0);
+         CHECK(layout->buttons[0].w <= 3 * layout->unit);
+         CHECK(layout->buttons[layout->button_count - 1].x
+               + layout->buttons[layout->button_count - 1].w < 640);
+      }
+   }
+   target.identity = m;
+   menu_media_controls_update(m, &target, 640, 480, NULL, 1001);
+   CHECK(m->controls.layout.panel.y + m->controls.layout.panel.h == 480);
+   CHECK(m->controls.layout.panel.x == 0 && m->controls.layout.panel.w == 640);
+   right = m->controls.layout.timeline.x + m->controls.layout.timeline.w - 1;
+   gfx_media_controls_pointer(&m->controls, right, m->controls.layout.timeline.y + 1,
+         false, true, 1002);
+   right = m->controls.layout.timeline.x + m->controls.layout.timeline.w - 1;
+   gfx_media_controls_pointer(&m->controls, right, m->controls.layout.timeline.y + 1,
+         true, true, 1003);
+   CHECK(m->controls.dragging);
+   CHECK(menu_media_controls_release(m, right, m->controls.layout.timeline.y + 1, 1004));
+   CHECK(player.seeks == 1 && player.last_seek > 99000000);
+   test_settings.uints.media_player_statusbars = 1;
+   menu_media_controls_update(m, &target, 640, 480, NULL, 1005);
+   CHECK(m->controls.layout.panel.y + m->controls.layout.panel.h < 440);
+   test_settings.uints.media_player_statusbars = 0;
+   menu_media_controls_cancel(m); free(m);
+}
+
+static void windowed_statusbars(void)
+{
+   menu_media_controls_t *m = (menu_media_controls_t*)calloc(1, sizeof(*m));
+   gfx_media_target_t target;
+   fake_player_t player;
+   unsigned mode, kind;
+   CHECK(m != NULL); if (!m) return;
+   memset(&target, 0, sizeof(target)); memset(&player, 0, sizeof(player));
+   player.available = true;
+   target.user = &player; target.identity = &player; target.state = fake_state;
+   test_settings.bools.media_player_statusbars_windowed_hide = true;
+   m->fullscreen = true;
+   for (kind = 0; kind < 3; kind++)
+   {
+      target.image = kind == 1;
+      for (mode = 0; mode < 3; mode++)
+      {
+         test_settings.uints.media_player_statusbars = mode;
+         test_settings.bools.video_fullscreen = false;
+         m->statusbars_activity = 1000;
+         menu_media_controls_update(m, kind == 2 ? NULL : &target, 640, 480, NULL, 1000);
+         CHECK(m->controls.statusbars_hidden == (mode != 1));
+         menu_media_controls_action(m, MENU_ACTION_INFO, 2000);
+         menu_media_controls_update(m, kind == 2 ? NULL : &target, 640, 480, NULL, 2000);
+         CHECK(m->controls.statusbars_hidden == (mode != 1));
+         test_settings.bools.video_fullscreen = true;
+         menu_media_controls_update(m, kind == 2 ? NULL : &target, 640, 480, NULL, 2001);
+         CHECK(m->controls.statusbars_hidden == (mode == 2));
+      }
+   }
+   test_settings.uints.media_player_statusbars = 0;
+   test_settings.bools.video_fullscreen = false;
+   test_settings.bools.media_player_statusbars_windowed_hide = false;
+   m->statusbars_activity = 3000;
+   menu_media_controls_update(m, NULL, 640, 480, NULL, 3000);
+   CHECK(!m->controls.statusbars_hidden);
+   menu_media_controls_update(m, NULL, 640, 480, NULL, 3003000);
+   CHECK(m->controls.statusbars_hidden);
+   menu_media_controls_cancel(m); free(m);
+}
+
+static void held_file_navigation(void)
+{
+   menu_media_controls_t *m = (menu_media_controls_t*)calloc(1, sizeof(*m));
+   gfx_media_target_t target;
+   fake_player_t player;
+   unsigned direction, kind;
+   static const enum menu_action actions[] = { MENU_ACTION_UP, MENU_ACTION_DOWN };
+   CHECK(m != NULL); if (!m) return;
+   memset(&target, 0, sizeof(target)); memset(&player, 0, sizeof(player));
+   player.available = player.state.seekable = true;
+   target.user = &player; target.identity = &player;
+   target.state = fake_state; target.pause = fake_pause; target.seek = fake_seek;
+   m->fullscreen = true;
+   for (kind = 0; kind < 3; kind++)
+   {
+      target.image = kind == 1;
+      menu_media_controls_update(m, kind == 2 ? NULL : &target, 640, 480, NULL, 1000);
+      for (direction = 0; direction < 2; direction++)
+      {
+         test_menu.scroll.steps = 7;
+         m->controls.row_focus = true;
+         m->controls.statusbars_hidden = true;
+         m->statusbars_activity = 100;
+         CHECK(!menu_media_controls_action(m, actions[direction], 2000));
+         CHECK(test_menu.scroll.steps == 1);
+         CHECK(!m->controls.row_focus);
+         CHECK(m->statusbars_activity == 100);
+         CHECK(!player.seeks && !player.pauses);
+      }
+   }
+   test_menu.scroll.steps = 0;
+   menu_media_controls_update(m, &target, 640, 480, NULL, 3000);
+   CHECK(menu_media_controls_action(m, MENU_ACTION_DOWN, 3001));
+   CHECK(m->controls.row_focus);
+   CHECK(menu_media_controls_action(m, MENU_ACTION_UP, 3002));
+   CHECK(!m->controls.row_focus);
+   m->fullscreen = false;
+   test_menu.scroll.steps = 1;
+   CHECK(menu_media_controls_action(m, MENU_ACTION_DOWN, 3003));
+   CHECK(m->controls.row_focus);
+   test_menu.scroll.steps = 0;
+   menu_media_controls_cancel(m); free(m);
+}
+
 static void image_navigation(void)
 {
    menu_media_controls_t *media = (menu_media_controls_t*)calloc(1, sizeof(*media));
@@ -1655,8 +1879,107 @@ cleanup:
    free(media);
 }
 
+static void statusbars(void)
+{
+   menu_media_controls_t *m = (menu_media_controls_t*)calloc(1, sizeof(*m));
+   menu_input_pointer_t pointer;
+   gfx_media_target_t target;
+   fake_player_t player;
+   unsigned kind;
+   CHECK(m != NULL);
+   if (!m) return;
+   memset(&pointer, 0, sizeof(pointer));
+   memset(&target, 0, sizeof(target));
+   /* A still picture has no transport target, but does have status bars. */
+   m->fullscreen = true;
+   test_settings.uints.media_player_statusbars = 0;
+   menu_media_controls_update(m, &target, 640, 480, NULL, 100);
+   CHECK(!m->controls.statusbars_hidden);
+   CHECK(!menu_media_controls_update(m, &target, 640, 480, NULL, 3000099));
+   CHECK(menu_media_controls_update(m, &target, 640, 480, NULL, 3000100));
+   menu_media_controls_frame(m);
+   CHECK(m->view.statusbars_hidden && !m->view.visible);
+   /* Image navigation must not wake hidden bars, with or without a
+    * shader toolbar target. These keys still belong to file navigation. */
+   for (kind = 0; kind < 2; kind++)
+   {
+      static const enum menu_action directions[] = {
+         MENU_ACTION_UP, MENU_ACTION_DOWN, MENU_ACTION_LEFT, MENU_ACTION_RIGHT
+      };
+      unsigned dir;
+      for (dir = 0; dir < sizeof(directions) / sizeof(directions[0]); dir++)
+      {
+         m->controls.target.user = kind ? m : NULL;
+         m->controls.target.image = kind != 0;
+         CHECK(!menu_media_controls_action(m, directions[dir], 4000000));
+         menu_media_controls_update(m, &target, 640, 480, NULL, 4000000);
+         CHECK(m->controls.statusbars_hidden);
+         CHECK(m->statusbars_activity == 100);
+      }
+   }
+   /* Other input still wakes the bars. */
+   menu_media_controls_action(m, MENU_ACTION_INFO, 4000000);
+   CHECK(menu_media_controls_update(m, &target, 640, 480, NULL, 4000000));
+   CHECK(!m->controls.statusbars_hidden);
+   menu_media_controls_update(m, &target, 640, 480, NULL, 7000000);
+   CHECK(m->controls.statusbars_hidden);
+   test_settings.uints.media_player_statusbars = 1;
+   menu_media_controls_update(m, &target, 640, 480, NULL, 8000000);
+   CHECK(!m->controls.statusbars_hidden);
+   menu_media_controls_update(m, &target, 640, 480, NULL, 80000000);
+   CHECK(!m->controls.statusbars_hidden);
+   test_settings.uints.media_player_statusbars = 2;
+   menu_media_controls_update(m, &target, 640, 480, NULL, 80000001);
+   CHECK(m->controls.statusbars_hidden);
+   menu_media_controls_action(m, MENU_ACTION_UP, 80000002);
+   menu_media_controls_update(m, &target, 640, 480, NULL, 80000002);
+   CHECK(m->controls.statusbars_hidden);
+   m->fullscreen = false;
+   menu_media_controls_update(m, &target, 640, 480, NULL, 80000003);
+   CHECK(!m->controls.statusbars_hidden);
+   test_settings.uints.media_player_statusbars = 0;
+   m->fullscreen = true;
+   pointer.type = MENU_POINTER_MOUSE;
+   pointer.pos = VIDEO_POS_PACK(100, 100);
+   menu_media_controls_update(m, &target, 640, 480, &pointer, 90000000);
+   menu_media_controls_update(m, &target, 640, 480, &pointer, 93000000);
+   CHECK(m->controls.statusbars_hidden); /* stationary mouse is idle */
+   pointer.pos = VIDEO_POS_PACK(101, 100);
+   menu_media_controls_update(m, &target, 640, 480, &pointer, 93000001);
+   CHECK(!m->controls.statusbars_hidden);
+   menu_media_controls_cancel(m);
+   CHECK(!m->statusbars_active);
+   /* Movies and music use the same policy even while paused. */
+   for (kind = 0; kind < 2; kind++)
+   {
+      memset(&player, 0, sizeof(player));
+      player.available = player.state.seekable = player.state.paused = true;
+      player.state.duration_us = 60000000;
+      target.user = &player;
+      target.identity = &player;
+      target.state = fake_state;
+      target.pause = fake_pause;
+      target.seek = fake_seek;
+      target.source_path = kind ? "music.flac" : "movie.mp4";
+      m->fullscreen = true;
+      menu_media_controls_update(m, &target, 640, 480, NULL, 100000000);
+      CHECK(!m->controls.statusbars_hidden);
+      menu_media_controls_update(m, &target, 640, 480, NULL, 103000000);
+      CHECK(m->controls.statusbars_hidden && m->controls.visible);
+      menu_media_controls_frame(m);
+      CHECK(m->view.statusbars_hidden && m->view.playback.paused);
+      /* Movie/music transport navigation keeps its normal wake behavior. */
+      menu_media_controls_action(m, MENU_ACTION_RIGHT, 103000001);
+      menu_media_controls_update(m, &target, 640, 480, NULL, 103000001);
+      CHECK(!m->controls.statusbars_hidden);
+      menu_media_controls_cancel(m);
+   }
+   free(m);
+}
+
 int main(void)
 {
+   statusbars();
    still_thumbnail_navigation();
    test_settings.uints.media_player_seek_seconds = 5;
    test_settings.uints.media_player_controls_timeout = 3;
@@ -1669,6 +1992,9 @@ int main(void)
    display_races();
 #endif
    folder_queue();
+#ifdef HAVE_AUDIOMIXER
+   music_folder_queue();
+#endif
    viewer_title();
    audio_toolbar(false);
    audio_toolbar(true);
@@ -1686,6 +2012,9 @@ int main(void)
    settings_button();
    shader_toolbar();
    image_navigation();
+   held_file_navigation();
+   windowed_statusbars();
+   media_panel_fill();
    context_resume();
 #ifdef HAVE_THREADS
    mailbox_races();

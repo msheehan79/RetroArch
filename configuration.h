@@ -266,6 +266,7 @@ typedef struct settings
       unsigned replay_checkpoint_interval;
       unsigned replay_max_keep;
       unsigned savestate_max_keep;
+      unsigned savestate_slot_size;
       unsigned save_compression_codec;
       unsigned network_cmd_port;
       unsigned mcp_server_port;
@@ -372,6 +373,7 @@ typedef struct settings
       unsigned menu_thumbnail_preview_threads;
       unsigned media_player_seek_seconds;
       unsigned media_player_controls_timeout;
+      unsigned media_player_statusbars;
       unsigned media_player_visualizer_resolution;
       unsigned menu_rgui_thumbnail_downscaler;
       unsigned menu_rgui_thumbnail_delay;
@@ -399,10 +401,15 @@ typedef struct settings
       unsigned menu_font_color_red;
       unsigned menu_font_color_green;
       unsigned menu_font_color_blue;
+      unsigned menu_changed_setting_color;
       unsigned menu_rgui_internal_upscale_level;
       unsigned menu_rgui_aspect_ratio;
       unsigned menu_rgui_aspect_ratio_lock;
       unsigned menu_rgui_particle_effect;
+      unsigned menu_pix16_button_style;
+      unsigned menu_pix16_transition;
+      unsigned menu_pix16_background;
+      unsigned menu_pix16_palette;
       unsigned menu_ticker_type;
       unsigned menu_scroll_delay;
       unsigned desktop_menu_view_type;
@@ -997,6 +1004,11 @@ typedef struct settings
       bool menu_rgui_full_width_layout;
       bool menu_rgui_transparency;
       bool menu_rgui_shadows;
+      bool menu_pix16_widescreen;
+      bool menu_pix16_boot_screen;
+      bool menu_pix16_start_screen;
+      bool menu_pix16_screen_asked;
+      bool menu_pix16_reduced_motion;
       bool menu_rgui_inline_thumbnails;
       bool menu_rgui_swap_thumbnails;
       bool menu_rgui_thumbnail_dither;
@@ -1173,6 +1185,7 @@ typedef struct settings
       bool media_player_continuous;
       bool media_player_crt_switch;
       bool media_player_refresh_rate;
+      bool media_player_statusbars_windowed_hide;
       bool media_player_subtitles;
       bool media_player_visualizer_lod;
 
@@ -1629,6 +1642,15 @@ typedef struct settings
    uint8_t flags;
 
 } settings_t;
+
+/* State slots run 0..999 at most; 'Save State: Slot Size' sets how
+ * many of them the hotkeys and the menu reach */
+#define SAVESTATE_SLOT_COUNT_MAX 1000
+/* A hand-edited 0 or a count past SAVESTATE_SLOT_COUNT_MAX reads as
+ * the maximum: the slot dropdown's date table has that many rows */
+#define SETTINGS_SAVESTATE_SLOT_SIZE(s) \
+   (((s)->uints.savestate_slot_size - 1u < SAVESTATE_SLOT_COUNT_MAX) \
+    ? (int)(s)->uints.savestate_slot_size : SAVESTATE_SLOT_COUNT_MAX)
 
 /**
  * config_get_default_camera:

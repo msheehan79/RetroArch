@@ -1689,6 +1689,9 @@ typedef struct
    wdmks_packet_t  packets[WDMKS_PACKETS];
    size_t          packet_bytes;
    unsigned char  *lend_packet;   /* the packet write_begin lent */
+   /* write_begin lent the mapped loop itself, at rt_write: the looped
+    * pin with no refill thread, where this thread owns the cursor */
+   bool            rt_lend_loop;
    unsigned        next;         /* the packet a write fills */
    unsigned        frame_bytes;
    unsigned        rate;
@@ -1722,7 +1725,7 @@ typedef struct
    /* Room the frontend may use past rt_ring_size, for a whole pass at
     * once (wdmks_set_pass_bytes); set and read by the frontend's
     * thread only, the ring's producer. */
-   size_t              rt_pass_room;
+   retro_atomic_size_t rt_pass_room;
    /* The raw ring room a parked wait_writable() needs, 0 for any: the
     * refill thread notifies only once it is there, so a frontend
     * waiting for a pass is not woken at every fragment to find too
@@ -2015,7 +2018,7 @@ static bool wdmks_rt_get_buffer(wdmks_t *w, size_t wanted)
     * a deficit nothing repays - every fourth pass short, for good.
     * With two, a pass can move the fragment and the deficit. */
    w->rt_ring_size = wdmks_rt_ring_bytes(w->rt_ahead);
-   w->rt_pass_room = 0;
+   retro_atomic_store_release_size(&w->rt_pass_room, 0);
    retro_atomic_size_init(&w->rt_want, 0);
    /* and a pass's worth on top, for set_pass_bytes() to allow */
    if (!retro_spsc_init_mirrored(&w->rt_ring, w->rt_ring_size
@@ -2760,7 +2763,8 @@ static void wdmks_rt_refill_thread(void *data)
  * (retro_spsc rounds capacity up to a power of two). */
 static size_t wdmks_rt_ring_room(wdmks_t *w)
 {
-   size_t excess = w->rt_ring.capacity - w->rt_ring_size - w->rt_pass_room;
+   size_t excess = w->rt_ring.capacity - w->rt_ring_size
+         - (size_t)retro_atomic_load_acquire_size(&w->rt_pass_room);
    size_t room   = retro_spsc_write_avail(&w->rt_ring);
    return room > excess ? room - excess : 0;
 }
@@ -3282,7 +3286,7 @@ static size_t wdmks_set_pass_bytes(void *data, size_t bytes)
    if (bytes > max)
       bytes = max;
    bytes   -= bytes % w->frame_bytes;
-   w->rt_pass_room = bytes;
+   retro_atomic_store_release_size(&w->rt_pass_room, bytes);
    return bytes;
 #else
    (void)data; (void)bytes;
@@ -3300,8 +3304,8 @@ static size_t wdmks_write_avail(void *data)
    {
       /* the ring as rate control knows it: without the pass room */
       size_t room = wdmks_rt_ring_room(w);
-      return wdmks_caller_bytes(w,
-            room > w->rt_pass_room ? room - w->rt_pass_room : 0);
+      size_t pass = (size_t)retro_atomic_load_acquire_size(&w->rt_pass_room);
+      return wdmks_caller_bytes(w, room > pass ? room - pass : 0);
    }
 #endif
    return wdmks_caller_bytes(w, w->stream.looped
@@ -3334,8 +3338,12 @@ static size_t wdmks_wait_writable(void *data, size_t len)
    cap = (w->stream.looped ? w->rt_ahead : w->packet_bytes * WDMKS_PACKETS) / 2;
 #ifdef HAVE_THREADS
    /* a whole pass, where the frontend was allowed one */
-   if (w->stream.looped && w->rt_thread && w->rt_pass_room > cap)
-      cap = w->rt_pass_room;
+   if (w->stream.looped && w->rt_thread)
+   {
+      size_t pass = (size_t)retro_atomic_load_acquire_size(&w->rt_pass_room);
+      if (pass > cap)
+         cap = pass;
+   }
 #endif
    if (len > cap)
       len = cap;
@@ -3360,7 +3368,8 @@ static size_t wdmks_wait_writable(void *data, size_t len)
           * published before the look below, so the refill thread's
           * notify, gated on it, cannot be missed. */
          retro_atomic_store_release_size(&w->rt_want,
-               len + (w->rt_ring.capacity - w->rt_ring_size - w->rt_pass_room));
+               len + (w->rt_ring.capacity - w->rt_ring_size
+                  - (size_t)retro_atomic_load_acquire_size(&w->rt_pass_room)));
          key = retro_eventcount_prepare_wait(&w->rt_park);
          if (   wdmks_rt_ring_room(w) >= len
              || !retro_atomic_load_acquire_int(&w->rt_run))
@@ -3942,6 +3951,35 @@ static size_t wdmks_write_begin(void *data, size_t len, void **region)
       *region        = p->data;
       return span;
    }
+   /* A looped pin the refill thread is not feeding (it could not be
+    * started, or there are no threads): wdmks_rt_write() would copy
+    * into the mapped loop at rt_write, on this thread, against room
+    * this thread samples - so the loop is lent there instead, up to
+    * its wrap. Not where the pin needs float made s32: the convert
+    * runs over the span at write_end, and until it has, the loop the
+    * hardware is playing would hold float bits; the copy puts only
+    * finished samples there. */
+   if (     w && w->stream.looped && !w->ac3 && !w->cvt && w->rt_buf
+         && w->stream.handle != INVALID_HANDLE_VALUE
+#ifdef HAVE_THREADS
+         && !w->rt_thread
+#endif
+         && !retro_atomic_load_acquire_int(&w->dead))
+   {
+      /* Sampling the register first: it may resync rt_write */
+      size_t room = wdmks_rt_free(w);
+      size_t span = w->rt_size - w->rt_write;
+      if (span > room)
+         span = room;
+      if (span > len)
+         span = len;
+      span -= span % w->frame_bytes;
+      if (!span)
+         return 0;
+      w->rt_lend_loop = true;
+      *region         = w->rt_buf + w->rt_write;
+      return span;
+   }
 #ifdef HAVE_THREADS
    if (     !w || !w->running || !w->stream.looped || !w->rt_thread
          || w->ac3 || retro_atomic_load_acquire_int(&w->dead))
@@ -3987,6 +4025,21 @@ static ssize_t wdmks_write_end(void *data, size_t len)
       if (!wdmks_packet_submit(w, &w->packets[w->next], len))
          return -1;
       w->next = (w->next + 1) % WDMKS_PACKETS;
+      return (ssize_t)len;
+   }
+   if (w->rt_lend_loop)
+   {
+      /* What wdmks_rt_write() does after its copy, the bytes already
+       * in place: visible to the hardware before the cursor moves */
+      w->rt_lend_loop = false;
+      len            -= len % w->frame_bytes;
+      if (!len)
+         return 0;
+      if (w->rt_barrier)
+         MemoryBarrier();
+      w->rt_write          = (w->rt_write + len) % w->rt_size;
+      w->rt_written_bytes += len;
+      w->rt_fed            = true;
       return (ssize_t)len;
    }
 #ifdef HAVE_THREADS

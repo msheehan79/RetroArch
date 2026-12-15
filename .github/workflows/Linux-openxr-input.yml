@@ -193,7 +193,7 @@ jobs:
     name: Desktop headset output with the in-tree loader
     runs-on: ubuntu-latest
     env:
-      APT_PKGS: build-essential pkg-config libgl1-mesa-dev libgles2-mesa-dev libegl1-mesa-dev libx11-dev libx11-xcb-dev libxext-dev libxcursor-dev libxi-dev libxfixes-dev libxrender-dev libxss-dev libxtst-dev libxrandr-dev libxinerama-dev libxxf86vm-dev libxv-dev libxkbcommon-dev libwayland-dev wayland-protocols libdrm-dev libgbm-dev libasound2-dev libpulse-dev libudev-dev libusb-1.0-0-dev libvulkan-dev libdbus-1-dev zlib1g-dev cmake ninja-build xvfb xauth openbox weston mesa-vulkan-drivers
+      APT_PKGS: build-essential pkg-config libgl1-mesa-dev libgles2-mesa-dev libegl1-mesa-dev libx11-dev libx11-xcb-dev libxext-dev libxcursor-dev libxi-dev libxfixes-dev libxrender-dev libxss-dev libxtst-dev libxrandr-dev libxinerama-dev libxxf86vm-dev libxv-dev libxkbcommon-dev libwayland-dev wayland-protocols libdrm-dev libgbm-dev libasound2-dev libpulse-dev libudev-dev libusb-1.0-0-dev libvulkan-dev libdbus-1-dev dbus zlib1g-dev cmake ninja-build xvfb xauth openbox weston mesa-vulkan-drivers
     timeout-minutes: 30
 
     steps:
@@ -262,6 +262,30 @@ jobs:
           set -eu
           xvfb-run -a python3 samples/settings/video_screens/sdl_x11_reparent.py \
             "$SDL3_SOURCE/src/video/x11/SDL_x11events.c"
+
+      - name: SDL3 audio lend (SDL 3.4, disk device)
+        shell: bash
+        working-directory: samples/audio/sdl3_lend
+        run: |
+          set -eu
+          # The SDL3 audio driver lends the frontend a ring of its own
+          # and hands each span to the stream by reference, through
+          # SDL_PutAudioStreamDataNoCopy - SDL 3.4, which the step
+          # above builds; samples-gfx's SDL3 jobs pin 3.2, where the
+          # driver keeps the copy and the test has nothing to run. Unbound
+          # streams read back by hand, then the real driver on SDL's
+          # disk device, its played file compared with what was lent.
+          make clean all SANITIZER=address,undefined
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+             LSAN_OPTIONS=suppressions=../../gfx/display_servers_sdl3_live/lsan.supp \
+             timeout 120 ./sdl3_lend_test
+          make clean all SANITIZER=thread
+          # Under a session bus, as SDL finds one on most desktops
+          dbus-run-session -- env \
+             TSAN_OPTIONS=halt_on_error=1:suppressions=$PWD/tsan.supp \
+             timeout 120 ./sdl3_lend_test
+          make clean
+          echo "[pass] sdl3_lend_test"
 
       - name: Build RetroArch with OpenXR
         shell: bash

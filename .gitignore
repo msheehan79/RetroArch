@@ -288,8 +288,11 @@ gfx/common/wayland/wlr-output-management-unstable-v1.c
 gfx/common/wayland/wlr-output-management-unstable-v1.h
 
 # samples/: built harness executables and objects. Each directory's
-# test is <dir>_test; nothing built there is source.
+# test is <dir>_test (a timing tool, <dir>_bench); nothing built there
+# is source.
 samples/**/*_test
+samples/**/*_bench
+!samples/**/*_bench/
 samples/tasks/pl_thumbnail_match/fixture/
 samples/gfx/gfx_thumbnail_anim/lookup-fixture/
 libretro-common/test/formats/rxml_oom_test
@@ -311,6 +314,7 @@ samples/gfx/slang_blob_reflect/slang_blob_reflect_check
 samples/gfx/rslc_image/pattern_core.so
 samples/gfx/rslc_image/pattern_core.dll
 samples/gfx/rslc_image/out/
+samples/runloop/frontend_overhead/link-hashes.*
 samples/**/*.o
 libretro-common/samples/**/*_test
 libretro-common/samples/**/*_test_*
@@ -419,6 +423,8 @@ samples/gfx/window_fit/window_fit_driver.h
 samples/input/wayland_locked_motion/locked_motion_driver.h
 samples/input/wayland_read_pipe/read_pipe_driver.h
 samples/tasks/core_load_check/core_path_driver.h
+samples/tasks/bsv_replay_init/core_key_event.inc
+samples/tasks/bsv_replay_init/netplay_bsv_*.inc
 
 # os/wiiu/slang host tool
 /os/wiiu/slang/slang-cafe
@@ -443,6 +449,7 @@ samples/runahead/lifetime/plain-no-threads/
 samples/runahead/lifetime/sanitized/
 samples/runahead/lifetime/sanitized-no-threads/
 samples/runahead/lifetime/windows/
+samples/link/harness/build*/
 /samples/gfx/pyrowave_gl/.pyrowave-shaders/
 /samples/gfx/pyrowave_metal/.metal-shaders/
 /samples/gfx/pyrowave_metal/.native/
@@ -466,3 +473,6 @@ samples/record/nvenc_frontend/resolve_fragment.c
 samples/gfx/gfx_thumbnail_preview/preview_audio_feed_test_ac3
 
 /samples/gfx/gfx_thumbnail_preview/preview_m4a_load.h
+
+/samples/menu/pix16_media/pix16_media_test
+/samples/menu/pix16_media/pix16_media_test.exe

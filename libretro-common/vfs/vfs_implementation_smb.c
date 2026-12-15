@@ -43,6 +43,10 @@
 
 #define SMB_PREFIX "smb://"
 
+#include "vfs_smb_discovery.h"
+
+#include "vfs_smb_discovery.h"
+
 #include <retro_atomic.h>
 #if defined(HAVE_THREADS) && !defined(HAVE_RETROSMB)
 #include <rthreads/rthreads.h>
@@ -109,6 +113,39 @@ void smb_ctx_free(struct smb2_context *ctx)
 
 #ifdef HAVE_RETROSMB
 #define smb_ctx_active(ctx)  smb2_context_active(ctx)
+#if !defined(HAVE_THREADS)
+#define SMB_CANCEL_TLS
+#elif defined(_MSC_VER)
+#define SMB_CANCEL_TLS __declspec(thread)
+#elif defined(__GNUC__) && (defined(_WIN32) || defined(__unix__) \
+      || defined(__APPLE__) || defined(__ANDROID__))
+#define SMB_CANCEL_TLS __thread
+#endif
+
+#ifdef SMB_CANCEL_TLS
+static SMB_CANCEL_TLS bool (*smb_cancel_cb)(void *);
+static SMB_CANCEL_TLS void *smb_cancel_data;
+#endif
+
+void smb_cancel_scope(bool (*cancelled)(void *), void *userdata)
+{
+#ifdef SMB_CANCEL_TLS
+   smb_cancel_cb = cancelled;
+   smb_cancel_data = userdata;
+#else
+   (void)cancelled;
+   (void)userdata;
+#endif
+}
+
+static void smb_bind_cancel(struct smb2_context *ctx)
+{
+#ifdef SMB_CANCEL_TLS
+   rsmb_set_cancel(SMB2_CTX(ctx), smb_cancel_cb, smb_cancel_data);
+#else
+   (void)ctx;
+#endif
+}
 #else
 /* Recent libsmb2 only lists server contexts as active. */
 #define smb_ctx_active(ctx)  ((intptr_t)smb2_get_fd(ctx) != -1)
@@ -395,6 +432,9 @@ static struct smb2_context *smb_connect_with(const struct smb_conn_key *key, int
       smb_note_error("out of memory", NULL);
       return NULL;
    }
+#ifdef HAVE_RETROSMB
+   smb_bind_cancel(ctx);
+#endif
    if (username)
       smb2_set_user(ctx, username);
    if (*key->password)
@@ -662,6 +702,15 @@ bool smb_init_cfg(const struct smb_settings *new_cfg)
    return true;
 }
 
+unsigned smb_settings_generation(void)
+{
+   vfs_cfg_hdr_t *h;
+   const struct smb_cfg_snap *snap = smb_cfg_enter(&h);
+   unsigned gen = snap ? (unsigned)snap->gen : 0;
+   smb_cfg_leave(h);
+   return gen;
+}
+
 /* No use is taken, as giving one back can close a retired pool's
  * connections; an entry rebuilt meanwhile gives at worst a stale code. */
 enum smb_failure smb_url_failure(const char *url)
@@ -775,6 +824,9 @@ static struct smb2_context *smb_take(const char *want_share, struct smb_slot **s
          }
          if (sl->ctx)
          {
+#ifdef HAVE_RETROSMB
+            smb_bind_cancel(sl->ctx);
+#endif
             *slot = sl;                  /* the slot keeps the use */
             smb_cfg_leave(h);
             return sl->ctx;
@@ -795,6 +847,10 @@ static struct smb2_context *smb_take(const char *want_share, struct smb_slot **s
 
 static void smb_give(struct smb2_context *ctx, struct smb_slot *slot)
 {
+#ifdef HAVE_RETROSMB
+   if (ctx)
+      rsmb_set_cancel(SMB2_CTX(ctx), NULL, NULL);
+#endif
    if (slot)
    {
       retro_atomic_store_release_int(&slot->busy, 0);
@@ -848,13 +904,12 @@ static void smb_drop(struct smb2_context *ctx, struct smb_slot *slot, bool dead)
       if (!slot)
          return;
       slot->ctx = NULL;
+      ctx = NULL;
    }
    smb_give(ctx, slot);
 }
 
-/* libsmb2 exposes share enumeration through the async API only, so the reply
- * is pumped here off a context of its own.  srvsvc requires IPC$, which is a
- * different tree connect to the one the pool holds. */
+/* Share enumeration borrows an exclusive IPC$ pool slot. */
 #ifndef HAVE_RETROSMB
 /* libsmb2 changed its share enumeration types in place (upstream
  * 48e2461, 2026-10-01): the srvsvc_* structures, SHARE_INFO_1 and
@@ -947,46 +1002,41 @@ static void smb_free_share_list(char **shares, unsigned count)
 static bool smb_enum_shares_with(const struct smb_settings *smb_cfg,
       char ***out, unsigned *out_count)
 {
-   struct rsmb_ctx   *ctx;
+   struct smb2_context *ctx;
+   struct smb_slot *slot;
    struct rsmb_share *list;
    char **shares;
    unsigned count = 0;
    int      n, i;
+   bool retried = false;
 
+   (void)smb_cfg;
    *out       = NULL;
    *out_count = 0;
 
-   if (!smb_cfg || !smb_cfg->server_address || !*smb_cfg->server_address)
-   {
-      smb_note_error("no SMB server set", NULL);
+   if (!network_init() || !(ctx = smb_take("IPC$", &slot)))
       return false;
-   }
-   if (!network_init() || !(ctx = rsmb_new()))
-   {
-      smb_note_error("share list: setup failed", NULL);
-      return false;
-   }
-   rsmb_set_credentials(ctx, smb_cfg->username, smb_cfg->password, smb_cfg->workgroup);
-   rsmb_set_timeout(ctx, smb_cfg->timeout ? smb_cfg->timeout : RETRO_SMB2_DEFAULT_CLIENT_TIMEOUT);
-   /* a ticket when a realm is configured and the mode allows it; the
-    * client falls back to NTLMSSP on its own */
-   if (smb_cfg->realm && *smb_cfg->realm && smb_cfg->auth_mode != RETRO_SMB2_SEC_NTLMSSP)
-      rsmb_set_kerberos(ctx, smb_cfg->realm, smb_cfg->kdc, 0);
-   if (rsmb_connect(ctx, smb_cfg->server_address, "IPC$") != 0)
-   {
-      smb_note_error("share list: connect to IPC$", rsmb_get_error(ctx));
-      rsmb_free(ctx);
-      return false;
-   }
    if (!(list = (struct rsmb_share*)calloc(256, sizeof(*list))))
    {
-      rsmb_free(ctx);
+      smb_give(ctx, slot);
       return false;
    }
-   n = rsmb_enum_shares(ctx, list, 256);
+retry:
+   n = rsmb_enum_shares(SMB2_CTX(ctx), list, 256);
    if (n <= 0)
-      smb_note_error("share list", rsmb_get_error(ctx));
-   rsmb_free(ctx);
+   {
+      smb_note_error("share list", smb2_get_error(ctx));
+      smb_drop(ctx, slot, true);
+      if (!retried)
+      {
+         retried = true;
+         if ((ctx = smb_take("IPC$", &slot)))
+            goto retry;
+      }
+      free(list);
+      return false;
+   }
+   smb_give(ctx, slot);
    if (n <= 0 || !(shares = (char**)calloc((size_t)n, sizeof(char*))))
    {
       free(list);
@@ -1026,6 +1076,8 @@ static bool smb_enum_shares_with(const struct smb_settings *smb_cfg,
 {
    struct smb_enum_state state;
    struct smb2_context *ctx;
+   struct smb_slot *slot;
+   bool retried = false;
    const smb_share_info1_t *info1;
    uint32_t entries;
    char **shares;
@@ -1036,70 +1088,26 @@ static bool smb_enum_shares_with(const struct smb_settings *smb_cfg,
    *out       = NULL;
    *out_count = 0;
 
-   if (!smb_cfg || !smb_cfg->server_address || !*smb_cfg->server_address)
-   {
-      smb_note_error("no SMB server set", NULL);
+   if (!network_init() || !(ctx = smb_take("IPC$", &slot)))
       return false;
-   }
-
-   if (!network_init() || !(ctx = smb_ctx_new()))
-   {
-      smb_note_error("share list: setup failed", NULL);
-      return false;
-   }
-
-   if (!(timeout = smb_cfg->timeout))
-      timeout = RETRO_SMB2_DEFAULT_CLIENT_TIMEOUT;
-
-   if (smb_cfg->username && *smb_cfg->username)
-      smb2_set_user(ctx, smb_cfg->username);
-   if (smb_cfg->password && *smb_cfg->password)
-      smb2_set_password(ctx, smb_cfg->password);
-   if (smb_cfg->workgroup && *smb_cfg->workgroup)
-      smb2_set_domain(ctx, smb_cfg->workgroup);
-   smb2_set_timeout(ctx, timeout);
-   {
-      int mode = smb_settled_mode(smb_cfg->server_address,
-            smb_cfg->username, (int)smb_cfg->auth_mode);
-      if (mode == RETRO_SMB2_SEC_UNDEFINED)
-         mode = RETRO_SMB2_SEC_NTLMSSP;
-      smb2_set_security_mode(ctx, mode);
-      smb2_set_authentication(ctx, mode);
-#ifdef HAVE_RETROSMB
-      smb2_set_kerberos(ctx, smb_cfg->realm, smb_cfg->kdc, 0);
-#endif
-   }
-
-   if (smb2_connect_share(ctx, smb_cfg->server_address, "IPC$",
-            smb_cfg->username) < 0)
-   {
-      smb_note_error("share list: connect to IPC$", smb2_get_error(ctx));
-      smb_ctx_free(ctx);
-      return false;
-   }
-
+   timeout = smb_cfg && smb_cfg->timeout
+         ? smb_cfg->timeout : RETRO_SMB2_DEFAULT_CLIENT_TIMEOUT;
+retry:
    memset(&state, 0, sizeof(state));
 
    if (smb2_share_enum_async(ctx, SMB_SHARE_LEVEL_1,
             smb_share_enum_cb, &state) != 0)
    {
       smb_note_error("share list", smb2_get_error(ctx));
-      smb2_disconnect_share(ctx);
-      smb_ctx_free(ctx);
-      return false;
+      goto failed;
    }
 
    if (smb_wait_for_reply(ctx, &state.finished, timeout) < 0
-         || state.status != 0
-         || !state.rep)
+         || state.status != 0 || !state.rep)
    {
       smb_note_error(state.finished ? "share list" : "share list: no reply",
             smb2_get_error(ctx));
-      if (state.rep)
-         smb2_free_data(ctx, state.rep);
-      smb2_disconnect_share(ctx);
-      smb_ctx_free(ctx);
-      return false;
+      goto failed;
    }
 
    info1   = SMB_REP_INFO1(state.rep);
@@ -1108,16 +1116,14 @@ static bool smb_enum_shares_with(const struct smb_settings *smb_cfg,
    if (!info1 || entries == 0)
    {
       smb2_free_data(ctx, state.rep);
-      smb2_disconnect_share(ctx);
-      smb_ctx_free(ctx);
+      smb_give(ctx, slot);
       return false;
    }
 
    if (!(shares = (char**)calloc(entries, sizeof(char*))))
    {
       smb2_free_data(ctx, state.rep);
-      smb2_disconnect_share(ctx);
-      smb_ctx_free(ctx);
+      smb_give(ctx, slot);
       return false;
    }
 
@@ -1146,8 +1152,7 @@ static bool smb_enum_shares_with(const struct smb_settings *smb_cfg,
    }
 
    smb2_free_data(ctx, state.rep);
-   smb2_disconnect_share(ctx);
-   smb_ctx_free(ctx);
+   smb_give(ctx, slot);
 
    if (count == 0)
    {
@@ -1159,6 +1164,19 @@ static bool smb_enum_shares_with(const struct smb_settings *smb_cfg,
    *out       = shares;
    *out_count = count;
    return true;
+
+failed:
+   if (state.rep)
+      smb2_free_data(ctx, state.rep);
+   /* Destroy pending callbacks while their stack-owned state is live. */
+   smb_drop(ctx, slot, true);
+   if (!retried)
+   {
+      retried = true;
+      if ((ctx = smb_take("IPC$", &slot)))
+         goto retry;
+   }
+   return false;
 }
 #endif
 
@@ -1843,12 +1861,20 @@ smb_dir_handle* retro_vfs_opendir_smb(const char *path, bool include_hidden)
 
    /* Nothing to resolve a path against: the listing is the set of shares
     * the server exports. */
-   if (!*share)
+   if (!*share || string_is_equal(path, SMB_PREFIX))
    {
       char **shares  = NULL;
       unsigned count = 0;
 
-      if (!smb_enum_shares(&shares, &count))
+      if (string_is_equal(path, SMB_PREFIX))
+      {
+         if (!smb_discover_servers(&shares, &count))
+         {
+            smb_note_error("SMB server discovery failed", NULL);
+            return NULL;
+         }
+      }
+      else if (!smb_enum_shares(&shares, &count))
          return NULL;
 
       if (!(handle = (smb_dir_handle*)malloc(sizeof(smb_dir_handle))))
@@ -1864,6 +1890,7 @@ smb_dir_handle* retro_vfs_opendir_smb(const char *path, bool include_hidden)
       handle->shares      = shares;
       handle->share_count = count;
       handle->share_index = 0;
+      handle->entry_valid = false;
       return handle;
    }
 
@@ -1913,6 +1940,7 @@ smb_dir_handle* retro_vfs_opendir_smb(const char *path, bool include_hidden)
    handle->shares      = NULL;
    handle->share_count = 0;
    handle->share_index = 0;
+   handle->entry_valid = false;
    return handle;
 }
 
@@ -1924,6 +1952,7 @@ struct smbc_dirent* retro_vfs_readdir_smb(smb_dir_handle* dh)
    if (!dh)
       return NULL;
    result = &dh->ent;
+   dh->entry_valid = false;
 
    if (dh->shares)
    {
@@ -1935,6 +1964,7 @@ struct smbc_dirent* retro_vfs_readdir_smb(smb_dir_handle* dh)
             sizeof(result->name));
       result->type = RETRO_SMB_DIRENT_DIR;
       result->size = 0;
+      dh->entry_valid = true;
 
       return result;
    }
@@ -1952,9 +1982,25 @@ struct smbc_dirent* retro_vfs_readdir_smb(smb_dir_handle* dh)
    result->type = (ent->st.smb2_type == SMB2_TYPE_DIRECTORY)
       ? RETRO_SMB_DIRENT_DIR
       : RETRO_SMB_DIRENT_FILE;
-   result->size = ent->st.smb2_size;
+   result->size = ent->st.smb2_size > (uint64_t)INT64_MAX
+         ? INT64_MAX : (int64_t)ent->st.smb2_size;
+   dh->mtime = ent->st.smb2_mtime > (uint64_t)INT64_MAX
+         ? INT64_MAX : (int64_t)ent->st.smb2_mtime;
+   dh->entry_valid = true;
 
    return result;
+}
+
+int retro_vfs_dirent_stat_smb(smb_dir_handle *dh, int64_t *size, int64_t *mtime)
+{
+   if (!dh || !dh->entry_valid)
+      return 0;
+   if (size)
+      *size = dh->ent.size;
+   if (mtime && !dh->shares)
+      *mtime = dh->mtime;
+   return RETRO_VFS_STAT_IS_VALID
+         | (dh->ent.type == RETRO_SMB_DIRENT_DIR ? RETRO_VFS_STAT_IS_DIRECTORY : 0);
 }
 
 int retro_vfs_closedir_smb(smb_dir_handle* dh)
@@ -1970,8 +2016,11 @@ int retro_vfs_closedir_smb(smb_dir_handle* dh)
    }
    if (!dh->ctx || !dh->dir)
       return -1;
-   /* a dead transport: the directory handle went with the session */
+   /* The built-in wrapper owns its directory allocation even after the
+    * transport closes. libsmb2 owns it as part of the session. */
+#ifndef HAVE_RETROSMB
    if (smb_ctx_active(dh->ctx))
+#endif
       smb2_closedir(dh->ctx, dh->dir);
    smb_give(dh->ctx, (struct smb_slot*)dh->slot);
    free(dh);
@@ -1989,8 +2038,8 @@ int retro_vfs_stat_smb(const char *path, int64_t *size)
 
    smb_effective_share(path, share, sizeof(share));
 
-   /* The server root, and every share reached from it, is a directory */
-   if (!*share)
+   /* The discovery root, server root and shares are directories. */
+   if (!*share || string_is_equal(path, SMB_PREFIX))
    {
       if (size)
          *size = 0;

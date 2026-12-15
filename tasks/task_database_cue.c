@@ -31,6 +31,7 @@
 #include <formats/xdvdfs.h>
 #include <formats/zar.h>
 #include <formats/wux.h>
+#include <zip/rzip_archive.h>
 #include <string/stdstring.h>
 #include "task_database_cue.h"
 
@@ -608,6 +609,101 @@ static uint32_t pbp_read_u32(const uint8_t *p)
          | ((uint32_t)p[3] << 24);
 }
 
+/* The product code a PARAM.SFO of @sfo_size bytes names, as the RDB
+ * keys it ("SCUS-94900"), into @s of @len bytes; 0 when it names none.
+ * Every offset the file gives is checked against @sfo_size before it
+ * is used, and nothing past @sfo_size is read: the buffer need not be
+ * NUL-terminated. */
+static int sfo_get_serial(const uint8_t *sfo, uint32_t sfo_size,
+      char *s, size_t len)
+{
+   uint32_t sfo_key_tbl;
+   uint32_t sfo_data_tbl;
+   uint32_t sfo_entries;
+   uint32_t i;
+
+   /* Verify '\0PSF' magic. */
+   if (     len < 11
+         || sfo_size < 0x14
+         || pbp_read_u32(sfo) != 0x46535000)
+      return 0;
+
+   sfo_key_tbl  = pbp_read_u32(sfo + 0x08);
+   sfo_data_tbl = pbp_read_u32(sfo + 0x0C);
+   sfo_entries  = pbp_read_u32(sfo + 0x10);
+   if (     sfo_key_tbl  >= sfo_size
+         || sfo_data_tbl >= sfo_size
+         || sfo_entries == 0
+         || sfo_entries  > 1024)
+      return 0;
+
+   /* The key table is sorted, so DISC_ID (PS1-Classics) is met before
+    * TITLE_ID (PSP, Vita); either is the product code the RDB keys. */
+   for (i = 0; i < sfo_entries; i++)
+   {
+      uint32_t idx = 0x14 + i * 0x10;
+      uint32_t koff;
+      uint32_t dlen;
+      uint32_t doff;
+      uint32_t key_room;
+      const uint8_t *key;
+      const uint8_t *val;
+
+      if (idx + 0x10 > sfo_size)
+         break;
+
+      koff = (uint32_t)sfo[idx] | ((uint32_t)sfo[idx + 1] << 8);
+      dlen = pbp_read_u32(sfo + idx + 0x04);
+      doff = pbp_read_u32(sfo + idx + 0x0C);
+
+      /* In subtractions, so that no offset the file gives can wrap
+       * past the end and back in */
+      if (     koff >= sfo_size - sfo_key_tbl
+            || doff >= sfo_size - sfo_data_tbl
+            || dlen >  sfo_size - sfo_data_tbl - doff)
+         continue;
+
+      key      = sfo + sfo_key_tbl + koff;
+      key_room = sfo_size - sfo_key_tbl - koff;
+
+      /* The key with its NUL, compared no further than the buffer */
+      if (     !(key_room >= sizeof("DISC_ID")
+                  && !memcmp(key, "DISC_ID", sizeof("DISC_ID")))
+            && !(key_room >= sizeof("TITLE_ID")
+                  && !memcmp(key, "TITLE_ID", sizeof("TITLE_ID"))))
+         continue;
+
+      /* dlen counts the trailing NUL for UTF8 SFO strings; require a
+       * sane product-code length (e.g. "SCUS94900" -> 9 + NUL). */
+      if (dlen < 9)
+         continue;
+
+      /* The 9-char product code (4 alpha + 5 digit), the separator put
+       * back: "SCUS94900" -> "SCUS-94900". Written straight into @s,
+       * whitespace dropped and a NUL ending it early, as the copy
+       * through string_remove_all_whitespace() did. */
+      {
+         size_t sfo_out = 0;
+         int    sfo_c;
+
+         val = sfo + sfo_data_tbl + doff;
+         for (sfo_c = 0; sfo_c < 10; sfo_c++)
+         {
+            char ch = sfo_c < 4 ? (char)val[sfo_c]
+                    : sfo_c == 4 ? '-' : (char)val[sfo_c - 1];
+            if (!ch)
+               break;
+            if (!ISSPACE((unsigned char)ch))
+               s[sfo_out++] = ch;
+         }
+         s[sfo_out] = '\0';
+      }
+      return 1;
+   }
+
+   return 0;
+}
+
 /* detect_pbp_game:
  *
  * PSP and PS1-Classic content is distributed as EBOOT.PBP. The disc
@@ -643,116 +739,157 @@ static uint32_t pbp_read_u32(const uint8_t *p)
 int detect_pbp_game(intfstream_t *fd, char *s, size_t len,
    const char *filename)
 {
-#define PBP_SFO_MAX 65536
-   uint8_t pbp_header[0x28];
-   uint8_t *sfo       = NULL;
+#define PBP_SFO_MAX  65536
+/* The PARAM.SFO follows the 0x28-byte header at once and runs to a few
+ * hundred bytes: one read of this much serves both in place. */
+#define PBP_READ_MAX 2048
+   uint8_t  pbp_buf[PBP_READ_MAX];
+   uint8_t *pbp_heap  = NULL;
+   const uint8_t *sfo;
+   int64_t  pbp_got;
    uint32_t sfo_off   = 0;
    uint32_t sfo_end   = 0;
    uint32_t sfo_size  = 0;
-   uint32_t key_tbl   = 0;
-   uint32_t data_tbl  = 0;
-   uint32_t entries   = 0;
-   uint32_t i;
-   char raw_id[16];
    int      found     = 0;
 
-   if (intfstream_read_at(fd, pbp_header, sizeof(pbp_header), 0)
-         != (int64_t)sizeof(pbp_header))
+   if ((pbp_got = intfstream_read_at(fd, pbp_buf, sizeof(pbp_buf), 0))
+         < 0x28)
       return 0;
 
    /* Verify '\0PBP' magic. */
-   if (pbp_read_u32(pbp_header) != 0x50425000)
+   if (pbp_read_u32(pbp_buf) != 0x50425000)
       return 0;
 
-   sfo_off = pbp_read_u32(pbp_header + 0x08);
-   sfo_end = pbp_read_u32(pbp_header + 0x0C);
+   sfo_off = pbp_read_u32(pbp_buf + 0x08);
+   sfo_end = pbp_read_u32(pbp_buf + 0x0C);
    if (sfo_end <= sfo_off)
       return 0;
    sfo_size = sfo_end - sfo_off;
    if (sfo_size < 0x14 || sfo_size > PBP_SFO_MAX)
       return 0;
 
-   sfo = (uint8_t*)malloc(sfo_size);
-   if (!sfo)
-      return 0;
-   if (intfstream_read_at(fd, sfo, sfo_size, (int64_t)sfo_off)
-         != (int64_t)sfo_size)
+   if ((uint64_t)sfo_end <= (uint64_t)pbp_got)
+      sfo = pbp_buf + sfo_off;
+   else
    {
-      free(sfo);
-      return 0;
+      if (!(pbp_heap = (uint8_t*)malloc(sfo_size)))
+         return 0;
+      if (intfstream_read_at(fd, pbp_heap, sfo_size, (int64_t)sfo_off)
+            != (int64_t)sfo_size)
+      {
+         free(pbp_heap);
+         return 0;
+      }
+      sfo = pbp_heap;
    }
 
-   /* Verify '\0PSF' magic. */
-   if (pbp_read_u32(sfo) != 0x46535000)
-   {
-      free(sfo);
-      return 0;
-   }
-
-   key_tbl  = pbp_read_u32(sfo + 0x08);
-   data_tbl = pbp_read_u32(sfo + 0x0C);
-   entries  = pbp_read_u32(sfo + 0x10);
-   if (     key_tbl  >= sfo_size
-         || data_tbl >= sfo_size
-         || entries == 0
-         || entries  > 1024)
-   {
-      free(sfo);
-      return 0;
-   }
-
-   /* First pass prefers DISC_ID (PS1-Classics), second pass falls
-    * back to TITLE_ID (PSP). DISC_ID matches the RDB serial form
-    * directly; TITLE_ID is the PSP product code, also RDB-keyed. */
-   for (i = 0; i < entries && !found; i++)
-   {
-      uint32_t idx = 0x14 + i * 0x10;
-      uint16_t koff;
-      uint32_t dlen;
-      uint32_t doff;
-      const char *key;
-      const char *val;
-
-      if (idx + 0x10 > sfo_size)
-         break;
-
-      koff = (uint16_t)(sfo[idx] | (sfo[idx + 1] << 8));
-      dlen = pbp_read_u32(sfo + idx + 0x04);
-      doff = pbp_read_u32(sfo + idx + 0x0C);
-
-      if (     (uint32_t)key_tbl  + koff >= sfo_size
-            || (uint32_t)data_tbl + doff >= sfo_size)
-         continue;
-
-      key = (const char*)(sfo + key_tbl + koff);
-      val = (const char*)(sfo + data_tbl + doff);
-
-      if (     strcmp(key, "DISC_ID") != 0
-            && strcmp(key, "TITLE_ID") != 0)
-         continue;
-
-      /* dlen counts the trailing NUL for UTF8 SFO strings; require a
-       * sane product-code length (e.g. "SCUS94900" -> 9 + NUL). */
-      if (dlen < 9 || (uint32_t)data_tbl + doff + dlen > sfo_size)
-         continue;
-
-      /* Copy the 9-char product code (4 alpha + 5 digit). */
-      strlcpy(raw_id, val, sizeof(raw_id));
-      raw_id[9]  = '\0';
-
-      /* Re-insert the separator: "SCUS94900" -> "SCUS-94900". */
-      memmove(raw_id + 5, raw_id + 4, 5);
-      raw_id[4]  = '-';
-      raw_id[10] = '\0';
-
-      string_remove_all_whitespace(s, raw_id);
+   if ((found = sfo_get_serial(sfo, sfo_size, s, len)))
       cue_append_multi_disc_suffix(s, len, filename);
-      found = 1;
-   }
 
-   free(sfo);
+   free(pbp_heap);
    return found;
+#undef PBP_READ_MAX
 #undef PBP_SFO_MAX
+}
+
+static uint32_t pkg_read_be32(const uint8_t *p)
+{
+   return  ((uint32_t)p[0] << 24)
+         | ((uint32_t)p[1] << 16)
+         | ((uint32_t)p[2] << 8)
+         |  (uint32_t)p[3];
+}
+
+/* detect_pkg_game:
+ *
+ * A PSN package is encrypted past its header, which names the title
+ * in its content ID ("UP1024-PCSE00300_00-..."). Add-on content, a
+ * theme or an avatar carries its game's title there, so only a
+ * package whose content type says it is the game takes the serial.
+ *
+ * Header layout (big-endian):
+ *   0x00 u32 magic = 0x7F504B47 ('\x7F','P','K','G')
+ *   0x08 u32 offset of the info blocks
+ *   0x0C u32 number of info blocks
+ *   0x30 char[0x30] content ID
+ *
+ * Info block: u32 type, u32 size, then size bytes. Type 2 holds the
+ * content type, 0x15 for a PlayStation Vita game.
+ *
+ * The info blocks follow the header closely (0xC0 in the packages
+ * seen), so one read of the file's start serves the header and every
+ * block that lies inside it; a block past it is read on its own.
+ */
+static int detect_pkg_game(intfstream_t *fd, char *s, size_t len)
+{
+#define PKG_HEAD_SIZE         0x60
+#define PKG_READ_SIZE         0x400
+#define PKG_INFO_MAX          64
+#define PKG_INFO_SIZE_MAX     0x10000
+#define PKG_CONTENT_VITA_GAME 0x15
+   uint8_t  pkg_buf[PKG_READ_SIZE];
+   uint8_t  pkg_blk[12];
+   int64_t  pkg_got;
+   uint32_t off;
+   uint32_t count;
+   uint32_t i;
+   const uint8_t *id = pkg_buf + 0x37;
+
+   if (     len < 11
+         || (pkg_got = intfstream_read_at(fd, pkg_buf, sizeof(pkg_buf), 0))
+               < PKG_HEAD_SIZE
+         || pkg_read_be32(pkg_buf) != 0x7F504B47
+         || pkg_buf[0x36] != '-')
+      return 0;
+
+   off   = pkg_read_be32(pkg_buf + 0x08);
+   count = pkg_read_be32(pkg_buf + 0x0C);
+   if (count > PKG_INFO_MAX)
+      return 0;
+
+   for (i = 0; i < count; i++)
+   {
+      const uint8_t *blk;
+      uint32_t size;
+
+      if (     off <= (uint64_t)pkg_got
+            && (uint64_t)pkg_got - off >= sizeof(pkg_blk))
+         blk = pkg_buf + off;
+      else if (intfstream_read_at(fd, pkg_blk, sizeof(pkg_blk),
+               (int64_t)off) == (int64_t)sizeof(pkg_blk))
+         blk = pkg_blk;
+      else
+         return 0;
+
+      size = pkg_read_be32(blk + 4);
+      if (pkg_read_be32(blk) == 2)
+      {
+         if (size < 4 || pkg_read_be32(blk + 8) != PKG_CONTENT_VITA_GAME)
+            return 0;
+         break;
+      }
+      if (     size > PKG_INFO_SIZE_MAX
+            || off  > 0xFFFFFFFFu - 8 - size)
+         return 0;
+      off += 8 + size;
+   }
+   if (i == count)
+      return 0;
+
+   /* "PCSE00300" -> "PCSE-00300" */
+   for (i = 0; i < 9; i++)
+      if (i < 4 ? !ISUPPER(id[i]) : !ISDIGIT(id[i]))
+         return 0;
+   memcpy(s, id, 4);
+   s[4]  = '-';
+   memcpy(s + 5, id + 4, 5);
+   s[10] = '\0';
+   return 1;
+#undef PKG_HEAD_SIZE
+#undef PKG_READ_SIZE
+#undef PKG_INFO_MAX
+#undef PKG_INFO_SIZE_MAX
+#undef PKG_CONTENT_VITA_GAME
 }
 
 /* detect_3ds_game:
@@ -1352,8 +1489,14 @@ int detect_system(intfstream_t *fd, const char **system_name,
 static intfstream_t *cue_track_stream_open(const char *path,
       int64_t *file_size)
 {
+   /* FREQUENT_ACCESS: the VFS maps the track where it can, so the
+    * serial probe's reads come from the mapping with no read call
+    * each, and the CRC pass hashes the track in place rather than
+    * copying it through a scratch buffer. Where it cannot map, the
+    * VFS serves the file through its descriptor. */
    intfstream_t *fd = intfstream_open_file(path,
-         RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_NONE);
+         RETRO_VFS_FILE_ACCESS_READ,
+         RETRO_VFS_FILE_ACCESS_HINT_FREQUENT_ACCESS);
    if (!fd)
    {
       *file_size = -1;
@@ -2184,26 +2327,17 @@ int task_database_pbp_get_serial(const char *name, char *s, size_t len,
    uint64_t *filesize)
 {
    int rv;
-   int64_t file_size = -1;
+   /* The descriptor path: the one or two positioned reads the detector
+    * makes land where it asks, with no stdio buffer filled between */
    intfstream_t *fd  = intfstream_open_file(name,
-         RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_NONE);
+         RETRO_VFS_FILE_ACCESS_READ,
+         RETRO_VFS_FILE_ACCESS_HINT_SEQUENTIAL_BULK);
 
    if (!fd)
       return 0;
 
-   if (intfstream_seek(fd, 0, SEEK_END) != -1)
-   {
-      file_size = intfstream_tell(fd);
-      if (filesize)
-         *filesize = (uint64_t)file_size;
-   }
-
-   if (intfstream_seek(fd, 0, SEEK_SET) == -1)
-   {
-      intfstream_close(fd);
-      free(fd);
-      return 0;
-   }
+   if (filesize)
+      *filesize = (uint64_t)intfstream_get_size(fd);
 
    rv = detect_pbp_game(fd, s, len, name);
    intfstream_close(fd);
@@ -2215,16 +2349,39 @@ int task_database_3ds_get_serial(const char *name, char *s, size_t len,
    uint64_t *filesize)
 {
    int rv;
+   /* The descriptor path: one or two header reads at offsets, with no
+    * stdio buffer allocated for them */
    intfstream_t *fd = intfstream_open_file(name,
-         RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_NONE);
+         RETRO_VFS_FILE_ACCESS_READ,
+         RETRO_VFS_FILE_ACCESS_HINT_SEQUENTIAL_BULK);
 
    if (!fd)
       return 0;
 
-   if (filesize && intfstream_seek(fd, 0, SEEK_END) != -1)
-      *filesize = (uint64_t)intfstream_tell(fd);
+   if (filesize)
+      *filesize = (uint64_t)intfstream_get_size(fd);
 
    rv = detect_3ds_game(fd, s, len);
+   intfstream_close(fd);
+   free(fd);
+   return rv;
+}
+
+int task_database_pkg_get_serial(const char *name, char *s, size_t len,
+   uint64_t *filesize)
+{
+   int rv;
+   /* The descriptor path: the header and its info blocks are read at
+    * offsets, with no stdio buffer allocated for them */
+   intfstream_t *fd = intfstream_open_file(name,
+         RETRO_VFS_FILE_ACCESS_READ,
+         RETRO_VFS_FILE_ACCESS_HINT_SEQUENTIAL_BULK);
+
+   if (!fd)
+      return 0;
+
+   *filesize = (uint64_t)intfstream_get_size(fd);
+   rv        = detect_pkg_game(fd, s, len);
    intfstream_close(fd);
    free(fd);
    return rv;
@@ -2292,18 +2449,32 @@ int task_database_chd_get_serial(const char *name, char *serial,
 #define SCAN_CISO_PROBE_SIZE 0x440
 
 /* An image read for a reader that does no I/O of its own: each range
- * goes straight to where the reader asks, and the file is only sought
- * when a range does not start where the last one ended. */
+ * goes straight to where the reader asks. A file is read at the
+ * offset (pread and the like), so a reader's jumps cost no seek; a
+ * stream without such reads (a CHD track, a platform or VFS without
+ * them) is sought only when a range does not start where the last one
+ * ended. pos is where the stream stands, kept for the second way. */
 typedef struct
 {
    intfstream_t *fd;
    uint64_t      pos;
+   /* 1 until a read at an offset is refused: then 0, for the stream */
+   uint8_t       src_read_at;
 } task_database_src_t;
 
 static size_t task_database_pull(task_database_src_t *src,
       uint64_t offset, uint8_t *dst, size_t length)
 {
    int64_t got;
+   if (src->src_read_at)
+   {
+      if ((got = intfstream_read_at_direct(src->fd, dst, length,
+                  (int64_t)offset)) >= 0)
+         return (size_t)got;
+      /* refused, or a failed read: the stream's own way from now on,
+       * from wherever the stream stands */
+      src->src_read_at = 0;
+   }
    if (     src->pos != offset
          && intfstream_seek(src->fd, (int64_t)offset, SEEK_SET) < 0)
       return 0;
@@ -2315,6 +2486,74 @@ static size_t task_database_pull(task_database_src_t *src,
    }
    src->pos += (uint64_t)got;
    return (size_t)got;
+}
+
+/* Positioned reads of the package: the zip reader jumps from the
+ * tail to the directory to one member, so a read at an offset (pread
+ * on the descriptor path) saves the seek each jump costs. A short read
+ * is asked again, as the reader wants the whole range. */
+static int64_t task_database_vpk_read(void *ud, uint64_t off, void *dst,
+      size_t len)
+{
+   intfstream_t *fd   = (intfstream_t*)ud;
+   size_t        done = 0;
+
+   while (done < len)
+   {
+      int64_t got = intfstream_read_at(fd, (uint8_t*)dst + done,
+            len - done, (int64_t)(off + done));
+      if (got <= 0)
+         break;
+      done += (size_t)got;
+   }
+   return (int64_t)done;
+}
+
+/* A PARAM.SFO is a few hundred bytes: read into the stack buffer, the
+ * heap only for a larger one */
+#define VPK_SFO_MAX   65536
+#define VPK_SFO_STACK 2048
+
+int task_database_vpk_get_serial(const char *name, char *s, size_t len,
+   uint64_t *filesize)
+{
+   uint8_t         vpk_sfo_buf[VPK_SFO_STACK];
+   size_t          got  = 0;
+   int             rv   = 0;
+   int             idx;
+   int64_t         size;
+   const rzip_entry_t *e;
+   rzip_archive_t *a    = NULL;
+   uint8_t        *sfo  = NULL;
+   /* The descriptor path: the directory and the one member land where
+    * the reader asks. */
+   intfstream_t   *fd   = intfstream_open_file(name,
+         RETRO_VFS_FILE_ACCESS_READ,
+         RETRO_VFS_FILE_ACCESS_HINT_SEQUENTIAL_BULK);
+
+   if (!fd)
+      return 0;
+   size      = intfstream_get_size(fd);
+   *filesize = (uint64_t)size;
+
+   if (     size > 0
+         && rzip_archive_open(&a, NULL, (uint64_t)size,
+               task_database_vpk_read, fd) == RZIP_OK
+         && (idx = rzip_archive_find(a, "sce_sys/param.sfo")) >= 0
+         && (e   = rzip_archive_entry(a, (uint32_t)idx))
+         && e->size <= VPK_SFO_MAX
+         && (sfo = e->size <= sizeof(vpk_sfo_buf)
+               ? vpk_sfo_buf : (uint8_t*)malloc((size_t)e->size))
+         && rzip_archive_extract_into(a, (uint32_t)idx, sfo,
+               (size_t)e->size, &got) == RZIP_OK)
+      rv = sfo_get_serial(sfo, (uint32_t)got, s, len);
+
+   if (sfo != vpk_sfo_buf)
+      free(sfo);
+   rzip_archive_close(a);
+   intfstream_close(fd);
+   free(fd);
+   return rv;
 }
 
 int task_database_ciso_get_serial(const char *name, char *s, size_t len,
@@ -2339,6 +2578,7 @@ int task_database_ciso_get_serial(const char *name, char *s, size_t len,
    *filesize = (uint64_t)intfstream_get_size(fd);
    src.fd    = fd;
    src.pos   = 0;
+   src.src_read_at = 1;
 
    if (     !(c    = ciso_new())
          || !(head = (uint8_t*)malloc(SCAN_CISO_PROBE_SIZE)))
@@ -2437,6 +2677,7 @@ static size_t detect_xbox_game(intfstream_t *fd, uint64_t pos, bool disc,
       return 0;
    src.fd     = fd;
    src.pos    = pos;
+   src.src_read_at = 1;
    exe.offset = 0;
    exe.size   = size > 0xFFFFFFFF ? 0xFFFFFFFFu : (uint32_t)size;
    if (disc)
@@ -2522,6 +2763,7 @@ int task_database_zar_get_serial(const char *name, char *s, size_t len,
    *filesize  = (uint64_t)size;
    zs.src.fd  = fd;
    zs.src.pos = 0;
+   zs.src.src_read_at = 1;
    if (size <= 0 || !(z = zar_new((uint64_t)size)))
       goto end;
    zs.z = z;
@@ -2603,6 +2845,7 @@ int task_database_wiiu_get_serial(const char *name, char *s, size_t len,
    *filesize = (uint64_t)size;
    src.fd    = fd;
    src.pos   = 0;
+   src.src_read_at = 1;
    if (size < WIIU_HEAD)
       goto end;
    for (got = 0; got < WIIU_HEAD; )
@@ -2695,6 +2938,7 @@ int task_database_wua_get_serial(const char *name, char *s, size_t len,
    *filesize  = (uint64_t)size;
    zs.src.fd  = fd;
    zs.src.pos = 0;
+   zs.src.src_read_at = 1;
    if (size <= 0 || !(z = zar_new((uint64_t)size)))
       goto end;
    zs.z = z;
@@ -2841,11 +3085,7 @@ intfstream_t *task_database_crc_open(const char *name,
       return NULL;
 
    if (file_size < 0)
-   {
-      if (intfstream_seek(fd, 0, SEEK_END) == -1)
-         goto error;
-      file_size = intfstream_tell(fd);
-   }
+      file_size = intfstream_get_size(fd);
    if (file_size < 0)
       goto error;
    *size = (uint64_t)file_size;

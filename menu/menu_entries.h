@@ -82,7 +82,9 @@ enum menu_entry_flags
    MENU_ENTRY_FLAG_RICH_LABEL_ENABLED = (1 << 2),
    MENU_ENTRY_FLAG_VALUE_ENABLED      = (1 << 3),
    MENU_ENTRY_FLAG_SUBLABEL_ENABLED   = (1 << 4),
-   MENU_ENTRY_FLAG_CHECKED            = (1 << 5)
+   MENU_ENTRY_FLAG_CHECKED            = (1 << 5),
+   MENU_ENTRY_FLAG_BASELINE_ENABLED   = (1 << 6),
+   MENU_ENTRY_FLAG_BASELINE_DIFFERS   = (1 << 7)
 };
 
 typedef struct menu_ctx_list
@@ -208,6 +210,14 @@ bool menu_entries_append(file_list_t *list,
       enum msg_hash_enums enum_idx,
       unsigned type, size_t directory_ptr, size_t entry_idx,
       rarch_setting_t *setting);
+
+/* As menu_entries_append(), but a non-empty heap @path is handed to
+ * the list rather than copied; on false it stays the caller's. */
+bool menu_entries_append_owned(file_list_t *list,
+      char *path, const char *label,
+      enum msg_hash_enums enum_idx,
+      unsigned type, size_t directory_ptr,
+      size_t entry_idx, rarch_setting_t *setting);
 
 bool menu_entries_clear(file_list_t *list);
 

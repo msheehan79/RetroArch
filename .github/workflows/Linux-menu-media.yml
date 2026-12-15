@@ -60,6 +60,31 @@ jobs:
         run: ffmpeg -v error -y -f lavfi -i testsrc2=size=320x240:rate=30 -f lavfi -i sine=frequency=440:sample_rate=48000 -t 3 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -shortest samples/menu/rgui_media/fixture.mp4
       - name: Real RGUI framebuffer and playback controls
         run: python3 samples/menu/rgui_media/run.py --c89 --cadence-hz 30 samples/menu/rgui_media/fixture.mp4
+      - name: Off and unavailable hardware decoder selections
+        run: |
+          python3 samples/menu/rgui_media/run.py --c89 --video-decoder 0 samples/menu/rgui_media/fixture.mp4
+          python3 samples/menu/rgui_media/run.py --c89 --video-decoder 3 samples/menu/rgui_media/fixture.mp4
+      - name: PIX16 file-browser movies, pictures and external launches
+        run: |
+          python3 samples/menu/rgui_media/run.py --c89 --driver pix16 samples/menu/rgui_media/fixture.mp4
+          python3 samples/menu/rgui_media/run.py --c89 --external --external-settings --driver pix16 samples/menu/rgui_media/fixture.mp4
+          python3 samples/menu/rgui_media/run.py --c89 --continuous --driver pix16 samples/menu/rgui_media/fixture.mp4
+          ffmpeg -v error -y -f lavfi -i color=c=orange:s=64x64 -frames:v 1 -threads 1 "$RUNNER_TEMP/pix16.png"
+          python3 samples/menu/rgui_media/run.py --c89 --browser-image --driver pix16 "$RUNNER_TEMP/pix16.png"
+      - name: PIX16 mouse and touch targets
+        run: MEDIA_TEST_PIX16_POINTER=1 python3 samples/menu/rgui_media/run.py --c89 --driver pix16 "$RUNNER_TEMP/pix16.png"
+      - name: Keyboard quit remains independent of controller enable
+        run: MEDIA_TEST_ESCAPE=1 python3 samples/menu/rgui_media/run.py --c89 --driver pix16 "$RUNNER_TEMP/pix16.png"
+      - name: ZIP images retain archive navigation across all menus
+        run: |
+          ffmpeg -v error -y -f lavfi -i color=c=orange:s=64x64 -frames:v 1 -threads 1 "$RUNNER_TEMP/zip-first.jpg"
+          ffmpeg -v error -y -f lavfi -i color=c=cyan:s=64x64 -frames:v 1 -threads 1 "$RUNNER_TEMP/zip-next.jpg"
+          python3 -c "import zipfile,os; from pathlib import Path; p=Path(os.environ['RUNNER_TEMP']); z=zipfile.ZipFile(p/'images.zip','w'); z.write(p/'zip-first.jpg','01-first.jpg',compress_type=zipfile.ZIP_DEFLATED); z.write(p/'zip-next.jpg','nested/02-next.jpg',compress_type=zipfile.ZIP_STORED); z.write(p/'zip-first.jpg','nested/03-last.jpg',compress_type=zipfile.ZIP_DEFLATED); z.writestr('notes.txt','not an image'); z.close()"
+          for driver in rgui materialui xmb ozone pix16; do
+            MEDIA_TEST_ARCHIVE_IMAGES=1 python3 samples/menu/rgui_media/run.py --c89 --driver "$driver" "$RUNNER_TEMP/images.zip"
+          done
+      - name: External ZIP member retains next and previous images
+        run: MEDIA_TEST_EXTERNAL_ARCHIVE=1 python3 samples/menu/rgui_media/run.py --c89 --external --driver pix16 "$RUNNER_TEMP/images.zip#nested/02-next.jpg"
       - name: Real MaterialUI file-browser playback controls
         run: python3 samples/menu/rgui_media/run.py --c89 --cadence-hz 30 --driver materialui samples/menu/rgui_media/fixture.mp4
       - name: Real XMB file-browser playback controls
@@ -127,6 +152,11 @@ jobs:
         run: |
           ffmpeg -v error -y -f lavfi -i testsrc2=size=320x240:rate=30 -f lavfi -i sine=frequency=440:sample_rate=48000 -t 3 -c:v libvpx -deadline realtime -cpu-used 8 -g 30 -auto-alt-ref 0 -c:a libopus -shortest samples/menu/rgui_media/fixture-opus.webm
           ffmpeg -v error -y -f lavfi -i testsrc2=size=320x240:rate=30 -f lavfi -i sine=frequency=440:sample_rate=48000 -t 3 -c:v libvpx-vp9 -g 30 -auto-alt-ref 0 -c:a libvorbis -shortest samples/menu/rgui_media/fixture-vorbis.webm
+      - name: Held directions and mouse wheel browse mixed media
+        run: |
+          for driver in rgui materialui xmb ozone; do
+            MEDIA_TEST_MIXED_NAVIGATION=1 python3 samples/menu/rgui_media/run.py --c89 --driver "$driver" samples/menu/rgui_media/fixture-opus.webm
+          done
       - name: Real WebM controls across all four menus
         run: |
           for driver in rgui materialui xmb ozone; do
@@ -189,6 +219,26 @@ jobs:
               done
             done
           done
+      - name: Hidden status bars fill the viewport without an outline
+        run: |
+          set -eu
+          for driver in rgui materialui xmb ozone; do
+            for threaded in '' --threaded; do
+              MEDIA_TEST_STATUSBARS_EDGES=1 xvfb-run -a python3 samples/menu/rgui_media/run.py --c89 --external --first-frame --video-driver gl --driver "$driver" $threaded samples/menu/rgui_media/startup.png
+            done
+          done
+      - name: Active mouse wheel follows the image opened in a window
+        run: |
+          set -eu
+          mkdir -p samples/menu/rgui_media/wheel-startup
+          for number in 01 02 03; do
+            cp samples/menu/rgui_media/startup.png "samples/menu/rgui_media/wheel-startup/$number.png"
+          done
+          for driver in rgui materialui xmb ozone; do
+            MEDIA_TEST_STARTUP_WHEEL=1 xvfb-run -a python3 samples/menu/rgui_media/run.py --c89 --external --first-frame --video-driver gl --driver "$driver" samples/menu/rgui_media/wheel-startup/02.png
+            MEDIA_TEST_STARTUP_WHEEL=1 xvfb-run -a python3 samples/menu/rgui_media/run.py --c89 --browser-image --video-driver gl --driver "$driver" samples/menu/rgui_media/wheel-startup/02.png
+          done
+
       - name: Fullscreen window transitions retain movie pixels and seeking
         run: |
           for driver in rgui materialui xmb ozone; do
@@ -323,7 +373,7 @@ jobs:
           cp libretro-common/samples/formats/audio_transfer_tracks/fixtures/aac-mp4.bin samples/menu/rgui_media/audio-tracks.mp4
           cp libretro-common/samples/formats/audio_transfer_tracks/fixtures/flac.bin samples/menu/rgui_media/audio-tracks.webm
           for movie in samples/menu/rgui_media/audio-tracks.mp4 samples/menu/rgui_media/audio-tracks.webm; do
-            for driver in rgui ozone materialui xmb; do
+            for driver in rgui ozone materialui xmb pix16; do
               MEDIA_TEST_AUDIO_TRACKS=1 python3 samples/menu/rgui_media/run.py --driver "$driver" "$movie"
             done
           done
@@ -347,9 +397,19 @@ jobs:
       - name: Opened music uses menu audio across all four menus
         run: |
           set -eu
-          ffmpeg -v error -y -f lavfi -i sine=frequency=750:sample_rate=48000 -t 30 -ac 2 -c:a pcm_s16le "$RUNNER_TEMP/music.wav"
-          ffmpeg -v error -y -f lavfi -i sine=frequency=750:sample_rate=96000 -t 12 -ac 2 -c:a flac -sample_fmt s32 "$RUNNER_TEMP/music.flac"
+          # The harness plays through ALSA's null device, which keeps no
+          # time: a run mixes several times faster than real time, so
+          # the tracks are long enough not to end during the test
+          ffmpeg -v error -y -f lavfi -i sine=frequency=750:sample_rate=48000 -t 120 -ac 2 -c:a pcm_s16le "$RUNNER_TEMP/music.wav"
+          ffmpeg -v error -y -f lavfi -i sine=frequency=750:sample_rate=96000 -t 120 -ac 2 -c:a flac -sample_fmt s32 "$RUNNER_TEMP/music.flac"
+          ffmpeg -v error -y -f lavfi -i color=c=red:s=64x64 -frames:v 1 -threads 1 "$RUNNER_TEMP/cover.png"
+          ffmpeg -v error -y -i "$RUNNER_TEMP/music.flac" -i "$RUNNER_TEMP/cover.png" -map 0:a -map 1:v -c copy -disposition:v attached_pic "$RUNNER_TEMP/music-art.flac"
+          python3 samples/menu/texture_media/music_art_fixtures.py "$RUNNER_TEMP/music.wav" "$RUNNER_TEMP/cover.png" "$RUNNER_TEMP"
+          python3 samples/menu/rgui_media/run.py --driver pix16 "$RUNNER_TEMP/music.flac"
           for driver in rgui ozone materialui xmb; do
             MEDIA_TEST_MUSIC=1 python3 samples/menu/rgui_media/run.py --driver "$driver" "$RUNNER_TEMP/music.wav"
-            MEDIA_TEST_MUSIC=1 python3 samples/menu/rgui_media/run.py --driver "$driver" "$RUNNER_TEMP/music.flac"
+            MEDIA_TEST_MUSIC=1 MEDIA_TEST_MUSIC_ART=1 python3 samples/menu/rgui_media/run.py --driver "$driver" "$RUNNER_TEMP/music-art.flac"
+            for music in music-art.mp3 music-aac.m4a music-alac.m4a music-art.ogg music-art.opus; do
+              MEDIA_TEST_MUSIC=1 MEDIA_TEST_MUSIC_ART=1 MEDIA_TEST_MUSIC_ART_BROWSER=1 python3 samples/menu/rgui_media/run.py --driver "$driver" "$RUNNER_TEMP/$music"
+            done
           done

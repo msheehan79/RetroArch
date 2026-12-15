@@ -1678,6 +1678,16 @@ RETROARCH
 #include "../retroarch.c"
 #include "../runloop.c"
 #include "../core_instance.c"
+#include "../core_session.c"
+#ifdef HAVE_LINK
+/* macOS CarbonCore declares crash; libco's amd64.c defines its own */
+#define crash libco_crash
+#include "../libretro-common/libco/libco.c"
+#undef crash
+#include "../libretro-common/link/link_bus.c"
+#include "../libretro-common/link/link_sched.c"
+#include "../core_session_bus.c"
+#endif
 #include "../calendar_time.c"
 #ifdef HAVE_RUNAHEAD
 #include "../runahead.c"
@@ -1923,6 +1933,7 @@ DATA RUNLOOP
 #include "../libretro-common/formats/xdvdfs/xdvdfs.c"
 #include "../libretro-common/formats/zar/zar.c"
 #include "../libretro-common/formats/wux/wux.c"
+#include "../libretro-common/formats/zip/rzip_archive.c"
 #endif
 #if defined(HAVE_LIBRETRODB) || defined(HAVE_CHEEVOS)
 #include "../libretro-common/formats/ciso/ciso.c"
@@ -2003,13 +2014,19 @@ MENU
 #endif
 #endif
 
-#ifdef HAVE_RGUI
+#if defined(HAVE_RGUI) || (defined(HAVE_PIX16) && defined(HAVE_LANGEXTRA))
 #include "../menu/drivers/rgui_bitmapfont.c"
+#endif
+#ifdef HAVE_RGUI
 #include "../menu/drivers/rgui.c"
 #endif
 
 #ifdef HAVE_XMB
 #include "../menu/drivers/xmb.c"
+#endif
+
+#ifdef HAVE_PIX16
+#include "../menu/drivers/pix16.c"
 #endif
 
 #ifdef HAVE_OZONE

@@ -61,6 +61,8 @@ enum event_command
    CMD_EVENT_UNDO_LOAD_STATE,
    /* Rewrites a savestate on disk. */
    CMD_EVENT_UNDO_SAVE_STATE,
+   /* Deletes state and thumbnail. */
+   CMD_EVENT_DELETE_STATE,
    /* Save state hotkeys. */
    CMD_EVENT_LOAD_STATE,
    CMD_EVENT_SAVE_STATE,
@@ -491,6 +493,14 @@ bool command_event_load_auto_state(void);
 
 void command_event_set_savestate_auto_index(
       settings_t *settings);
+
+/* Each slot's modification time at @mtimes[slot + 1], slots -1 (Auto)
+ * to @count - 1, 0 for an empty slot; one walk of the state folder.
+ * @mtimes holds @count + 1 entries. When @png_bits is given, bit
+ * slot + 1 of it is set for each slot whose thumbnail is there; it
+ * holds (@count + 1 + 7) / 8 bytes. */
+size_t command_event_savestate_slot_mtimes(const char *name_savestate,
+      int64_t *mtimes, uint8_t *png_bits, int count);
 
 /* Scan without changing the selected slot, e.g. for a playlist preview. */
 unsigned command_event_get_savestate_auto_index(settings_t *settings,
@@ -1506,6 +1516,7 @@ bool command_event_disk_control_append_image(const char *path);
 bool command_event_reinit(const int flags);
 
 bool command_event_main_state(unsigned cmd);
+void command_event_refresh_savestate_thumbnail(void);
 
 RETRO_END_DECLS
 

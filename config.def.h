@@ -601,7 +601,7 @@
 
 
 #if defined(HAVE_THREADS)
-#if defined(GEKKO) || defined(PSP) || defined(PS2)
+#if defined(GEKKO) || defined(PSP) || defined(PS2) || defined(__PSL1GHT__)
 /* For single-core consoles right now it's best to have this be disabled. */
 #define DEFAULT_THREADED_DATA_RUNLOOP_ENABLE false
 #else
@@ -864,6 +864,7 @@
  * defaults name have to be visible without the menu too. */
 #include "menu/menu_defines.h"
 #ifdef HAVE_MENU
+#define DEFAULT_MENU_CHANGED_SETTING_COLOR MENU_CHANGED_SETTING_COLOR_AUTO
 
 #ifdef HAVE_LIBNX
 #define DEFAULT_MENU_USE_PREFERRED_SYSTEM_COLOR_THEME true
@@ -1137,6 +1138,16 @@
 #define DEFAULT_RGUI_ASPECT RGUI_ASPECT_RATIO_4_3
 #define DEFAULT_RGUI_ASPECT_LOCK RGUI_ASPECT_RATIO_LOCK_NONE
 #define DEFAULT_RGUI_SHADOWS false
+
+#define DEFAULT_PIX16_WIDESCREEN false
+#define DEFAULT_PIX16_BOOT_SCREEN true
+#define DEFAULT_PIX16_START_SCREEN true
+#define DEFAULT_PIX16_SCREEN_ASKED false
+#define DEFAULT_PIX16_BUTTON_STYLE PIX16_BUTTONS_PLAYSTATION
+#define DEFAULT_PIX16_TRANSITION PIX16_TRANSITION_RANDOM
+#define DEFAULT_PIX16_BACKGROUND PIX16_BACKGROUND_DIAMONDS
+#define DEFAULT_PIX16_PALETTE PIX16_PALETTE_SIXTEEN
+#define DEFAULT_PIX16_REDUCED_MOTION false
 #define DEFAULT_RGUI_PARTICLE_EFFECT RGUI_PARTICLE_EFFECT_NONE
 #define DEFAULT_RGUI_PARTICLE_EFFECT_SPEED 1.0f
 #define DEFAULT_RGUI_PARTICLE_EFFECT_SCREENSAVER true
@@ -1792,6 +1803,10 @@
 #define DEFAULT_SAVESTATE_AUTOMATIC_INTERVAL 0
 #endif
 
+/* Number of state slots: the hotkeys, the menu and the slot
+ * dropdown stop at the last one */
+#define DEFAULT_SAVESTATE_SLOT_SIZE 1000
+
 /* Take screenshots for save states */
 #if defined(__x86_64__) || defined(_M_X64)
 #define DEFAULT_SAVESTATE_THUMBNAIL_ENABLE true
@@ -1805,7 +1820,7 @@
 
 /* When creating save state files, compress
  * written data */
-#if defined(WINAPI_FAMILY) && WINAPI_FAMILY == WINAPI_FAMILY_PHONE_APP
+#if (defined(WINAPI_FAMILY) && WINAPI_FAMILY == WINAPI_FAMILY_PHONE_APP) || defined(__PSL1GHT__)
 #define DEFAULT_SAVESTATE_FILE_COMPRESSION false
 #else
 #define DEFAULT_SAVESTATE_FILE_COMPRESSION true

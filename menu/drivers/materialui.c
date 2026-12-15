@@ -42,6 +42,7 @@
 #include "../../ui/ui_companion_driver.h"
 
 #include "../menu_driver.h"
+#include "../menu_value_color.h"
 #include "../menu_media_browser.h"
 #include "../menu_media_controls.h"
 #include "../menu_screensaver.h"
@@ -193,6 +194,7 @@
 
 /* Forward declarations */
 extern int action_switch_thumbnail(const char *path, const char *label, unsigned type, size_t idx);
+extern int action_delete_savestate(const char *path, const char *label, unsigned type, size_t idx);
 
 /* Defines the various types of supported menu
  * list views
@@ -761,6 +763,9 @@ typedef struct materialui_handle
 
    /* Colour theme parameters */
    enum materialui_color_theme color_theme;
+   unsigned changed_setting_color;
+   /* Unselected, then selected or touched */
+   struct menu_value_tint_cache changed_tint[2];
 
    enum materialui_landscape_layout_optimization_type
          last_landscape_layout_optimization;
@@ -798,6 +803,9 @@ typedef struct materialui_handle
    char sysicons_path[PATH_MAX_LENGTH];
    char icons_path[PATH_MAX_LENGTH];
    char savestate_thumbnail_file_path[PATH_MAX_LENGTH];
+   /* Slot and state name the path above was built for: see
+    * menu_savestate_thumbnail_path_update() */
+   uint64_t savestate_thumbnail_key;
 } materialui_handle_t;
 
 static void hex32_to_rgba_normalized(uint32_t hex, float* rgba, float alpha)
@@ -2534,82 +2542,46 @@ static void materialui_update_fullscreen_thumbnail_label(
 
 static void materialui_update_savestate_thumbnail_path(void *data, unsigned i)
 {
-   /* Off the frame: two paths and a menu_entry_t came to 8008 bytes
-    * where this tree allows four thousand. This runs when the selection
-    * moves, not every frame, so one allocation costs less than the
-    * frame did. */
-   struct savestate_thumb_scratch
-   {
-      menu_entry_t entry;
-      char old_path[PATH_MAX_LENGTH];
-      char path[PATH_MAX_LENGTH];
-   } *scratch;
+   /* Off the frame and off the heap: the path is built straight into
+    * the one this driver keeps, and only when the slot or the
+    * content's state name changed, not on every selection move.
+    * The row's label is read in place. */
    settings_t *settings     = config_get_ptr();
    materialui_handle_t *mui = (materialui_handle_t*)data;
-   bool savestate_thumbnail;
-   char *old_path;
-
-   if (!(scratch = (struct savestate_thumb_scratch*)malloc(sizeof(*scratch))))
-      return;
-   old_path = scratch->old_path;
+   bool force               = (i & MENU_SAVESTATE_THUMBNAIL_FORCE_RELOAD) ? true : false;
+   bool slot_dropdown;
+   int state_slot;
 
    if (!mui)
-      { free(scratch); return; }
-   savestate_thumbnail      = settings->bools.savestate_thumbnail_enable;
+      return;
 
-   /* Snapshot the current path before clearing it, so we can detect
-    * whether the resolved path actually changed and only then reset
-    * the thumbnail.  A stack buffer is sufficient (the field it
-    * mirrors is itself a fixed-size char array) and avoids the leak
-    * + potential NULL-deref of the previous strdup-before-NULL-check
-    * construction. */
-   strlcpy(old_path, mui->savestate_thumbnail_file_path, PATH_MAX_LENGTH);
+   i &= ~MENU_SAVESTATE_THUMBNAIL_FORCE_RELOAD;
 
-   mui->savestate_thumbnail_file_path[0] = '\0';
-
-   if (savestate_thumbnail)
+   if (     !settings->bools.savestate_thumbnail_enable
+         || (state_slot = menu_savestate_row_slot(i,
+               settings->ints.state_slot, &slot_dropdown))
+               == MENU_SAVESTATE_ROW_NONE)
    {
-      menu_entry_t *entry = &scratch->entry;
-
-      MENU_ENTRY_INITIALIZE((*entry));
-      entry->flags |= MENU_ENTRY_FLAG_LABEL_ENABLED;
-      menu_entry_get(entry, 0, i, NULL, true);
-
-      if (*entry->label)
-      {
-         unsigned _state_slot = string_to_unsigned(entry->label);
-         if (     _state_slot == MENU_ENUM_LABEL_STATE_SLOT
-               || string_is_equal(entry->label, MENU_ENUM_LABEL_STATE_SLOT_RUN_STR)
-               || string_is_equal(entry->label, MENU_ENUM_LABEL_STATE_SLOT_STR)
-               || string_is_equal(entry->label, MENU_ENUM_LABEL_LOAD_STATE_STR)
-               || string_is_equal(entry->label, MENU_ENUM_LABEL_SAVE_STATE_STR))
-         {
-            char *path = scratch->path;
-            runloop_state_t *runloop_st = runloop_state_get_ptr();
-            int state_slot              = settings->ints.state_slot;
-
-            /* State slot dropdown */
-            if (     _state_slot == MENU_ENUM_LABEL_STATE_SLOT
-                  || string_is_equal(entry->label, MENU_ENUM_LABEL_STATE_SLOT_RUN_STR))
-               state_slot    = i - 1;
-
-            gfx_savestate_thumbnail_get_path(path, PATH_MAX_LENGTH,
-                  runloop_st->name.savestate, state_slot);
-
-            /* Must let invalid be empty here as opposed to other drivers
-             * in order to see the missing image placeholder in normal list */
-            if (path_is_valid(path))
-               strlcpy(mui->savestate_thumbnail_file_path, path,
-                     sizeof(mui->savestate_thumbnail_file_path));
-
-            if (!string_is_equal(old_path, mui->savestate_thumbnail_file_path))
-               gfx_thumbnail_reset(&mui->thumbnails.savestate);
-
-            materialui_update_fullscreen_thumbnail_label(mui);
-         }
-      }
+      mui->savestate_thumbnail_file_path[0] = '\0';
+      mui->savestate_thumbnail_key = 0;
+      return;
    }
-   free(scratch);
+
+   if (menu_savestate_thumbnail_path_update(
+         mui->savestate_thumbnail_file_path,
+         sizeof(mui->savestate_thumbnail_file_path),
+         &mui->savestate_thumbnail_key, state_slot, force))
+   {
+      /* Must let invalid be empty here as opposed to other drivers
+       * in order to see the missing image placeholder in normal list */
+      if (     menu_savestate_thumbnail_known_missing(
+                  mui->savestate_thumbnail_key)
+            || !path_is_valid(mui->savestate_thumbnail_file_path))
+         mui->savestate_thumbnail_file_path[0] = '\0';
+      gfx_thumbnail_reset(&mui->thumbnails.savestate);
+   }
+
+   materialui_update_fullscreen_thumbnail_label(mui);
 }
 
 static void materialui_update_savestate_thumbnail_image(void *data)
@@ -4134,6 +4106,9 @@ static size_t materialui_auto_select_onscreen_entry(
    struct menu_state *menu_st = menu_state_get_ptr();
    size_t selection           = menu_st->selection_ptr;
 
+   /* Navigation in the viewer follows its file, not the covered list. */
+   if (mui->flags & MUI_FLAG_SHOW_FULLSCREEN_THUMBNAILS)
+      return selection;
    /* Check whether selected item is already on screen */
    if (materialui_entry_onscreen(mui, selection))
       return selection;
@@ -4603,6 +4578,7 @@ static void materialui_browser_update(materialui_handle_t *mui,
    const char *directory = NULL, *name = NULL;
    char history_dir[DIR_MAX_LENGTH];
    gfx_media_playback_state_t state;
+   bool music_view;
    if (menu_media_controls_settings_active(&mui->media))
    {
       gfx_thumbnail_animate(&mui->browser_thumbnail, menu_driver_get_current_time());
@@ -4615,11 +4591,15 @@ static void materialui_browser_update(materialui_handle_t *mui,
       enum image_type_enum type = image_texture_get_type(item->path);
       if (item->type == FILE_TYPE_IMAGE || item->type == FILE_TYPE_IMAGEVIEWER
             || type == IMAGE_TYPE_MP4 || type == IMAGE_TYPE_WEBM
-            || ((open_history || (mui->flags & MUI_FLAG_SHOW_FULLSCREEN_THUMBNAILS))
-               && menu_media_music_supported(item->path)))
+            || menu_media_music_supported(item->path))
       {
-         directory = stack->list[stack->size - 1].path;
-         name = item->path;
+         const char *parent = stack->list[stack->size - 1].path;
+         if ((!path_is_compressed_file(parent) && !path_contains_compressed_file(parent))
+               || (type != IMAGE_TYPE_NONE && type != IMAGE_TYPE_MP4 && type != IMAGE_TYPE_WEBM))
+         {
+            directory = parent;
+            name = item->path;
+         }
       }
    }
    /* An image history entry is viewed while the viewer is open */
@@ -4641,17 +4621,23 @@ static void materialui_browser_update(materialui_handle_t *mui,
       mui->browser_path[0] = mui->browser_directory[0] = mui->browser_name[0] = '\0';
       return;
    }
+   music_view = (open_history || (mui->flags & MUI_FLAG_SHOW_FULLSCREEN_THUMBNAILS))
+      && menu_media_music_supported(name);
    if (!string_is_equal(directory, mui->browser_directory)
          || !string_is_equal(name, mui->browser_name)
-         || mui->browser_thumbnail.status == GFX_THUMBNAIL_STATUS_UNKNOWN)
+         || mui->browser_thumbnail.status == GFX_THUMBNAIL_STATUS_UNKNOWN
+         || music_view != (mui->browser_thumbnail.music_player != NULL))
    {
       gfx_thumbnail_reset(&mui->browser_thumbnail);
       mui->browser_suspended = false;
       strlcpy(mui->browser_directory, directory, sizeof(mui->browser_directory));
       strlcpy(mui->browser_name, name, sizeof(mui->browser_name));
-      fill_pathname_join_special(mui->browser_path, directory, name, sizeof(mui->browser_path));
+      if (path_is_compressed_file(directory))
+         fill_pathname_join_delim(mui->browser_path, directory, name, '#', sizeof(mui->browser_path));
+      else
+         fill_pathname_join_special(mui->browser_path, directory, name, sizeof(mui->browser_path));
 #ifdef HAVE_AUDIOMIXER
-      if (menu_media_music_supported(mui->browser_path))
+      if (music_view)
          gfx_thumbnail_request_music_file(mui->browser_path, &mui->browser_thumbnail);
       else
 #endif
@@ -4847,11 +4833,10 @@ static void materialui_render(void *data,
       mui->media.settings_user = mui;
       mui->media.settings_hide = materialui_media_settings_hide;
       mui->media.settings_show = materialui_media_settings_show;
+      mui->media.statusbar_width = VIDEO_SCALE_W(mui->nav_bar_layout_dims);
+      mui->media.statusbar_height = VIDEO_SCALE_H(mui->nav_bar_layout_dims);
       menu_media_controls_thumbnail(&mui->media, primary, secondary, shown,
-            dims_w > VIDEO_SCALE_W(mui->nav_bar_layout_dims)
-               ? dims_w - VIDEO_SCALE_W(mui->nav_bar_layout_dims) : 0,
-            dims_h > VIDEO_SCALE_H(mui->nav_bar_layout_dims)
-               ? dims_h - VIDEO_SCALE_H(mui->nav_bar_layout_dims) : 0,
+            dims_w, dims_h,
             &mui->pointer, menu_driver_get_current_time());
    }
 
@@ -5200,6 +5185,7 @@ static void materialui_render_switch_icon(
       float y,
       int x_offset,
       bool on,
+      bool changed,
       math_matrix_4x4 *mymat)
 {
    unsigned switch_texture_index = on ?
@@ -5208,9 +5194,27 @@ static void materialui_render_switch_icon(
          mui->colors.list_switch_on_background : mui->colors.list_switch_off_background;
    float *switch_color           = on ?
          mui->colors.list_switch_on : mui->colors.list_switch_off;
+   float changed_color[16];
    int x                         = x_offset + node->x + node->entry_width -
          (int)mui->landscape_optimization.entry_margin -
          (int)mui->margin - (int)mui->icon_size;
+
+   if (changed)
+   {
+      unsigned i;
+      uint32_t tint = menu_value_changed_tint(&mui->changed_tint[0],
+            mui->colors.list_text, mui->changed_setting_color);
+      for (i = 0; i < 16; i += 4)
+      {
+         float brightness = MAX(switch_color[i], MAX(switch_color[i + 1],
+                  switch_color[i + 2]));
+         changed_color[i]     = ((tint >> 24) & 0xff) * (1.0f / 255.0f) * brightness;
+         changed_color[i + 1] = ((tint >> 16) & 0xff) * (1.0f / 255.0f) * brightness;
+         changed_color[i + 2] = ((tint >>  8) & 0xff) * (1.0f / 255.0f) * brightness;
+         changed_color[i + 3] = switch_color[i + 3];
+      }
+      switch_color = changed_color;
+   }
 
    /* Draw background */
    if (GFX_SURFACE_HANDLE(mui->textures.list[MUI_TEXTURE_SWITCH_BG]))
@@ -5573,6 +5577,16 @@ static void materialui_render_menu_entry_default(
             if (     string_is_equal(value_buf, "null")
                   || string_is_equal(value_buf, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_OFF)))
                entry_value_color = mui->colors.disabled_text;
+            if (entry->flags & MENU_ENTRY_FLAG_BASELINE_DIFFERS)
+            {
+               bool on = entry_selected || touch_feedback_active;
+               entry_value_color = (menu_value_changed_tint(
+                        &mui->changed_tint[on ? 1 : 0],
+                        on ? mui->colors.list_text_highlighted
+                           : mui->colors.list_text,
+                        mui->changed_setting_color)
+                     & 0xffffff00) | (entry_value_color & 0xff);
+            }
 
             /* Draw value string */
             gfx_display_draw_text(mui->font_data.list.font, value_buf,
@@ -5588,6 +5602,7 @@ static void materialui_render_menu_entry_default(
             materialui_render_switch_icon(mui, node, p_disp, userdata,
                   video_dims, value_icon_y, x_offset,
                   true,
+                  (entry->flags & MENU_ENTRY_FLAG_BASELINE_DIFFERS) != 0,
                   &mymat);
             entry_value_width = mui->icon_size;
          }
@@ -5597,6 +5612,7 @@ static void materialui_render_menu_entry_default(
             materialui_render_switch_icon(mui, node, p_disp, userdata,
                   video_dims, value_icon_y, x_offset,
                   false,
+                  (entry->flags & MENU_ENTRY_FLAG_BASELINE_DIFFERS) != 0,
                   &mymat);
             entry_value_width = mui->icon_size;
          }
@@ -6403,6 +6419,16 @@ static void materialui_render_menu_entry_savestate_list(
             if (     string_is_equal(value_buf, "null")
                   || string_is_equal(value_buf, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_OFF)))
                entry_value_color = mui->colors.disabled_text;
+            if (entry->flags & MENU_ENTRY_FLAG_BASELINE_DIFFERS)
+            {
+               bool on = entry_selected || touch_feedback_active;
+               entry_value_color = (menu_value_changed_tint(
+                        &mui->changed_tint[on ? 1 : 0],
+                        on ? mui->colors.list_text_highlighted
+                           : mui->colors.list_text,
+                        mui->changed_setting_color)
+                     & 0xffffff00) | (entry_value_color & 0xff);
+            }
 
             /* Draw value string */
             gfx_display_draw_text(mui->font_data.list.font, value_buf,
@@ -6769,31 +6795,23 @@ static void materialui_render_selected_entry_aux_playlist_desktop(
    }
 }
 
-static bool materialui_is_savestate_list(materialui_handle_t *mui)
+/* Whether the selected row shows a save state thumbnail: the State
+ * Slot, Save State and Load State rows, or a slot dropdown's row.
+ * Asked while drawing, so the row's label is read in place. */
+static bool materialui_selection_has_savestate(void)
 {
-   struct menu_state *menu_st         = menu_state_get_ptr();
-   menu_entry_t entry;
-   MENU_ENTRY_INITIALIZE(entry);
-   entry.flags |= MENU_ENTRY_FLAG_LABEL_ENABLED;
-   menu_entry_get(&entry, 0, menu_st->selection_ptr, NULL, true);
-   return
-         (  string_is_equal(entry.label, MENU_ENUM_LABEL_STATE_SLOT_STR)
-         || string_is_equal(entry.label, MENU_ENUM_LABEL_LOAD_STATE_STR)
-         || string_is_equal(entry.label, MENU_ENUM_LABEL_SAVE_STATE_STR)
-         );
+   bool slot_dropdown;
+   return menu_savestate_row_slot(menu_state_get_ptr()->selection_ptr,
+         0, &slot_dropdown) != MENU_SAVESTATE_ROW_NONE;
 }
 
+/* Whether the selected row is a slot dropdown's */
 static bool materialui_is_savestate_slot(materialui_handle_t *mui)
 {
-   struct menu_state *menu_st         = menu_state_get_ptr();
-   menu_entry_t entry;
-   MENU_ENTRY_INITIALIZE(entry);
-   entry.flags |= MENU_ENTRY_FLAG_LABEL_ENABLED;
-   menu_entry_get(&entry, 0, menu_st->selection_ptr, NULL, true);
-   return
-         (  string_to_unsigned(entry.label) == MENU_ENUM_LABEL_STATE_SLOT
-         || string_is_equal(entry.label, MENU_ENUM_LABEL_STATE_SLOT_RUN_STR)
-         );
+   bool slot_dropdown;
+   menu_savestate_row_slot(menu_state_get_ptr()->selection_ptr,
+         0, &slot_dropdown);
+   return slot_dropdown;
 }
 
 /* Used for savestate layout list displays.
@@ -6896,7 +6914,7 @@ static void materialui_render_selected_entry_aux_savestate_list(
    {
       gfx_thumbnail_t *thumbnail = &mui->thumbnails.savestate;
 
-      if (!materialui_is_savestate_slot(mui) && !materialui_is_savestate_list(mui))
+      if (!materialui_selection_has_savestate())
          return;
 
       /* Draw primary */
@@ -6975,7 +6993,8 @@ MUI_NOINLINE static void materialui_render_menu_list(
       entry.flags    |= MENU_ENTRY_FLAG_LABEL_ENABLED
                       | MENU_ENTRY_FLAG_RICH_LABEL_ENABLED;
       if (entry_value_enabled)
-         entry.flags |= MENU_ENTRY_FLAG_VALUE_ENABLED;
+         entry.flags |= MENU_ENTRY_FLAG_VALUE_ENABLED
+                      | MENU_ENTRY_FLAG_BASELINE_ENABLED;
       if (entry_sublabel_enabled)
          entry.flags |= MENU_ENTRY_FLAG_SUBLABEL_ENABLED;
 
@@ -8238,6 +8257,8 @@ MUI_NOINLINE static void materialui_render_fullscreen_thumbnails(materialui_hand
    unsigned video_width  = VIDEO_SCALE_W(video_dims);
    unsigned video_height = VIDEO_SCALE_H(video_dims);
    int startup_token = menu_driver_media_startup_token();
+   unsigned margin = mui->media.view.statusbars_hidden ? 0 : mui->margin;
+   if (mui->media.view.statusbars_hidden) header_height = 0;
    if (startup_token
          && (mui->flags & MUI_FLAG_SHOW_FULLSCREEN_THUMBNAILS)
          && mui->fullscreen_thumbnail_alpha >= 0.9999f
@@ -8271,8 +8292,10 @@ MUI_NOINLINE static void materialui_render_fullscreen_thumbnails(materialui_hand
       float secondary_thumbnail_draw_height = 0.0f;
 
       /* Get dimensions of list view */
-      view_width  = (int)video_width  - (int)VIDEO_SCALE_W(mui->nav_bar_layout_dims);
-      view_height = (int)video_height - (int)VIDEO_SCALE_H(mui->nav_bar_layout_dims) - (int)header_height;
+      view_width  = (int)video_width - (mui->media.view.statusbars_hidden
+            ? 0 : (int)VIDEO_SCALE_W(mui->nav_bar_layout_dims));
+      view_height = (int)video_height - (mui->media.view.statusbars_hidden
+            ? 0 : (int)VIDEO_SCALE_H(mui->nav_bar_layout_dims)) - (int)header_height;
 
       /* Sanity check: Return immediately if this is a view
        * mode without thumbnails
@@ -8312,48 +8335,48 @@ MUI_NOINLINE static void materialui_render_fullscreen_thumbnails(materialui_hand
       if (mui->flags & MUI_FLAG_IS_PORTRAIT)
       {
          /* Thumbnail bounding box width is fixed */
-         thumbnail_box_width = view_width - (int)(mui->margin * 4);
+         thumbnail_box_width = view_width - (int)(margin * 4);
 
          /* Thumbnail x position is fixed */
-         primary_thumbnail_x   = (int)(mui->margin * 2);
+         primary_thumbnail_x   = (int)(margin * 2);
          secondary_thumbnail_x = primary_thumbnail_x;
 
          /* Thumbnail bounding box height and y position
           * depend upon number of active thumbnails */
          if (num_thumbnails == 2)
          {
-            thumbnail_box_height  = (view_height - (int)(mui->margin * 4)) >> 1;
-            primary_thumbnail_y   = (int)header_height + (int)(mui->margin);
-            secondary_thumbnail_y = primary_thumbnail_y + thumbnail_box_height + (int)(mui->margin);
+            thumbnail_box_height  = (view_height - (int)(margin * 4)) >> 1;
+            primary_thumbnail_y   = (int)header_height + (int)(margin);
+            secondary_thumbnail_y = primary_thumbnail_y + thumbnail_box_height + (int)(margin);
          }
          else
          {
-            thumbnail_box_height  = view_height - (int)(mui->margin * 4);
-            primary_thumbnail_y   = (int)header_height + (int)(mui->margin * 2);
+            thumbnail_box_height  = view_height - (int)(margin * 4);
+            primary_thumbnail_y   = (int)header_height + (int)(margin * 2);
             secondary_thumbnail_y = primary_thumbnail_y;
          }
       }
       else
       {
          /* Thumbnail bounding box height is fixed */
-         thumbnail_box_height = view_height - (int)(mui->margin * 2);
+         thumbnail_box_height = view_height - (int)(margin * 2);
 
          /* Thumbnail y position is fixed */
-         primary_thumbnail_y   = (int)header_height + (int)(mui->margin * 1);
+         primary_thumbnail_y   = (int)header_height + (int)(margin * 1);
          secondary_thumbnail_y = primary_thumbnail_y;
 
          /* Thumbnail bounding box width and x position
           * depend upon number of active thumbnails */
          if (num_thumbnails == 2)
          {
-            thumbnail_box_width   = (view_width - (int)(mui->margin * 4)) >> 1;
-            primary_thumbnail_x   = (int)(mui->margin);
-            secondary_thumbnail_x = primary_thumbnail_x + thumbnail_box_width + (int)(mui->margin * 2);
+            thumbnail_box_width   = (view_width - (int)(margin * 4)) >> 1;
+            primary_thumbnail_x   = (int)(margin);
+            secondary_thumbnail_x = primary_thumbnail_x + thumbnail_box_width + (int)(margin * 2);
          }
          else
          {
-            thumbnail_box_width   = view_width - (int)(mui->margin * 4);
-            primary_thumbnail_x   = (int)(mui->margin);
+            thumbnail_box_width   = view_width - (int)(margin * 4);
+            primary_thumbnail_x   = (int)(margin);
             secondary_thumbnail_x = primary_thumbnail_x;
          }
       }
@@ -8434,8 +8457,9 @@ MUI_NOINLINE static void materialui_render_fullscreen_thumbnails(materialui_hand
             userdata,
             video_dims,
             0,
-            header_height,
-            VIDEO_SCALE_PACK((unsigned)view_width, (unsigned)view_height),
+            mui->media.view.statusbars_hidden ? 0 : header_height,
+            mui->media.view.statusbars_hidden ? video_dims
+               : VIDEO_SCALE_PACK((unsigned)view_width, (unsigned)view_height),
             video_dims,
             mui->colors.screen_fade,
             NULL);
@@ -8445,22 +8469,23 @@ MUI_NOINLINE static void materialui_render_fullscreen_thumbnails(materialui_hand
       if (show_primary_thumbnail)
       {
          /* Background */
-         gfx_display_draw_quad(
-               p_disp,
-               userdata,
-               video_dims,
-               primary_thumbnail_x - (int)(mui->margin >> 2) +
-                     ((thumbnail_box_width - (int)primary_thumbnail_draw_width) >> 1),
-               primary_thumbnail_y - (int)(mui->margin >> 2) +
-                     ((thumbnail_box_height - (int)primary_thumbnail_draw_height) >> 1),
-               VIDEO_SCALE_PACK(
-                  (unsigned)primary_thumbnail_draw_width
-                     + (int)(mui->margin >> 1),
-                  (unsigned)primary_thumbnail_draw_height
-                     + (int)(mui->margin >> 1)),
-               video_dims,
-               mui->colors.surface_background,
-               NULL);
+         if (!mui->media.view.statusbars_hidden)
+            gfx_display_draw_quad(
+                  p_disp,
+                  userdata,
+                  video_dims,
+                  primary_thumbnail_x - (int)(margin >> 2) +
+                        ((thumbnail_box_width - (int)primary_thumbnail_draw_width) >> 1),
+                  primary_thumbnail_y - (int)(margin >> 2) +
+                        ((thumbnail_box_height - (int)primary_thumbnail_draw_height) >> 1),
+                  VIDEO_SCALE_PACK(
+                     (unsigned)primary_thumbnail_draw_width
+                        + (int)(margin >> 1),
+                     (unsigned)primary_thumbnail_draw_height
+                        + (int)(margin >> 1)),
+                  video_dims,
+                  mui->colors.surface_background,
+                  NULL);
 
          /* Thumbnail */
          gfx_thumbnail_draw_shader(
@@ -8481,22 +8506,23 @@ MUI_NOINLINE static void materialui_render_fullscreen_thumbnails(materialui_hand
       if (show_secondary_thumbnail)
       {
          /* Background */
-         gfx_display_draw_quad(
-               p_disp,
-               userdata,
-               video_dims,
-               secondary_thumbnail_x - (int)(mui->margin >> 2) +
-                     ((thumbnail_box_width - (int)secondary_thumbnail_draw_width) >> 1),
-               secondary_thumbnail_y - (int)(mui->margin >> 2) +
-                     ((thumbnail_box_height - (int)secondary_thumbnail_draw_height) >> 1),
-               VIDEO_SCALE_PACK(
-                  (unsigned)secondary_thumbnail_draw_width
-                     + (int)(mui->margin >> 1),
-                  (unsigned)secondary_thumbnail_draw_height
-                     + (int)(mui->margin >> 1)),
-               video_dims,
-               mui->colors.surface_background,
-               NULL);
+         if (!mui->media.view.statusbars_hidden)
+            gfx_display_draw_quad(
+                  p_disp,
+                  userdata,
+                  video_dims,
+                  secondary_thumbnail_x - (int)(margin >> 2) +
+                        ((thumbnail_box_width - (int)secondary_thumbnail_draw_width) >> 1),
+                  secondary_thumbnail_y - (int)(margin >> 2) +
+                        ((thumbnail_box_height - (int)secondary_thumbnail_draw_height) >> 1),
+                  VIDEO_SCALE_PACK(
+                     (unsigned)secondary_thumbnail_draw_width
+                        + (int)(margin >> 1),
+                     (unsigned)secondary_thumbnail_draw_height
+                        + (int)(margin >> 1)),
+                  video_dims,
+                  mui->colors.surface_background,
+                  NULL);
 
          /* Thumbnail */
          gfx_thumbnail_draw_shader(
@@ -8782,6 +8808,8 @@ static void materialui_frame(void *data, video_frame_info_t *video_info)
    if (!mui)
       return;
 
+   mui->changed_setting_color = video_info->menu.changed_setting_color;
+
    /* Snapshot context generation — if materialui_context_destroy()
     * runs on the main thread while we are mid-render on the
     * video thread, the generation will change and we must
@@ -8820,6 +8848,8 @@ static void materialui_frame(void *data, video_frame_info_t *video_info)
    if (video_st->current_video && video_st->current_video->set_viewport)
       video_st->current_video->set_viewport(
             video_st->data, video_info->dims, true, false);
+
+   menu_media_controls_frame(&mui->media);
 
    /* Guard: bail if context was destroyed after we started */
    if (ctx_gen != mui->context_generation)
@@ -8983,13 +9013,16 @@ static void materialui_frame(void *data, video_frame_info_t *video_info)
    }
 
    /* Draw title + system bar */
-   materialui_render_header(mui, tex_list, menu_st, menu_list,
-         video_info, p_disp, userdata,
-         video_info->dims, &mymat);
+   if (!mui->media.view.statusbars_hidden)
+   {
+      materialui_render_header(mui, tex_list, menu_st, menu_list,
+            video_info, p_disp, userdata,
+            video_info->dims, &mymat);
 
-   /* Draw navigation bar */
-   materialui_render_nav_bar(mui, tex_list, p_disp, userdata,
-         video_info->dims, &mymat);
+      /* Draw navigation bar */
+      materialui_render_nav_bar(mui, tex_list, p_disp, userdata,
+            video_info->dims, &mymat);
+   }
 
    /* Flush second layer of text
     * > Title + system bar only use title and hint fonts */
@@ -10150,6 +10183,7 @@ static void *materialui_init(void **userdata, bool video_is_threaded)
 
    /* Savestate thumbnail empty */
    mui->savestate_thumbnail_file_path[0]       = '\0';
+   mui->savestate_thumbnail_key = 0;
 
    /* Ensure status bar has sane initial values */
    mui->status_bar.height                      = 0;
@@ -10783,6 +10817,8 @@ static void materialui_populate_entries(void *data, const char *path,
                || string_is_equal(label, MENU_ENUM_LABEL_DEFERRED_MUSIC_LIST_STR)
                || string_is_equal(label, MENU_ENUM_LABEL_LOAD_CONTENT_LIST_STR)
                || string_is_equal(label, MENU_ENUM_LABEL_FAVORITES_STR)
+               || string_is_equal(label, MENU_ENUM_LABEL_DEFERRED_ARCHIVE_OPEN_STR)
+               || string_is_equal(label, MENU_ENUM_LABEL_DEFERRED_ARCHIVE_OPEN_DETECT_CORE_STR)
                || string_is_equal(label, MENU_ENUM_LABEL_VIDEO_SHADER_PRESET_STR)
                || string_is_equal(label, MENU_ENUM_LABEL_VIDEO_SHADER_PASS_STR)
                || string_is_equal(label, MENU_ENUM_LABEL_CHEAT_FILE_LOAD_STR)
@@ -11539,12 +11575,10 @@ static enum menu_action materialui_parse_menu_entry_action(
                   audio_driver_mixer_play_scroll_sound(true);
 #endif
             }
+            /* Save state delete */
             else if (mui->flags & MUI_FLAG_IS_SAVESTATE_LIST)
             {
-               if (mui->flags & MUI_FLAG_SHOW_FULLSCREEN_THUMBNAILS)
-                  materialui_hide_fullscreen_thumbnails(mui, true);
-               else
-                  materialui_show_fullscreen_thumbnails(mui, menu_st, selection);
+               action_delete_savestate(NULL, NULL, 0, 0);
                new_action = MENU_ACTION_NOOP;
             }
             else if (!materialui_entry_onscreen(mui, selection))
@@ -11577,8 +11611,17 @@ static enum menu_action materialui_parse_menu_entry_action(
          }
          break;
       case MENU_ACTION_SEARCH:
+         /* Save state slot fullscreen toggle */
+         if (mui->flags & MUI_FLAG_IS_SAVESTATE_LIST)
+         {
+            if (mui->flags & MUI_FLAG_SHOW_FULLSCREEN_THUMBNAILS)
+               materialui_hide_fullscreen_thumbnails(mui, true);
+            else
+               materialui_show_fullscreen_thumbnails(mui, menu_st, menu_st->selection_ptr);
+            new_action = MENU_ACTION_NOOP;
+         }
          /* Playlist thumbnail cycle */
-         if (mui->flags & MUI_FLAG_SHOW_FULLSCREEN_THUMBNAILS)
+         else if (mui->flags & MUI_FLAG_SHOW_FULLSCREEN_THUMBNAILS)
          {
             action_switch_thumbnail(NULL, NULL, 0, 0);
             new_action = MENU_ACTION_NOOP;

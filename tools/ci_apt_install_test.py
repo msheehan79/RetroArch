@@ -31,8 +31,25 @@ if args[0]=='update':
     state['updates']+=1
     if 'APT::Update::Error-Mode=any' not in args:raise SystemExit('partial updates must be errors')
     if (lists/'stale-index').exists():raise SystemExit('mirror change retained stale indexes')
-    if case=='update-fails' or (case=='fallback-update-fails' and state['downloads']):rc=100
-    else:(lists/'index').write_text('fresh')
+    foreign=Path(os.environ['APT_SOURCES_DIR'])/'microsoft-prod.list'
+    if case=='update-fails' or (case=='fallback-update-fails' and state['downloads']):
+        print('Err:2 http://archive.ubuntu.com/ubuntu noble InRelease\n  403  Forbidden')
+        print('E: Failed to fetch http://archive.ubuntu.com/ubuntu/dists/noble/InRelease  403  Forbidden')
+        rc=100
+    elif foreign.exists():
+        # The runner image's Microsoft source refused by its CDN
+        print('Err:6 https://packages.microsoft.com/ubuntu/24.04/prod noble InRelease\n  403  Forbidden [IP: 13.107.213.40 443]')
+        print('E: Failed to fetch https://packages.microsoft.com/ubuntu/24.04/prod/dists/noble/InRelease  403  Forbidden [IP: 13.107.213.40 443]')
+        print("E: The repository 'https://packages.microsoft.com/ubuntu/24.04/prod noble InRelease' is not signed.")
+        (lists/'archive.ubuntu.com_ubuntu_dists_noble_main_binary-amd64_Packages.lz4').write_text('fresh')
+        rc=100
+    else:
+        # A runner with no Ubuntu source fetches Microsoft's lists alone
+        written=Path(os.environ['APT_SOURCES_DIR'])/'ubuntu.sources'
+        if case=='no-sources' and 'archive.ubuntu.com' not in (written.read_text() if written.exists() else ''):
+            (lists/'packages.microsoft.com_ubuntu_26.04_prod_dists_resolute_main_binary-amd64_Packages').write_text('fresh')
+        else:
+            (lists/'archive.ubuntu.com_ubuntu_dists_noble_main_binary-amd64_Packages.lz4').write_text('fresh')
 elif '--no-download' in args:
     rc=0 if case in ('warm','warm-main') else 100
 elif '--download-only' in args:
@@ -54,11 +71,17 @@ def run_case(case, deb822=False):
         (folder / 'system-lists').mkdir()
         (folder / 'sources.d').mkdir()
         source = folder / 'sources.list'
-        if deb822:
+        if case == 'no-sources':
+            source = folder / 'sources.d' / 'ubuntu.sources'
+            source.write_text('')
+        elif deb822:
             source = folder / 'sources.d' / 'ubuntu.sources'
             source.write_text('Types: deb\nURIs: mirror+file:/etc/apt/apt-mirrors.txt\nSuites: noble noble-updates\nComponents: main universe\n')
         else:
             source.write_text('deb http://azure.archive.ubuntu.com/ubuntu noble main\n')
+        if case in ('foreign-403', 'update-fails'):
+            (folder / 'sources.d' / 'microsoft-prod.list').write_text(
+                'deb [arch=amd64,armhf,arm64] https://packages.microsoft.com/ubuntu/24.04/prod noble main\n')
         fake = folder / 'fake.py'
         fake.write_text(FAKE)
         fake.chmod(0o755)
@@ -82,13 +105,20 @@ def run_case(case, deb822=False):
             'build-essential', 'libegl-dev'], env=env, capture_output=True, text=True, timeout=20)
         statefile = folder / 'state.json'
         state = json.loads(statefile.read_text()) if statefile.exists() else {'events': [], 'updates': 0, 'downloads': 0}
-        success = case in ('present', 'warm', 'warm-main', 'cold', 'fallback')
+        success = case in ('present', 'warm', 'warm-main', 'cold', 'fallback', 'no-sources', 'foreign-403')
         assert (process.returncode == 0) == success, (case, process.stdout, process.stderr)
         if case == 'present':
             assert not state['events']
         elif case in ('warm', 'warm-main'):
             assert state['updates'] == state['downloads'] == 0
             if case == 'warm-main': assert 'https://archive.ubuntu.com/ubuntu' in source.read_text()
+        elif case == 'cold':
+            assert state['updates'] == 1, 'a runner with its sources had them written'
+        elif case == 'no-sources':
+            assert state['updates'] == 2
+            written = source.read_text()
+            assert 'URIs: https://archive.ubuntu.com/ubuntu/' in written
+            assert 'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' in written
         elif case == 'fallback':
             assert state['updates'] == state['downloads'] == 2
             assert 'https://archive.ubuntu.com/ubuntu' in source.read_text()
@@ -96,6 +126,14 @@ def run_case(case, deb822=False):
             assert state['downloads'] == 1, 'downloads continued with unusable indexes'
         elif case == 'update-fails':
             assert state['downloads'] == 0
+            assert state['updates'] == 3
+            assert (folder / 'sources.d' / 'microsoft-prod.list').exists(), 'a source that did not fail was set aside'
+            assert source.exists() and '# ' not in source.read_text(), 'an Ubuntu source was set aside'
+        elif case == 'foreign-403':
+            assert state['updates'] == 2 and state['downloads'] == 1, state
+            assert not (folder / 'sources.d' / 'microsoft-prod.list').exists()
+            assert (folder / 'sources.d' / 'microsoft-prod.list.disabled').exists()
+            assert source.exists() and '# ' not in source.read_text(), 'an Ubuntu source was set aside'
         if not success:
             assert not (lists / '.complete-v2').exists()
             assert not (folder / 'github-env').exists()
@@ -103,6 +141,7 @@ def run_case(case, deb822=False):
 
 
 if __name__ == '__main__':
-    for case in ('present', 'warm', 'warm-main', 'cold', 'fallback', 'update-fails', 'fallback-update-fails', 'install-fails'):
+    for case in ('present', 'warm', 'warm-main', 'cold', 'fallback', 'update-fails', 'fallback-update-fails', 'install-fails', 'foreign-403'):
         run_case(case)
         run_case(case, deb822=True)
+    run_case('no-sources', deb822=True)

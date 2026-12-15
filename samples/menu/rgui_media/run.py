@@ -1,6 +1,6 @@
 from pathlib import Path
 import argparse, os, re, shutil, subprocess, sys, tempfile
-p=argparse.ArgumentParser();p.add_argument('fixture');p.add_argument('--objdir',default='obj-unix/release');p.add_argument('--c89',action='store_true');p.add_argument('--shell',default='bash');p.add_argument('--driver',choices=['rgui','materialui','xmb','ozone'],default='rgui');p.add_argument('--video-driver',default='null');p.add_argument('--threaded',action='store_true');p.add_argument('--assets');p.add_argument('--gpu-surface',action='store_true',help='require RGUI GPU surface playback');p.add_argument('--hardware-decode',action='store_true',help='require hardware decoding as well as GPU presentation');p.add_argument('--continuous',action='store_true',help='test natural folder playback using three temporary fixture links/copies');p.add_argument('--first-video-us',type=int,default=0,help='first visible video timestamp used for capture comparisons');p.add_argument('--continuous-error',action='store_true',help='test that an invalid next movie stops folder playback');p.add_argument('--fullscreen-settings',action='store_true',help='test the shared fullscreen settings action');p.add_argument("--external",action="store_true",help="open the fixture as OS/command-line content");p.add_argument("--browser-image",action="store_true",help="activate an image through the real file browser");p.add_argument("--wallpaper-pick",action="store_true",help="pick the image through the menu Background setting browser");p.add_argument("--history-image",action="store_true",help="view the image from the Images history list and go back to it");p.add_argument("--window-toggle",action="store_true",help="verify pixels and seeking across application fullscreen transitions");p.add_argument("--dxgi",action="store_true",help="use the Windows DXGI presentation bridge");p.add_argument("--first-frame",action="store_true",help="require black loading frames before the external viewer is ready");p.add_argument("--startup-failure",action="store_true",help="require startup recovery from an undecodable media fixture");p.add_argument('--subtitles',action='store_true',help='verify the generated UTF-8 sidecar through the real menu adapter');p.add_argument('--modal',choices=['move','resize']);p.add_argument('--audio-driver',default='wasapi');p.add_argument('--cadence-hz',type=float,help='require measured movie cadence in Hz');p.add_argument('--require-cadence',action='store_true',help='require fullscreen display source in the folder fixture');p.add_argument('--desktop-refresh',action='store_true',help='exercise fullscreen refresh source and settings lifecycle');p.add_argument('--refresh-pixels',action='store_true',help='require changing movie pixels during fullscreen refresh matching')
+p=argparse.ArgumentParser();p.add_argument('fixture');p.add_argument('--objdir',default='obj-unix/release');p.add_argument('--c89',action='store_true');p.add_argument('--shell',default='bash');p.add_argument('--driver',choices=['rgui','materialui','xmb','ozone','pix16'],default='rgui');p.add_argument('--video-driver',default='null');p.add_argument('--threaded',action='store_true');p.add_argument('--assets');p.add_argument('--gpu-surface',action='store_true',help='require GPU surface playback');p.add_argument('--hardware-decode',action='store_true',help='require hardware decoding as well as GPU presentation');p.add_argument('--continuous',action='store_true',help='test natural folder playback using three temporary fixture links/copies');p.add_argument('--first-video-us',type=int,default=0,help='first visible video timestamp used for capture comparisons');p.add_argument('--continuous-error',action='store_true',help='test that an invalid next movie stops folder playback');p.add_argument('--fullscreen-settings',action='store_true',help='test the shared fullscreen settings action');p.add_argument("--external",action="store_true",help="open the fixture as OS/command-line content");p.add_argument("--browser-image",action="store_true",help="activate an image through the real file browser");p.add_argument("--wallpaper-pick",action="store_true",help="pick the image through the menu Background setting browser");p.add_argument("--history-image",action="store_true",help="view the image from the Images history list and go back to it");p.add_argument("--window-toggle",action="store_true",help="verify pixels and seeking across application fullscreen transitions");p.add_argument("--dxgi",action="store_true",help="use the Windows DXGI presentation bridge");p.add_argument("--first-frame",action="store_true",help="require black loading frames before the external viewer is ready");p.add_argument("--startup-failure",action="store_true",help="require startup recovery from an undecodable media fixture");p.add_argument('--subtitles',action='store_true',help='verify the generated UTF-8 sidecar through the real menu adapter');p.add_argument('--modal',choices=['move','resize']);p.add_argument('--audio-driver',default='wasapi');p.add_argument('--cadence-hz',type=float,help='require measured movie cadence in Hz');p.add_argument('--require-cadence',action='store_true',help='require fullscreen display source in the folder fixture');p.add_argument('--desktop-refresh',action='store_true',help='exercise fullscreen refresh source and settings lifecycle');p.add_argument('--refresh-pixels',action='store_true',help='require changing movie pixels during fullscreen refresh matching')
 p.add_argument('--first-import-refusal',action='store_true',help='require recovery after a real asynchronous native import is refused')
 p.add_argument('--external-settings', action='store_true',
                help='check settings preview and return after OS/command-line movie launch')
@@ -12,7 +12,11 @@ p.add_argument('--shader-preset', help='invert preset for the red-image shader r
 p.add_argument('--shader-reload', help='blue preset applied through the external shader manager')
 p.add_argument('--audio-sync',choices=['true','false'])
 p.add_argument('--validation',action='store_true',help='enable Vulkan validation and fail on any VUID')
+p.add_argument('--video-decoder',type=int,choices=range(8),help='verify a saved hardware decoder selection (0=Off, 1=Auto, 2=Vulkan, 3=D3D11VA, 4=VideoToolbox, 5=VA-API, 6=MediaCodec, 7=NVDEC)')
+p.add_argument('--decoder-reinit',action='store_true',help='switch Vulkan Video to D3D11VA through the real menu action')
 a=p.parse_args()
+if a.decoder_reinit and (a.video_decoder!=2 or a.video_driver!='vulkan'):
+ p.error('--decoder-reinit requires --video-decoder 2 --video-driver vulkan')
 if a.shader_preset or a.shader_reload:
  if not (a.shader_preset and a.shader_reload and a.external and a.video_driver!='null' and a.driver!='rgui'):
   p.error('shader checks require both presets, external media, and a texture menu on a GPU driver')
@@ -37,7 +41,7 @@ if a.external and a.browser_image:p.error("choose external or browser-image mode
 if a.wallpaper_pick and (a.external or a.browser_image or a.continuous or a.subtitles or a.modal):p.error("--wallpaper-pick is its own acceptance mode")
 if a.wallpaper_pick and a.driver not in ('xmb','materialui'):p.error("--wallpaper-pick needs a menu that offers the Background setting (xmb, materialui)")
 if a.history_image and (a.external or a.browser_image or a.wallpaper_pick or a.continuous or a.subtitles or a.modal):p.error("--history-image is its own acceptance mode")
-if a.gpu_surface and (a.driver!='rgui' or a.video_driver=='null'):p.error('--gpu-surface requires RGUI and a GPU video driver')
+if a.gpu_surface and (a.driver not in ('rgui','pix16') or a.video_driver=='null'):p.error('--gpu-surface requires RGUI/pix16 and a GPU video driver')
 if a.hardware_decode and not a.gpu_surface:p.error('--hardware-decode requires --gpu-surface')
 if a.first_import_refusal and (not a.gpu_surface or not a.threaded or a.hardware_decode):p.error('--first-import-refusal requires a threaded RGUI GPU surface and software recovery')
 if a.cold_cancel and (not a.gpu_surface or not a.threaded or a.external or a.browser_image):p.error('--cold-cancel requires standalone threaded RGUI GPU playback')
@@ -55,6 +59,15 @@ if a.cold_reset:build_env['MEDIA_TEST_COLD_RESET']='1'
 subprocess.run(cmd,cwd=r,env=build_env,check=True)
 with tempfile.TemporaryDirectory(prefix='rgui-media-') as temp:
  fixture=Path(a.fixture).resolve()
+ music_previous=music_next=None
+ if os.environ.get('MEDIA_TEST_MUSIC'):
+  for number in (1,2,10):
+   target=Path(temp)/('track'+str(number)+fixture.suffix)
+   try:os.link(fixture,target)
+   except OSError:shutil.copyfile(fixture,target)
+  music_previous=Path(temp)/('track1'+fixture.suffix)
+  music_next=Path(temp)/('track10'+fixture.suffix)
+  fixture=Path(temp)/('track2'+fixture.suffix)
  if a.continuous:
   if fixture.suffix.lower() not in ('.mp4','.webm','.mkv'):p.error('--continuous needs an MP4, WebM or Matroska fixture')
   for episode in ((1,2,10,11) if a.continuous_error else (1,2,10)):
@@ -80,13 +93,14 @@ with tempfile.TemporaryDirectory(prefix='rgui-media-') as temp:
   values.update(cache_directory=temp, log_dir=temp, libretro_directory=temp,
                 libretro_info_path=temp, core_info_cache_enable='false')
  values.update(video_driver=a.video_driver,video_threaded='true' if a.threaded else 'false',video_vsync='false',pause_nonactive='false',video_hw_decode='1')
+ if a.video_decoder is not None:values['video_hw_decode']=str(a.video_decoder)
  if a.shader_preset:values.update(video_shader_enable='true',video_shader_delay='0',video_shader_deferred_loading='false',video_hdr_enable='false',log_verbosity='true')
  if a.continuous:values['media_player_continuous']='true'
  if a.history_image:values.update(history_list_enable='true',menu_content_show_images='true',content_image_history_directory=temp)
  if a.require_cadence:values.update(media_player_crt_switch='true',crt_switch_resolution='1' if os.environ.get('MEDIA_TEST_CRT_ENGINE') else '0',crt_switch_resolution_super='0')
  if a.desktop_refresh:values.update(media_player_crt_switch='false',media_player_refresh_rate='true',crt_switch_resolution='0')
  if a.refresh_pixels:values['video_monitor_index']='1'
- if os.environ.get('MEDIA_TEST_AUDIO_TRACKS') or os.environ.get('MEDIA_TEST_MUSIC'):
+ if os.environ.get('MEDIA_TEST_AUDIO_TRACKS') or os.environ.get('MEDIA_TEST_MUSIC') or (a.driver=='pix16' and fixture.suffix.lower() in ('.wav','.flac','.mp3','.m4a','.ogg','.opus')):
   values.update(audio_enable='true',audio_driver=(a.audio_driver if os.environ.get('MEDIA_TEST_MUSIC') and a.audio_driver != 'wasapi' else 'alsa' if sys.platform.startswith('linux') else a.audio_driver),menu_thumbnail_preview_audio='true',audio_out_rate='48000')
   if sys.platform.startswith('linux') and values['audio_driver']=='alsa':values['audio_device']='null'
  if os.environ.get('MEDIA_TEST_MUSIC'):values.update(audio_enable_menu='true', menu_thumbnail_preview_audio='false')
@@ -97,12 +111,20 @@ with tempfile.TemporaryDirectory(prefix='rgui-media-') as temp:
  if a.dxgi:values.update(video_dxgi_present='true',log_verbosity='true')
  # Loading suppression must also cover controller/OSD widgets.
  if a.first_frame:values.update(menu_enable_widgets='true',video_window_custom_size_enable='true',video_window_width='1280',video_window_height='720')
+ # The edge check reads the menu's own frame out to the viewport's edges:
+ # a notification on screen, such as the generic message along the
+ # bottom, is drawn over it. The first-frame run without the edge check
+ # keeps widgets on.
+ if os.environ.get('MEDIA_TEST_STATUSBARS_EDGES'):values['menu_enable_widgets']='false'
  if a.assets:values['assets_directory']=str(Path(a.assets).resolve())
  cfg.write_text(''.join(k+' = "'+v.replace('\\','/')+'"\n' for k,v in values.items()),encoding='utf-8')
  cmd=[str(exe),str(fixture),str(cfg)]
  native_cmd=cmd
  if os.name=='nt' and os.environ.get('GDB')=='1':cmd=['gdb','--batch','-return-child-result','-ex','run','-ex','thread apply all bt','--args']+cmd
  env=os.environ.copy();env['MEDIA_TEST_VIDEO_DRIVER']=a.video_driver
+ if music_previous:
+  env['MEDIA_TEST_MUSIC_PREVIOUS']=str(music_previous)
+  env['MEDIA_TEST_MUSIC_NEXT']=str(music_next)
  if a.shader_preset:
   env['MEDIA_TEST_SHADER_PRESET']=str(Path(a.shader_preset).resolve())
   env['MEDIA_TEST_SHADER_RELOAD']=str(Path(a.shader_reload).resolve())
@@ -121,7 +143,9 @@ with tempfile.TemporaryDirectory(prefix='rgui-media-') as temp:
  if a.browser_image:env["MEDIA_TEST_BROWSER_IMAGE"]="1"
  if a.wallpaper_pick:env["MEDIA_TEST_WALLPAPER_PICK"]="1"
  if a.history_image:env["MEDIA_TEST_HISTORY_IMAGE"]="1"
- if a.continuous:env['MEDIA_TEST_CONTINUOUS']='1'
+ if a.continuous:
+  env['MEDIA_TEST_CONTINUOUS']='1'
+  if a.driver=='pix16':env['MEDIA_TEST_NEXT']=str(Path(temp)/('episode10'+fixture.suffix))
  if a.require_cadence:env['MEDIA_TEST_CADENCE']='1'
  if a.desktop_refresh:env['MEDIA_TEST_DESKTOP_REFRESH']='1'
  if a.refresh_pixels:env['MEDIA_TEST_REFRESH_PIXELS']='1'
@@ -130,6 +154,9 @@ with tempfile.TemporaryDirectory(prefix='rgui-media-') as temp:
  if a.video_driver!='null':env['MEDIA_TEST_GPU']='1'
  if a.gpu_surface:env['MEDIA_TEST_GPU_SURFACE']='1'
  if a.hardware_decode:env['MEDIA_TEST_HW_DECODE']='1'
+ if a.video_decoder is not None:
+  env['MEDIA_TEST_DECODER_SELECTION']='1'
+ if a.decoder_reinit:env['MEDIA_TEST_DECODER_REINIT']='1'
  env['MEDIA_TEST_FIRST_VIDEO_US']=str(a.first_video_us)
  if a.dxgi or a.validation:
   result=subprocess.run(cmd,cwd=r,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,encoding='utf-8',errors='replace')

@@ -354,6 +354,9 @@ typedef struct database_state_handle
    uint32_t crc_acc;
    uint8_t crc_dest;  /* enum db_crc_dest */
    uint8_t crc_fail;  /* enum db_crc_fail */
+   /* Set when the span opens: the step that would hash its first
+    * quantum asks first whether any database could take the file. */
+   uint8_t crc_claim_pending;
    /* The XDVDFS_REGION_* an Xbox title's executable says it is for,
     * or 0: picks among the releases its serial is shared by. */
    uint8_t regions;
@@ -670,6 +673,14 @@ typedef struct manual_scan_handle
    playlist_t **group_playlists;
    /* The member being opened, validated, filled or written. */
    size_t group_index;
+   /* A playlist write in flight, a batch of entries a gather, so a
+    * large playlist holds no frame: the write, its playlist and
+    * whether that is freed once written. scan_write_playlist is set
+    * from the start to the end, scan_write only while entries are
+    * going out. */
+   playlist_write_t *scan_write;
+   playlist_t *scan_write_playlist;
+   bool scan_write_frees;
 } manual_scan_handle_t;
 
 enum scan_verdict
@@ -1374,6 +1385,10 @@ static enum msg_file_type extension_to_file_type(const char *ext)
          || string_is_equal(ext_lower, "cxi")
       )
       return FILE_TYPE_3DS;
+   if (string_is_equal(ext_lower, "vpk"))
+      return FILE_TYPE_VPK;
+   if (string_is_equal(ext_lower, "pkg"))
+      return FILE_TYPE_PKG;
    return FILE_TYPE_NONE;
 }
 
@@ -1626,9 +1641,10 @@ static bool task_database_crc_begin(database_state_handle_t *db_state,
    if (!(db_state->crc_fd = task_database_crc_open(name, kind,
          &db_state->crc_left, &size)))
       return false;
-   db_state->crc_acc  = 0;
-   db_state->crc_dest = (uint8_t)dest;
-   db_state->crc_fail = (uint8_t)fail;
+   db_state->crc_acc           = 0;
+   db_state->crc_dest          = (uint8_t)dest;
+   db_state->crc_fail          = (uint8_t)fail;
+   db_state->crc_claim_pending = 1;
    if (dest == DB_CRC_DEST_ARCHIVE)
       db_state->archive_size = size;
    else
@@ -2568,6 +2584,32 @@ static int task_database_iterate_playlist(
             db->type         = DATABASE_TYPE_CRC_LOOKUP;
             db_state->serial[0] = '\0';
             RARCH_DBG("[Scanner] 3DS file serial not detected, fallback to crc.\n");
+            return task_database_crc_begin(db_state, name,
+                  TASK_DATABASE_CRC_FILE, DB_CRC_DEST_FILE, DB_CRC_FAIL_ERROR);
+         }
+         break;
+      case FILE_TYPE_VPK:
+         db_state->serial[0] = '\0';
+         if (task_database_vpk_get_serial(name, db_state->serial, sizeof(db_state->serial),&db_state->size))
+            db->type         = DATABASE_TYPE_SERIAL_LOOKUP;
+         else
+         {
+            db->type         = DATABASE_TYPE_CRC_LOOKUP;
+            db_state->serial[0] = '\0';
+            RARCH_DBG("[Scanner] VPK file serial not detected, fallback to crc.\n");
+            return task_database_crc_begin(db_state, name,
+                  TASK_DATABASE_CRC_FILE, DB_CRC_DEST_FILE, DB_CRC_FAIL_ERROR);
+         }
+         break;
+      case FILE_TYPE_PKG:
+         db_state->serial[0] = '\0';
+         if (task_database_pkg_get_serial(name, db_state->serial, sizeof(db_state->serial),&db_state->size))
+            db->type         = DATABASE_TYPE_SERIAL_LOOKUP;
+         else
+         {
+            db->type         = DATABASE_TYPE_CRC_LOOKUP;
+            db_state->serial[0] = '\0';
+            RARCH_DBG("[Scanner] PKG file serial not detected, fallback to crc.\n");
             return task_database_crc_begin(db_state, name,
                   TASK_DATABASE_CRC_FILE, DB_CRC_DEST_FILE, DB_CRC_FAIL_ERROR);
          }
@@ -4089,6 +4131,14 @@ static int task_database_iterate_serial_lookup(
    /* The serial index the size walk builds: taken below, or freed
     * where a gate passes the database over. */
    database_info_serial_index_t *si = NULL;
+   /* 3DS images and Vita packages are files, not discs: an unmatched
+    * one goes on to the crc lookup, and each keeps its core gate */
+   enum msg_file_type serial_ft     =
+      extension_to_file_type(path_get_extension(name));
+   bool serial_is_file              =
+         serial_ft == FILE_TYPE_3DS
+      || serial_ft == FILE_TYPE_VPK
+      || serial_ft == FILE_TYPE_PKG;
 #ifdef DEBUG
    RARCH_DBG("[Scanner] Serial check, list_idx %d/%d, entry_idx %d.\n",
          db_state->list_index, db_state->list->size, db_state->entry_index);
@@ -4102,10 +4152,9 @@ static int task_database_iterate_serial_lookup(
          && db_state->flags[0] & DB_STATE_FLAG_MATCHED)
       )
    {
-      /* A 3DS file the serial pass left unmatched goes to the crc
-       * lookup, reusing any crc the serial check computed. */
-      if (   db_state->list
-          && extension_to_file_type(path_get_extension(name)) == FILE_TYPE_3DS)
+      /* A 3DS file or Vita package the serial pass left unmatched goes
+       * to the crc lookup, reusing any crc the serial check computed. */
+      if (db_state->list && serial_is_file)
       {
          db_state->serial[0]   = '\0';
          db_state->list_index  = 0;
@@ -4122,9 +4171,12 @@ static int task_database_iterate_serial_lookup(
             path_contains_compressed_file);
    }
 
-   /* 3DS images, unlike discs, keep the crc lookup's core gate. */
+   /* 3DS images and Vita packages, unlike discs, keep the crc
+    * lookup's core gate: a database no installed core claims the
+    * file's extension for is passed over before its serial index is
+    * built. */
    if (   !(_db->flags & DB_HANDLE_FLAG_SCAN_WITHOUT_CORE_MATCH)
-       && extension_to_file_type(path_get_extension(name)) == FILE_TYPE_3DS
+       && serial_is_file
        && task_database_skip_unclaimed(db_state, name, NULL,
             path_contains_compressed_file))
       return SCAN_VERDICT_CONTINUE;
@@ -4449,6 +4501,30 @@ serial_query_done:
    return SCAN_VERDICT_NO_DB_MATCH;
 }
 
+/* No database the scan holds is claimed by an installed core for the
+ * extension of @name, a file of its own (not an archive, nor in one):
+ * the crc lookup's core gate would pass over every one of them, so
+ * the file's CRC could match nothing. False when the scan matches
+ * without cores, or before the claims are known. */
+static bool task_database_none_claims(manual_scan_handle_t *_db,
+      const database_state_handle_t *db_state, const char *name)
+{
+   const char *ext;
+   size_t      i;
+
+   if (   (_db->flags & DB_HANDLE_FLAG_SCAN_WITHOUT_CORE_MATCH)
+       || !db_state->list
+       || !db_state->claim_exts
+       || !db_state->flags)
+      return false;
+   ext = path_get_extension(name);
+   for (i = 0; i < db_state->list->size; i++)
+      if (   string_list_find_elem(db_state->claim_exts[i], ext)
+          && !(db_state->flags[i] & DB_STATE_FLAG_ARCHIVE_MEMBER))
+         return false;
+   return true;
+}
+
 static int task_database_iterate(
       manual_scan_handle_t *_db,
       const char *name,
@@ -4458,7 +4534,26 @@ static int task_database_iterate(
       nbio_budget_t *b)
 {
    if (db_state->crc_fd)
+   {
+      /* A file no database can take is not hashed only to be passed
+       * over by every one of them: a multi-gigabyte package or image
+       * that no installed core's databases claim ends here, unread,
+       * as the crc lookup would have ended it once the hash was done.
+       * Its CRC goes nowhere but the no-match log line. */
+      if (db_state->crc_claim_pending)
+      {
+         db_state->crc_claim_pending = 0;
+         if (   db_state->crc_dest == DB_CRC_DEST_FILE
+             && db_state->crc_pass == DB_CRC_PASS_FILE
+             && db->type           == DATABASE_TYPE_CRC_LOOKUP
+             && !path_contains_compressed_file
+             && !path_is_compressed_file(name)
+             && task_database_none_claims(_db, db_state, name))
+            return database_info_list_iterate_end_no_match(_db, db,
+                  db_state, name, path_contains_compressed_file);
+      }
       return task_database_crc_step(db_state, b);
+   }
    if (db_state->index_job && !db_state->index_ready)
    {
 #ifdef SCAN_HAVE_READERS
@@ -4551,6 +4646,44 @@ static void task_database_cleanup_state(database_state_handle_t *db_state)
  * false when yielding. */
 static bool manual_scan_walk_within_budget(void *ud);
 
+static bool manual_scan_within_budget(void *ud)
+{
+   return task_nbio_slice_within_budget(ud, 0, 0);
+}
+
+/* Drives the playlist write in flight under @b; true once there is
+ * none left, the playlist freed if it was handed over to be. */
+static bool manual_scan_write_tick(manual_scan_handle_t *manual_scan,
+      nbio_budget_t *b)
+{
+   if (!manual_scan->scan_write_playlist)
+      return true;
+   if (manual_scan->scan_write)
+   {
+      if (!playlist_write_step(manual_scan->scan_write,
+            manual_scan->scan_write_playlist, manual_scan_within_budget, b))
+         return false;
+      playlist_write_end(manual_scan->scan_write,
+            manual_scan->scan_write_playlist);
+      manual_scan->scan_write = NULL;
+   }
+   if (manual_scan->scan_write_frees)
+      playlist_free(manual_scan->scan_write_playlist);
+   manual_scan->scan_write_playlist = NULL;
+   manual_scan->scan_write_frees    = false;
+   return true;
+}
+
+/* Starts writing @playlist, as playlist_write_file() would, to go on
+ * in manual_scan_write_tick(); @frees hands the playlist over. */
+static void manual_scan_write_start(manual_scan_handle_t *manual_scan,
+      playlist_t *playlist, bool frees)
+{
+   manual_scan->scan_write_playlist = playlist;
+   manual_scan->scan_write_frees    = frees;
+   manual_scan->scan_write          = playlist_write_begin(playlist);
+}
+
 static bool manual_scan_end_flush_tick(
    manual_scan_handle_t* manual_scan, bool single_playlist)
 {
@@ -4585,6 +4718,13 @@ static bool manual_scan_end_flush_tick(
       return true;   /* scratch allocation failed on a previous gather */
 
    task_nbio_slice_open(&b);
+
+   /* The previous group's playlist goes out first */
+   if (!manual_scan_write_tick(manual_scan, &b))
+   {
+      task_nbio_slice_close(&b);
+      return false;
+   }
 
    /* Process results, grouping by playlist.  A group takes one pass
     * per member, so each is indexed and sorted once however their
@@ -4629,15 +4769,22 @@ static bool manual_scan_end_flush_tick(
       /* Check if we need to switch to a different playlist */
       else if (!single_playlist && (!manual_scan->flush_group || !string_is_equal(manual_scan->flush_group, group_key)))
       {
-         /* Write and close previous playlist if any.  One blocking
-          * write per group. */
+         /* Write and close previous playlist if any, a batch of
+          * entries a gather: this result is taken up again once it
+          * is out, so a group that comes round again reads what was
+          * written. */
          if (manual_scan->flush_playlist)
          {
             RARCH_LOG("[Scanner] Added %u entries to \"%s\".\n", manual_scan->flush_added, manual_scan->flush_group);
-            playlist_write_file(manual_scan->flush_playlist);
-            playlist_free(manual_scan->flush_playlist);
+            manual_scan_write_start(manual_scan,
+                  manual_scan->flush_playlist, true);
             manual_scan->flush_playlist = NULL;
             manual_scan->flush_added = 0;
+            if (!manual_scan_write_tick(manual_scan, &b))
+            {
+               task_nbio_slice_close(&b);
+               return false;
+            }
          }
          playlist_dedup_free(manual_scan->flush_dedup);
          manual_scan->flush_dedup = NULL;
@@ -4820,17 +4967,21 @@ static bool manual_scan_end_flush_tick(
       /* Ensure playlist is alphabetically sorted (matches manual scan behavior) */
       playlist_set_sort_mode(manual_scan->flush_playlist, PLAYLIST_SORT_MODE_DEFAULT);
       playlist_qsort(manual_scan->flush_playlist);
+      /* Write and free whatever this flush opened.  Only the
+       * single-playlist path borrows manual_scan->playlist, which the
+       * handle teardown owns; comparing the handles says that exactly,
+       * where the previous string compare against playlist_file also
+       * matched the playlist this flush had opened itself and leaked
+       * it.  A group's members are written after. */
       if (!manual_scan->group)
-         playlist_write_file(manual_scan->flush_playlist);
-      /* Free whatever this flush opened.  Only the single-playlist
-       * path borrows manual_scan->playlist, which the handle teardown
-       * owns; comparing the handles says that exactly, where the
-       * previous string compare against playlist_file also matched
-       * the playlist this flush had opened itself and leaked it. */
-      if (   manual_scan->flush_playlist != manual_scan->playlist
-          && !manual_scan->group)
-         playlist_free(manual_scan->flush_playlist);
+         manual_scan_write_start(manual_scan, manual_scan->flush_playlist,
+               manual_scan->flush_playlist != manual_scan->playlist);
       manual_scan->flush_playlist = NULL;
+   }
+   if (!manual_scan_write_tick(manual_scan, &b))
+   {
+      task_nbio_slice_close(&b);
+      return false;
    }
 
    playlist_dedup_free(manual_scan->flush_dedup);
@@ -4846,22 +4997,31 @@ static bool manual_scan_end_flush_tick(
 }
 
 /* Writes every member of a group scan, new entries or not, yielding
- * between members; true once all are written. */
+ * between members and within a large one; true once all are written. */
 static bool manual_scan_group_write_tick(manual_scan_handle_t *manual_scan)
 {
    nbio_budget_t b;
 
    task_nbio_slice_open(&b);
-   while (manual_scan->group_index < manual_scan->group->size)
+   for (;;)
    {
+      /* The member in flight first, a batch of entries a gather */
+      if (!manual_scan_write_tick(manual_scan, &b))
+      {
+         task_nbio_slice_close(&b);
+         return false;
+      }
+      if (manual_scan->group_index >= manual_scan->group->size)
+         break;
       /* The window's floor grants the first */
       if (!task_nbio_slice_within_budget(&b, 0, 0))
       {
          task_nbio_slice_close(&b);
          return false;
       }
-      playlist_write_file(
-            manual_scan->group_playlists[manual_scan->group_index++]);
+      manual_scan_write_start(manual_scan,
+            manual_scan->group_playlists[manual_scan->group_index++],
+            false);
    }
    task_nbio_slice_close(&b);
    return true;
@@ -4921,6 +5081,13 @@ static void free_manual_content_scan_handle(manual_scan_handle_t *manual_scan)
        && !manual_scan->group)
       playlist_free(manual_scan->flush_playlist);
    manual_scan->flush_playlist = NULL;
+
+   /* ...or mid-write: the file stays as it was */
+   playlist_write_abort(manual_scan->scan_write);
+   manual_scan->scan_write = NULL;
+   if (manual_scan->scan_write_frees)
+      playlist_free(manual_scan->scan_write_playlist);
+   manual_scan->scan_write_playlist = NULL;
 
    /* The dedup index owns all of its state; order relative to the
     * playlist frees is immaterial. */

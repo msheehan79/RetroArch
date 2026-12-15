@@ -79,6 +79,12 @@ RETRO_BEGIN_DECLS
 #define MENU_LIST_GET_STACK_SIZE(list, idx) ((list)->menu_stack[(idx)]->size)
 
 #define MENU_ENTRIES_GET_SELECTION_BUF_PTR_INTERNAL(menu_st, idx) ((menu_st->entries.list) ? MENU_LIST_GET_SELECTION(menu_st->entries.list, (unsigned)idx) : NULL)
+/* Or'd into the selection handed to update_savestate_thumbnail_path:
+ * reload the thumbnail even when its path is unchanged, as after the
+ * state under it was saved again or deleted. A list holds nowhere
+ * near this many rows. */
+#define MENU_SAVESTATE_THUMBNAIL_FORCE_RELOAD 0x80000000u
+
 #define MENU_ENTRIES_NEEDS_REFRESH(menu_st) (!((menu_st->flags & MENU_ST_FLAG_ENTRIES_NONBLOCKING_REFRESH) || !(menu_st->flags & MENU_ST_FLAG_ENTRIES_NEED_REFRESH)))
 
 /* How long a press marks a controller's rows */
@@ -474,6 +480,14 @@ typedef struct
 
    char *core_buf;
    size_t core_len;
+   /* The Content Downloader's directory index, kept apart from core_buf
+    * so backing out of a category rebuilds it without a new fetch. */
+   char *core_dirs_buf;
+   size_t core_dirs_len;
+   /* The newest fetch into each of the two: an older one that lands
+    * after it is dropped rather than overwriting the newer list. */
+   const void *core_buf_transfer;
+   const void *core_dirs_buf_transfer;
 
    /* This is used for storing intermediary variables
     * that get used later on during menu actions -
@@ -524,9 +538,6 @@ typedef struct
    char db_playlist_file[PATH_MAX_LENGTH];
    char filebrowser_label[NAME_MAX_LENGTH];
    char detect_content_path[PATH_MAX_LENGTH];
-
-   /* The Content Downloader directory the user last stepped into. */
-   char core_content_dir[NAME_MAX_LENGTH];
 
    /* A playlist entry was run from its Load State list: the content
     * load starts at state_slot_run (-1 for Auto). Consumed by the
@@ -952,6 +963,34 @@ bool menu_driver_iterate(
 void menu_display_common_image_upload(void *data,
       void *user_data, unsigned type);
 
+/* Row @i's label in the current list, borrowed: valid until the list
+ * changes. NULL past the list's end. */
+const char *menu_entries_selection_label(size_t i);
+
+/* No save state slot belongs to the row */
+#define MENU_SAVESTATE_ROW_NONE (-2)
+
+/* The save state slot whose thumbnail row @i of the current list
+ * shows: @current_slot for the State Slot, Save State and Load State
+ * rows, the row's own slot in a slot dropdown (@slot_dropdown set),
+ * MENU_SAVESTATE_ROW_NONE for any other row. */
+int menu_savestate_row_slot(size_t i, int current_slot,
+      bool *slot_dropdown);
+
+/* Builds the thumbnail path of @state_slot of the running content's
+ * states into @s - the path a driver keeps - only when the slot or the
+ * content's state name differs from what *@key says @s holds, or
+ * @force is set; true when it did. Moving between rows of the same
+ * slot then builds and copies nothing. A driver that empties @s sets
+ * *@key to 0. */
+bool menu_savestate_thumbnail_path_update(char *s, size_t len,
+      uint64_t *key, int state_slot, bool force);
+
+/* The path keyed by @key is known to name no file: the state folder's
+ * last walk, still current, saw no thumbnail for its slot. A driver
+ * treats it as a missing file without asking the disk. */
+bool menu_savestate_thumbnail_known_missing(uint64_t key);
+
 size_t menu_update_fullscreen_thumbnail_label(
       char *s, size_t len,
       bool is_quick_menu, const char *title);
@@ -1075,6 +1114,7 @@ extern const menu_ctx_driver_t *menu_ctx_drivers[];
 
 extern menu_ctx_driver_t menu_ctx_ozone;
 extern menu_ctx_driver_t menu_ctx_rgui;
+extern menu_ctx_driver_t menu_ctx_pix16;
 extern menu_ctx_driver_t menu_ctx_mui;
 extern menu_ctx_driver_t menu_ctx_xmb;
 

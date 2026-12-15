@@ -1928,8 +1928,9 @@ static void window_test_display(video_window_display_t *d,
    d->valid      = true;
    d->on         = true;
    d->physical   = true;
-   /* Listed first, as Android lists its default display */
+   /* Android's default display is listed first and takes no Presentation. */
    d->is_default = ordinal == 1;
+   d->refused    = d->is_default;
    strlcpy(d->name, name, sizeof(d->name));
 }
 
@@ -3044,19 +3045,20 @@ static void test_window_displays(void)
    window_test_run();
    CHECK(window_test_seen.plan.separate_mask == 2u);
 
-   /* An external monitor takes Game Screen 1, so RetroArch is to move there;
-    * first Game Screen 2's Presentation on the display it leaves */
+   /* An external monitor plugged in mid-game takes Game Screen 1 in a
+    * Presentation; RetroArch stays on its panel, which takes none, with
+    * Game Screen 2 */
    video_driver_publish_window_displays(displays, 3);
    window_test_run();
-   CHECK(window_test_seen.display == 1);
-   CHECK(window_test_seen.plan.main_mask == 1u);
-   CHECK(window_test_seen.plan.separate_mask == 2u);
+   CHECK(window_test_seen.display == 3);
+   CHECK(window_test_seen.plan.main_mask == 2u);
+   CHECK(window_test_seen.plan.separate_mask == 1u);
    CHECK(window_test_seen.window_screens[VIDEO_WINDOWS_PRESENTATION]
-         == 2u);
-   CHECK(video_state_get_ptr()->windows_host.make == 1);
-   CHECK(video_state_get_ptr()->windows_host.host == 3);
+         == 1u);
+   CHECK(video_state_get_ptr()->windows_host.make == 0);
+   CHECK(video_state_get_ptr()->windows_host.host == 1);
    CHECK(window_test_placements() == 1
-         && video_driver_get_views_layout()->placements[0].view == 0);
+         && video_driver_get_views_layout()->placements[0].view == 1);
 
    /* Nowhere to go: the screen stays attached */
    displays[1].on = false;
@@ -7311,9 +7313,10 @@ static void test_hdr_menu_page(void)
 }
 
 /* A display's row keeps what the list named when Video > HDR was built:
- * its key in alt, its index in entry_idx, and its name. The row is drawn
- * on the video thread under threaded video, where the list is not taken:
- * a newer list is neither shown nor taken there, only by the next build */
+ * its key in alt, its ordinal and own in entry_idx, and its name. The
+ * row is drawn on the video thread under threaded video, where the list
+ * is not taken: a newer list is neither shown nor taken there, only by
+ * the next build */
 static void test_hdr_menu_row_record(void)
 {
    static video_window_display_t displays[2];
@@ -7329,11 +7332,11 @@ static void test_hdr_menu_row_record(void)
    row = window_menu_index(shown, "video_hdr_display2_settings");
    CHECK(row < shown->size && shown->list[row].alt
          && string_is_equal(shown->list[row].alt, "Screen-2")
-         && shown->list[row].entry_idx == 1);
+         && shown->list[row].entry_idx == 2);
    row = window_menu_index(shown, "video_hdr_display1_settings");
    CHECK(row < shown->size && shown->list[row].alt
          && string_is_equal(shown->list[row].alt, "Built-in Screen")
-         && shown->list[row].entry_idx == 0);
+         && shown->list[row].entry_idx == (1 | MENU_HDR_DISPLAY_ROW_OWN));
 
    window_test_named(&newer[0], 1, true, "Screen-3", "LG",
          VIDEO_SCALE_PACK(2560, 1440));
@@ -7908,18 +7911,18 @@ static void test_window_redraw(void)
       /* The main thread's frames go straight to the test driver, as
        * without the wrapper; window_test_redraw() installs it */
       video_st->thread_wrapper_active = false;
-      /* An external monitor takes Game Screen 1: Game Screen 2's Presentation
-       * first on RetroArch's display; a redraw keeps the route */
+      /* An external monitor takes Game Screen 1 in a Presentation,
+       * RetroArch staying on its panel; a redraw keeps the route */
       video_driver_publish_window_displays(displays, 3);
       window_test_run();
-      CHECK(window_test_seen.display == 1);
+      CHECK(window_test_seen.display == 3);
       CHECK(!window_test_seen.monitors);
       window_test_redraw(threaded, data);
-      CHECK(window_test_seen.display == 1);
-      CHECK(window_test_seen.plan.main_mask == 1u);
-      CHECK(window_test_seen.plan.separate_mask == 2u);
+      CHECK(window_test_seen.display == 3);
+      CHECK(window_test_seen.plan.main_mask == 2u);
+      CHECK(window_test_seen.plan.separate_mask == 1u);
       CHECK(window_test_seen.window_screens[VIDEO_WINDOWS_PRESENTATION]
-            == 2u);
+            == 1u);
       CHECK(window_test_seen.serial == video_st->windows.serial);
 
       /* With the UI, a keep and the logo routed: every UI layer is the
@@ -8337,6 +8340,45 @@ static void test_window_hdr_ordinals(void)
    window_test_run();
    window_test_end();
    hdr_test_end(&saved);
+}
+
+/* The display a window's values and HDR outcome go by: the
+ * Presentation's, else the monitor it was made on, else none */
+static void test_window_held_ordinal(void)
+{
+   static video_windows_frame_t frame;
+   video_windows_held_t held;
+   memset(&frame, 0, sizeof(frame));
+   memset(&held, 0, sizeof(held));
+   frame.display   = 2;
+   held.display[1] = 2;
+   CHECK(video_windows_held_ordinal(&frame, &held, 1) == 2);
+   /* The Presentation's display wins over the monitor made on */
+   held.display[1]      = 4;
+   held.made_known      = 1u << 1;
+   held.made[1].monitor = 3;
+   CHECK(video_windows_held_ordinal(&frame, &held, 1) == 4);
+   frame.display        = 0;
+   CHECK(video_windows_held_ordinal(&frame, &held, 1) == 3);
+   held.made_known = 0;
+   CHECK(video_windows_held_ordinal(&frame, &held, 1) == 0);
+}
+
+/* Each output's HDR outcome reads back as stored; the main window's id
+ * and ids past the last are not window channels */
+static void test_hdr_outcome_channels(void)
+{
+   video_driver_set_hdr_main_outcome(0x123);
+   CHECK(video_driver_hdr_main_outcome() == 0x123);
+   video_driver_set_hdr_window_outcome(3, 0x45);
+   CHECK(video_driver_hdr_window_outcome(3) == 0x45);
+   video_driver_set_hdr_window_outcome(0, 0x67);
+   video_driver_set_hdr_window_outcome(RETRO_VIDEO_VIEWS_MAX, 0x67);
+   CHECK(video_driver_hdr_window_outcome(0) == 0);
+   CHECK(video_driver_hdr_window_outcome(RETRO_VIDEO_VIEWS_MAX) == 0);
+   CHECK(video_driver_hdr_main_outcome() == 0x123);
+   video_driver_set_hdr_main_outcome(0);
+   video_driver_set_hdr_window_outcome(3, 0);
 }
 
 #ifdef HAVE_THREADS
@@ -10140,6 +10182,8 @@ int main(int argc, char **argv)
    test_window_hdr_values();
    test_window_hdr_sticky();
    test_window_hdr_ordinals();
+   test_window_held_ordinal();
+   test_hdr_outcome_channels();
    test_window_fullscreen_hotkey();
    test_window_bounds_saved();
    test_window_bounds_edit();

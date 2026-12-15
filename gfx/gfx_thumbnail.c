@@ -1437,6 +1437,10 @@ static void gfx_thumbnail_still_landed(retro_task_t *task,
    if (thumbnail_tag->list_id != p_gfx_thumb->list_id)
       goto end;
 
+   /* An explicit music open supersedes a pending browser cover. */
+   if (thumbnail_tag->thumbnail->music_player)
+      goto end;
+
    /* Only process image if we are waiting for it */
    if (GFX_THUMB_STATUS_LOAD(&thumbnail_tag->thumbnail->status) != GFX_THUMBNAIL_STATUS_PENDING)
       goto end;
@@ -1957,7 +1961,7 @@ void gfx_thumbnail_request(
          if (gfx_thumbnail_get_path(path_data, thumbnail_id, &thumbnail_path))
          {
             /* Load thumbnail, if required */
-            if (path_is_valid(thumbnail_path))
+            if (path_contains_compressed_file(thumbnail_path) || path_is_valid(thumbnail_path))
             {
                gfx_thumbnail_tag_t *thumbnail_tag;
 
@@ -2081,6 +2085,16 @@ bool gfx_thumbnail_request_music_file(const char *path, gfx_thumbnail_t *thumbna
 }
 #endif
 
+/* What gfx_thumbnail_request_file() leaves for a file that is not
+ * there, for a caller that already knows: reset, status missing */
+void gfx_thumbnail_set_missing(gfx_thumbnail_t *thumbnail)
+{
+   if (!thumbnail)
+      return;
+   gfx_thumbnail_reset(thumbnail);
+   GFX_THUMB_STATUS_STORE(&thumbnail->status, GFX_THUMBNAIL_STATUS_MISSING);
+}
+
 void gfx_thumbnail_request_file(
       const char *file_path, gfx_thumbnail_t *thumbnail,
       unsigned gfx_thumbnail_upscale_threshold)
@@ -2098,7 +2112,7 @@ void gfx_thumbnail_request_file(
 
    /* Check if file path is valid */
    if (   (!file_path || !*file_path)
-       || !path_is_valid(file_path))
+       || (!path_contains_compressed_file(file_path) && !path_is_valid(file_path)))
       return;
 
    thumbnail->file_hash = gfx_thumbnail_file_hash(file_path);
@@ -3372,6 +3386,11 @@ bool gfx_thumbnail_set_content_image(
        && (image_texture_get_type(img_name) != IMAGE_TYPE_MP4))
       return false;
 
+   /* Streamed media in archives keeps its content-core load path. */
+   if ((path_is_compressed_file(img_dir) || path_contains_compressed_file(img_dir))
+         && path_is_media_type(img_name) != RARCH_CONTENT_IMAGE)
+      return false;
+
    /* Cache content image name */
    strlcpy(path_data->content_img,
             img_name, sizeof(path_data->content_img));
@@ -3382,8 +3401,12 @@ bool gfx_thumbnail_set_content_image(
          sizeof(path_data->content_label));
 
    /* Set file path */
-   fill_pathname_join_special(path_data->content_path,
-      img_dir, img_name, sizeof(path_data->content_path));
+   if (path_is_compressed_file(img_dir))
+      fill_pathname_join_delim(path_data->content_path,
+            img_dir, img_name, '#', sizeof(path_data->content_path));
+   else
+      fill_pathname_join_special(path_data->content_path,
+            img_dir, img_name, sizeof(path_data->content_path));
 
    /* Set core name to "imageviewer" */
    strlcpy_lit(path_data->content_core_name,
@@ -3607,7 +3630,9 @@ bool gfx_thumbnail_update_path_cfg(
    content_dir[0]    = '\0';
 
    /* Sundry error checking */
-   if (!dir_thumbnails || !*dir_thumbnails)
+   if ((!dir_thumbnails || !*dir_thumbnails)
+         && !string_is_equal(path_data->content_core_name, "imageviewer")
+         && !string_is_equal(path_data->content_core_name, "musicplayer"))
       return false;
 
    if (!gfx_thumbnail_is_enabled_values(path_data, thumbnail_id,
@@ -3649,10 +3674,12 @@ bool gfx_thumbnail_update_path_cfg(
    /* > Special case: thumbnail for imageviewer content
     *   is the image file itself */
    if (   memcmp(system_name, "images_history", sizeof("images_history")) == 0
-       || memcmp(path_data->content_core_name, "imageviewer", sizeof("imageviewer")) == 0)
+       || memcmp(path_data->content_core_name, "imageviewer", sizeof("imageviewer")) == 0
+       || string_is_equal(path_data->content_core_name, "musicplayer"))
    {
       /* imageviewer content is identical for left and right thumbnails */
-      if (path_is_media_type(path_data->content_path) == RARCH_CONTENT_IMAGE)
+      if (path_is_media_type(path_data->content_path) == RARCH_CONTENT_IMAGE
+            || path_is_media_type(path_data->content_path) == RARCH_CONTENT_MUSIC)
          strlcpy(thumbnail_path,
                path_data->content_path, PATH_MAX_LENGTH * sizeof(char));
       /* A WebM or MP4 file is likewise its own (animated) thumbnail.

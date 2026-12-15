@@ -22,7 +22,6 @@
 #include <windows.h>
 
 #include <compat/strl.h>
-#include <retro_timers.h>
 
 #include "win32_modeline.h"
 #include "../../verbosity.h"
@@ -69,7 +68,6 @@ typedef struct
    video_modeline_t user_mode;
    ps_timing_t timing_backup;
    int monitor_index;
-   char m_device_name[32];
    char m_ps_timing[256];
 } pstrip_ctx_t;
 
@@ -291,8 +289,10 @@ static bool pstrip_update_mode(void *ctx, video_modeline_t *mode)
       ok = ps_set_monitor_timing_string(c, c->m_ps_timing);
    else
       ok = ps_set_modeline(c, mode);
-   /* PowerStrip applies asynchronously; give it its settle time */
-   retro_sleep(100);
+   /* No settle wait: SendMessage returns once PowerStrip's window
+    * procedure has taken the timing (the atom is PowerStrip's to free
+    * by then), and the mode switch that follows is synchronous with
+    * the driver */
    if (!ok)
       return false;
    mode->type |= MODELINE_TIMING_POWERSTRIP;
@@ -321,9 +321,8 @@ bool win32_modeline_pstrip_create(win32_modeline_backend_t *b,
    if (!c)
       return false;
 
-   strlcpy(c->m_device_name, device_name, sizeof(c->m_device_name));
    strlcpy(c->m_ps_timing, ds->custom_timing, sizeof(c->m_ps_timing));
-   c->monitor_index = ps_monitor_index(c->m_device_name);
+   c->monitor_index = ps_monitor_index(device_name);
 
    c->hwnd = FindWindowA("TPShidden", NULL);
    if (!c->hwnd)

@@ -67,6 +67,7 @@
 #include "command.h"
 #include "core.h"
 #include "core_info.h"
+#include "core_session.h"
 #include "playlist.h"
 #include <queues/task_queue.h>
 #include <retro_atomic.h>
@@ -74,6 +75,7 @@
 #include "content.h"
 #include "dynamic.h"
 #include "file_path_special.h"
+#include "msg_hash_lbl_str.h"
 #include "paths.h"
 #include "record/record_driver.h"
 #include "retroarch.h"
@@ -137,6 +139,7 @@ void command_reply_error(command_t *cmd, const char *name,
    cmd->replier(cmd, msg, _len);
 }
 
+#ifdef HAVE_COMMAND
 /* Room for a reply of up to @len bytes: the interface's own where it
  * lends it, so the reply is written where it is sent from (@lent set,
  * nothing to free), else from the heap. */
@@ -147,7 +150,6 @@ static char *command_reply_alloc(command_t *cmd, size_t len, bool *lent)
    return s ? s : (char*)malloc(len);
 }
 
-#ifdef HAVE_COMMAND
 /* a queued STEPS was dropped since the reply now sent began */
 static bool command_queue_ended;
 #endif
@@ -2102,8 +2104,21 @@ static bool command_arg_slot(const char *arg, unsigned *out)
    return command_arg_uint(arg, out) && *out <= INT_MAX;
 }
 
+/* From the first packet no state is saved or loaded; asked again when
+ * the task runs, as the link may have started in between */
+static bool command_state_linked(struct command_reply *r)
+{
+   if (!core_session_linked())
+      return false;
+   r->state_loaded = false;
+   command_reply_done(NULL, NULL, r, msg_hash_to_str(MSG_SESSION_LINKED));
+   return true;
+}
+
 static bool command_load_state_start(struct command_reply *r)
 {
+   if (command_state_linked(r))
+      return true;
    return content_load_state_notify(r->path, false, false,
          command_reply_done, r);
 }
@@ -2112,6 +2127,8 @@ static bool command_load_state_start(struct command_reply *r)
  * own poll. */
 static bool command_save_state_start(struct command_reply *r)
 {
+   if (command_state_linked(r))
+      return true;
    if (!content_save_state_notify(r->path, true, command_reply_done, r))
    {
       /* on the heap: this runs from a task, whose thread may have a
@@ -2140,6 +2157,12 @@ static bool command_state_slot(command_t *cmd, const char *arg, bool load)
    {
       command_reply_error(cmd, name, "a slot number, not %s",
             (arg && *arg) ? arg : "nothing");
+      return false;
+   }
+   if (core_session_linked())
+   {
+      command_reply_error(cmd, name, "%s",
+            msg_hash_to_str(MSG_SESSION_LINKED));
       return false;
    }
 
@@ -2205,7 +2228,8 @@ static bool command_checkpoint_take(void)
    retro_ctx_serialize_info_t info;
    size_t len = core_serialize_size();
    void  *buf;
-   if (!len)
+   /* console 0's alone, which a session's load refuses */
+   if (!len || core_session_pending())
       return false;
    if (command_checkpoint.spare_cap < len)
    {
@@ -2275,6 +2299,13 @@ static bool command_checkpoint_state(command_t *cmd, const char *arg,
       command_reply_error(cmd, name, "nothing after it");
       return false;
    }
+   if (core_session_pending())
+   {
+      command_reply_error(cmd, name, "%s", core_session_linked()
+            ? msg_hash_to_str(MSG_SESSION_LINKED)
+            : "a session of several consoles keeps no checkpoint");
+      return false;
+   }
    if (!core_info_current_supports_savestate())
    {
       command_reply_error(cmd, name, "this core cannot save a state");
@@ -2324,6 +2355,8 @@ static const char *command_rewind_refusal(void)
     * never saw */
    if (retroarch_ctl(RARCH_CTL_BSV_MOVIE_IS_INITED, NULL))
       return "a replay is open, which a rewind would break";
+   if (core_session_linked())
+      return msg_hash_to_str(MSG_SESSION_LINKED);
    if (!runloop_state_get_ptr()->rewind_st.state)
       return "rewind is off: OPTION set rewind on turns it on, and the "
              "buffer fills as the content runs";
@@ -6990,6 +7023,82 @@ static size_t command_event_undo_load_state(char *s, size_t len)
          msg_hash_to_str(MSG_UNDID_LOAD_STATE), len);
 }
 
+void command_event_refresh_savestate_thumbnail(void)
+{
+#ifdef HAVE_MENU
+   struct menu_state *menu_st = menu_state_get_ptr();
+   settings_t *settings       = config_get_ptr();
+   if (menu_st)
+   {
+      menu_st->flags |=  MENU_ST_FLAG_ENTRIES_NEED_REFRESH
+                      |  MENU_ST_FLAG_PREVENT_POPULATE;
+
+      /* The selected row's path is unchanged while the file under it
+       * is not, so the reload is forced */
+      if (menu_st->driver_ctx && settings->bools.savestate_thumbnail_enable)
+      {
+         if (menu_st->driver_ctx->update_savestate_thumbnail_path)
+            menu_st->driver_ctx->update_savestate_thumbnail_path(
+                  menu_st->userdata,
+                    (unsigned)menu_st->selection_ptr
+                  | MENU_SAVESTATE_THUMBNAIL_FORCE_RELOAD);
+         if (menu_st->driver_ctx->update_savestate_thumbnail_image)
+            menu_st->driver_ctx->update_savestate_thumbnail_image(
+                  menu_st->userdata);
+      }
+   }
+#endif
+}
+
+static size_t command_event_delete_state(char *s, size_t len, bool *ret)
+{
+   char path[PATH_MAX_LENGTH];
+   size_t _len;
+   settings_t *settings = config_get_ptr();
+   int state_slot       = settings ? settings->ints.state_slot : 0;
+
+#ifdef HAVE_MENU
+   /* In a slot dropdown the selected row names the slot */
+   {
+      bool slot_dropdown;
+      int row_slot = menu_savestate_row_slot(
+            menu_state_get_ptr()->selection_ptr, state_slot, &slot_dropdown);
+      if (slot_dropdown)
+         state_slot = row_slot;
+   }
+#endif
+
+   /* The delete says whether the file was there; the thumbnail's
+    * path is the state's with the extension written on its end */
+   if (     (_len = runloop_savestate_name_slot_path(path, sizeof(path),
+               runloop_state_get_ptr()->name.savestate, state_slot))
+         && !filestream_delete(path))
+   {
+      *ret = true;
+      strlcpy(path + _len, FILE_PATH_PNG_EXTENSION, sizeof(path) - _len);
+      filestream_delete(path);
+   }
+
+   if (*ret)
+   {
+      runloop_savestate_files_changed();
+
+      /* Menu must be refreshed because delete does not resume */
+      command_event_refresh_savestate_thumbnail();
+
+      if (state_slot < 0)
+         return strlcpy(s,
+               msg_hash_to_str(MSG_DELETED_STATE_AUTO), len);
+      else
+         return snprintf(s, len,
+               msg_hash_to_str(MSG_DELETED_STATE),
+               state_slot);
+   }
+   else
+      return strlcpy(s,
+            msg_hash_to_str(MSG_FAILED_TO_DELETE_STATE), len);
+}
+
 bool command_event_resize_windowed_scale(settings_t *settings,
       unsigned window_scale)
 {
@@ -7036,13 +7145,13 @@ size_t command_event_save_auto_state(void)
    _len += strlcpy_lit(savestate_name_auto + _len, ".auto",
            sizeof(savestate_name_auto) - _len);
    if (content_auto_save_state((const char*)savestate_name_auto))
-	   RARCH_LOG("[State] %s \"%s\" %s.\n",
-			   msg_hash_to_str(MSG_AUTO_SAVE_STATE_TO),
-			   savestate_name_auto, "succeeded");
+      RARCH_LOG("[State] %s \"%s\" %s.\n",
+            msg_hash_to_str(MSG_AUTO_SAVE_STATE_TO),
+            savestate_name_auto, "succeeded");
    else
-	   RARCH_LOG("[State] %s \"%s\" %s.\n",
-			   msg_hash_to_str(MSG_AUTO_SAVE_STATE_TO),
-			   savestate_name_auto, "failed");
+      RARCH_LOG("[State] %s \"%s\" %s.\n",
+            msg_hash_to_str(MSG_AUTO_SAVE_STATE_TO),
+            savestate_name_auto, "failed");
    return _len;
 }
 
@@ -7210,6 +7319,109 @@ static bool command_slot_index(const char *suffix, bool zero_suffix,
 }
 
 #define COMMAND_STATE_SLOT_WORDS 32
+
+/* Writes each present slot's modification time into @mtimes[slot + 1]
+ * for slots -1 (Auto) to @count - 1, and 0 for a slot with no file.
+ * One walk of the state folder in place of a stat per slot: the
+ * folder's own entries carry the times (free on Windows, one fstatat
+ * for a matching entry on POSIX) and an absent slot costs nothing.
+ * The same walk sets bit slot + 1 of @png_bits, when given, for each
+ * slot whose thumbnail (the state's name + ".png") is there.
+ * Returns the number of slots found. */
+size_t command_event_savestate_slot_mtimes(const char *name_savestate,
+      int64_t *mtimes, uint8_t *png_bits, int count)
+{
+   char state_dir[DIR_MAX_LENGTH];
+   const char *state_base;
+   size_t name_len;
+   size_t base_len;
+   size_t found = 0;
+   struct RDIR *dir;
+
+   memset(mtimes, 0, (size_t)(count + 1) * sizeof(*mtimes));
+   if (png_bits)
+      memset(png_bits, 0, ((size_t)count + 1 + 7) / 8);
+   if (!name_savestate || !*name_savestate || count < 0)
+      return 0;
+
+   name_len   = strlen(name_savestate);
+   state_base = name_savestate + name_len;
+   while (     state_base > name_savestate
+         && state_base[-1] != '/' && state_base[-1] != '\\')
+      state_base--;
+   base_len   = name_savestate + name_len - state_base;
+   fill_pathname_basedir(state_dir, name_savestate, sizeof(state_dir));
+   if (!(dir = retro_opendir_include_hidden(state_dir, true)))
+      return 0;
+   if (retro_dirent_error(dir))
+   {
+      retro_closedir(dir);
+      return 0;
+   }
+
+   while (retro_readdir(dir))
+   {
+      int slot;
+      unsigned idx;
+      size_t suffix_len;
+      char png_suffix[16];
+      bool png          = false;
+      int64_t mtime     = 0;
+      const char *name  = retro_dirent_get_name(dir);
+      const char *suffix;
+      if (!name || strncmp(name, state_base, base_len))
+         continue;
+      suffix            = name + base_len;
+      suffix_len        = strlen(suffix);
+      /* "<state><suffix>.png" is the thumbnail of the state with that
+       * suffix: its slot is read from what precedes ".png" */
+      if (     suffix_len >= STRLEN_CONST(".png")
+            && string_is_equal(suffix + suffix_len - STRLEN_CONST(".png"),
+               ".png"))
+      {
+         suffix_len    -= STRLEN_CONST(".png");
+         if (!png_bits || suffix_len >= sizeof(png_suffix))
+            continue;
+         memcpy(png_suffix, suffix, suffix_len);
+         png_suffix[suffix_len] = '\0';
+         suffix         = png_suffix;
+         png            = true;
+      }
+      if (string_is_equal(suffix, ".auto"))
+         slot = -1;
+      else if (     command_slot_index(suffix, false, &idx)
+               && idx < (unsigned)count)
+         slot = (int)idx;
+      else
+         continue;
+      if (retro_dirent_is_dir(dir, NULL))
+         continue;
+      if (png)
+      {
+         png_bits[(slot + 1) >> 3] |= (uint8_t)(1u << ((slot + 1) & 7));
+         continue;
+      }
+      /* A backend with no time in its entries is asked by path */
+      if (     !(retro_dirent_stat(dir, NULL, &mtime)
+               & RETRO_VFS_STAT_IS_VALID)
+            || mtime <= 0)
+      {
+         char path[PATH_MAX_LENGTH];
+         size_t _len = strlcpy(path, state_dir, sizeof(path));
+         if (_len && _len < sizeof(path) - 1
+               && path[_len - 1] != '/' && path[_len - 1] != '\\')
+            path[_len++] = PATH_DEFAULT_SLASH_C();
+         if (_len < sizeof(path))
+            strlcpy(path + _len, name, sizeof(path) - _len);
+         if (!path_get_mtime(path, &mtime))
+            continue;
+      }
+      mtimes[slot + 1] = mtime;
+      found++;
+   }
+   retro_closedir(dir);
+   return found;
+}
 
 /* Restores an existing slot and optionally finds one excess state to
  * prune.  @name_savestate's first @name_len characters are the state
@@ -7468,8 +7680,11 @@ static void command_save_state_cb(retro_task_t *task,
    struct command_save_state *save = (struct command_save_state*)user_data;
    (void)task;
    if (!error && task_data)
+   {
       command_event_set_savestate_garbage_collect((const char*)task_data,
             save->slot, save->max_keep, save->show_hidden_files);
+      runloop_savestate_files_changed();
+   }
    free(save);
 }
 
@@ -7890,7 +8105,9 @@ bool command_event_main_state(unsigned cmd)
             sizeof(state_path));
 
       info_size          = core_serialize_size();
-      savestates_enabled = (info_size > 0);
+
+      /* Deleting from playlist does not require a running core */
+      savestates_enabled = (info_size > 0 || cmd == CMD_EVENT_DELETE_STATE);
    }
 
   /* TODO: Load state should act in one of three ways:
@@ -8020,6 +8237,9 @@ bool command_event_main_state(unsigned cmd)
             _len = command_event_undo_save_state(msg, sizeof(msg));
             ret  = true;
             break;
+         case CMD_EVENT_DELETE_STATE:
+            _len = command_event_delete_state(msg, sizeof(msg), &ret);
+            break;
       }
    }
    else
@@ -8029,7 +8249,8 @@ bool command_event_main_state(unsigned cmd)
    if (_len > 0)
    {
       runloop_msg_queue_push(msg, _len, 2, 180, true, NULL,
-            MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
+            MESSAGE_QUEUE_ICON_DEFAULT,
+            (ret) ? MESSAGE_QUEUE_CATEGORY_SUCCESS : MESSAGE_QUEUE_CATEGORY_ERROR);
       RARCH_LOG("[State] %s\n", msg);
    }
 

@@ -43,6 +43,7 @@
 #include "../../frontend/frontend_driver.h"
 
 #include "../menu_driver.h"
+#include "../menu_value_color.h"
 #include "../../camera/camera_driver.h"
 #include <formats/image_yuv_blit.h>
 #include "../menu_media_controls.h"
@@ -218,6 +219,8 @@ typedef struct
    uint16_t ss_particle_color;
    /* Null color */
    uint16_t disabled_color;
+   uint16_t changed_color;
+   uint16_t changed_disabled_color;
 } rgui_colors_t;
 
 typedef struct
@@ -403,6 +406,7 @@ typedef struct
    unsigned window_dims;
    unsigned particle_effect;
    unsigned color_theme;
+   unsigned changed_setting_color;
    unsigned menu_aspect_ratio;
    unsigned menu_aspect_ratio_lock;
    unsigned language;
@@ -437,6 +441,9 @@ typedef struct
    /* The message box text the framebuffer shows, empty for none */
    char msgbox_drawn[MENU_LABEL_MAX_LENGTH];
    char savestate_thumbnail_file_path[PATH_MAX_LENGTH];
+   /* Slot and state name the path above was built for: see
+    * menu_savestate_thumbnail_path_update() */
+   uint64_t savestate_thumbnail_key;
    char theme_preset_path[PATH_MAX_LENGTH];       /* Must be a fixed length array... */
    char theme_dynamic_path[PATH_MAX_LENGTH];      /* Must be a fixed length array... */
    char last_theme_dynamic_path[PATH_MAX_LENGTH]; /* Must be a fixed length array... */
@@ -1313,6 +1320,20 @@ static const rgui_theme_t rgui_theme_opaque_gray_light = {
    0xFF000000, /* shadow_color */
    0xE0202020  /* particle_color */
 };
+
+/* Forward declarations */
+extern int action_delete_savestate(
+      const char *path, const char *label, unsigned type, size_t idx);
+static void rgui_reset_savestate_thumbnail(void *data);
+static void rgui_render_messagebox(
+      rgui_t *rgui,
+      const char *message,
+      bool heading,
+      unsigned fb_dims);
+static int rgui_menu_entry_action(
+      void *userdata, menu_entry_t *entry,
+      size_t i, enum menu_action action);
+
 
 /* Particle effect animations update at a base rate
  * of 60Hz (-> 16.666 ms update period) */
@@ -2290,6 +2311,20 @@ static INLINE bool rgui_draw_particle(
    return (x_end > x_start) && (y_end > y_start);
 }
 
+/* Rain drop lengths, weighted towards short drops (60 entries).
+ * One read-only table for init and respawn, not a stack copy
+ * built on every call. */
+static const uint8_t rgui_rain_drop_lengths[60] = {
+   2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+   3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+   4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+   5, 5, 5, 5, 5, 5, 5, 5,
+   6, 6, 6, 6, 6, 6,
+   7, 7, 7, 7,
+   8, 8, 8,
+   9, 9,
+   10};
+
 static void rgui_init_particle_effect(
       rgui_t *rgui,
       gfx_display_t *p_disp)
@@ -2309,23 +2344,13 @@ static void rgui_init_particle_effect(
 
                particle->a = (float)(rgui_rand() % fb_width);
                particle->b = (float)(rgui_rand() % fb_height);
-               particle->c = (float)(rgui_rand() % 64 - 16) * 0.1f;
-               particle->d = (float)(rgui_rand() % 64 - 48) * 0.1f;
+               particle->c = (float)((int)(rgui_rand() % 64) - 16) * 0.1f;
+               particle->d = (float)((int)(rgui_rand() % 64) - 48) * 0.1f;
             }
          }
          break;
       case RGUI_PARTICLE_EFFECT_RAIN:
          {
-            uint8_t weights[] = { /* 60 entries */
-               2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
-               3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
-               4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
-               5, 5, 5, 5, 5, 5, 5, 5,
-               6, 6, 6, 6, 6, 6,
-               7, 7, 7, 7,
-               8, 8, 8,
-               9, 9,
-               10};
             unsigned num_drops = (unsigned)(0.85f * ((float)fb_width / (float)RGUI_MAX_FB_WIDTH) * (float)RGUI_NUM_PARTICLES);
             if (num_drops >= RGUI_NUM_PARTICLES)
                num_drops       = RGUI_NUM_PARTICLES;
@@ -2339,7 +2364,7 @@ static void rgui_init_particle_effect(
                /* y pos */
                particle->b = (float)(rgui_rand() % fb_height);
                /* drop length */
-               particle->c = (float)weights[(unsigned)(rgui_rand() % 60)];
+               particle->c = (float)rgui_rain_drop_lengths[(unsigned)(rgui_rand() % 60)];
                /* drop speed (larger drops fall faster) */
                particle->d = (particle->c / 12.0f) * (0.5f + ((float)(rgui_rand() % 150) / 200.0f));
             }
@@ -2457,8 +2482,8 @@ RGUI_NOINLINE static void rgui_render_particle_effect(
                rgui_particle_t *particle = &rgui->particles[i];
 
                /* Update particle 'speed' */
-               particle->c    = particle->c + (float)(rgui_rand() % 16 - 9) * 0.01f;
-               particle->d    = particle->d + (float)(rgui_rand() % 16 - 7) * 0.01f;
+               particle->c    = particle->c + (float)((int)(rgui_rand() % 16) - 9) * 0.01f;
+               particle->d    = particle->d + (float)((int)(rgui_rand() % 16) - 7) * 0.01f;
 
                if (particle->c < -0.4f)
                   particle->c = -0.4f;
@@ -2506,16 +2531,6 @@ RGUI_NOINLINE static void rgui_render_particle_effect(
          break;
       case RGUI_PARTICLE_EFFECT_RAIN:
          {
-            uint8_t weights[] = { /* 60 entries */
-               2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
-               3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
-               4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
-               5, 5, 5, 5, 5, 5, 5, 5,
-               6, 6, 6, 6, 6, 6,
-               7, 7, 7, 7,
-               8, 8, 8,
-               9, 9,
-               10};
             bool on_screen     = false;
             unsigned num_drops = (unsigned)(0.85f * ((float)fb_width / (float)RGUI_MAX_FB_WIDTH) * (float)RGUI_NUM_PARTICLES);
             if (num_drops >= RGUI_NUM_PARTICLES)
@@ -2543,7 +2558,7 @@ RGUI_NOINLINE static void rgui_render_particle_effect(
                   /* y pos */
                   particle->b = 0.0f;
                   /* drop length */
-                  particle->c = (float)weights[(unsigned)(rgui_rand() % 60)];
+                  particle->c = (float)rgui_rain_drop_lengths[(unsigned)(rgui_rand() % 60)];
                   /* drop speed (larger drops fall faster) */
                   particle->d = (particle->c / 12.0f) * (0.5f + ((float)(rgui_rand() % 150) / 200.0f));
                }
@@ -2757,7 +2772,7 @@ static bool rgui_request_thumbnail(
       enum gfx_thumbnail_id thumbnail_id,
       uint32_t *queue_size,
       const char *path,
-      bool *file_missing)
+      bool *file_missing, bool fullscreen)
 {
    /* Do nothing if current thumbnail path hasn't changed */
    if ((path && *path) && *thumbnail->path)
@@ -2773,11 +2788,11 @@ static bool rgui_request_thumbnail(
    if (path && *path)
    {
       strlcpy(thumbnail->path, path, sizeof(thumbnail->path));
-      if (path_is_valid(path))
+      if (path_contains_compressed_file(path) || path_is_valid(path))
       {
          if (image_texture_get_type(path) == IMAGE_TYPE_MP4
                || image_texture_get_type(path) == IMAGE_TYPE_WEBM
-               || menu_media_music_supported(path))
+               || (fullscreen && menu_media_music_supported(path)))
             return true;
          /* Would like to cancel any existing image load tasks
           * here, but can't see how to do it... */
@@ -3390,10 +3405,11 @@ static bool rgui_media_gpu_supported(void)
 {
    video_device_info_t info;
    if (!disp_get_ptr()->dispctx || !video_driver_get_device(&info)
-         || !(info.import_formats & IMAGE_PIXFMT_NV12))
+         || !(info.import_formats & (IMAGE_PIXFMT_NV12 | IMAGE_PIXFMT_P010
+               | IMAGE_PIXFMT_YUV8_FP16 | IMAGE_PIXFMT_YUV10_FP16)))
       return false;
    return info.api == VIDEO_DEVICE_VULKAN || info.api == VIDEO_DEVICE_D3D11
-      || info.api == VIDEO_DEVICE_D3D12;
+      || info.api == VIDEO_DEVICE_D3D12 || info.api == VIDEO_DEVICE_OPENGL;
 }
 
 static void rgui_media_settings_show(void *user)
@@ -3435,7 +3451,8 @@ RGUI_NOINLINE static void rgui_media_update(rgui_t *rgui, unsigned dims)
    memset(&target, 0, sizeof(target));
    if (!wanted || !string_is_equal(rgui->media_requested_path, rgui->media_path))
    {
-      rgui_media_close(rgui, wanted && rgui->media.context_reset);
+      if (*rgui->media_path || rgui->media.resume_path)
+         rgui_media_close(rgui, wanted && rgui->media.context_reset);
       if (wanted)
       {
          gfx_anim_preview_t *session;
@@ -3564,6 +3581,9 @@ RGUI_NOINLINE static void rgui_media_update(rgui_t *rgui, unsigned dims)
    rgui->media.settings_user = rgui;
    rgui->media.settings_hide = rgui_media_settings_hide;
    rgui->media.settings_show = rgui_media_settings_show;
+   rgui->media.fullscreen = (rgui->flags & RGUI_FLAG_SHOW_FULLSCREEN_THUMBNAIL)
+      && !(rgui->flags & RGUI_FLAG_SHOW_SCREENSAVER)
+      && !menu_input_dialog_get_display_kb();
    if (menu_media_controls_update(&rgui->media, &target, VIDEO_SCALE_W(dims),
             VIDEO_SCALE_H(dims), &rgui->media_pointer, now))
       rgui->flags |= RGUI_FLAG_FORCE_REDRAW;
@@ -3765,13 +3785,6 @@ RGUI_NOINLINE static void rgui_render_background(
    }
 }
 
-/* Forward declaration */
-static void rgui_render_messagebox(
-      rgui_t *rgui,
-      const char *message,
-      bool heading,
-      unsigned fb_dims);
-
 RGUI_NOINLINE static void rgui_render_fs_thumbnail(
       rgui_t *rgui,
       unsigned fb_dims)
@@ -3792,6 +3805,38 @@ RGUI_NOINLINE static void rgui_render_fs_thumbnail(
       uint16_t *src                = NULL;
       uint16_t *dst                = NULL;
       uint8_t border_width         = 1;
+
+      if (rgui->media.controls.statusbars_hidden && fs_thumbnail_width
+            && fs_thumbnail_height && fb_width && fb_height)
+      {
+         unsigned draw_w = fb_width, draw_h = fb_height;
+         if (fs_thumbnail_width * fb_height > fs_thumbnail_height * fb_width)
+            draw_h = fs_thumbnail_height * fb_width / fs_thumbnail_width;
+         else
+            draw_w = fs_thumbnail_width * fb_height / fs_thumbnail_height;
+         if (!draw_w) draw_w = 1;
+         if (!draw_h) draw_h = 1;
+         if (draw_w != fs_thumbnail_width || draw_h != fs_thumbnail_height)
+         {
+            uint32_t step_x = (fs_thumbnail_width << 16) / draw_w;
+            uint32_t step_y = (fs_thumbnail_height << 16) / draw_h;
+            uint32_t sy = 0;
+            unsigned left = (fb_width - draw_w) >> 1;
+            unsigned top = (fb_height - draw_h) >> 1;
+            /* Sample the retained image directly into the menu's frame;
+             * no resized image or intermediate buffer is needed. */
+            for (y = 0; y < draw_h; y++, sy += step_y)
+            {
+               uint32_t sx = 0;
+               unsigned x;
+               src = fs_thumbnail_data + (sy >> 16) * fs_thumbnail_width;
+               dst = frame_buf_data + (top + y) * rgui->frame_buf.stride + left;
+               for (x = 0; x < draw_w; x++, sx += step_x)
+                  dst[x] = src[sx >> 16];
+            }
+            return;
+         }
+      }
 
       /* Ensure that thumbnail is centred
        * > Have to perform some stupid tests here because we
@@ -3831,6 +3876,9 @@ RGUI_NOINLINE static void rgui_render_fs_thumbnail(
 
          memcpy(dst, src, width * sizeof(uint16_t));
       }
+
+      if (rgui->media.controls.statusbars_hidden)
+         return;
 
       /* Draw border */
       /* Top */
@@ -4171,12 +4219,18 @@ static void rgui_update_dynamic_theme_path(
    {
       size_t _len = fill_pathname_join_special(rgui->theme_dynamic_path, theme_dir,
             rgui->menu_title, sizeof(rgui->theme_dynamic_path));
-      rgui->theme_dynamic_path[  _len] = '.';
-      rgui->theme_dynamic_path[++_len] = 'c';
-      rgui->theme_dynamic_path[++_len] = 'f';
-      rgui->theme_dynamic_path[++_len] = 'g';
-      rgui->theme_dynamic_path[++_len] = '\0';
-      use_playlist_theme              = path_is_valid(rgui->theme_dynamic_path);
+      /* The join returns the length it wanted, not what fit: a title
+       * too long for the buffer and ".cfg" would be written past its
+       * end. Such a theme file cannot be opened anyway. */
+      if (_len + 5 <= sizeof(rgui->theme_dynamic_path))
+      {
+         rgui->theme_dynamic_path[  _len] = '.';
+         rgui->theme_dynamic_path[++_len] = 'c';
+         rgui->theme_dynamic_path[++_len] = 'f';
+         rgui->theme_dynamic_path[++_len] = 'g';
+         rgui->theme_dynamic_path[++_len] = '\0';
+         use_playlist_theme              = path_is_valid(rgui->theme_dynamic_path);
+      }
    }
 
    if (!use_playlist_theme)
@@ -4374,13 +4428,17 @@ static void rgui_prepare_colors(
       unsigned menu_rgui_color_theme,
       const char *path_rgui_theme_preset,
       bool menu_rgui_transparency,
-      unsigned menu_rgui_aspect_ratio)
+      unsigned menu_rgui_aspect_ratio,
+      unsigned menu_changed_setting_color)
 {
    rgui_theme_t theme_colors;
    uint32_t ss_particle_color_argb32  = 0;
    uint32_t disabled_color_argb32     = 0;
+   uint32_t changed_color_rgba;
+   uint32_t changed_color_argb;
 
    rgui->color_theme                  =  menu_rgui_color_theme;
+   rgui->changed_setting_color        =  menu_changed_setting_color;
    rgui->flags                       &= ~RGUI_FLAG_SHOW_WALLPAPER;
    if (menu_rgui_transparency)
       rgui->flags                    |=  RGUI_FLAG_TRANSPARENCY_ENABLE;
@@ -4447,6 +4505,15 @@ static void rgui_prepare_colors(
                ((theme_colors.normal_color ^ theme_colors.shadow_color) & 0x1010101)) >> 1;
    rgui->colors.disabled_color          = argb32_to_pixel_platform_format(
          disabled_color_argb32 | 0xFF000000);
+   changed_color_rgba = menu_value_changed_setting_color(
+         (theme_colors.normal_color << 8) | 0xff,
+         menu_changed_setting_color);
+   changed_color_argb = (changed_color_rgba >> 8) | 0xff000000;
+   rgui->colors.changed_color = argb32_to_pixel_platform_format(changed_color_argb);
+   disabled_color_argb32 = (changed_color_argb + theme_colors.shadow_color
+         + ((changed_color_argb ^ theme_colors.shadow_color) & 0x1010101)) >> 1;
+   rgui->colors.changed_disabled_color = argb32_to_pixel_platform_format(
+         disabled_color_argb32 | 0xff000000);
 
    rgui->flags                         |= RGUI_FLAG_BG_MODIFIED
                                         | RGUI_FLAG_FORCE_REDRAW;
@@ -7084,8 +7151,9 @@ static void rgui_render(void *data, unsigned dims,
       rgui_media_draw(rgui, p_disp->framebuf_dims);
 
       /* Get thumbnail title */
-      if (     gfx_thumbnail_get_label(menu_st->thumbnail_path_data, &thumbnail_title)
-            || is_state_slot)
+      if (!rgui->media.view.statusbars_hidden
+            && (gfx_thumbnail_get_label(menu_st->thumbnail_path_data, &thumbnail_title)
+               || is_state_slot))
       {
          /* State slot title */
          if (is_state_slot)
@@ -7362,7 +7430,8 @@ static void rgui_render(void *data, unsigned dims,
          /* Get current entry */
          MENU_ENTRY_INITIALIZE((*entry));
          entry->flags        |= MENU_ENTRY_FLAG_RICH_LABEL_ENABLED
-                             | MENU_ENTRY_FLAG_VALUE_ENABLED;
+                             | MENU_ENTRY_FLAG_VALUE_ENABLED
+                             | MENU_ENTRY_FLAG_BASELINE_ENABLED;
          menu_entry_get(entry, 0, (unsigned)i, NULL, true);
 
          if (entry->enum_idx == MENU_ENUM_LABEL_CHEEVOS_PASSWORD)
@@ -7525,6 +7594,13 @@ static void rgui_render(void *data, unsigned dims,
                            || string_is_equal(entry_value, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_OFF))
                            || string_is_equal(entry_value, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_MORE))))
                      entry_value_color = rgui->colors.disabled_color;
+                  if (entry->flags & MENU_ENTRY_FLAG_BASELINE_DIFFERS)
+                     entry_value_color = (!entry_selected &&
+                           (     string_is_equal(entry_value, "null")
+                              || string_is_equal(entry_value, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_OFF))
+                              || string_is_equal(entry_value, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_MORE))))
+                           ? rgui->colors.changed_disabled_color
+                           : rgui->colors.changed_color;
 
                   /* Print entry value */
                   rgui_blit_line(rgui,
@@ -7542,7 +7618,8 @@ static void rgui_render(void *data, unsigned dims,
                            : (term_end_x - ((entry_value_len + 1) * rgui->font_width_stride)),
                      y,
                      true,
-                     entry_color,
+                     (entry->flags & MENU_ENTRY_FLAG_BASELINE_DIFFERS)
+                           ? rgui->colors.changed_color : entry_color,
                      rgui->colors.shadow_color);
                break;
             case RGUI_ENTRY_VALUE_SWITCH_OFF:
@@ -7553,7 +7630,10 @@ static void rgui_render(void *data, unsigned dims,
                            : (term_end_x - ((entry_value_len + 1) * rgui->font_width_stride)),
                      y,
                      false,
-                     (entry_selected) ? entry_color : rgui->colors.disabled_color,
+                     (entry->flags & MENU_ENTRY_FLAG_BASELINE_DIFFERS)
+                           ? (entry_selected ? rgui->colors.changed_color
+                                 : rgui->colors.changed_disabled_color)
+                           : (entry_selected ? entry_color : rgui->colors.disabled_color),
                      rgui->colors.shadow_color);
                break;
             case RGUI_ENTRY_VALUE_CHECKMARK:
@@ -7563,7 +7643,8 @@ static void rgui_render(void *data, unsigned dims,
                      x + rgui->font_width_stride,
                      y,
                      RGUI_SYMBOL_CHECKMARK,
-                     entry_color,
+                     (entry->flags & MENU_ENTRY_FLAG_BASELINE_DIFFERS)
+                           ? rgui->colors.changed_color : entry_color,
                      rgui->colors.shadow_color);
                break;
             default:
@@ -8503,7 +8584,8 @@ static void *rgui_init(void **userdata, bool video_is_threaded)
          settings->uints.menu_rgui_color_theme,
          settings->paths.path_rgui_theme_preset,
          settings->bools.menu_rgui_transparency,
-         settings->uints.menu_rgui_aspect_ratio
+         settings->uints.menu_rgui_aspect_ratio,
+         settings->uints.menu_changed_setting_color
          );
 
    menu_st->entries.begin      = start;
@@ -8551,6 +8633,8 @@ static void *rgui_init(void **userdata, bool video_is_threaded)
    memset(rgui->playlist_selection, 0, sizeof(rgui->playlist_selection));
 
    rgui->savestate_thumbnail_file_path[0]      = '\0';
+
+   rgui->savestate_thumbnail_key = 0;
 
    /* Ensure that pointer device starts with well defined
     * values (should not be necessary, but some platforms may
@@ -8817,7 +8901,8 @@ static void rgui_load_current_thumbnails(rgui_t *rgui, struct menu_state *menu_s
             GFX_THUMBNAIL_RIGHT,
             &rgui->thumbnail_queue_size,
             menu_st->thumbnail_path_data->right_path,
-            &thumbnails_missing))
+            &thumbnails_missing,
+            (rgui->flags & RGUI_FLAG_SHOW_FULLSCREEN_THUMBNAIL) != 0))
          rgui->flags |=  RGUI_FLAG_ENTRY_HAS_THUMBNAIL;
    }
    else if (*menu_st->thumbnail_path_data->left_path)
@@ -8829,7 +8914,8 @@ static void rgui_load_current_thumbnails(rgui_t *rgui, struct menu_state *menu_s
             GFX_THUMBNAIL_LEFT,
             &rgui->left_thumbnail_queue_size,
             menu_st->thumbnail_path_data->left_path,
-            &thumbnails_missing))
+            &thumbnails_missing,
+            (rgui->flags & RGUI_FLAG_SHOW_FULLSCREEN_THUMBNAIL) != 0))
          rgui->flags |=  RGUI_FLAG_ENTRY_HAS_LEFT_THUMBNAIL;
    }
 
@@ -8847,7 +8933,8 @@ static void rgui_load_current_thumbnails(rgui_t *rgui, struct menu_state *menu_s
                GFX_THUMBNAIL_LEFT,
                &rgui->left_thumbnail_queue_size,
                menu_st->thumbnail_path_data->left_path,
-               &thumbnails_missing))
+               &thumbnails_missing,
+            (rgui->flags & RGUI_FLAG_SHOW_FULLSCREEN_THUMBNAIL) != 0))
             rgui->flags |=  RGUI_FLAG_ENTRY_HAS_LEFT_THUMBNAIL;
       }
    }
@@ -8861,7 +8948,8 @@ static void rgui_load_current_thumbnails(rgui_t *rgui, struct menu_state *menu_s
                   GFX_THUMBNAIL_LEFT,
                   &rgui->left_thumbnail_queue_size,
                   rgui->savestate_thumbnail_file_path,
-                  &thumbnails_missing))
+                  &thumbnails_missing,
+            (rgui->flags & RGUI_FLAG_SHOW_FULLSCREEN_THUMBNAIL) != 0))
             rgui->flags |=  RGUI_FLAG_ENTRY_HAS_LEFT_THUMBNAIL;
       }
    }
@@ -8897,70 +8985,45 @@ static void rgui_load_current_thumbnails(rgui_t *rgui, struct menu_state *menu_s
 
 static void rgui_update_savestate_thumbnail_path(void *data, unsigned i)
 {
-   /* Off the frame: a path and a menu_entry_t came to 5960 bytes where
-    * this tree allows four thousand. This runs when the selection
-    * moves, not every frame, so one allocation costs less than the
-    * frame did. */
-   struct rgui_savestate_thumb_scratch
-   {
-      menu_entry_t entry;
-      char path[PATH_MAX_LENGTH];
-   } *scratch;
+   /* Off the frame and off the heap: the path is built straight into
+    * the one this driver keeps, and only when the slot or the
+    * content's state name changed, not on every selection move.
+    * The row's label is read in place. */
    settings_t *settings     = config_get_ptr();
    rgui_t *rgui             = (rgui_t*)data;
-   bool savestate_thumbnail = settings->bools.savestate_thumbnail_enable;
-
-   if (!(scratch = (struct rgui_savestate_thumb_scratch*)malloc(sizeof(*scratch))))
-      return;
+   bool force               = (i & MENU_SAVESTATE_THUMBNAIL_FORCE_RELOAD) ? true : false;
+   bool slot_dropdown;
+   int state_slot;
 
    if (!rgui)
-      { free(scratch); return; }
-   rgui->savestate_thumbnail_file_path[0] = '\0';
+      return;
+
+   i &= ~MENU_SAVESTATE_THUMBNAIL_FORCE_RELOAD;
 
    /* Savestate thumbnails are only relevant
     * when viewing the running quick menu or state slots */
-   if (!(   (rgui->flags & RGUI_FLAG_IS_QUICK_MENU && menu_is_running_quick_menu())
-         || (rgui->flags & RGUI_FLAG_IS_STATE_SLOT)))
-      { free(scratch); return; }
-   if (savestate_thumbnail)
+   if (     !(   (rgui->flags & RGUI_FLAG_IS_QUICK_MENU && menu_is_running_quick_menu())
+              || (rgui->flags & RGUI_FLAG_IS_STATE_SLOT))
+         || !settings->bools.savestate_thumbnail_enable
+         || (state_slot = menu_savestate_row_slot(i,
+               settings->ints.state_slot, &slot_dropdown))
+               == MENU_SAVESTATE_ROW_NONE)
    {
-      menu_entry_t *entry = &scratch->entry;
-
-      MENU_ENTRY_INITIALIZE((*entry));
-      entry->flags |= MENU_ENTRY_FLAG_LABEL_ENABLED;
-      menu_entry_get(entry, 0, i, NULL, true);
-
-      if (*entry->label)
-      {
-         unsigned _state_slot = string_to_unsigned(entry->label);
-         if (     _state_slot == MENU_ENUM_LABEL_STATE_SLOT
-               || string_is_equal(entry->label, MENU_ENUM_LABEL_STATE_SLOT_RUN_STR)
-               || string_is_equal(entry->label, MENU_ENUM_LABEL_STATE_SLOT_STR)
-               || string_is_equal(entry->label, MENU_ENUM_LABEL_LOAD_STATE_STR)
-               || string_is_equal(entry->label, MENU_ENUM_LABEL_SAVE_STATE_STR))
-         {
-            char *path = scratch->path;
-            runloop_state_t *runloop_st = runloop_state_get_ptr();
-            int state_slot              = settings->ints.state_slot;
-
-            /* State slot dropdown */
-            if (     _state_slot == MENU_ENUM_LABEL_STATE_SLOT
-                  || string_is_equal(entry->label, MENU_ENUM_LABEL_STATE_SLOT_RUN_STR))
-            {
-               state_slot          = i - 1;
-               rgui->flags        |= RGUI_FLAG_IS_STATE_SLOT;
-            }
-
-            gfx_savestate_thumbnail_get_path(path, PATH_MAX_LENGTH,
-                  runloop_st->name.savestate, state_slot);
-
-            strlcpy(rgui->savestate_thumbnail_file_path,
-                  path,
-                  sizeof(rgui->savestate_thumbnail_file_path));
-         }
-      }
+      rgui->savestate_thumbnail_file_path[0] = '\0';
+      rgui->savestate_thumbnail_key = 0;
+      return;
    }
-   free(scratch);
+
+   if (slot_dropdown)
+      rgui->flags |= RGUI_FLAG_IS_STATE_SLOT;
+
+   if (menu_savestate_thumbnail_path_update(
+         rgui->savestate_thumbnail_file_path,
+         sizeof(rgui->savestate_thumbnail_file_path),
+         &rgui->savestate_thumbnail_key, state_slot, force))
+   {
+      rgui_reset_savestate_thumbnail(rgui);
+   }
 }
 
 static void rgui_reset_savestate_thumbnail(void *data)
@@ -8988,8 +9051,11 @@ static void rgui_update_savestate_thumbnail_image(void *data)
    if (!rgui)
       return;
 
-   /* If path is empty, just reset thumbnail */
+   /* If path is empty, or names no file, just reset thumbnail: a slot
+    * the state folder's walk saw without one needs no stat to know */
    if (     !*rgui->savestate_thumbnail_file_path
+         || menu_savestate_thumbnail_known_missing(
+               rgui->savestate_thumbnail_key)
          || !path_is_valid(rgui->savestate_thumbnail_file_path))
       rgui_reset_savestate_thumbnail(rgui);
    else
@@ -9002,7 +9068,8 @@ static void rgui_update_savestate_thumbnail_image(void *data)
             GFX_THUMBNAIL_LEFT,
             &rgui->left_thumbnail_queue_size,
             rgui->savestate_thumbnail_file_path,
-            &thumbnails_missing))
+            &thumbnails_missing,
+            (rgui->flags & RGUI_FLAG_SHOW_FULLSCREEN_THUMBNAIL) != 0))
          rgui->flags |=  RGUI_FLAG_ENTRY_HAS_LEFT_THUMBNAIL;
    }
 }
@@ -9102,8 +9169,7 @@ static void rgui_scan_selected_entry_thumbnail(rgui_t *rgui, bool force_load)
       if (stack && stack->size && (item->type == FILE_TYPE_IMAGEVIEWER
                || item->type == FILE_TYPE_IMAGE || type == IMAGE_TYPE_MP4
                || type == IMAGE_TYPE_WEBM
-               || ((rgui->flags & RGUI_FLAG_SHOW_FULLSCREEN_THUMBNAIL)
-                  && menu_media_music_supported(item->path)))
+               || menu_media_music_supported(item->path))
             && gfx_thumbnail_set_content_image(menu_st->thumbnail_path_data,
                stack->list[stack->size - 1].path, item->path))
       {
@@ -9731,10 +9797,6 @@ static int rgui_environ(
    return 0;
 }
 
-/* Forward declaration */
-static int rgui_menu_entry_action(
-      void *userdata, menu_entry_t *entry,
-      size_t i, enum menu_action action);
 
 static int rgui_pointer_up(
       void *data,
@@ -9950,7 +10012,8 @@ static void rgui_frame(void *data, video_frame_info_t *video_info)
          rgui->flags             &= ~RGUI_FLAG_EXTENDED_ASCII_ENABLE;
    }
 
-   if (     (video_info->menu.rgui_color_theme != rgui->color_theme)
+   if (     (video_info->menu.changed_setting_color != rgui->changed_setting_color)
+         || (video_info->menu.rgui_color_theme != rgui->color_theme)
          || (  (rgui->flags & RGUI_FLAG_TRANSPARENCY_SUPPORTED)
             && (((video_info->menu.flags & VIDEO_MENU_FLAG_RGUI_TRANSPARENCY) ? true : false) !=
                ((rgui->flags & RGUI_FLAG_TRANSPARENCY_ENABLE) > 0))))
@@ -9963,7 +10026,8 @@ static void rgui_frame(void *data, video_frame_info_t *video_info)
             video_info->menu.rgui_color_theme,
             video_info->menu.rgui_theme_preset,
             ((video_info->menu.flags & VIDEO_MENU_FLAG_RGUI_TRANSPARENCY) ? true : false),
-            video_info->menu.rgui_aspect_ratio
+            video_info->menu.rgui_aspect_ratio,
+            video_info->menu.changed_setting_color
             );
    }
    else if (video_info->menu.rgui_color_theme == RGUI_THEME_CUSTOM)
@@ -9974,7 +10038,8 @@ static void rgui_frame(void *data, video_frame_info_t *video_info)
                video_info->menu.rgui_color_theme,
                video_info->menu.rgui_theme_preset,
                ((video_info->menu.flags & VIDEO_MENU_FLAG_RGUI_TRANSPARENCY) ? true : false),
-               video_info->menu.rgui_aspect_ratio
+               video_info->menu.rgui_aspect_ratio,
+               video_info->menu.changed_setting_color
                );
    }
    else if (video_info->menu.rgui_color_theme == RGUI_THEME_DYNAMIC)
@@ -9985,7 +10050,8 @@ static void rgui_frame(void *data, video_frame_info_t *video_info)
                video_info->menu.rgui_color_theme,
                video_info->menu.rgui_theme_preset,
                ((video_info->menu.flags & VIDEO_MENU_FLAG_RGUI_TRANSPARENCY) ? true : false),
-               video_info->menu.rgui_aspect_ratio
+               video_info->menu.rgui_aspect_ratio,
+               video_info->menu.changed_setting_color
                );
    }
 
@@ -10503,17 +10569,24 @@ static enum menu_action rgui_parse_menu_entry_action(
             break;
          }
 
-         /* Save state slot fullscreen toggle */
+         /* Save state delete */
          if (     ((rgui->flags & RGUI_FLAG_IS_STATE_SLOT) || (rgui->flags & RGUI_FLAG_IS_QUICK_MENU))
-               && *rgui->savestate_thumbnail_file_path)
+               && (*rgui->savestate_thumbnail_file_path))
          {
-            rgui_toggle_fs_thumbnail(rgui, true);
+            action_delete_savestate(NULL, NULL, 0, 0);
             new_action = MENU_ACTION_NOOP;
          }
          break;
       case MENU_ACTION_SEARCH:
+         /* Save state slot fullscreen toggle */
+         if (     ((rgui->flags & RGUI_FLAG_IS_STATE_SLOT) || (rgui->flags & RGUI_FLAG_IS_QUICK_MENU))
+               && (*rgui->savestate_thumbnail_file_path))
+         {
+            rgui_toggle_fs_thumbnail(rgui, true);
+            new_action = MENU_ACTION_NOOP;
+         }
          /* Playlist thumbnail cycle */
-         if (     (rgui->flags & RGUI_FLAG_SHOW_FULLSCREEN_THUMBNAIL)
+         else if ( (rgui->flags & RGUI_FLAG_SHOW_FULLSCREEN_THUMBNAIL)
                || ((rgui->flags & RGUI_FLAG_IS_QUICK_MENU) && !menu_is_running_quick_menu()))
          {
             rgui_action_switch_thumbnail(rgui);

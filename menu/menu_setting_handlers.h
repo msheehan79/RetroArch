@@ -4,6 +4,9 @@
 
 SDX(OK, setting_action_ok_uint)
 SDX(OK, setting_action_ok_uint_special)
+#ifdef HAVE_MENU
+SDX(OK, setting_action_ok_menu_changed_setting_color)
+#endif
 SDX(OK, setting_action_ok_crt_switch_resolution_super)
 SDX(OK, setting_action_ok_retropad_bind)
 SDX(OK, setting_action_ok_video_openxr_refresh_rate)
@@ -46,6 +49,9 @@ SDX(START, setting_string_action_start_microphone_device)
 #endif
 
 SDX(SELECT, setting_action_ok_video_refresh_rate_auto)
+#ifdef HAVE_MENU
+SDX(SELECT, setting_action_ok_menu_changed_setting_color)
+#endif
 #ifdef HAVE_NETWORKING
 SDX(SELECT, setting_action_ok_color_rgb)
 #endif
@@ -57,6 +63,7 @@ SDX(LEFT, setting_action_left_retropad_bind)
 SDX(LEFT, setting_uint_action_left_crt_switch_resolution_super)
 SDX(LEFT, setting_uint_action_left_custom_vp_width)
 SDX(LEFT, setting_uint_action_left_custom_vp_height)
+SDX(LEFT, setting_video_hw_decode_left)
 SDX(LEFT, setting_uint_action_left_video_openxr_refresh_rate)
 SDX(LEFT, setting_uint_action_left_video_openxr_touch_button)
 #ifdef HAVE_OZONE
@@ -77,10 +84,14 @@ SDX(LEFT, setting_string_action_left_microphone_device)
 SDX(RIGHT, setting_bool_action_right_with_refresh)
 SDX(RIGHT, setting_uint_action_right_with_refresh)
 SDX(RIGHT, setting_uint_action_right_default)
+#ifdef HAVE_MENU
+SDX(RIGHT, setting_uint_action_right_menu_changed_setting_color)
+#endif
 SDX(RIGHT, setting_action_right_retropad_bind)
 SDX(RIGHT, setting_uint_action_right_crt_switch_resolution_super)
 SDX(RIGHT, setting_uint_action_right_custom_vp_width)
 SDX(RIGHT, setting_uint_action_right_custom_vp_height)
+SDX(RIGHT, setting_video_hw_decode_right)
 SDX(RIGHT, setting_uint_action_right_video_openxr_refresh_rate)
 SDX(RIGHT, setting_uint_action_right_video_openxr_touch_button)
 #ifdef HAVE_OZONE

@@ -600,6 +600,8 @@ typedef struct gfx_ctx_vulkan_data
    uint8_t hdr_fallback_warned;
    /* vulkan_hdr_surface_serves() of the swapchain; 0 for none known. */
    uint8_t hdr_serves;
+   /* vulkan_hdr_surface_outcome() of the swapchain */
+   unsigned hdr_outcome;
 #endif
 } gfx_ctx_vulkan_data_t;
 
@@ -824,7 +826,9 @@ enum vulkan_output_flags
    VK_OUTPUT_FLAG_LOST               = (1 << 5),
    /* teardown gave up on acquire_fence, which may still be signalled:
     * it is left, never destroyed */
-   VK_OUTPUT_FLAG_FENCE_PENDING      = (1 << 6)
+   VK_OUTPUT_FLAG_FENCE_PENDING      = (1 << 6),
+   /* made again since the caller last took hdr_outcome */
+   VK_OUTPUT_FLAG_OUTCOME            = (1 << 7)
 };
 
 /* vulkan_output_t::hdr_listed */
@@ -878,9 +882,14 @@ typedef struct vulkan_output
    /* The HDR mode its display asks for, set by the caller: 0 SDR,
     * 1 HDR10, 2 scRGB */
    unsigned hdr_mode_wanted;
+   /* The video_hdr_outcome_table() word of the swapchain last made */
+   unsigned hdr_outcome;
    /* VULKAN_OUTPUT_LISTS_*: the HDR pairs the surface listed when the
     * swapchain was last made */
    uint8_t hdr_listed;
+   /* Set by create: the WSI tells an SDR display from a missing HDR
+    * path */
+   bool sdr_known;
 #endif
    /* The main window's 10-bit SDR option, set by the caller */
    bool sdr_10bit;

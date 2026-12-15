@@ -246,6 +246,7 @@ OBJ += frontend/frontend_driver.o \
        retroarch.o \
        runloop.o \
        core_instance.o \
+       core_session.o \
        calendar_time.o \
        ui/ui_companion_driver.o \
        camera/camera_driver.o \
@@ -533,6 +534,18 @@ ifeq ($(HAVE_RUNAHEAD), 1)
    OBJ     += runahead.o
 endif
 
+ifeq ($(HAVE_LINK), 1)
+   DEFINES += -DHAVE_LINK
+   OBJ     += $(LIBRETRO_COMM_DIR)/libco/libco.o \
+              $(LIBRETRO_COMM_DIR)/link/link_bus.o \
+              $(LIBRETRO_COMM_DIR)/link/link_sched.o \
+              core_session_bus.o
+   # libco's aarch64.c falls back to memalign(), which macOS lacks
+   ifeq ($(findstring Win32,$(OS)),)
+      $(OBJDIR)/$(LIBRETRO_COMM_DIR)/libco/libco.o: DEFINES += -DHAVE_POSIX_MEMALIGN=1
+   endif
+endif
+
 ifeq ($(HAVE_CC_RESAMPLER), 1)
    DEFINES += -DHAVE_CC_RESAMPLER
    OBJ += audio/drivers_resampler/cc_resampler.o
@@ -638,7 +651,8 @@ ifeq ($(HAVE_LIBRETRODB), 1)
           $(LIBRETRO_COMM_DIR)/formats/ciso/ciso.o \
           $(LIBRETRO_COMM_DIR)/formats/xdvdfs/xdvdfs.o \
           $(LIBRETRO_COMM_DIR)/formats/zar/zar.o \
-          $(LIBRETRO_COMM_DIR)/formats/wux/wux.o
+          $(LIBRETRO_COMM_DIR)/formats/wux/wux.o \
+          $(LIBRETRO_COMM_DIR)/formats/zip/rzip_archive.o
 
    ifeq ($(HAVE_MENU), 1)
       OBJ += menu/menu_explore.o \
@@ -1002,11 +1016,16 @@ ifeq ($(HW_CONTEXT_MENU_DRIVERS), 1)
    ifeq ($(HAVE_OZONE),)
       HAVE_OZONE = 1
    endif
+
+   ifeq ($(HAVE_PIX16),)
+      HAVE_PIX16 = 1
+   endif
 else
    HAVE_RGUI        ?= 0
    HAVE_MATERIALUI  ?= 0
    HAVE_XMB         ?= 0
    HAVE_OZONE       ?= 0
+   HAVE_PIX16       ?= 0
 endif
 
 ifeq ($(HAVE_MENU), 1)
@@ -1021,6 +1040,17 @@ ifeq ($(HAVE_MENU), 1)
       OBJ += menu/drivers/rgui.o \
              menu/drivers/rgui_bitmapfont.o
       DEFINES += -DHAVE_RGUI
+   endif
+
+   ifeq ($(HAVE_PIX16), 1)
+      OBJ += menu/drivers/pix16.o
+      DEFINES += -DHAVE_PIX16
+      # pix16 draws characters past ASCII with RGUI's bitmap fonts
+      ifeq ($(HAVE_LANGEXTRA), 1)
+         ifneq ($(HAVE_RGUI), 1)
+            OBJ += menu/drivers/rgui_bitmapfont.o
+         endif
+      endif
    endif
 
    ifeq ($(HAVE_MATERIALUI), 1)

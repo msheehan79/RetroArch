@@ -801,134 +801,81 @@ retro_time_t cocoa_last_vblank_time(void)
     if (apple_runtime_available(0, APPLE_RUNTIME_VER(11, 0, 0), 0))
     {
         [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext>  _Nonnull context) {
-            [self adjustViewFrameForSafeArea];
+            /* Moves the render view inside the animation */
+            [self.view setNeedsLayout];
+            [self.view layoutIfNeeded];
         } completion:^(id<UIViewControllerTransitionCoordinatorContext>  _Nonnull context) {
         }];
     }
 }
 
--(void)adjustViewFrameForSafeArea
+/* The part of this view the render view keeps clear of: the notch or
+ * Dynamic Island and the corners, in points. UIKit owns this view's
+ * frame (it is the window's root view and always fills the window), so
+ * it is never resized; -[RetroArch_iOS layoutRenderView] insets the
+ * render view inside it instead. Main thread, from the layout pass. */
+-(UIEdgeInsets)renderViewSafeAreaInsets
 {
-   /* This is for adjusting the view frame to account for
-    * the notch in iPhone X phones. In multitasking mode,
-    * we should only adjust within the current view bounds,
-    * not force full screen dimensions. */
+   UIEdgeInsets clear = { 0, 0, 0, 0 };
    if (apple_runtime_available(0, APPLE_RUNTIME_VER(11, 0, 0), 0))
    {
-      /* Early return if core systems aren't initialized yet */
       settings_t *settings = config_get_ptr();
-      if (!settings)
-         return;
+      UIWindow *window;
+      if (!settings || settings->bools.video_notch_write_over_enable)
+         return clear;
 
-      /* Check if we're in multitasking mode (Split View or Slide Over)
-       * by comparing our window size to the full screen size */
-      RAScreen *screen     = (BRIDGE RAScreen*)cocoa_screen_get_chosen();
-      if (!screen)
-         return;
-
-      UIWindow *window     = self.view.window;
+      window               = self.view.window;
       if (!window)
          window = [[UIApplication sharedApplication] delegate].window;
-
-      CGRect screenBounds  = [screen bounds];
-      CGRect screenSize    = window ? window.bounds : screenBounds;
+      if (!window)
+         return clear;
 
       if (ios_running_on_ipad())
       {
          /* Split View, Slide Over and Stage Manager make the window
           * smaller than the screen; the view always fills its window,
-          * so it is the window that has to be compared. */
-         bool isMultitasking  = (screenSize.size.width  < screenBounds.size.width ||
-                                 screenSize.size.height < screenBounds.size.height);
-
-         /* In multitasking mode, don't override the frame - let iOS handle it */
-         if (isMultitasking)
-            return;
+          * so it is the window that has to be compared. iOS places
+          * those windows itself, so nothing is kept clear there. */
+         /* The window's own screen, borrowed: it is the one the
+          * window sits on, and no screen list is built per layout */
+         UIScreen *screen     = [window screen];
+         CGRect screenBounds  = screen ? [screen bounds] : window.bounds;
+         CGRect windowBounds  = window.bounds;
+         if (     windowBounds.size.width  < screenBounds.size.width
+               || windowBounds.size.height < screenBounds.size.height)
+            return clear;
       }
-
-      if (settings->bools.video_notch_write_over_enable)
-      {
-         self.view.frame = screenSize;
-         return;
-      }
-
-      /* Only apply safe area adjustments when in full screen mode */
-      if (!window)
-         return;
 
       /* -[UIView safeAreaInsets] (iOS 11); the struct is returned in
        * memory everywhere but arm64 */
-      UIEdgeInsets inset   = apple_rt_get_large_struct(UIEdgeInsets, window,
-            sel_registerName("safeAreaInsets"));
-      /* UIWindowScene.effectiveGeometry is an iOS 16 API that older
-       * SDKs do not declare, so it is resolved entirely at runtime via
-       * objc_msgSend - same cost as a compiled property access.
-       * Capability is checked once per process (-1 = not yet checked). */
-      static SEL sel_window_scene        = NULL;
-      static SEL sel_effective_geometry  = NULL;
-      static SEL sel_iface_orientation   = NULL;
-      static int has_scene_geometry      = -1;
-      UIInterfaceOrientation orientation = (UIInterfaceOrientation)0;
-      if (has_scene_geometry == -1)
-      {
-         Class cls              = NSClassFromString(@"UIWindowScene");
-         sel_window_scene       = sel_registerName("windowScene");
-         sel_effective_geometry = sel_registerName("effectiveGeometry");
-         sel_iface_orientation  = sel_registerName("interfaceOrientation");
-         has_scene_geometry     = (cls && [cls instancesRespondToSelector:
-               sel_effective_geometry]) ? 1 : 0;
-      }
-      if (has_scene_geometry)
-      {
-         id scene = ((id (*)(id, SEL))objc_msgSend)(window, sel_window_scene);
-         if (scene)
-         {
-            id geometry = ((id (*)(id, SEL))objc_msgSend)(scene,
-                  sel_effective_geometry);
-            if (geometry)
-               orientation = (UIInterfaceOrientation)
-                     ((NSInteger (*)(id, SEL))objc_msgSend)(geometry,
-                           sel_iface_orientation);
-         }
-      }
-      /* 0 == unknown */
-      if (orientation == (UIInterfaceOrientation)0)
-         orientation = (UIInterfaceOrientation)apple_rt_get_long(
-               [UIApplication sharedApplication],
-               sel_registerName("statusBarOrientation"));
-
-      switch (orientation)
-      {
-         case UIInterfaceOrientationPortrait:
-            self.view.frame = CGRectMake(screenSize.origin.x,
-                  screenSize.origin.y + inset.top,
-                  screenSize.size.width,
-                  screenSize.size.height - inset.top);
-            break;
-         case UIInterfaceOrientationLandscapeLeft:
-            self.view.frame = CGRectMake(screenSize.origin.x + inset.right,
-                  screenSize.origin.y,
-                  screenSize.size.width - inset.right * 2,
-                  screenSize.size.height);
-            break;
-         case UIInterfaceOrientationLandscapeRight:
-            self.view.frame = CGRectMake(screenSize.origin.x + inset.left,
-                  screenSize.origin.y,
-                  screenSize.size.width - inset.left * 2,
-                  screenSize.size.height);
-            break;
-         default:
-            self.view.frame = screenSize;
-            break;
-      }
+      static SEL sel_safe_area_insets = NULL;
+      UIEdgeInsets inset;
+      if (!sel_safe_area_insets)
+         sel_safe_area_insets = sel_registerName("safeAreaInsets");
+      inset                = apple_rt_get_large_struct(UIEdgeInsets, window,
+            sel_safe_area_insets);
+      /* The insets already follow the interface orientation, and on
+       * screens whose cutout is not at the top in portrait (the outer
+       * screen of the iPhone Duo) only they say which side to keep
+       * clear. The bottom is the home indicator, which is auto-hidden.
+       * The larger side goes on both sides, so the picture stays
+       * centred on the screen. */
+      clear.top   = inset.top;
+      clear.left  = (inset.left > inset.right) ? inset.left : inset.right;
+      clear.right = clear.left;
    }
+   return clear;
 }
 
-- (void)viewWillLayoutSubviews
+#if defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 110000
+/* The window's safe area can arrive after the first layout (the scene
+ * attaches to a window made before it); lay the render view out again */
+- (void)viewSafeAreaInsetsDidChange API_AVAILABLE(ios(11.0))
 {
-   [super viewWillLayoutSubviews];
-   [self adjustViewFrameForSafeArea];
+   [super viewSafeAreaInsetsDidChange];
+   [self.view setNeedsLayout];
 }
+#endif
 
 - (void)viewDidLayoutSubviews
 {
@@ -1136,15 +1083,28 @@ void osx_show_file_sheet(void)
 void *cocoa_screen_get_chosen(void)
 {
     unsigned monitor_index;
+    NSArray *screens;
     settings_t *settings = config_get_ptr();
-    NSArray *screens     = [RAScreen screens];
-    if (!screens || !settings)
+    if (!settings)
         return NULL;
 
     monitor_index        = settings->uints.video_monitor_index;
-
+#if TARGET_OS_IPHONE
+    /* +[UIScreen screens] always starts with the main screen; index 0
+     * is borrowed straight from UIKit, with no array built for it.
+     * (On macOS +[NSScreen mainScreen] is the key window's screen, not
+     * the first in the list, so the list is always read there.) */
+    if (monitor_index == 0)
+        return (BRIDGE void*)[RAScreen mainScreen];
+#endif
+    screens              = [RAScreen screens];
+    if (!screens || ![screens count])
+        return NULL;
+    /* An index past the end (a config saved with another display
+     * attached) falls back to the first screen. Returning the array
+     * itself, as before, sent screen messages to an NSArray. */
     if (monitor_index >= [screens count])
-        return (BRIDGE void*)screens;
+        monitor_index = 0;
     return ((BRIDGE void*)[screens objectAtIndex:monitor_index]);
 }
 

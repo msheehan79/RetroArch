@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <compat/posix_string.h>
 #include <string/stdstring.h>
 
 #include "tasks_internal.h"
@@ -40,6 +41,9 @@
 typedef struct db_info_handle
 {
    database_info_list_t *db_list;
+   /* The read in flight, a share of the frame's window a step, when
+    * the task queue runs on the main thread */
+   database_info_list_read_t *db_read;
    char *path;
    char *query;   /* NULL = unfiltered */
    unsigned generation;   /* stale-completion guard */
@@ -141,6 +145,8 @@ static void free_db_info_handle(db_info_handle_t *db)
       free(db->db_list);
       db->db_list = NULL;
    }
+   database_info_list_read_abort(db->db_read);
+   db->db_read = NULL;
    free(db);
 }
 
@@ -149,6 +155,79 @@ static void task_database_info_free(retro_task_t *task)
    if (!task)
       return;
    free_db_info_handle((db_info_handle_t*)task->state);
+}
+
+typedef struct db_info_sort_key
+{
+   const char *name;
+   size_t index;
+} db_info_sort_key_t;
+
+/* The order the menu's sort on the row label left the list in
+ * (case-insensitive), with ties kept in database order. */
+static int db_info_sort_cmp(const void *a_, const void *b_)
+{
+   const db_info_sort_key_t *a = (const db_info_sort_key_t*)a_;
+   const db_info_sort_key_t *b = (const db_info_sort_key_t*)b_;
+   int ret = strcasecmp(a->name, b->name);
+   if (ret)
+      return ret;
+   return a->index < b->index ? -1 : (a->index > b->index);
+}
+
+/* Sorts the records by name here, on the task thread, so the menu
+ * appends rows in order rather than sorting them on the main thread.
+ * Only the keys are sorted; the records then move once each, in
+ * place, cycle by cycle.  Without memory for the keys the list stays
+ * in database order. */
+static void db_info_sort_by_name(database_info_list_t *db_list)
+{
+   size_t i, n;
+   db_info_sort_key_t *keys;
+   if (!db_list || (n = db_list->count) < 2 || n > (size_t)-1 / sizeof(*keys))
+      return;
+   if (!(keys = (db_info_sort_key_t*)malloc(n * sizeof(*keys))))
+      return;
+   for (i = 0; i < n; i++)
+   {
+      keys[i].name  = db_list->list[i].name ? db_list->list[i].name : "";
+      keys[i].index = i;
+   }
+   /* A database is often in name order already: one pass says so,
+    * and then nothing moves */
+   for (i = 1; i < n; i++)
+      if (db_info_sort_cmp(&keys[i - 1], &keys[i]) > 0)
+         break;
+   if (i == n)
+   {
+      free(keys);
+      return;
+   }
+   qsort(keys, n, sizeof(*keys), db_info_sort_cmp);
+   /* keys[j].index is the record that belongs at j; (size_t)-1 once
+    * j holds it. */
+   for (i = 0; i < n; i++)
+   {
+      size_t j = i, k;
+      database_info_t held;
+      if (keys[i].index == (size_t)-1)
+         continue;
+      held = db_list->list[i];
+      while ((k = keys[j].index) != i)
+      {
+         db_list->list[j] = db_list->list[k];
+         keys[j].index    = (size_t)-1;
+         j                = k;
+      }
+      db_list->list[j] = held;
+      keys[j].index    = (size_t)-1;
+   }
+   free(keys);
+}
+
+static bool db_info_within_budget(void *ud)
+{
+   return task_nbio_slice_within_budget(ud, 0, 0);
 }
 
 static void task_database_info_handler(retro_task_t *task)
@@ -162,12 +241,40 @@ static void task_database_info_handler(retro_task_t *task)
 
          if (!((flg & RETRO_TASK_FLG_CANCELLED) > 0))
          {
-            db->db_list = database_info_list_new(db->path,
-                  (db->query && *db->query) ? db->query : NULL);
+            const char *query = (db->query && *db->query)
+               ? db->query : NULL;
+            /* On the worker the read runs to the end, as before. On
+             * the main thread it is read a share of the frame's
+             * window at a time, rather than every record of the
+             * database in one frame. */
+            if (task_queue_is_threaded())
+               db->db_list = database_info_list_new(db->path, query);
+            else
+            {
+               int r;
+               nbio_budget_t b;
+               if (     !db->db_read
+                     && !(db->db_read = database_info_list_read_begin(
+                           db->path, query, 0)))
+                  goto finished;
+               task_nbio_slice_open(&b);
+               r = database_info_list_read_step(db->db_read,
+                     db_info_within_budget, &b);
+               task_nbio_slice_close(&b);
+               if (!r)
+                  return;
+               if (r < 0)
+                  database_info_list_read_abort(db->db_read);
+               else
+                  db->db_list = database_info_list_read_end(db->db_read);
+               db->db_read = NULL;
+            }
+            db_info_sort_by_name(db->db_list);
             task_set_progress(task, 100);
          }
       }
 
+finished:
       task_set_flags(task, RETRO_TASK_FLG_FINISHED, true);
    }
 }

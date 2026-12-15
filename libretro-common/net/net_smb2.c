@@ -35,6 +35,7 @@
 #include <lrc_hash.h>
 #include <encodings/utf.h>
 #include <compat/strl.h>
+#include <features/features_cpu.h>
 
 /* ---- constants ---------------------------------------------------- */
 
@@ -146,6 +147,7 @@ struct rsmb_dir
    uint8_t  *buf;       /* one QUERY_DIRECTORY response's entries */
    size_t    buf_len;
    size_t    buf_off;
+   uint32_t  buf_cap;
    uint8_t   fid[16];
    uint8_t   done;
 };
@@ -168,6 +170,7 @@ struct rsmb_ctx
    uint32_t readahead;          /* window per file, 0 = off */
    uint8_t  readahead_set;      /* the caller chose; keep it at negotiate */
    uint32_t max_write;
+   uint32_t max_transact;
    uint32_t io_size;            /* largest single read or write */
    size_t   buf_size;           /* rx and tx capacity */
    int      credits;            /* granted by the server, unspent */
@@ -176,6 +179,8 @@ struct rsmb_ctx
    unsigned dialect;
    unsigned cipher;             /* 0, CIPHER_AES128_CCM or _GCM */
    unsigned timeout;
+   bool   (*cancelled)(void *);
+   void    *cancel_data;
    uint16_t port;
    int      fd;
    uint8_t  session_key[16];
@@ -317,6 +322,58 @@ static uint64_t rsmb_filetime(uint64_t ft)
 
 /* ---- transport ---------------------------------------------------- */
 
+static bool rsmb_cancelled(struct rsmb_ctx *c)
+{
+   if (!c->cancelled || !c->cancelled(c->cancel_data))
+      return false;
+   if (c->fd >= 0)
+      socket_close(c->fd);
+   c->fd = -1;
+   c->connected = 0;
+   rsmb_err(c, "request cancelled");
+   return true;
+}
+
+/* Only cancellable operations use short waits. Keep the existing transport
+ * path for streams and other callers without a cancellation callback. */
+static bool rsmb_transfer(struct rsmb_ctx *c, void *data, size_t len, bool send)
+{
+   uint8_t *p = (uint8_t*)data;
+   retro_time_t deadline;
+   if (!c->cancelled)
+      return send
+         ? socket_send_all_blocking_with_timeout(c->fd, data, len,
+               (int)c->timeout * 1000, true)
+         : socket_receive_all_blocking_with_timeout(c->fd, data, len,
+               (int)c->timeout * 1000);
+   deadline = cpu_features_get_time_usec() + (retro_time_t)c->timeout * 1000000;
+   while (len)
+   {
+      ssize_t n;
+      bool error = false, ready = true;
+      int remaining;
+      if (rsmb_cancelled(c) || c->fd < 0)
+         return false;
+      n = send ? socket_send_all_nonblocking(c->fd, p, len, true)
+         : socket_receive_all_nonblocking(c->fd, &error, p, len);
+      if (n < 0 || error)
+         return false;
+      p += n;
+      len -= n;
+      if (!len)
+         return !rsmb_cancelled(c);
+      remaining = (int)((deadline - cpu_features_get_time_usec()) / 1000);
+      if (remaining <= 0)
+         return false;
+      if (remaining > 50)
+         remaining = 50;
+      if (!socket_wait(c->fd, send ? NULL : &ready,
+               send ? &ready : NULL, remaining))
+         return false;
+   }
+   return true;
+}
+
 /* Sends one NetBIOS-framed message. @msg lives in c->tx, which keeps
  * four spare octets ahead of it for the length prefix, so frame and
  * prefix leave in a single write: as two, the frame sat in Nagle's
@@ -329,7 +386,7 @@ static int rsmb_send_raw(struct rsmb_ctx *c, const uint8_t *msg, size_t len)
    nb[1] = (uint8_t)(len >> 16);
    nb[2] = (uint8_t)(len >> 8);
    nb[3] = (uint8_t)len;
-   if (!socket_send_all_blocking_with_timeout(c->fd, nb, 4 + len, (int)c->timeout * 1000, true))
+   if (!rsmb_transfer(c, nb, 4 + len, true))
    {
       rsmb_err(c, "send failed or timed out");
       c->phase = RSMB_PHASE_CONNECT;
@@ -343,7 +400,7 @@ static int rsmb_recv_raw(struct rsmb_ctx *c, size_t *len)
 {
    uint8_t nb[4];
    size_t  n;
-   if (socket_receive_all_blocking_with_timeout(c->fd, nb, 4, (int)c->timeout * 1000) <= 0)
+   if (!rsmb_transfer(c, nb, 4, false))
    {
       rsmb_err(c, "receive failed or timed out");
       c->phase = RSMB_PHASE_CONNECT;
@@ -356,7 +413,7 @@ static int rsmb_recv_raw(struct rsmb_ctx *c, size_t *len)
       c->phase = RSMB_PHASE_CONNECT;
       return -1;
    }
-   if (socket_receive_all_blocking_with_timeout(c->fd, c->rx, n, (int)c->timeout * 1000) <= 0)
+   if (!rsmb_transfer(c, c->rx, n, false))
    {
       rsmb_err(c, "receive failed or timed out");
       c->phase = RSMB_PHASE_CONNECT;
@@ -618,8 +675,7 @@ struct rsmb_route
 
 static int rsmb_recv_bytes(struct rsmb_ctx *c, uint8_t *dst, size_t len)
 {
-   if (len && socket_receive_all_blocking_with_timeout(c->fd, dst, len,
-            (int)c->timeout * 1000) <= 0)
+   if (len && !rsmb_transfer(c, dst, len, false))
    {
       rsmb_err(c, "receive failed or timed out");
       return -1;
@@ -952,7 +1008,7 @@ static int rsmb_negotiate(struct rsmb_ctx *c)
    smb_put16(b, 36);
    smb_put16(b + 2, 5);                        /* DialectCount */
    smb_put16(b + 4, 1);                        /* SecurityMode: signing enabled */
-   smb_put32(b + 8, 0x40);                     /* Capabilities: ENCRYPTION */
+   smb_put32(b + 8, 0x44);                     /* LARGE_MTU | ENCRYPTION */
    crypto_random_bytes(b + 12, 16);        /* ClientGuid */
    for (i = 0; i < 5; i++)
       smb_put16(b + 36 + 2 * i, dialects[i]);
@@ -995,6 +1051,18 @@ static int rsmb_negotiate(struct rsmb_ctx *c)
    if (!c->readahead_set)
       c->readahead = SMB2_LARGE_IO;
    c->max_write = smb_get32(r + 36);
+   c->max_transact = smb_get32(r + 28);
+   {
+      uint32_t cap = c->dialect == DIALECT_202
+            || !(smb_get32(r + 24) & 4) ? SMB2_MAX_IO : 256 * 1024;
+      if (!c->max_transact)
+      {
+         rsmb_err(c, "invalid transaction limit");
+         return -1;
+      }
+      if (c->max_transact > cap)
+         c->max_transact = cap;
+   }
    /* Large I/O needs multi-credit requests, which 2.0.2 does not have. */
    {
       uint32_t cap = c->dialect == DIALECT_202 ? SMB2_MAX_IO : SMB2_LARGE_IO;
@@ -1660,11 +1728,23 @@ void rsmb_set_timeout(struct rsmb_ctx *c, unsigned seconds)
    c->timeout = seconds ? seconds : 10;
 }
 
+void rsmb_set_cancel(struct rsmb_ctx *c, bool (*cancelled)(void *),
+      void *userdata)
+{
+   /* Returning an idle context must also honour a cancellation that
+    * arrived just after its final reply. */
+   rsmb_cancelled(c);
+   c->cancelled = cancelled;
+   c->cancel_data = userdata;
+}
+
 int rsmb_connect(struct rsmb_ctx *c, const char *server, const char *share)
 {
    struct addrinfo *addr = NULL;
    int fd;
 
+   if (rsmb_cancelled(c))
+      return -1;
    rsmb_disconnect(c);
    strlcpy(c->server, server, sizeof(c->server));
    c->phase = RSMB_PHASE_RESOLVE;
@@ -1677,7 +1757,32 @@ int rsmb_connect(struct rsmb_ctx *c, const char *server, const char *share)
       return -1;
    }
    c->phase = RSMB_PHASE_CONNECT;
-   if (!socket_connect_with_timeout(fd, addr, (int)c->timeout * 1000))
+   if (c->cancelled)
+   {
+      int result = socket_connect_begin(fd, addr);
+      retro_time_t deadline = cpu_features_get_time_usec()
+            + (retro_time_t)c->timeout * 1000000;
+      while (result == SOCKET_CONNECT_PENDING && !rsmb_cancelled(c))
+      {
+         bool ready = true;
+         int remaining = (int)((deadline - cpu_features_get_time_usec()) / 1000);
+         if (remaining <= 0)
+            break;
+         if (remaining > 50)
+            remaining = 50;
+         if (!socket_wait(fd, NULL, &ready, remaining))
+            break;
+         result = socket_connect_step(fd, addr);
+      }
+      if (result != SOCKET_CONNECT_READY || rsmb_cancelled(c))
+      {
+         freeaddrinfo_retro(addr);
+         socket_close(fd);
+         rsmb_err(c, "connect failed or cancelled");
+         return -1;
+      }
+   }
+   else if (!socket_connect_with_timeout(fd, addr, (int)c->timeout * 1000))
    {
       freeaddrinfo_retro(addr);
       socket_close(fd);
@@ -2237,6 +2342,20 @@ int rsmb_rename(struct rsmb_ctx *c, const char *from, const char *to)
 
 /* ---- directories -------------------------------------------------- */
 
+static uint32_t rsmb_dir_page_size(struct rsmb_ctx *c)
+{
+   uint32_t len = c->max_transact;
+   uint32_t credit_len = c->credits > 0 && c->credits < 4
+         ? (uint32_t)c->credits * SMB2_MAX_IO : SMB2_MAX_IO;
+   if (c->credits >= 4)
+      credit_len = 4 * SMB2_MAX_IO;
+   if (len > c->io_size)
+      len = c->io_size;
+   if (len > credit_len)
+      len = credit_len;
+   return len;
+}
+
 struct rsmb_dir *rsmb_opendir(struct rsmb_ctx *c, const char *path)
 {
    struct rsmb_dir *d = (struct rsmb_dir*)calloc(1, sizeof(*d));
@@ -2248,7 +2367,13 @@ struct rsmb_dir *rsmb_opendir(struct rsmb_ctx *c, const char *path)
       free(d);
       return NULL;
    }
-   d->buf = (uint8_t*)malloc(SMB2_MAX_IO);
+   d->buf_cap = rsmb_dir_page_size(c);
+   d->buf = (uint8_t*)malloc(d->buf_cap);
+   if (!d->buf && d->buf_cap > SMB2_MAX_IO)
+   {
+      d->buf_cap = SMB2_MAX_IO;
+      d->buf = (uint8_t*)malloc(d->buf_cap);
+   }
    if (!d->buf)
    {
       rsmb_close_fid(c, d->fid);
@@ -2261,11 +2386,16 @@ struct rsmb_dir *rsmb_opendir(struct rsmb_ctx *c, const char *path)
 /* One QUERY_DIRECTORY round: FileDirectoryInformation entries. */
 static int rsmb_query_dir(struct rsmb_ctx *c, struct rsmb_dir *d)
 {
-   uint8_t *b = rsmb_begin(c, SMB2_QUERY_DIRECTORY);
+   uint32_t len = rsmb_dir_page_size(c);
+   uint8_t *b;
    uint8_t *r;
    size_t   rlen;
    uint32_t ooff, olen;
 
+   if (len > d->buf_cap)
+      len = d->buf_cap;
+   c->charge = (len + SMB2_MAX_IO - 1) / SMB2_MAX_IO;
+   b = rsmb_begin(c, SMB2_QUERY_DIRECTORY);
    memset(b, 0, 32);
    smb_put16(b, 33);
    b[2] = 0x01;                              /* FileDirectoryInformation */
@@ -2273,7 +2403,7 @@ static int rsmb_query_dir(struct rsmb_ctx *c, struct rsmb_dir *d)
    memcpy(b + 8, d->fid, 16);
    smb_put16(b + 24, SMB2_HDR_SIZE + 32);
    smb_put16(b + 26, 2);
-   smb_put32(b + 28, SMB2_MAX_IO);
+   smb_put32(b + 28, len);
    smb_put16(b + 32, '*');
    if (rsmb_call(c, 34, &r, &rlen, 0) != 0)
       return -1;
@@ -2289,11 +2419,13 @@ static int rsmb_query_dir(struct rsmb_ctx *c, struct rsmb_dir *d)
    }
    ooff = smb_get16(r + 2);
    olen = smb_get32(r + 4);
-   if (ooff < SMB2_HDR_SIZE || ooff + olen > rlen + SMB2_HDR_SIZE || olen > SMB2_MAX_IO)
+   if (ooff < SMB2_HDR_SIZE
+         || !rsmb_span_ok(ooff, olen, rlen + SMB2_HDR_SIZE) || olen > len)
    {
       rsmb_err(c, "bad directory reply");
       return -1;
    }
+   /* The connection's receive buffer is reused by other open handles. */
    memcpy(d->buf, c->rx + ooff, olen);
    d->buf_len = olen;
    d->buf_off = 0;

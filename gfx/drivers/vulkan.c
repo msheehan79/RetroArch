@@ -8644,7 +8644,6 @@ static void vulkan_free(void *data)
       /* No need to init this since textures are create on-demand. */
       vulkan_deinit_menu(vk);
 
-      vulkan_deinit_static_resources(vk);
 #ifdef HAVE_OVERLAY
       vulkan_overlay_free(vk);
 #endif
@@ -8675,6 +8674,9 @@ static void vulkan_free(void *data)
       vulkan_vaapi_renderer_flush(vk);
 #endif
       vulkan_stream_states_flush(vk);
+      /* Static teardown destroys staging_pool. Keep it alive until the
+       * chains and stream states have freed their command buffers. */
+      vulkan_deinit_static_resources(vk);
       vulkan_deinit_pipelines(vk);
 
       /* Whatever the context, not only with HDR: the retained image is
@@ -9571,19 +9573,33 @@ static void *vulkan_init(const video_info_t *video)
       /* previews decoded on the GPU, where the device can */
 #ifdef HAVE_VAAPI
       {
-         bool native_video = vulkan_video_decode_init(vk->context);
-         vulkan_vaapi_decoder_publish(vk, native_video);
+         bool native_video = vulkan_video_decode_init_mode(vk->context, settings->uints.video_hw_decode);
+         bool platform = settings->uints.video_hw_decode == VIDEO_HW_DECODE_AUTO
+            || settings->uints.video_hw_decode == VIDEO_HW_DECODE_OFF
+            || settings->uints.video_hw_decode == VIDEO_HW_DECODE_VAAPI;
+         if (platform)
+         {
+            native_video = native_video && settings->uints.video_hw_decode != VIDEO_HW_DECODE_VAAPI;
+            vulkan_vaapi_decoder_publish(vk, native_video);
 #ifdef HAVE_RVP9
-         vulkan_vaapi_vp9_decoder_publish(vk, native_video);
+            vulkan_vaapi_vp9_decoder_publish(vk, native_video);
 #endif
 #ifdef HAVE_RAV1
-         vulkan_vaapi_av1_decoder_publish(vk, native_video);
+            vulkan_vaapi_av1_decoder_publish(vk, native_video);
 #endif
+         }
       }
 #elif defined(VULKAN_ANDROID_DECODERS)
-      vulkan_android_decoder_publish(vk, vulkan_video_decode_init(vk->context));
+      {
+         bool native_video = vulkan_video_decode_init_mode(vk->context, settings->uints.video_hw_decode);
+         if (settings->uints.video_hw_decode == VIDEO_HW_DECODE_AUTO
+               || settings->uints.video_hw_decode == VIDEO_HW_DECODE_OFF
+               || settings->uints.video_hw_decode == VIDEO_HW_DECODE_MEDIACODEC)
+            vulkan_android_decoder_publish(vk, native_video
+                  && settings->uints.video_hw_decode != VIDEO_HW_DECODE_MEDIACODEC);
+      }
 #else
-      vulkan_video_decode_init(vk->context);
+      vulkan_video_decode_init_mode(vk->context, settings->uints.video_hw_decode);
 #endif
 #if defined(_WIN32) && !defined(__WINRT__) \
    && (defined(HAVE_D3D11) || defined(HAVE_D3D12))
@@ -12804,6 +12820,9 @@ static void vulkan_window_retire(vk_t *vk, unsigned w, bool keep)
       ctx->destroy(vk->ctx_data, &win->native);
    memset(win, 0, sizeof(*win));
    vk->windows.held.live &= ~(1u << w);
+#ifdef VULKAN_HDR_SWAPCHAIN
+   video_driver_set_hdr_window_outcome(w, 0);
+#endif
 }
 
 /* Window @w's screens back in the main window: closed by the @user
@@ -13781,6 +13800,10 @@ static VIDEO_NOINLINE void vulkan_windows_prepare(vk_t *vk,
             video_windows_held_saved(&vk->windows.held, id,
                   events[i].save_pos, events[i].save_dims,
                   events[i].save_moved);
+#ifdef VULKAN_HDR_SWAPCHAIN
+            /* Saved bounds can take it off the display it was made on */
+            vk->windows.win[id].output.flags |= VK_OUTPUT_FLAG_OUTCOME;
+#endif
          }
          else if (     events[i].kind == VIDEO_WINDOW_EVENT_FOCUS_GAIN
                     || events[i].kind == VIDEO_WINDOW_EVENT_FOCUS_LOSS)
@@ -13829,6 +13852,10 @@ static VIDEO_NOINLINE void vulkan_windows_prepare(vk_t *vk,
          video_window_request_t request;
          vulkan_window_request(vk, f, w, &request);
          ctx->update(vk->ctx_data, &vk->windows.win[w].native, &request);
+#ifdef VULKAN_HDR_SWAPCHAIN
+         /* An edit can move it off its display with no remake */
+         vk->windows.win[w].output.flags |= VK_OUTPUT_FLAG_OUTCOME;
+#endif
       }
 
    for (w = 1; w < RETRO_VIDEO_VIEWS_MAX; w++)
@@ -13851,7 +13878,12 @@ static VIDEO_NOINLINE void vulkan_windows_prepare(vk_t *vk,
             && !win->native.surface)
       {
          if (vulkan_output_retire(out))
+         {
             win->flags &= ~(VK_WINDOW_FLAG_OUTPUT | VK_WINDOW_FLAG_DROP);
+#ifdef VULKAN_HDR_SWAPCHAIN
+            video_driver_set_hdr_window_outcome(w, 0);
+#endif
+         }
          continue;
       }
       if (     !(vk->windows.held.live & (1u << w))
@@ -13899,6 +13931,17 @@ static VIDEO_NOINLINE void vulkan_windows_prepare(vk_t *vk,
       }
       /* No free image is no failure: its last image stays */
       win->flags |= VK_WINDOW_FLAG_UP;
+#ifdef VULKAN_HDR_SWAPCHAIN
+      /* Told once a swapchain is made; one made by a present is told on
+       * the next frame */
+      if (out->flags & VK_OUTPUT_FLAG_OUTCOME)
+      {
+         out->flags &= ~VK_OUTPUT_FLAG_OUTCOME;
+         video_driver_set_hdr_window_outcome(w, video_hdr_outcome_on(
+               out->hdr_outcome,
+               video_windows_held_ordinal(f, &vk->windows.held, w)));
+      }
+#endif
       if (!state)
       {
          win->layout = video_driver_lend_window_layout(w);
@@ -19770,6 +19813,17 @@ static bool vulkan_get_device(void *data, video_device_info_t *info)
    if (     !vk || !vk->context || !info
          || vk->context->device == VK_NULL_HANDLE)
       return false;
+#if defined(HAVE_RMP4) || defined(HAVE_RWEBM)
+   info->decode_backends = vulkan_video_decode_available();
+#ifdef HAVE_VAAPI
+   if (vk->context->prime_import_device && vk->context->drm_identity.valid)
+      info->decode_backends |= 1u << VIDEO_HW_DECODE_VAAPI;
+#endif
+#ifdef VULKAN_ANDROID_DECODERS
+   if (vk->context->flags & VK_CTX_FLAG_ANDROID_IMAGES)
+      info->decode_backends |= 1u << VIDEO_HW_DECODE_MEDIACODEC;
+#endif
+#endif
    info->api                    = VIDEO_DEVICE_VULKAN;
    info->instance               = (void*)vk->context->instance;
    info->physical_device        = (void*)vk->context->gpu;
@@ -20095,6 +20149,8 @@ static bool vulkan_gpu_format_to_vk(enum texture_gpu_format f, VkFormat *out)
       case TEXTURE_GPU_FORMAT_BC2: *out = VK_FORMAT_BC2_UNORM_BLOCK;      return true;
       case TEXTURE_GPU_FORMAT_BC3: *out = VK_FORMAT_BC3_UNORM_BLOCK;      return true;
       case TEXTURE_GPU_FORMAT_BC7: *out = VK_FORMAT_BC7_UNORM_BLOCK;      return true;
+      case TEXTURE_GPU_FORMAT_BC4: *out = VK_FORMAT_BC4_UNORM_BLOCK;      return true;
+      case TEXTURE_GPU_FORMAT_BC5: *out = VK_FORMAT_BC5_UNORM_BLOCK;      return true;
       default: break;
    }
    return false;

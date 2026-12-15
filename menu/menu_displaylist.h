@@ -440,6 +440,26 @@ unsigned menu_displaylist_contentless_cores(file_list_t *list,
 
 enum filebrowser_enums filebrowser_get_type(void);
 
+/* Main-thread row construction for large folders, while the initial
+ * view stays usable.  A folder over twice ROW_BATCH builds in steps;
+ * each frame's step runs to its time budget, at most ROW_FRAME_MAX
+ * rows (the bound where the clock is coarse). */
+#define MENU_FILEBROWSER_ROW_BATCH 512
+#define MENU_FILEBROWSER_ROW_FRAME_MAX 2048
+#define MENU_FILEBROWSER_CACHE_WINDOW 256
+#define MENU_FILEBROWSER_CACHE_FOLDERS 4
+void menu_displaylist_filebrowser_poll(void);
+/* The same for a large playlist or database query in the live menu. */
+void menu_displaylist_staged_poll(void);
+bool menu_displaylist_staged_pending(void);
+void menu_displaylist_staged_deinit(void);
+bool menu_displaylist_filebrowser_busy(void);
+bool menu_displaylist_filebrowser_pending(void);
+void menu_displaylist_filebrowser_cancel(void);
+void menu_displaylist_filebrowser_deinit(void);
+/* Called after the driver releases row nodes, before row strings are freed. */
+void menu_displaylist_filebrowser_capture(file_list_t *list);
+
 #ifdef HAVE_SMBCLIENT
 /* Writes smb://<server>[/<share>][/<subdir>] into 's', returning false when
  * the client is disabled or no server is configured. */

@@ -700,6 +700,29 @@ jobs:
           make clean
           echo "[pass] key_lane_test"
 
+      - name: Build and run text_slots_test (plain, ASan + UBSan, TSan)
+        shell: bash
+        working-directory: samples/input/text_slots
+        run: |
+          set -eu
+          # Text an IME commits waits in slots for the frontend's thread,
+          # marked through the key lane (input/input_text_slots.h). The
+          # test includes both headers and drives them: a mark for every
+          # slot and length; slots running out and coming back; a writer
+          # stopped between seeing a slot free and claiming it (the slot
+          # goes to the one that claims it); four writers at once, every
+          # text whole or dropped with its slot given back, each
+          # writer's in order, every slot free at the end (TSan).
+          make clean && make -j$(nproc) all
+          timeout 60 ./text_slots_test
+          make clean SANITIZER=undefined,address && make -j$(nproc) all SANITIZER=undefined,address
+          UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+             timeout 120 ./text_slots_test
+          make clean SANITIZER=thread && make -j$(nproc) all SANITIZER=thread
+          TSAN_OPTIONS=halt_on_error=1 timeout 120 ./text_slots_test
+          make clean
+          echo "[pass] text_slots_test"
+
       - name: Build and run keymaps_lut_test (ASan + UBSan)
         shell: bash
         working-directory: samples/input/keymaps_lut
@@ -1031,10 +1054,11 @@ jobs:
           # events in order with the modifier held at the time; six
           # reports the pump meets first are one from its message and
           # five in one bulk read, in order; with nothing waiting a
-          # poll makes one read and a pump none; a pump that asks for
-          # the messages below WM_INPUT and above it, as the
-          # frontend's does on that thread, dispatches the ordinary
-          # ones and leaves the reports for one bulk read; free takes
+          # poll makes one read and a pump none; the frontend's pump,
+          # lifted from ui_win32.c, asks for every message with no
+          # range (a window pumped with ranges showed as not
+          # responding) and takes the first report as a message, the
+          # rest in one bulk read; free takes
           # the window down, twenty restarts each do the same; and
           # with the window, the pump and the poll all on one thread,
           # as without threaded video, the reports are read in bulk

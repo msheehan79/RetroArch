@@ -187,7 +187,7 @@ console_set "switch tls"    "-I$STUBS/libnx"              "-DHAVE_LIBNX -DSWITCH
 # socket headers.
 NFS_SET="libretro-common/net/net_nfs3.c libretro-common/vfs/vfs_implementation_nfs.c libretro-common/vfs/vfs_prefetch.c"
 NFSD="-DHAVE_RETRONFS -DHAVE_NFSCLIENT"
-console_set "3ds nfs"       "-Itools/platform_stubs/ctr $NFSD"  "-D_3DS -DARM11 -DRARCH_CONSOLE" $NFS_SET
+console_set "3ds nfs"       "-Itools/platform_stubs/ctr $NFSD"  "-D_3DS -DARM11 -DRARCH_CONSOLE -DHAVE_IFINFO" $NFS_SET
 console_set "vita nfs"      "-Itools/platform_stubs/vita $NFSD" "-DVITA -DRARCH_CONSOLE -DHAVE_SOCKET_LEGACY" $NFS_SET
 console_set "switch nfs"    "-I$STUBS/libnx $NFSD"              "-DHAVE_LIBNX -DSWITCH -D__SWITCH__ -DRARCH_CONSOLE" $NFS_SET
 console_set "wiiu nfs"      "-Ios/wiiu/include -Itools/platform_stubs/wiiu $NFSD" "-DWIIU -D__WUT__ -DHW_WUP -D__wiiu__ -DRARCH_CONSOLE" $NFS_SET
@@ -195,7 +195,9 @@ console_set "wiiu nfs"      "-Ios/wiiu/include -Itools/platform_stubs/wiiu $NFSD
 # build on their crypto (the Wii U has no kernel RNG for it to draw on).
 SMB_SET="libretro-common/net/net_smb2.c libretro-common/net/net_krb5.c libretro-common/vfs/vfs_implementation_smb.c"
 SMBD="-DHAVE_RETROSMB -DHAVE_SMBCLIENT"
-console_set "3ds smb"       "-Itools/platform_stubs/ctr $SMBD"  "-D_3DS -DARM11 -DRARCH_CONSOLE" $SMB_SET
+# HAVE_IFINFO as Makefile.ctr sets it; the ctr stubs' netinet/in.h
+# takes away the socket options libctru does not have.
+console_set "3ds smb"       "-Itools/platform_stubs/ctr $SMBD"  "-D_3DS -DARM11 -DRARCH_CONSOLE -DHAVE_IFINFO" $SMB_SET
 console_set "vita smb"      "-Itools/platform_stubs/vita $SMBD" "-DVITA -DRARCH_CONSOLE -DHAVE_SOCKET_LEGACY" $SMB_SET
 console_set "switch smb"    "-I$STUBS/libnx $SMBD"              "-DHAVE_LIBNX -DSWITCH -D__SWITCH__ -DRARCH_CONSOLE" $SMB_SET
 
@@ -1208,6 +1210,37 @@ check "ui companion: tests" "-DHAVE_RGUI -DHAVE_CONFIGFILE -Iui/companion" \
    ui/companion/test/companion_core_test.c \
    ui/companion/test/companion_thumbs_test.c \
    ui/companion/test/companion_core_stubs.c
+
+# The tree headers the Qt companion includes, read as C++ with Qt's
+# keyword macros: slots, signals and emit are macros there, so a field
+# named slots compiles everywhere but in the Qt build.
+echo "== tree headers under Qt's keyword macros =="
+QTKW_CXX=${CXX:-g++}
+if command -v "$QTKW_CXX" > /dev/null 2>&1; then
+   if out=$(printf '%s\n' 'extern "C" {' \
+         '#include <retro_common_api.h>' \
+         '#include <queues/task_queue.h>' \
+         '#include "setting_list.h"' \
+         '#include "menu/menu_setting.h"' \
+         '#include "menu/menu_cbs.h"' \
+         '#include "gfx/video_shader_parse.h"' \
+         '#include "configuration.h"' \
+         '#include "ui/ui_companion_driver.h"' \
+         '#include "ui/companion/companion_core.h"' \
+         '#include "ui/companion/companion_thumbs.h"' \
+         '#include "retroarch.h"' \
+         '#include <formats/image.h>' '}' \
+         | "$QTKW_CXX" -x c++ -std=c++11 $INC $BASE -DHAVE_RGUI \
+            -Dslots= -Dsignals=public -Demit= -fsyntax-only - 2>&1); then
+      echo "ok    Qt companion headers"
+   else
+      echo "FAIL  Qt companion headers"
+      show_out "$out"
+      fail=1
+   fi
+else
+   echo "skip  Qt companion headers (no $QTKW_CXX)"
+fi
 
 # Video and shader back ends a Linux desktop job does not select. Each
 # reads the frame descriptor and the shader parameter block every other

@@ -17,6 +17,7 @@
 #define MENU_CBS_H__
 
 #include <stdlib.h>
+#include <stdint.h>
 
 #include <boolean.h>
 #include <retro_common_api.h>
@@ -32,6 +33,38 @@
 #include "../msg_hash.h"
 
 RETRO_BEGIN_DECLS
+
+/* Label to table-row lookup for the bind tables, whose rows name a
+ * label by its msg_hash id and were matched by a linear string_is_equal
+ * against msg_hash_to_str() of every row - for every entry appended,
+ * though nearly all entries (files, playlist rows) match no row.  The
+ * index hashes each row's string once per msg_hash generation into
+ * caller-owned slots; a lookup is one hash of @label and a probe.
+ * Same answers as the scan: the first row whose string equals @label. */
+typedef struct menu_label_index
+{
+   uint16_t *buckets;     /* @cap entries: row + 1, 0 = empty    */
+   size_t    cap;         /* power of two, at least twice the rows */
+   unsigned  generation;  /* msg_hash generation buckets were built for */
+} menu_label_index_t;
+
+#define MENU_LABEL_INDEX(slots_array) \
+   { (slots_array), sizeof(slots_array) / sizeof((slots_array)[0]), 0 }
+
+/* @row_id returns the msg_hash id row @i of @rows names.
+ * Returns the first matching row, or -1. */
+int menu_label_index_find(menu_label_index_t *ix,
+      const void *rows, size_t count,
+      enum msg_hash_enums (*row_id)(const void *rows, size_t i),
+      const char *label);
+
+/* The same, for tables keyed by the entry's own msg_hash id rather
+ * than its label: the first row naming @id, or -1.  Ids do not change
+ * with the language, so the buckets are filled once. */
+int menu_enum_index_find(menu_label_index_t *ix,
+      const void *rows, size_t count,
+      enum msg_hash_enums (*row_id)(const void *rows, size_t i),
+      enum msg_hash_enums id);
 
 enum
 {
@@ -302,22 +335,6 @@ int action_ok_path_use_directory(const char *path,
 void action_ok_manual_content_scan_set_dir(const char *content_dir);
 
 bool action_ok_manual_content_scan_dir_browsing(void);
-
-/**
- * @brief Open a Content Downloader category list
- *
- * Fetches the remote 'cores/.index-dirs' index and pushes the list of
- * content sub-folders to the menu.
- *
- * @param path Path of the originating menu entry (unused for this list)
- * @param label Label of the originating menu entry (unused for this list)
- * @param type Type of the originating menu entry
- * @param idx Index of the originating menu entry
- * @param entry_idx Entry index of the originating menu entry
- * @return 0 on success
- */
-int action_ok_core_content_dirs_list(const char *path,
-      const char *label, unsigned type, size_t idx, size_t entry_idx);
 
 void input_keyboard_mapping_bits(unsigned mode, unsigned key);
 
