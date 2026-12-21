@@ -251,12 +251,71 @@ static void test_copy(const char *dir)
    CHECK(path_get_size(dst) == (int64_t)BIG_SIZE, "copy has the right size");
    CHECK(!path_is_readonly(dst), "copy is writable");
 
+#if defined(__linux__) && defined(VFS_COPY_TEST_FAKE_CFR) \
+      && (VFS_COPY_TEST_FAKE_CFR == 0 || VFS_COPY_TEST_FAKE_CFR == 3)
+   /* A kernel refusal must keep the original open files and budget,
+    * even if part of the step has already been copied. */
+   {
+      struct retro_vfs_copy_handle *h = filestream_copy_begin(src, dst,
+            RETRO_VFS_COPY_OVERWRITE);
+      CHECK(h != NULL, "begin before kernel refusal");
+      if (h)
+      {
+         char moved[512];
+         int64_t done = 0;
+         snprintf(moved, sizeof(moved), "%s/moved.bin", dir);
+         CHECK(rename(src, moved) == 0, "rename open source");
+         CHECK(filestream_copy_step(h, 4093, &done, NULL)
+               == RETRO_VFS_COPY_RUNNING && done == 4093,
+               "fallback keeps open source and remaining step budget");
+         CHECK(filestream_copy_step(h, BIG_SIZE, NULL, NULL)
+               == RETRO_VFS_COPY_DONE, "fallback completes on next step");
+         CHECK(filestream_copy_close(h) == 0 && files_equal(moved, dst),
+               "fallback copied original bytes");
+         CHECK(rename(moved, src) == 0, "restore source name");
+      }
+   }
+#endif
+
+#if defined(__linux__) && defined(VFS_COPY_TEST_FAKE_CFR) && VFS_COPY_TEST_FAKE_CFR == 2
+   /* Trigger the partial kernel overshoot before it retires the fast
+    * path for the rest of the process. Shrink after handover. */
+   {
+      struct retro_vfs_copy_handle *h = filestream_copy_begin(src, dst,
+            RETRO_VFS_COPY_OVERWRITE);
+      CHECK(h != NULL, "begin for partial overshoot");
+      if (h)
+      {
+         int64_t done = 0;
+         char moved[512];
+         snprintf(moved, sizeof(moved), "%s/partial.bin", dir);
+         CHECK(rename(src, moved) == 0, "rename source before partial copy");
+         CHECK(filestream_copy_step(h, 65536, &done, NULL)
+               == RETRO_VFS_COPY_RUNNING && done == 3 * 65536,
+               "partial overshoot resumes at the kernel offset");
+         CHECK(truncate(moved, 4 * 65536 + 1) == 0, "shrink after handover");
+         CHECK(filestream_copy_step(h, BIG_SIZE, &done, NULL)
+               == RETRO_VFS_COPY_DONE && done == 4 * 65536 + 1,
+               "portable resume reaches the shortened EOF");
+         CHECK(filestream_copy_close(h) == 0 && files_equal(moved, dst),
+               "resumed copy has no preallocated tail");
+         CHECK(rename(moved, src) == 0, "restore partial copy source");
+      }
+      CHECK(write_pattern(src, BIG_SIZE, 3), "restore full copy fixture");
+   }
+#endif
+
    /* Small budget: many resumed steps, none overshooting. */
    {
       unsigned steps = 0;
       CHECK(copy_sync_budget(src, dst, RETRO_VFS_COPY_OVERWRITE, 100000, &steps) == 0,
             "copy with a 100000-byte step budget completes");
       CHECK(files_equal(src, dst), "small-step copy is byte-identical");
+      /* An odd step can finish partway through a read-ahead span.
+       * The next step must resume exactly there. */
+      CHECK(copy_sync_budget(src, dst, RETRO_VFS_COPY_OVERWRITE, 4093, NULL) == 0,
+            "copy with steps smaller than read-ahead completes");
+      CHECK(files_equal(src, dst), "unaligned steps preserve every byte");
       if (overshot_once)
       {
          /* Once the kernel has been caught ignoring len the VFS does
@@ -300,6 +359,21 @@ static void test_copy(const char *dir)
       int rc, st;
       int64_t done = 0;
       snprintf(cdst, sizeof(cdst), "%s/cancelled.bin", dir);
+      {
+         char caller_dst[512];
+         strcpy(caller_dst, cdst);
+         h = filestream_copy_begin(src, caller_dst, 0);
+         memset(caller_dst, 0, sizeof(caller_dst));
+      }
+      CHECK(h != NULL, "begin for cancellation before the first step");
+      if (h)
+      {
+         if (filestream_copy_close(h) == 0)
+            CHECK(files_equal(src, cdst), "immediate clone is complete");
+         else
+            CHECK(!path_is_valid(cdst), "cancel before first read removes dst");
+         filestream_delete(cdst);
+      }
       h  = filestream_copy_begin(src, cdst, 0);
       CHECK(h != NULL, "begin for cancel test");
       st = filestream_copy_step(h, 65536, &done, NULL);
@@ -311,6 +385,26 @@ static void test_copy(const char *dir)
          CHECK(!path_is_valid(cdst), "closed while running: no partial dst");
       filestream_delete(cdst);
    }
+
+#if defined(__linux__)
+   /* The kernel path may already have reserved BIG_SIZE bytes.
+    * A shorter source must not leave a zero-filled destination tail. */
+   {
+      struct retro_vfs_copy_handle *h = filestream_copy_begin(src, dst,
+            RETRO_VFS_COPY_OVERWRITE);
+      CHECK(h != NULL, "begin before source shrinks");
+      if (h)
+      {
+         int64_t done = 0;
+         CHECK(truncate(src, 1501) == 0, "shrink source after begin");
+         CHECK(filestream_copy_step(h, BIG_SIZE, &done, NULL)
+               == RETRO_VFS_COPY_DONE && done == 1501,
+               "early EOF reports only copied bytes");
+         CHECK(filestream_copy_close(h) == 0 && files_equal(src, dst),
+               "early EOF trims any preallocated tail");
+      }
+   }
+#endif
 
    CHECK(write_pattern(src, 4096, 4), "fixture replaced with a different one");
    CHECK(copy_sync(src, dst, RETRO_VFS_COPY_OVERWRITE) == 0, "OVERWRITE replaces dst");

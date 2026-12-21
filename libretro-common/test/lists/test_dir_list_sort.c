@@ -108,6 +108,12 @@ static int ref_plain(const void *a, const void *b)
          (const struct string_list_elem*)b);
 }
 
+static int ref_noext_plain(const void *a, const void *b)
+{
+   return ref_cmp_noext((const struct string_list_elem*)a,
+         (const struct string_list_elem*)b);
+}
+
 static uint32_t rng;
 static unsigned rnd(unsigned n)
 {
@@ -124,7 +130,7 @@ static void fill(struct string_list *list, unsigned kind, unsigned n)
       "/mnt/Roms/", "/mnt/roms.old/" };
    static const char *names[] = { "game", "Game", "GAME", "game.v1",
       "a.b.c", "zeta", "Alpha", "alpha", "", ".hidden", "x.SFC", "x.sfc",
-      "Game.v1", "b" };
+      "Game.v1", "b", "\xc3\x89t\xc3\xa9", "\xc3\xa9t\xc3\xa9", "~z" };
    unsigned i;
    union string_list_elem_attr attr;
    for (i = 0; i < n; i++)
@@ -137,6 +143,9 @@ static void fill(struct string_list *list, unsigned kind, unsigned n)
          case 1:  dir = dirs[rnd(2)]; break;
          case 2:  dir = dirs[rnd(4)]; break;
          case 3:  dir = "/mnt/roms/Game.v"; break;
+         case 5:  dir = "/mnt/roms/Shared title - "; break;
+         case 6:  dir = i < 2 ? "/mnt/roms/Shared title - "
+                              : "/mnt/roms/Shared track - "; break;
          default: dir = ""; break;
       }
       snprintf(path, sizeof(path), "%s%s%s%u%s", dir,
@@ -204,12 +213,122 @@ static void run(unsigned kind, unsigned n)
 START_TEST(test_sort_matches_plain)
 {
    unsigned kind, round;
-   for (kind = 0; kind < 5; kind++)
+   struct string_list empty = { 0 };
+   dir_list_sort(&empty, false);
+   dir_list_sort_ignore_ext(&empty, true);
+   ck_assert_uint_eq(empty.size, 0);
+   /* Exercise both sides of the direct comparison thresholds with
+    * a shared folder and title. check_same also checks restoration. */
+   for (round = 2; round <= 7; round++)
+      run(5, round);
+   for (kind = 0; kind < 7; kind++)
       for (round = 0; round < 40; round++)
       {
          rng = kind * 1000u + round + 1;
          run(kind, 1 + rnd(300));
       }
+}
+END_TEST
+
+static bool no_budget(void *ud) { (void)ud; return false; }
+
+/* The keys' comparators answer every pair as the plain ones do, and
+ * freeing the keys puts each entry's name back wherever the entries
+ * have moved to */
+START_TEST(test_keys_match_plain)
+{
+   unsigned kind, round;
+   for (kind = 0; kind < 7; kind++)
+      for (round = 0; round < 10; round++)
+      {
+         struct string_list list;
+         struct string_list_elem *names;
+         dir_list_sort_keys_t *keys;
+         size_t i, j, n, shift;
+         unsigned mode;
+         rng = kind * 7000u + round + 1;
+         string_list_initialize(&list);
+         fill(&list, kind, 2 + rnd(120));
+         n     = list.size;
+         names = (struct string_list_elem*)malloc(n * sizeof(*names));
+         ck_assert_ptr_nonnull(names);
+         shift = dir_list_sort_shift(&list);
+         memcpy(names, list.elems, n * sizeof(*names));
+         keys = NULL;
+         for (mode = 0; mode < 8; mode++)
+         {
+            unsigned order = mode & 3;
+            dir_list_sort_cmp_t kc = dir_list_sort_keys_cmp(order & 1,
+                  mode < 4 && (order & 2) != 0);
+            int (*rc)(const void*, const void*) = order == 0 ? ref_plain
+               : order == 1 ? ref_dir : order == 2 ? ref_noext_plain
+               : ref_dir_noext;
+            /* Dual-purpose keys first, then dedicated names and stems. */
+            if (mode == 0 || mode == 4 || mode == 6)
+            {
+               unsigned steps = 0;
+               dir_list_sort_keys_free(&list, keys);
+               keys = mode == 0 ? dir_list_sort_keys_new(&list)
+                  : dir_list_sort_keys_new_for_sort(&list, mode == 6);
+               ck_assert_ptr_nonnull(keys);
+               while (!dir_list_sort_keys_fill(&list, keys, no_budget, NULL))
+                  steps++;
+               ck_assert_uint_eq(steps, (unsigned)((n - 1) / 64));
+            }
+            for (i = 0; i < n; i++)
+               for (j = 0; j < n; j++)
+               {
+                  int k = kc(&list.elems[i], &list.elems[j]);
+                  int r = rc(&names[i], &names[j]);
+                  ck_assert_msg((k > 0) == (r > 0) && (k < 0) == (r < 0),
+                        "mode %u: \"%s\" vs \"%s\" %d, wanted %d", mode,
+                        names[i].data, names[j].data, k, r);
+               }
+         }
+         /* Shuffled while keyed, as a stopped sort leaves them */
+         for (i = n - 1; i > 0; i--)
+         {
+            struct string_list_elem t;
+            j = rnd((unsigned)i + 1);
+            t             = list.elems[i];
+            list.elems[i] = list.elems[j];
+            list.elems[j] = t;
+            t             = names[i];
+            names[i]      = names[j];
+            names[j]      = t;
+         }
+         dir_list_sort_keys_free(&list, keys);
+         for (i = 0; i < n; i++)
+            ck_assert_ptr_eq(list.elems[i].data, names[i].data);
+         dir_list_sort_unshift(&list, shift);
+         free(names);
+         string_list_deinitialize(&list);
+      }
+   /* Freed part way through making them: the names come back */
+   {
+      struct string_list list;
+      dir_list_sort_keys_t *keys;
+      char **names;
+      size_t i;
+      rng = 99;
+      string_list_initialize(&list);
+      fill(&list, 2, 200);
+      names = (char**)malloc(list.size * sizeof(*names));
+      ck_assert_ptr_nonnull(names);
+      for (i = 0; i < list.size; i++)
+         names[i] = list.elems[i].data;
+      keys = dir_list_sort_keys_new(&list);
+      ck_assert(!dir_list_sort_keys_fill(&list, keys, no_budget, NULL));
+      ck_assert(list.elems[0].data != names[0]);
+      ck_assert(list.elems[100].data == names[100]);
+      dir_list_sort_keys_free(&list, keys);
+      for (i = 0; i < list.size; i++)
+         ck_assert_ptr_eq(list.elems[i].data, names[i]);
+      free(names);
+      string_list_deinitialize(&list);
+   }
+   ck_assert_ptr_null(dir_list_sort_keys_new(NULL));
+   dir_list_sort_keys_free(NULL, NULL);
 }
 END_TEST
 
@@ -251,6 +370,7 @@ static Suite *create_suite(void)
    Suite *s = suite_create(SUITE_NAME);
    TCase *tc_core = tcase_create("Core");
    tcase_add_test(tc_core, test_sort_matches_plain);
+   tcase_add_test(tc_core, test_keys_match_plain);
    tcase_add_test(tc_core, test_shift_round_trip);
    suite_add_tcase(s, tc_core);
    return s;

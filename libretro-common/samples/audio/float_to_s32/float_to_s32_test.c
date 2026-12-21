@@ -20,7 +20,9 @@ static int32_t reference(float v, unsigned valid_bits)
    int32_t mask = (valid_bits >= 32)
       ? (int32_t)~0 : (int32_t)~((1 << (32 - valid_bits)) - 1);
    double  d;
-   if (v != v)
+   uint32_t bits;
+   memcpy(&bits, &v, sizeof(bits));
+   if ((bits & 0x7fffffffu) > 0x7f800000u)
       return 0;
    d = (double)v * 2147483648.0;
    if (d >= 2147483648.0)
@@ -52,6 +54,18 @@ static void check_block(const float *in, size_t n, unsigned bits,
       printf("    wrote past the end\n");
       bad++;
    }
+   /* A lent device buffer can hold both the source and the result. */
+   memcpy(out, in, n * sizeof(*in));
+   convert_float_to_s32(out, (const float*)out, n, bits);
+   for (i = 0; i < n; i++)
+      if (out[i] != reference(in[i], bits))
+      {
+         printf("    in-place mismatch at sample %u\n", (unsigned)i);
+         bad++;
+         break;
+      }
+   if (out[n] != (int32_t)0x5A5A5A5A)
+      bad++;
    printf("  [%s] %s (%u samples, %u bits)\n", bad ? "FAIL" : "pass",
          what, (unsigned)n, bits);
    if (bad)
@@ -66,8 +80,6 @@ int main(void)
    uint32_t nanbits = 0x7FC00000u;
    size_t   i, n;
 
-   convert_float_to_s32_init_simd();
-
    edge[0]  = 0.0f;         edge[1]  = -0.0f;
    edge[2]  = 1.0f;         edge[3]  = -1.0f;
    edge[4]  = 0.5f;         edge[5]  = -0.5f;
@@ -78,6 +90,8 @@ int main(void)
    memcpy(&edge[14], &nanbits, sizeof(float));
    edge[15] = (float)HUGE_VAL;
 
+   check_block(edge, 16, 32, "before SIMD initialization");
+   convert_float_to_s32_init_simd();
    check_block(edge, 16, 32, "edges");
    check_block(edge, 16, 24, "edges");
    /* Every tail length, so the remainder after the vector body is hit

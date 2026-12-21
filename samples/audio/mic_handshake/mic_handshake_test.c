@@ -72,6 +72,7 @@
 #include <boolean.h>
 #include <retro_atomic.h>
 
+#include <audio/conversion/simd.h>
 #include "../../../audio/audio_driver.c"
 
 #define DEV_RATE      48000
@@ -174,6 +175,7 @@ static bool  mdev_stop(void *d, void *m)     { (void)d; (void)m; n_mdev_stop++; 
  * the resampler choice case is the only one to change them. */
 static unsigned mdev_rate;
 static bool     mdev_float;
+static const char *mdev_resampler = "sinc";
 static bool  mdev_use_float(const void *d, const void *m)
 { (void)d; (void)m; return mdev_float; }
 static void  mdev_close(void *d, void *m)    { (void)d; (void)m; }
@@ -243,18 +245,26 @@ static int mdev_read(void *d, void *m, void *buf, size_t size)
 
    have = retro_atomic_load_acquire_size(&dev_avail);
    take = (have < size) ? have : size;
-   take -= take % sizeof(int16_t);
+   take -= take % (mdev_float ? sizeof(float) : sizeof(int16_t));
    if (!take)
       return 0;
    retro_atomic_fetch_sub_size(&dev_avail, take);
 
    /* Never zero: a zero in the core's buffer is then padding and can be
     * counted as one. */
-   for (i = 0; i < take / sizeof(int16_t); i++)
+   if (mdev_float)
    {
-      if (++dev_pattern == 0)
-         dev_pattern = 1;
-      out[i] = dev_pattern;
+      for (i = 0; i < take / sizeof(float); i++)
+         ((float*)buf)[i] = 0.25f;
+   }
+   else
+   {
+      for (i = 0; i < take / sizeof(int16_t); i++)
+      {
+         if (++dev_pattern == 0)
+            dev_pattern = 1;
+         out[i] = dev_pattern;
+      }
    }
    retro_atomic_fetch_add_size(&cnt_reads, 1);
    retro_atomic_fetch_add_size(&cnt_read_bytes, take);
@@ -332,7 +342,7 @@ static bool mic_up(unsigned latency_ms)
    settings->uints.microphone_latency        = latency_ms;
    settings->uints.microphone_resampler_quality = RESAMPLER_QUALITY_NORMAL;
    settings->arrays.microphone_device[0]     = '\0';
-   strlcpy(settings->arrays.microphone_resampler, "sinc",
+   strlcpy(settings->arrays.microphone_resampler, mdev_resampler,
          sizeof(settings->arrays.microphone_resampler));
 
    /* Everything microphone_driver_init_internal() would have set, short
@@ -340,7 +350,7 @@ static bool mic_up(unsigned latency_ms)
     * not in it. From here down the shipping path runs. */
    mic_st->driver         = &clocked_mic;
    mic_st->driver_context = clocked_mic.init();
-   strlcpy(mic_st->resampler_ident, "sinc", sizeof(mic_st->resampler_ident));
+   strlcpy(mic_st->resampler_ident, mdev_resampler, sizeof(mic_st->resampler_ident));
    mic_st->resampler_quality = RESAMPLER_QUALITY_NORMAL;
    mic_st->flags         |= MICROPHONE_DRIVER_FLAG_ACTIVE;
 
@@ -600,12 +610,12 @@ static void away_case(void)
 
 /* Only the resampler the flush will use is built: none when the device
  * runs at the core's rate, the integer one for an int16 device at
- * another, the float one for a float device. The int16 one still
- * delivers. */
+ * another, the float one for a float device. Both paths must deliver samples. */
 static void resampler_choice_case(void)
 {
    static const struct { unsigned rate; bool fl; bool i16; bool f32; } cases[] = {
       { 0,     false, false, false },
+      { 0,     true,  false, false },
       { 44100, false, true,  false },
       { 44100, true,  false, true  }
    };
@@ -631,7 +641,18 @@ static void resampler_choice_case(void)
                the_mic->resampler_data ? " float" : "");
          failures++;
       }
-      if (cases[c].i16)
+      {
+         bool stereo = cases[c].f32 && !sinc_resampler_has_mono(the_mic->resampler_data);
+         bool direct = !cases[c].fl && !cases[c].i16;
+         if ((direct && (mic_driver_st.arena_float || mic_driver_st.input_frames
+                     || mic_driver_st.input_frames_length))
+               || (!direct && !stereo && mic_driver_st.input_frames_length !=
+                  AUDIO_CHUNK_SIZE_NONBLOCKING * mic_driver_get_sample_size(the_mic))
+               || !!mic_driver_st.dual_mono_frames != stereo
+               || !!mic_driver_st.dual_mono_frames_int16 != stereo)
+            failures++;
+      }
+      if (cases[c].i16 || cases[c].fl)
       {
          pthread_t dev;
          size_t    per_frame = (size_t)(CORE_RATE / FPS), heard = 0, i, j;
@@ -658,7 +679,8 @@ static void resampler_choice_case(void)
          pthread_join(dev, NULL);
          if (!heard)
          {
-            printf("FAIL mic resampler: the integer path delivered nothing\n");
+            printf("FAIL mic resampler: %s path delivered nothing\n",
+                  cases[c].fl ? "float" : "integer");
             failures++;
          }
       }
@@ -676,6 +698,18 @@ static void resampler_choice_case(void)
  * int16 stereo - must leave in the ring exactly what the stage used to
  * produce on its own and copy in, sample for sample, the samples it
  * reports and no more. */
+static void double_rate(void *context, struct resampler_data_int16 *data)
+{
+   size_t i;
+   (void)context;
+   data->output_frames = data->input_frames * 2;
+   for (i = 0; i < data->output_frames; i++)
+   {
+      data->data_out[2 * i]     = data->data_in[2 * (i / 2)];
+      data->data_out[2 * i + 1] = data->data_in[2 * (i / 2) + 1];
+   }
+}
+
 /* 16-bit at the rate asked for: the device reads straight into the
  * ring, a span at a time, and a full ring still drains it. */
 static void direct_read_case(void)
@@ -698,12 +732,12 @@ static void direct_read_case(void)
    mic.microphone_context       = (void*)&mic;
    mic_st->driver               = &clocked_mic;
    mic_st->driver_context       = (void*)&mic;
-   mic_st->input_frames         = scratch;
-   mic_st->input_frames_length  = sizeof(scratch);
+   mic_st->input_frames         = NULL;
+   mic_st->input_frames_length  = 0;
 
    retro_atomic_store_release_size(&dev_avail, 4096);
    first  = dev_pattern;
-   frames = microphone_driver_flush(mic_st, &mic, 16);
+   frames = microphone_driver_flush(mic_st, &mic, 16, NULL);
    if (frames != 16 || last_read_buf == scratch)
       bad++;
    if (retro_spsc_read(&mic.outgoing_samples, got, 32) != 32)
@@ -712,14 +746,143 @@ static void direct_read_case(void)
       if (got[k] != (int16_t)(first + 1 + k))
          bad++;
 
+   /* The next 24 frames cross the end of the 32-frame ring. Each
+    * backend read must stop at the end of its borrowed span. */
+   first = dev_pattern;
+   if (microphone_driver_flush(mic_st, &mic, 24, NULL) != 16
+         || microphone_driver_flush(mic_st, &mic, 8, NULL) != 8
+         || retro_spsc_read(&mic.outgoing_samples, got, 48) != 48)
+      bad++;
+   for (k = 0; k < 24; k++)
+      if (got[k] != (int16_t)(first + 1 + k))
+         bad++;
+
+   /* Without a worker the backend can borrow the core buffer. */
+   mic.flags = MICROPHONE_FLAG_ACTIVE | MICROPHONE_FLAG_ENABLED;
+   mic_st->flags = MICROPHONE_DRIVER_FLAG_ACTIVE;
+   first = dev_pattern;
+   if (microphone_driver_read(&mic, got, 16) != 16 || last_read_buf != got
+         || retro_spsc_read_avail(&mic.outgoing_samples))
+      bad++;
+   for (k = 0; k < 16; k++)
+      if (got[k] != (int16_t)(first + 1 + k))
+         bad++;
+
+   /* Float capture needs staging, but conversion must bypass the ring.
+    * Limit staging to five frames to exercise successive short slices. */
+   {
+      float input[5];
+      size_t head = retro_atomic_load_relaxed_size(&mic.outgoing_samples.head);
+      mdev_float = true;
+      mic.flags |= MICROPHONE_FLAG_USE_FLOAT;
+      mic.worker_sample_size = sizeof(float);
+      mic_st->input_frames = input;
+      mic_st->input_frames_length = sizeof(input);
+      retro_atomic_store_release_size(&dev_avail, 17 * sizeof(float));
+      got[0] = got[18] = -1;
+      if (microphone_driver_read(&mic, got + 1, 17) != 17
+            || last_read_buf != input || got[0] != -1 || got[18] != -1
+            || retro_atomic_load_relaxed_size(&mic.outgoing_samples.head) != head)
+         bad++;
+      for (k = 1; k <= 17; k++)
+         if (got[k] != 8192)
+            bad++;
+      mdev_float = false;
+      mic.flags &= ~MICROPHONE_FLAG_USE_FLOAT;
+      mic.worker_sample_size = sizeof(int16_t);
+      mic_st->input_frames = NULL;
+      mic_st->input_frames_length = 0;
+   }
+
+   /* Silence on stall must preserve the prefix ahead of the next read. */
+   first = dev_pattern;
+   retro_atomic_store_release_size(&dev_avail, 10);
+   if (microphone_driver_read(&mic, got, 16) != 16
+         || retro_spsc_read_avail(&mic.outgoing_samples) != 10)
+      bad++;
+   for (k = 0; k < 16; k++)
+      if (got[k])
+         bad++;
+   retro_atomic_store_release_size(&dev_avail, 22);
+   if (microphone_driver_read(&mic, got, 16) != 16)
+      bad++;
+   for (k = 0; k < 16; k++)
+      if (got[k] != (int16_t)(first + 1 + k))
+         bad++;
+   /* The first half goes to the core and only the surplus goes
+    * through the ring. Reading that surplus needs no device call. */
+   {
+      int16_t input[32], output[64];
+      size_t head = retro_atomic_load_relaxed_size(&mic.outgoing_samples.head);
+      mic_st->input_frames = scratch;
+      mic_st->input_frames_length = sizeof(scratch);
+      mic_st->dual_mono_frames_int16 = input;
+      mic_st->resampled_frames_int16 = output;
+      mic_st->resampled_frames_int16_length = sizeof(output);
+      mic.actual_params.rate = 24000;
+      mic.resampler_data_int16 = &mic;
+      mic.resampler_int16_process = double_rate;
+      retro_atomic_store_release_size(&dev_avail, 32);
+      first = dev_pattern;
+      if (microphone_driver_read(&mic, got, 16) != 16
+            || retro_atomic_load_relaxed_size(&mic.outgoing_samples.head) - head != 32
+            || retro_spsc_read_avail(&mic.outgoing_samples) != 32)
+         bad++;
+      last_read_buf = NULL;
+      if (microphone_driver_read(&mic, got + 16, 16) != 16 || last_read_buf)
+         bad++;
+      for (k = 0; k < 32; k++)
+         if (got[k] != (int16_t)(first + 1 + k / 2))
+            bad++;
+      mic.actual_params.rate = 48000;
+      mic.resampler_data_int16 = NULL;
+      mic.resampler_int16_process = NULL;
+      mic_st->dual_mono_frames_int16 = NULL;
+      mic_st->resampled_frames_int16 = NULL;
+      mic_st->resampled_frames_int16_length = 0;
+   }
+   if (microphone_driver_read(&mic, got, SIZE_MAX / sizeof(*got) + 1) != -1)
+      bad++;
+   mic_st->flags = 0;
+
    /* The ring full: read into the frontend's buffer, the device drained */
    retro_spsc_write(&mic.outgoing_samples, got, 32);
    retro_spsc_write(&mic.outgoing_samples, got, 32);
    retro_atomic_store_release_size(&dev_avail, 32);
-   microphone_driver_flush(mic_st, &mic, 16);
+   microphone_driver_flush(mic_st, &mic, 16, NULL);
    if (last_read_buf != scratch
          || retro_atomic_load_acquire_size(&dev_avail) != 0)
       bad++;
+
+   /* No spare staging on a fresh direct open. A full ring must leave
+    * the device alone until the consumer makes room. */
+   mic_st->input_frames = NULL;
+   mic_st->input_frames_length = 0;
+   retro_atomic_store_release_size(&dev_avail, 32);
+   last_read_buf = NULL;
+   if (microphone_driver_flush(mic_st, &mic, 16, NULL) || last_read_buf
+         || retro_atomic_load_acquire_size(&dev_avail) != 32)
+      bad++;
+
+   /* The second slice must start immediately after the first. */
+   {
+      int16_t batch[AUDIO_CHUNK_SIZE_NONBLOCKING + 1];
+      retro_spsc_free(&mic.outgoing_samples);
+      mic.outgoing_size = sizeof(batch);
+      if (!retro_spsc_init(&mic.outgoing_samples, sizeof(batch)))
+         abort();
+      mic_st->flags = MICROPHONE_DRIVER_FLAG_ACTIVE;
+      retro_atomic_store_release_size(&dev_avail, sizeof(batch));
+      first = dev_pattern;
+      if (microphone_driver_read(&mic, batch, AUDIO_CHUNK_SIZE_NONBLOCKING + 1)
+               != AUDIO_CHUNK_SIZE_NONBLOCKING + 1
+            || last_read_buf != batch + AUDIO_CHUNK_SIZE_NONBLOCKING)
+         bad++;
+      for (k = 0; k <= AUDIO_CHUNK_SIZE_NONBLOCKING; k++)
+         if (batch[k] != (int16_t)(first + 1 + k))
+            bad++;
+      mic_st->flags = 0;
+   }
 
    mic_st->driver         = NULL;
    mic_st->driver_context = NULL;
@@ -731,13 +894,13 @@ static void direct_read_case(void)
       failures++;
    }
    else
-      printf("mic direct read: into the ring, and a full ring drains the device\n");
+      printf("mic direct read: ring wrap, stalls and full-ring handling\n");
 }
 
 static void enqueue_case(void)
 {
    retro_microphone_t mic;
-   float   fin[64];
+   float   fin[64], stereo[128];
    int16_t sin_[128], want[64], got[64], junk[64];
    unsigned bad = 0, at, n, k;
 
@@ -745,34 +908,74 @@ static void enqueue_case(void)
       fin[k] = (float)sin((double)k * 0.7) * 1.3f; /* past full scale too */
    for (k = 0; k < 128; k++)
       sin_[k] = (int16_t)((k & 1) ? -7 * (int)k : 300 * (int)k - 9000);
+   for (k = 0; k < 64; k++)
+   {
+      stereo[2 * k] = fin[k];
+      stereo[2 * k + 1] = -fin[k];
+   }
    memset(junk, 0, sizeof(junk));
    for (at = 0; at < 64; at += 2)
       for (n = 0; n <= 32; n += 3)
       {
          int fill;
-         for (fill = 0; fill < 2; fill++)
+         for (fill = 0; fill < 3; fill++)
          {
             size_t sent;
             memset(&mic, 0, sizeof(mic));
             if (!retro_spsc_init(&mic.outgoing_samples, 64))
                abort();
+            mic.outgoing_size = 64;
             /* the head moved round to @at, the ring empty again */
             retro_spsc_write(&mic.outgoing_samples, junk, at);
             retro_spsc_read(&mic.outgoing_samples, junk, at);
-            if (fill == 0)
+            if (fill != 1)
                convert_float_to_s16(want, fin, n);
             else
                for (k = 0; k < n; k++)
                   want[k] = sin_[k << 1];
             sent = microphone_enqueue(&mic, fill == 0 ? (const void*)fin
-                  : (const void*)sin_, n,
-                  fill == 0 ? MIC_FILL_FLOAT : MIC_FILL_LEFT_S16);
+                  : fill == 1 ? (const void*)sin_ : (const void*)stereo, n,
+                  fill == 0 ? MIC_FILL_FLOAT : fill == 1 ? MIC_FILL_LEFT_S16 : MIC_FILL_LEFT_FLOAT);
             if (     sent != n
                   || retro_spsc_read_avail(&mic.outgoing_samples) != n * sizeof(int16_t)
                   || retro_spsc_read(&mic.outgoing_samples, got, n * sizeof(int16_t))
                         != n * sizeof(int16_t)
                   || memcmp(got, want, n * sizeof(int16_t)))
                bad++;
+            if (fill)
+            {
+               size_t split;
+               mic.outgoing_size = 64;
+               for (split = 1; split <= n; split++)
+               {
+                  size_t tail = (n - split) * sizeof(*got);
+                  memset(got, 0, sizeof(got));
+                  sent = microphone_resampled_output(&mic,
+                        fill == 1 ? (const void*)sin_ : (const void*)stereo, n,
+                        fill == 1 ? MIC_FILL_LEFT_S16 : MIC_FILL_LEFT_FLOAT,
+                        got, split);
+                  if (sent != split || retro_spsc_read_avail(&mic.outgoing_samples) != tail
+                        || retro_spsc_read(&mic.outgoing_samples, got + split, tail) != tail
+                        || memcmp(got, want, n * sizeof(*got)))
+                     bad++;
+               }
+            }
+            if (microphone_enqueue(&mic, sin_, 25, MIC_FILL_LEFT_S16) != 25
+                  || microphone_enqueue(&mic, sin_, 12, MIC_FILL_LEFT_S16) != 7
+                  || microphone_enqueue(&mic, sin_, 1, MIC_FILL_LEFT_S16)
+                  || retro_spsc_read(&mic.outgoing_samples, got, 64) != 64)
+               bad++;
+            /* Limit a 64-byte ring to 46 bytes, leaving seven frames
+             * after a 16-frame prefix. Exercise partial and full writes. */
+            mic.outgoing_size = 46;
+            if (retro_spsc_write(&mic.outgoing_samples, junk, 32) != 32
+                  || microphone_enqueue(&mic, sin_, 12, MIC_FILL_LEFT_S16) != 7
+                  || microphone_enqueue(&mic, sin_, 1, MIC_FILL_LEFT_S16)
+                  || retro_spsc_read(&mic.outgoing_samples, got, 46) != 46)
+               bad++;
+            for (k = 0; k < 7; k++)
+               if (got[16 + k] != sin_[2 * k])
+                  bad++;
             retro_spsc_free(&mic.outgoing_samples);
          }
       }
@@ -785,6 +988,501 @@ static void enqueue_case(void)
       printf("mic enqueue: every head position, both fills, the ring holds what the stage produced\n");
 }
 
+/* An oversized request must still expand at most one capture slice.
+ * Leave the resampler unset to inspect its dual-mono input directly. */
+static void capture_slice_case(void)
+{
+   microphone_driver_state_t st = {0};
+   retro_microphone_t mic = {0};
+   size_t n = AUDIO_CHUNK_SIZE_NONBLOCKING;
+   unsigned pass;
+
+   /* Reopen at a different rate, then reuse the larger allocation. */
+   if (!mic_driver_allocate_frames(&st, false, sizeof(int16_t))
+         || st.input_frames_length != n * sizeof(int16_t)
+         || !mic_driver_allocate_frames(&st, false, sizeof(float))
+         || st.input_frames_length != n * sizeof(float)
+         || !st.input_frames
+         || st.dual_mono_frames || st.resampled_frames
+         || !mic_driver_allocate_frames(&st, true, sizeof(int16_t))
+         || st.dual_mono_frames || !st.dual_mono_frames_int16
+         || !mic_driver_allocate_frames(&st, true, sizeof(float))
+         || !mic_driver_allocate_frames(&st, true, sizeof(int16_t))
+         || !mic_driver_allocate_frames(&st, false, sizeof(float))
+         || !st.dual_mono_frames || !st.resampled_frames
+         || !retro_spsc_init(&mic.outgoing_samples, 64))
+      abort();
+   st.driver = &clocked_mic;
+   st.driver_context = mic.microphone_context = (void*)&mic;
+   mic.outgoing_size = 64;
+   mic.actual_params.rate = 44100;
+   mic.effective_params.rate = 48000;
+   for (pass = 0; pass < 2; pass++)
+   {
+      size_t bytes = pass ? sizeof(float) : sizeof(int16_t);
+      size_t last = 2 * n - 1;
+      float expected;
+      mdev_float = pass != 0;
+      mic.worker_sample_size = bytes;
+      retro_atomic_store_release_size(&dev_avail, (n + 1) * bytes);
+      microphone_driver_flush(&st, &mic, n + 1, NULL);
+      expected = pass ? 0.25f : dev_pattern * (1.0f / 32768.0f);
+      if (retro_atomic_load_acquire_size(&dev_avail) != bytes
+            || st.dual_mono_frames[last] != expected
+            || st.dual_mono_frames[last - 1] != expected)
+      {
+         printf("FAIL mic capture slice (%u-byte samples)\n", (unsigned)bytes);
+         failures++;
+      }
+   }
+   mdev_float = false;
+   retro_spsc_free(&mic.outgoing_samples);
+   memalign_free(st.arena_float);
+}
+
+struct capture_loan
+{
+   void *data;
+   size_t bytes;
+};
+
+static const void *capture_borrow(void *ctx, size_t len)
+{
+   struct capture_loan *loan = (struct capture_loan*)ctx;
+   return len <= loan->bytes ? loan->data : NULL;
+}
+
+static void capture_release(void *ctx, size_t len)
+{
+   struct capture_loan *loan = (struct capture_loan*)ctx;
+   if (!len || len != loan->bytes)
+      abort();
+   memset(loan->data, 0, len);
+   loan->bytes = 0;
+}
+
+static void capture_loan_case(void)
+{
+   microphone_driver_t driver = clocked_mic;
+   microphone_driver_state_t st = {0};
+   retro_microphone_t mic = {0};
+   float scratch[32], samples[16];
+   int16_t mono[24], stereo[48], ref_out[128], got[64];
+   struct capture_loan loan = {samples, sizeof(samples)};
+   void *ref = sinc_resampler_int16_init(2.0, SINC_INT16_QUALITY_NORMAL);
+   unsigned i, pass;
+   driver.borrow_read = capture_borrow;
+   driver.release_read = capture_release;
+   st.driver = &driver;
+   st.driver_context = mic.microphone_context = &loan;
+   st.input_frames = scratch;
+   st.input_frames_length = sizeof(scratch);
+   mic.worker_sample_size = sizeof(float);
+   mic.actual_params.rate = mic.effective_params.rate = 48000;
+   mic.outgoing_size = 64;
+   if (!ref || !retro_spsc_init(&mic.outgoing_samples, 64))
+      abort();
+
+   last_read_buf = NULL;
+   for (i = 0; i < 16; i++)
+      samples[i] = 0.5f;
+   if (microphone_driver_flush(&st, &mic, 16, got) != 16
+         || last_read_buf || loan.bytes || got[0] != 16384 || got[15] != 16384)
+      failures++;
+   /* A short loan leaves the normal partial read in charge. */
+   loan.bytes = sizeof(float);
+   mdev_float = true;
+   retro_atomic_store_release_size(&dev_avail, 4 * sizeof(float));
+   if (microphone_driver_flush(&st, &mic, 16, got) != 4
+         || last_read_buf != scratch || loan.bytes != sizeof(float))
+      failures++;
+   mdev_float = false;
+
+   mic.worker_sample_size = sizeof(int16_t);
+   mic.actual_params.rate = 24000;
+   mic.resampler_int16_process = sinc_resampler_int16_process;
+   mic.resampler_data_int16 = sinc_resampler_int16_init_capture(
+         2.0, SINC_INT16_QUALITY_NORMAL, 0);
+   if (!mic.resampler_data_int16)
+      abort();
+   for (pass = 0; pass < 12; pass++)
+   {
+      struct resampler_data_int16 data = {0};
+      size_t direct = pass & 1 ? 24 : 0;
+      size_t queued;
+      for (i = 0; i < 24; i++)
+         mono[i] = stereo[2*i] = stereo[2*i+1] = (int16_t)((pass*24+i)*7919);
+      data.input_frames = 24;
+      data.ratio = 2.0;
+      data.data_in = stereo;
+      data.data_out = ref_out;
+      sinc_resampler_int16_process(ref, &data);
+      queued = MIN(32, data.output_frames - direct);
+      loan.data = mono;
+      loan.bytes = sizeof(mono);
+      if (microphone_driver_flush(&st, &mic, 24, direct ? got : NULL)
+               != (direct ? direct : queued) || loan.bytes
+            || retro_spsc_read(&mic.outgoing_samples, got + direct,
+                  queued * sizeof(*got)) != queued * sizeof(*got))
+         abort();
+      for (i = 0; i < direct + queued; i++)
+         if (got[i] != ref_out[2*i])
+            failures++;
+   }
+   sinc_resampler_int16_free(ref);
+   sinc_resampler_int16_free(mic.resampler_data_int16);
+   retro_spsc_free(&mic.outgoing_samples);
+}
+
+static unsigned int16_mono_compare(double ratio, void *ref, void *state,
+      void (*process)(void*, struct resampler_data_int16*), void (*release)(void*))
+{
+   retro_microphone_t mic = {0};
+   int16_t mono[257], stereo[514], out[2100], got[64];
+   unsigned i, pass, bad = 0;
+
+   mic.resampler_int16_process = process;
+   mic.resampler_data_int16 = state;
+   mic.outgoing_size = 64;
+   if (!ref || !mic.resampler_data_int16 || !retro_spsc_init(&mic.outgoing_samples, 64))
+      abort();
+   for (pass = 0; pass < 160; pass++)
+   {
+      struct resampler_data_int16 data;
+      size_t cap = pass % 17;
+      size_t direct, queued, sent;
+      bool discard = process == sinc_resampler_int16_process && pass % 7 == 0;
+      data.input_frames = discard && (pass & 1) ? 257 : 1 + pass % 31;
+      for (i = 0; i < data.input_frames; i++)
+         mono[i] = stereo[2*i] = stereo[2*i+1] = (int16_t)((pass * 31 + i) * 7919);
+      data.data_in = stereo;
+      data.data_out = out;
+      data.output_frames = 0;
+      data.ratio = ratio;
+      process(ref, &data);
+      if (discard)
+      {
+         const int16_t *input = mono;
+         size_t frames = data.input_frames;
+         if (sinc_resampler_int16_mono(state, &input, &frames, ratio, NULL, 0)
+               || input || frames)
+            bad++;
+         continue;
+      }
+      direct = MIN(cap, data.output_frames);
+      queued = MIN(32, data.output_frames - direct);
+      sent = microphone_resample_mono(&mic, mono, data.input_frames, data.ratio, cap ? got : NULL, cap);
+      if (sent != (cap ? direct : queued)
+            || retro_spsc_read_avail(&mic.outgoing_samples) != queued * sizeof(*got)
+            || retro_spsc_read(&mic.outgoing_samples, got + direct, queued * sizeof(*got))
+                  != queued * sizeof(*got))
+         bad++;
+      for (i = 0; i < direct + queued; i++)
+         if (got[i] != out[2*i])
+            bad++;
+   }
+   retro_spsc_free(&mic.outgoing_samples);
+   release(ref);
+   release(state);
+   return bad;
+}
+
+static unsigned sinc_mono_compare(double ratio, enum sinc_int16_quality quality)
+{
+   return int16_mono_compare(ratio, sinc_resampler_int16_init(ratio, quality),
+         sinc_resampler_int16_init_capture(ratio, quality, (unsigned)cpu_features_get()),
+         sinc_resampler_int16_process, sinc_resampler_int16_free);
+}
+
+static unsigned float_mono_compare(const retro_resampler_t *driver,
+      double ratio, enum resampler_quality quality, unsigned mask)
+{
+   retro_microphone_t mic = {0};
+   void *ref = driver->init(NULL, ratio, quality, mask);
+   float mono[31], stereo[62], out[256];
+   int16_t got[64];
+   unsigned i, pass, bad = 0;
+
+   mic.resampler = driver;
+   mic.resampler_data = driver == &sinc_resampler
+         ? sinc_resampler_init_capture(ratio, quality, mask)
+         : driver->init(NULL, ratio, quality, mask);
+   if (!ref || !mic.resampler_data)
+      abort();
+#if defined(HAVE_CC_RESAMPLER) && !defined(_MIPS_ARCH_ALLEGREX)
+   if (driver == &CC_resampler)
+   {
+      bool expected = ratio < 0.75;
+#if !defined(CC_RESAMPLER_PRECISION) || CC_RESAMPLER_PRECISION <= 4
+#if defined(__SSE__) && defined(__SSE2__) && !(defined(__FAST_MATH__) && defined(__FMA__))
+      if ((mask & RESAMPLER_SIMD_SSE) && (mask & RESAMPLER_SIMD_SSE2))
+         expected = true;
+#elif (defined(AUDIO_HAVE_NEON) || defined(HAVE_NEON)) && !(defined(__clang__) && defined(__FAST_MATH__) && defined(__ARM_FEATURE_FMA))
+      if (mask & RESAMPLER_SIMD_NEON)
+         expected = true;
+#endif
+#endif
+      if (cc_resampler_has_mono(mic.resampler_data) != expected)
+         bad++;
+   }
+#endif
+   if (!microphone_uses_mono_resampler(&mic, sizeof(float)))
+   {
+      driver->free(ref);
+      driver->free(mic.resampler_data);
+      return bad;
+   }
+   mic.outgoing_size = 64;
+   if (!retro_spsc_init(&mic.outgoing_samples, 64))
+      abort();
+   for (pass = 0; pass < 160; pass++)
+   {
+      struct resampler_data data = {0};
+      size_t cap = pass % 17;
+      size_t direct, queued, sent;
+      for (i = 0; i < 31; i++)
+         mono[i] = stereo[2*i] = stereo[2*i+1] = (int16_t)((pass * 31 + i) * 7919) / 30000.0f;
+      data.data_in = stereo;
+      data.data_out = out;
+      data.input_frames = 1 + pass % 31;
+      data.output_frames = 0;
+      data.ratio = ratio;
+      driver->process(ref, &data);
+      /* Drop a complete batch, including downsampling cases with no
+       * output ticks. The next batch must still match stereo history. */
+      if (driver == &sinc_resampler && pass % 7 == 0)
+      {
+         const float *input = mono;
+         size_t frames = data.input_frames;
+         if (sinc_resampler_float_mono_s16(mic.resampler_data, &input,
+                  &frames, ratio, NULL, 0) || input || frames)
+            bad++;
+         continue;
+      }
+      direct = MIN(cap, data.output_frames);
+      queued = MIN(32, data.output_frames - direct);
+      sent = microphone_resample_mono(&mic, mono, data.input_frames, data.ratio, cap ? got : NULL, cap);
+      if (sent != (cap ? direct : queued)
+            || retro_spsc_read_avail(&mic.outgoing_samples) != queued * sizeof(*got)
+            || retro_spsc_read(&mic.outgoing_samples, got + direct, queued * sizeof(*got))
+                  != queued * sizeof(*got))
+         bad++;
+      for (i = 0; i < direct + queued; i++)
+         if (got[i] != audio_float_to_s16_sat(out[2*i]))
+            bad++;
+   }
+   retro_spsc_free(&mic.outgoing_samples);
+   driver->free(ref);
+   driver->free(mic.resampler_data);
+
+   return bad;
+}
+
+static unsigned sinc_float_compare(double ratio, enum resampler_quality quality,
+      unsigned mask)
+{
+   return float_mono_compare(&sinc_resampler, ratio, quality, mask);
+}
+
+#ifdef HAVE_CC_RESAMPLER
+static void cc_mono_case(void)
+{
+   static const double rates[] = { 0.125, 1.0 / 3, 0.749, 0.75, 48000.0 / 44100, 3.75 };
+   unsigned i, bad = 0;
+   for (i = 0; i < sizeof(rates) / sizeof(rates[0]); i++)
+      bad += int16_mono_compare(rates[i], cc_resampler_int16_init(rates[i]),
+            cc_resampler_int16_init(rates[i]), cc_resampler_int16_process,
+            cc_resampler_int16_free);
+   mdev_rate = 44100;
+   mdev_resampler = "cc";
+   if (!mic_up(32))
+      abort();
+   if (the_mic->resampler_int16_process != cc_resampler_int16_process
+         || mic_driver_st.dual_mono_frames_int16
+         || mic_driver_st.input_frames_length != AUDIO_CHUNK_SIZE_NONBLOCKING * sizeof(int16_t))
+      bad++;
+   mic_down();
+#ifndef _MIPS_ARCH_ALLEGREX
+   for (i = 0; i < sizeof(rates) / sizeof(rates[0]); i++)
+   {
+      bad += float_mono_compare(&CC_resampler, rates[i], RESAMPLER_QUALITY_NORMAL, 0);
+      bad += float_mono_compare(&CC_resampler, rates[i], RESAMPLER_QUALITY_NORMAL,
+            (unsigned)cpu_features_get());
+   }
+   bad += float_mono_compare(&CC_resampler, 1.5, RESAMPLER_QUALITY_NORMAL,
+         (unsigned)cpu_features_get() & ~(RESAMPLER_SIMD_SSE2 | RESAMPLER_SIMD_NEON));
+   mdev_float = true;
+   mdev_rate = 96000;
+   if (!mic_up(32))
+      abort();
+   if (the_mic->resampler != &CC_resampler || mic_driver_st.dual_mono_frames
+         || mic_driver_st.input_frames_length != AUDIO_CHUNK_SIZE_NONBLOCKING * sizeof(float))
+      bad++;
+   mic_down();
+   mdev_float = false;
+#endif
+   mdev_rate = 0;
+   mdev_resampler = "sinc";
+   if (bad)
+      failures++;
+   printf("mic CC mono: %u mismatches\n", bad);
+}
+#endif
+
+static void sinc_mono_case(void)
+{
+   static const unsigned features[] = {
+      RESAMPLER_SIMD_SSE, RESAMPLER_SIMD_AVX, RESAMPLER_SIMD_AVX512,
+      RESAMPLER_SIMD_NEON
+   };
+   unsigned q, bad = 0;
+   unsigned mask = (unsigned)cpu_features_get();
+   for (q = RESAMPLER_QUALITY_LOWEST; q <= RESAMPLER_QUALITY_NORMAL; q++)
+   {
+      enum resampler_quality quality = (enum resampler_quality)q;
+      bad += sinc_float_compare(0.125, quality, mask);
+      bad += sinc_float_compare(0.5, quality, mask);
+      bad += sinc_float_compare(48000.0 / 44100, quality, mask);
+      bad += sinc_float_compare(3.75, quality, mask);
+   }
+   /* A zero feature mask selects the C kernels even on SIMD hosts. */
+   for (q = RESAMPLER_QUALITY_LOWEST; q <= RESAMPLER_QUALITY_HIGHEST; q++)
+   {
+      enum resampler_quality quality = (enum resampler_quality)q;
+      bad += sinc_float_compare(0.5, quality, 0);
+      bad += sinc_float_compare(48000.0 / 44100, quality, 0);
+      bad += sinc_float_compare(3.75, quality, 0);
+   }
+   /* Exercise each available tier, including the eight-tap tails of
+    * the 72- and 296-tap filters and planar history across short reads. */
+   for (q = 0; q < sizeof(features) / sizeof(features[0]); q++)
+   {
+      unsigned feature = features[q];
+      if (mask & feature)
+      {
+         bad += sinc_float_compare(0.5, RESAMPLER_QUALITY_HIGHER, feature);
+         bad += sinc_float_compare(0.9, RESAMPLER_QUALITY_HIGHER, feature);
+         bad += sinc_float_compare(3.75, RESAMPLER_QUALITY_HIGHER, feature);
+         bad += sinc_float_compare(0.875, RESAMPLER_QUALITY_HIGHEST, feature);
+         bad += sinc_float_compare(3.75, RESAMPLER_QUALITY_HIGHEST, feature);
+      }
+   }
+   for (q = 0; q <= SINC_INT16_QUALITY_HIGHEST; q++)
+   {
+      enum sinc_int16_quality quality = (enum sinc_int16_quality)q;
+      bad += sinc_mono_compare(1.0 / 3, quality);
+      bad += sinc_mono_compare(48000.0 / 44100, quality);
+      bad += sinc_mono_compare(3.75, quality);
+   }
+   if (bad)
+      failures++;
+   printf("mic sinc mono: %u mismatches\n", bad);
+}
+
+#ifdef HAVE_NEAREST_RESAMPLER
+static void nearest_mono_case(void)
+{
+   static const double ratios[] = { 2.0, 0.25, 48000.0 / 44100, 3.75, 0.8 };
+   retro_microphone_t mic = {0};
+   void *ref = nearest_resampler_int16_init();
+   int16_t mono[31], stereo[62], out[256], got[64];
+   unsigned i, pass, bad = 0;
+
+   mic.resampler_data_int16 = nearest_resampler_int16_init();
+   mic.outgoing_size = 64;
+   if (!ref || !mic.resampler_data_int16 || !retro_spsc_init(&mic.outgoing_samples, 64))
+      abort();
+   for (pass = 0; pass < 160; pass++)
+   {
+      struct resampler_data_int16 data;
+      size_t cap = pass % 17;
+      size_t direct, queued, sent;
+      for (i = 0; i < 31; i++)
+         mono[i] = stereo[2*i] = stereo[2*i+1] = (int16_t)(pass * 31 + i);
+      data.data_in = stereo;
+      data.data_out = out;
+      data.input_frames = 31;
+      data.output_frames = 0;
+      data.ratio = ratios[pass % 5];
+      nearest_resampler_int16_process(ref, &data);
+      direct = MIN(cap, data.output_frames);
+      queued = MIN(32, data.output_frames - direct);
+      sent = microphone_resample_mono(&mic, mono, 31, data.ratio, cap ? got : NULL, cap);
+      if (sent != (cap ? direct : queued)
+            || retro_spsc_read_avail(&mic.outgoing_samples) != queued * sizeof(*got)
+            || retro_spsc_read(&mic.outgoing_samples, got + direct, queued * sizeof(*got))
+                  != queued * sizeof(*got))
+         bad++;
+      for (i = 0; i < direct + queued; i++)
+         if (got[i] != out[2*i])
+            bad++;
+   }
+   retro_spsc_free(&mic.outgoing_samples);
+   nearest_resampler_int16_free(ref);
+   nearest_resampler_int16_free(mic.resampler_data_int16);
+
+   {
+      float src[31], pair[62], result[256];
+      mic.resampler_data_int16 = NULL;
+      mic.resampler_data = nearest_resampler.init(NULL, 1.0, 0, 0);
+      ref = nearest_resampler.init(NULL, 1.0, 0, 0);
+      if (!ref || !mic.resampler_data || !retro_spsc_init(&mic.outgoing_samples, 64))
+         abort();
+      for (pass = 0; pass < 160; pass++)
+      {
+         struct resampler_data data = {0};
+         size_t cap = pass % 17;
+         size_t direct, queued, sent;
+         for (i = 0; i < 31; i++)
+            src[i] = pair[2*i] = pair[2*i+1] =
+                  ((int)((i * 13 + pass) % 39) - 19) * 0.0625f + 0.5f / 32768;
+         data.data_in = pair;
+         data.data_out = result;
+         data.input_frames = 31;
+         data.ratio = ratios[pass % 5];
+         nearest_resampler.process(ref, &data);
+         direct = MIN(cap, data.output_frames);
+         queued = MIN(32, data.output_frames - direct);
+         sent = microphone_resample_mono(&mic, src, 31, data.ratio, cap ? got : NULL, cap);
+         if (sent != (cap ? direct : queued)
+               || retro_spsc_read_avail(&mic.outgoing_samples) != queued * sizeof(*got)
+               || retro_spsc_read(&mic.outgoing_samples, got + direct, queued * sizeof(*got))
+                     != queued * sizeof(*got))
+            bad++;
+         for (i = 0; i < direct + queued; i++)
+            if (got[i] != audio_float_to_s16_sat(result[2*i]))
+               bad++;
+      }
+      retro_spsc_free(&mic.outgoing_samples);
+      nearest_resampler.free(ref);
+      nearest_resampler.free(mic.resampler_data);
+   }
+
+   mdev_rate = 44100;
+   mdev_resampler = "nearest";
+   if (!mic_up(32))
+      abort();
+   if (the_mic->resampler_int16_process != nearest_resampler_int16_process
+         || mic_driver_st.dual_mono_frames_int16
+         || mic_driver_st.input_frames_length != AUDIO_CHUNK_SIZE_NONBLOCKING * sizeof(int16_t))
+      bad++;
+   mic_down();
+   mdev_float = true;
+   if (!mic_up(32))
+      abort();
+   if (the_mic->resampler != &nearest_resampler || mic_driver_st.dual_mono_frames
+         || mic_driver_st.input_frames_length != AUDIO_CHUNK_SIZE_NONBLOCKING * sizeof(float))
+      bad++;
+   mic_down();
+   mdev_float = false;
+   mdev_rate = 0;
+   mdev_resampler = "sinc";
+   if (bad)
+      failures++;
+   printf("mic nearest mono: %u mismatches\n", bad);
+}
+#endif
+
 int main(int argc, char **argv)
 {
    static const unsigned sweep[] = { 8, 16, 32, 64 };
@@ -795,7 +1493,11 @@ int main(int argc, char **argv)
       return 1;
 
    enqueue_case();
+   convert_float_to_s16_init_simd();
+   enqueue_case();
    direct_read_case();
+   capture_slice_case();
+   capture_loan_case();
 
    printf("threaded microphone capture against a clocked device,"
          " %.0f s per setting, %g fps core\n", seconds, FPS);
@@ -811,6 +1513,13 @@ int main(int argc, char **argv)
    resume_case();
    away_case();
    resampler_choice_case();
+   sinc_mono_case();
+#ifdef HAVE_CC_RESAMPLER
+   cc_mono_case();
+#endif
+#ifdef HAVE_NEAREST_RESAMPLER
+   nearest_mono_case();
+#endif
    printf("mic handshake: baseline taken\n");
    return failures ? 1 : 0;
 }

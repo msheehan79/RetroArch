@@ -82,6 +82,8 @@
 #include <string.h>
 
 #include <audio/audio_mixer.h>
+#include <audio/audio_mix.h>
+#include <features/features_cpu.h>
 #include <formats/audio.h>
 #ifdef HAVE_RAC3
 #include <formats/rac3.h>
@@ -111,6 +113,14 @@
  * magnitude against what it costs when it works, so this only ever
  * fires on a spin. */
 #define WATCHDOG_SECS  30
+
+typedef struct pcm_fixture
+{
+   int16_t samples[16];
+   size_t position, available, observed;
+   unsigned releases, lends, commits;
+   bool lent;
+} pcm_fixture_t;
 
 static const char *current_case = "startup";
 
@@ -585,7 +595,7 @@ static int check_mix_over(void)
    size_t size = 0;
    unsigned char *wav;
    audio_mixer_sound_t *snd;
-   audio_mixer_voice_t *voice;
+   audio_mixer_voice_t *voice, *muted;
    unsigned k, lens[3];
    int bad = 0, c;
 
@@ -596,9 +606,9 @@ static int check_mix_over(void)
    bad += memcmp(over, base, sizeof(base)) != 0;
 
    lens[0] = 400; lens[1] = 20; lens[2] = 7;
-   for (c = 0; c < 3; c++)
+   for (c = 0; c < 6; c++)
    {
-      if (!(wav = make_wav(lens[c], MIX_RATE, &size)))
+      if (!(wav = make_wav(lens[c % 3], MIX_RATE, &size)))
          return 1;
       if (!(snd = audio_mixer_load_wav(wav, size, NULL,
                   RESAMPLER_QUALITY_DONTCARE, true)))
@@ -609,11 +619,22 @@ static int check_mix_over(void)
       memcpy(copied, base, sizeof(base));
       audio_mixer_mix_s16(copied, FRAMES, 0x10000, false);
       audio_mixer_stop(voice);
+      /* A silent first voice must leave the game audio for the next. */
+      muted = NULL;
+      if (c >= 3)
+      {
+         muted = audio_mixer_play_s16(snd, false, 0, NULL,
+               RESAMPLER_QUALITY_DONTCARE, NULL);
+         if (!muted)
+            bad++;
+      }
       voice = audio_mixer_play_s16(snd, false, 0x10000, NULL,
             RESAMPLER_QUALITY_DONTCARE, NULL);
       audio_mixer_mix_s16_over(over, base, FRAMES, 0x10000, false);
       bad += memcmp(over, copied, sizeof(over)) != 0;
       audio_mixer_stop(voice);
+      if (muted)
+         audio_mixer_stop(muted);
       audio_mixer_destroy(snd);
    }
    if (bad)
@@ -621,6 +642,283 @@ static int check_mix_over(void)
    else
       printf("ok    mix over audio matches a copy, voice or none\n");
    return bad != 0;
+}
+
+
+
+static size_t pcm_fixture_begin(void *user, const int16_t **pcm,
+      size_t frames, unsigned rate)
+{
+   pcm_fixture_t *p = (pcm_fixture_t*)user;
+   if (rate != MIX_RATE || p->lent) return 0;
+   if (frames > p->available - p->position) frames = p->available - p->position;
+   if (frames > 2) frames = 2; /* Deliberately short ring spans. */
+   *pcm = p->samples + 2 * p->position;
+   if (frames) { p->lent = true; p->lends++; }
+   return frames;
+}
+static void pcm_fixture_end(void *user, size_t frames)
+{
+   pcm_fixture_t *p = (pcm_fixture_t*)user;
+   if (p->lent) p->commits++;
+   p->lent = false;
+   p->position += frames;
+}
+static void pcm_fixture_release(void *user)
+{ ((pcm_fixture_t*)user)->releases++; }
+
+#ifdef AUDIO_MIX_HAVE_SSE2
+static int check_gain_kernel(size_t (*kernel)(int16_t *, const int16_t *,
+         const int16_t *, size_t, int32_t), bool masked)
+{
+   static const int32_t gains[] = { INT32_MIN, -98304, -1, 0, 32768,
+      65535, 65537, 260904, INT32_MAX };
+   int16_t pcm[66], base[66], out[66];
+   unsigned g, i, mode, n;
+   for (n = 0; n <= 66; n++)
+      for (g = 0; g < sizeof(gains) / sizeof(gains[0]); g++)
+         for (mode = 0; mode < 2; mode++)
+         {
+            for (i = 0; i < 66; i++)
+            {
+               pcm[i] = (int16_t)((int)(i * 997) - 32768);
+               base[i] = (int16_t)(16000 - (int)i * 733);
+               out[i] = mode ? base[i] : pcm[i];
+            }
+            if (kernel(out, mode ? out : NULL, mode ? pcm : out, n, gains[g])
+                  != (masked ? n : n & ~7u))
+               return 1;
+            for (i = 0; i < 66; i++)
+            {
+               int64_t product = (int64_t)pcm[i] * gains[g];
+               int64_t v = product < 0 ? -((-product + 32768) >> 16)
+                                       : ((product + 32768) >> 16);
+               if (mode)
+                  v += base[i];
+               if (i >= (masked ? n : n & ~7u))
+                  v = mode ? base[i] : pcm[i];
+               if (out[i] != (v > 32767 ? 32767 : v < -32768 ? -32768 : v))
+               {
+                  printf("FAIL SIMD gain %d mode %u sample %u\n", gains[g], mode, i);
+                  return 1;
+               }
+            }
+         }
+   return 0;
+}
+#endif
+
+/* Use exactly representable inputs and gains so fused and separate
+ * multiply-adds have the same reference. Leave guards on both sides. */
+static int check_float_mix(const char *name,
+      void (*volume)(float *, const float *, float, size_t),
+      void (*widen)(float *, const int16_t *, float, size_t))
+{
+   static const float gains[] = { 1.0f, 0.0f, -0.75f, 1.5f };
+   int16_t pcm[132];
+   float in[132], out[132];
+   unsigned i, n, g;
+   for (i = 0; i < 132; i++)
+   {
+      pcm[i] = (int16_t)((int)(i * 991 % 65536) - 32768);
+      in[i] = pcm[i] / 32768.0f;
+   }
+   for (g = 0; g < sizeof(gains) / sizeof(gains[0]); g++)
+      for (n = 0; n <= 130; n++)
+      {
+         for (i = 0; i < 132; i++)
+            out[i] = 0.25f;
+         if (volume)
+            volume(out + 1, in + 1, gains[g], n);
+         else
+            widen(out + 1, pcm + 1, gains[g] / 32768.0f, n);
+         for (i = 0; i < 132; i++)
+         {
+            float expected = 0.25f;
+            if (i && i <= n)
+               expected += in[i] * gains[g];
+            if (out[i] != expected)
+            {
+               printf("FAIL %s gain %g length %u sample %u\n",
+                     name, gains[g], n, i);
+               return 1;
+            }
+         }
+      }
+   return 0;
+}
+
+static void pcm_fixture_observe(void *user, const void *pcm,
+      size_t frames, bool floating)
+{
+   pcm_fixture_t *p = (pcm_fixture_t*)user;
+   if (p->lent && !floating && pcm == p->samples + 2 * p->position)
+      p->observed += frames;
+}
+
+static int check_pcm_starvation_over(void)
+{
+   pcm_fixture_t p[2];
+   audio_mixer_sound_t *sound[2] = {NULL, NULL};
+   audio_mixer_voice_t *voice[2] = {NULL, NULL};
+   int16_t base[8], out[8];
+   unsigned i, pass;
+   int bad = 0;
+   memset(p, 0, sizeof(p));
+   for (i = 0; i < 2; i++)
+   {
+      sound[i] = audio_mixer_load_pcm_source(&p[i], pcm_fixture_begin,
+            pcm_fixture_end, pcm_fixture_release);
+      if (sound[i])
+         voice[i] = audio_mixer_play_s16(sound[i], false, 0x10000, NULL,
+               RESAMPLER_QUALITY_DONTCARE, NULL);
+      if (!voice[i])
+      {
+         bad = 1;
+         goto cleanup;
+      }
+   }
+   for (i = 0; i < 16; i++)
+   {
+      p[0].samples[i] = 100;
+      p[1].samples[i] = 20;
+   }
+   p[1].available = 8;
+   /* First voice starves immediately, then after three frames. */
+   for (pass = 0; pass < 2; pass++)
+   {
+      p[0].available = pass * 3;
+      for (i = 0; i < 8; i++)
+         base[i] = (int16_t)i;
+      memset(out, 0, sizeof(out));
+      audio_mixer_mix_s16_over(out, base, 4, 0, false);
+      for (i = 0; i < 8; i++)
+         bad += base[i] != (int)i ||
+               out[i] != (int)i + 20 + (pass && i < 6 ? 100 : 0);
+   }
+   bad += p[0].position != 3 || p[1].position != 8;
+cleanup:
+   for (i = 0; i < 2; i++)
+   {
+      if (voice[i]) audio_mixer_stop(voice[i]);
+      if (sound[i]) audio_mixer_destroy(sound[i]);
+   }
+   printf("%s borrowed base with a starved first PCM voice\n", bad ? "FAIL" : "ok");
+   return bad != 0;
+}
+
+static int check_pcm_source(void)
+{
+   unsigned mode, i;
+   int bad = 0;
+   for (mode = 0; mode < 6; mode++)
+   {
+      bool s16 = mode > 0 && mode < 5;
+      pcm_fixture_t p;
+      audio_mixer_observer_t observer = {0};
+      audio_mixer_sound_t *sound;
+      audio_mixer_voice_t *voice;
+      float floating[16];
+      int16_t fixed[16], base[16];
+      memset(&p, 0, sizeof(p));
+      memset(floating, 0, sizeof(floating));
+      memset(fixed, 0, sizeof(fixed));
+      for (i = 0; i < 16; i++)
+      { p.samples[i] = i & 1 ? -2048 : 1024; base[i] = 100; }
+      sound = audio_mixer_load_pcm_source(&p, pcm_fixture_begin,
+            pcm_fixture_end, pcm_fixture_release);
+      if (!sound) return 1;
+      if (mode >= 2)
+      {
+         observer.user = &p;
+         observer.samples = pcm_fixture_observe;
+      }
+      audio_mixer_sound_set_observer(sound, mode >= 2 ? &observer : NULL);
+      bad += p.releases != 0;
+      voice = s16 ? audio_mixer_play_s16(sound, false, 0x8000, NULL,
+            RESAMPLER_QUALITY_DONTCARE, NULL)
+         : audio_mixer_play(sound, false, 0.5f, NULL,
+               RESAMPLER_QUALITY_DONTCARE, NULL);
+      if (!voice) { audio_mixer_destroy(sound); return 1; }
+      if (s16) audio_mixer_mix_s16(fixed, 8, 0x10000, false);
+      else audio_mixer_mix(floating, 8, 1.0f, false);
+      bad += p.position != 0; /* Starvation must retain the voice. */
+      p.available = 8;
+      audio_mixer_voice_set_paused(voice, true);
+      if (s16) audio_mixer_mix_s16(fixed, 8, 0x10000, false);
+      else audio_mixer_mix(floating, 8, 1.0f, false);
+      bad += p.position != 0;
+      audio_mixer_voice_set_paused(voice, false);
+      if (mode == 5)
+      {
+         for (i = 0; i < 16; i++)
+            floating[i] = -0.0f;
+         audio_mixer_mix_unclipped(floating, 8, 0.0f, true);
+         bad += p.observed != 8;
+      }
+      else if (mode >= 3)
+      {
+         /* A zero override leaves both buffers intact. With override
+          * disabled the same argument must use the voice's half gain. */
+         for (i = 0; i < 16; i++)
+         {
+            fixed[i] = 1234;
+            floating[i] = 0.25f;
+         }
+         audio_mixer_mix_s16_into_float(floating, fixed, 8, 0, mode == 3);
+         bad += p.observed != 8;
+      }
+      else if (mode == 2)
+      {
+         audio_mixer_mix_s16_over(fixed, base, 8, 0, true);
+         bad += p.observed != 8;
+      }
+      else if (mode) audio_mixer_mix_s16_over(fixed, base, 8, 0x10000, false);
+      else audio_mixer_mix(floating, 8, 1.0f, false);
+      for (i = 0; i < 16; i++)
+         if (mode == 5)
+         {
+            float untouched = -0.0f;
+            bad += memcmp(&floating[i], &untouched, sizeof(float)) != 0;
+         }
+         else if (mode == 3)
+            bad += fixed[i] != 1234 || floating[i] != 0.25f;
+         else if (mode == 4)
+            bad += floating[i] != 0.25f + (i & 1 ? -0.03125f : 0.015625f);
+         else if (mode == 2) bad += fixed[i] != base[i];
+         else if (mode) bad += fixed[i] != (i & 1 ? -924 : 612);
+         else bad += fabs(floating[i] - (i & 1 ? -0.03125f : 0.015625f)) > 0.000001f;
+      bad += p.position != 8 || p.lent || p.lends != 4 || p.commits != 4;
+      audio_mixer_stop(voice);
+      bad += p.releases != 0;
+      audio_mixer_destroy(sound);
+      bad += p.releases != 1;
+   }
+   printf("%s live PCM lends, starvation, pause, float and s16 mixing\n", bad ? "FAIL" : "ok");
+   return bad != 0;
+}
+
+/* An idle mixer still clips game samples. Exercise an unaligned span,
+ * a scalar tail and bit patterns that must pass through unchanged. */
+static int check_float_clip(void)
+{
+   static const uint32_t input[] = {
+      0x40000000, 0x80000000, 0x00000001, 0x80000001, 0x7fc12345,
+      0x7f800000, 0xff800000, 0x3f800000, 0xbf800000, 0xbf800001,
+      0x7fa12345, 0xc0000000
+   };
+   static const uint32_t expected[] = {
+      0x40000000, 0x80000000, 0x00000001, 0x80000001, 0x7fc12345,
+      0x3f800000, 0xbf800000, 0x3f800000, 0xbf800000, 0xbf800000,
+      0x7fa12345, 0xc0000000
+   };
+   float samples[sizeof(input) / sizeof(input[0])];
+   memcpy(samples, input, sizeof(input));
+   audio_mixer_mix(samples + 1, 5, 1.0f, false);
+   if (memcmp(samples, expected, sizeof(expected)) == 0)
+      return 0;
+   puts("float clipping changed sample bits or exceeded the span");
+   return 1;
 }
 
 int main(void)
@@ -653,6 +951,39 @@ int main(void)
    }
 
    audio_mixer_init(MIX_RATE);
+   fails += check_float_clip();
+   fails += check_pcm_source();
+   fails += check_pcm_starvation_over();
+#ifdef AUDIO_MIX_HAVE_SSE2
+   fails += check_gain_kernel(audio_mix_gain_s16_SSE2, false);
+#ifdef AUDIO_MIX_HAVE_AVX2_TARGET
+   if (cpu_features_get() & RETRO_SIMD_AVX2)
+      fails += check_gain_kernel(audio_mix_gain_s16_AVX2, false);
+#ifdef AUDIO_MIX_HAVE_AVX512_GAIN
+   if (cpu_features_get() & RETRO_SIMD_AVX512)
+      fails += check_gain_kernel(audio_mix_gain_s16_AVX512, true);
+#endif
+#endif
+#endif
+   fails += check_float_mix("baseline volume", audio_mix_volume, NULL);
+#ifdef AUDIO_MIX_HAVE_AVX_TARGET
+   if (cpu_features_get() & RETRO_SIMD_AVX)
+   {
+      fails += check_float_mix("AVX volume", audio_mix_volume_AVX, NULL);
+      fails += check_float_mix("AVX PCM", NULL, audio_mix_s16_to_float_AVX);
+   }
+#ifdef AUDIO_MIX_HAVE_AVX2_TARGET
+   if (cpu_features_get() & RETRO_SIMD_AVX2)
+      fails += check_float_mix("AVX2 PCM", NULL, audio_mix_s16_to_float_AVX2);
+#ifdef AUDIO_MIX_HAVE_AVX512_GAIN
+   if (cpu_features_get() & RETRO_SIMD_AVX512)
+   {
+      fails += check_float_mix("AVX512 volume", audio_mix_volume_AVX512, NULL);
+      fails += check_float_mix("AVX512 PCM", NULL, audio_mix_s16_to_float_AVX512);
+   }
+#endif
+#endif
+#endif
 
    current_case = "mix over audio";
    fails += check_mix_over();

@@ -31,8 +31,10 @@ static unsigned failures = 0;
 
 /* --- fault injection ---------------------------------------------------- */
 
-static int fail_alloc_at = -1;   /* the Nth allocation from now fails; -1 = never */
-static int alloc_count;
+/* The linker redirects malloc after optimization. Keep these accesses
+ * visible even when the compiler treats malloc as a builtin. */
+static volatile int fail_alloc_at = -1;   /* the Nth allocation from now fails; -1 = never */
+static volatile int alloc_count;
 
 void *__real_malloc(size_t n);
 char *__real_strdup(const char *s);
@@ -141,6 +143,192 @@ static void t_heap(unsigned capacity, unsigned rounds)
    msg_queue_deinitialize(&q);
 }
 
+static const char *expected_text;
+static size_t expected_len;
+static unsigned consumed;
+
+static void check_borrow(const char *msg, size_t len,
+      unsigned duration, enum message_queue_category category)
+{
+   CHECK(msg && (!expected_text || msg == expected_text),
+         "consumer did not borrow the queued text");
+   CHECK(msg && len == expected_len && strlen(msg) == len, "wrong consumed length");
+   CHECK(duration == 17 && category == MESSAGE_QUEUE_CATEGORY_WARNING,
+         "wrong consumed metadata");
+   consumed++;
+}
+
+static void t_consume(void)
+{
+   msg_queue_t q;
+   char text[1026];
+   size_t i;
+   msg_queue_initialize(&q, 2);
+   msg_queue_push(&q, NULL, 1, 17, "title", MESSAGE_QUEUE_ICON_DEFAULT,
+         MESSAGE_QUEUE_CATEGORY_WARNING);
+   memset(text, 'x', sizeof(text));
+   for (i = sizeof(text) - 1; i >= 1022; i--)
+   {
+      text[i] = 0;
+      msg_queue_push(&q, text, 2, 17, "unused", MESSAGE_QUEUE_ICON_DEFAULT,
+            MESSAGE_QUEUE_CATEGORY_WARNING);
+      expected_text = (const char*)(q.elems[1] + 1);
+      expected_len = i > 1023 ? 1023 : i;
+      CHECK(!msg_queue_consume(&q, NULL), "missing callback accepted");
+      CHECK(msg_queue_consume(&q, check_borrow), "failed to consume");
+      CHECK(msg_queue_size(&q) == 1, "wrong remaining queue size");
+   }
+   expected_text = NULL;
+   expected_len = 0;
+   CHECK(msg_queue_consume(&q, check_borrow), "missing text skipped");
+   CHECK(!msg_queue_consume(&q, check_borrow), "empty queue consumed");
+   CHECK(consumed == 5, "unexpected callback count");
+   msg_queue_deinitialize(&q);
+}
+
+static void t_extract_text(void)
+{
+   msg_queue_t q;
+   msg_queue_entry_t entry;
+   char text[1026];
+   size_t i;
+   msg_queue_initialize(&q, 1);
+   memset(text, 'x', sizeof(text));
+   for (i = sizeof(text) - 1; i >= 1022; i--)
+   {
+      size_t len = i > 1023 ? 1023 : i;
+      text[i] = 0;
+      msg_queue_push(&q, text, 1, 1, text, MESSAGE_QUEUE_ICON_DEFAULT,
+            MESSAGE_QUEUE_CATEGORY_INFO);
+      CHECK(msg_queue_extract(&q, &entry), "extract failed");
+      CHECK(!memcmp(entry.msg, text, len) && !entry.msg[len], "message limit");
+      CHECK(!memcmp(entry.title, text, len) && !entry.title[len], "title limit");
+   }
+   msg_queue_push(&q, NULL, 1, 1, "title", MESSAGE_QUEUE_ICON_DEFAULT,
+         MESSAGE_QUEUE_CATEGORY_INFO);
+   CHECK(msg_queue_extract(&q, &entry) && !entry.msg[0]
+         && !strcmp(entry.title, "title"), "title without message");
+   msg_queue_push(&q, "", 1, 1, NULL, MESSAGE_QUEUE_ICON_DEFAULT,
+         MESSAGE_QUEUE_CATEGORY_INFO);
+   CHECK(msg_queue_extract(&q, &entry) && !entry.msg[0]
+         && !entry.title[0], "empty message without title");
+   msg_queue_deinitialize(&q);
+}
+
+/* A one-frame status line is flushed every frame, including when a
+ * frame was skipped and the previous line has not been pulled. */
+static void t_replace(void)
+{
+   msg_queue_t q;
+   msg_queue_entry_t entry;
+   unsigned i;
+   char text[16];
+
+   msg_queue_initialize(&q, 2);
+   msg_queue_push(&q, "FPS 00", 1, 1, NULL, MESSAGE_QUEUE_ICON_DEFAULT,
+         MESSAGE_QUEUE_CATEGORY_INFO);
+   alloc_count   = 0;
+   fail_alloc_at = 0;
+   for (i = 0; i < 1000; i++)
+   {
+      const char *pulled;
+      const char *line = (i & 1) ? "FPS 60" : "FPS 59";
+      msg_queue_replace(&q, line, 2, 1, NULL,
+            MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
+      CHECK(msg_queue_size(&q) == 1, "replace lost frame %u", i);
+      if (i % 3 == 0)
+         continue;
+      pulled = msg_queue_pull(&q);
+      CHECK(pulled && !strcmp(pulled, line), "wrong frame %u", i);
+   }
+   CHECK(alloc_count == 0, "fixed-width status allocated");
+   fail_alloc_at = -1;
+
+   /* Alternate shorter and longer messages, with and without titles.
+    * A title from a previous frame must never leak into a later one. */
+   msg_queue_replace(&q, "Frame 100000", 2, 1, NULL,
+         MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
+   alloc_count   = 0;
+   fail_alloc_at = 0;
+   for (i = 0; i < 1000; i++)
+   {
+      const char *line = (i & 1) ? "Frame 100000" : "9";
+      msg_queue_replace(&q, line, 2, 1, (i & 1) ? NULL : "Frame",
+            MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
+      msg_queue_pull_copy(&q, text, sizeof(text));
+      CHECK(!strcmp(text, line), "wrong variable frame %u", i);
+   }
+   msg_queue_replace(&q, "x", 1, 1, "title",
+         MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
+   msg_queue_replace(&q, "y", 1, 1, NULL,
+         MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
+   CHECK(msg_queue_extract(&q, &entry) && !strcmp(entry.msg, "y")
+         && !entry.title[0], "stale title after reuse");
+   CHECK(!alloc_count, "variable status allocated within capacity");
+   fail_alloc_at = -1;
+
+   /* Do not keep a large notification for a short status line. */
+   memset(entry.msg, 'x', sizeof(entry.msg) - 1);
+   entry.msg[sizeof(entry.msg) - 1] = '\0';
+   msg_queue_replace(&q, entry.msg, 1, 1, NULL,
+         MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
+   msg_queue_replace(&q, "FPS", 1, 1, NULL,
+         MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
+   CHECK(q.ptr == 2 && q.elems[1]->capacity == sizeof("FPS"),
+         "short status retained a large block");
+
+   msg_queue_clear(&q);
+   msg_queue_push(&q, "first", 3, 1, NULL, MESSAGE_QUEUE_ICON_DEFAULT,
+         MESSAGE_QUEUE_CATEGORY_INFO);
+   msg_queue_pull_copy(&q, text, sizeof(text));
+   msg_queue_push(&q, "old", 4, 2, NULL, MESSAGE_QUEUE_ICON_DEFAULT,
+         MESSAGE_QUEUE_CATEGORY_INFO);
+   msg_queue_push(&q, "older", 2, 1, NULL, MESSAGE_QUEUE_ICON_DEFAULT,
+         MESSAGE_QUEUE_CATEGORY_INFO);
+   msg_queue_replace(&q, "ab", 7, 0, "cd", MESSAGE_QUEUE_ICON_DEFAULT,
+         MESSAGE_QUEUE_CATEGORY_WARNING);
+   heap_invariants(&q, "after replacing a full queue");
+   CHECK(msg_queue_size(&q) == 1 && msg_queue_extract(&q, &entry)
+         && !strcmp(entry.msg, "ab") && !strcmp(entry.title, "cd")
+         && entry.prio == 7 && entry.duration == 1
+         && entry.category == MESSAGE_QUEUE_CATEGORY_WARNING,
+         "replace retained old metadata or text");
+
+   msg_queue_push(&q, "old", 1, 1, NULL, MESSAGE_QUEUE_ICON_DEFAULT,
+         MESSAGE_QUEUE_CATEGORY_INFO);
+   alloc_count   = 0;
+   fail_alloc_at = 0;
+   msg_queue_replace(&q, "longer", 2, 1, NULL, MESSAGE_QUEUE_ICON_DEFAULT,
+         MESSAGE_QUEUE_CATEGORY_INFO);
+   fail_alloc_at = -1;
+   CHECK(!msg_queue_size(&q), "failed replacement did not flush");
+   msg_queue_deinitialize(&q);
+}
+
+static void t_pull_copy(void)
+{
+   msg_queue_t q;
+   char dst[5] = "old";
+   msg_queue_initialize(&q, 2);
+   msg_queue_push(&q, "next", 1, 1, NULL, MESSAGE_QUEUE_ICON_DEFAULT,
+         MESSAGE_QUEUE_CATEGORY_INFO);
+   msg_queue_push(&q, "longer", 2, 4, NULL, MESSAGE_QUEUE_ICON_DEFAULT,
+         MESSAGE_QUEUE_CATEGORY_INFO);
+   msg_queue_pull_copy(&q, NULL, 0);
+   msg_queue_pull_copy(&q, dst, 0);
+   CHECK(!strcmp(dst, "old"), "hidden pulls wrote text");
+   msg_queue_pull_copy(&q, dst, sizeof(dst));
+   CHECK(!strcmp(dst, "long") && msg_queue_size(&q) == 2,
+         "truncation or duration changed");
+   CHECK(!strcmp(msg_queue_pull(&q), "longer") && msg_queue_size(&q) == 1,
+         "copy changed the original or lost a pull");
+   msg_queue_pull_copy(&q, dst, sizeof(dst));
+   CHECK(!strcmp(dst, "next"), "exact fit on expiry");
+   msg_queue_pull_copy(&q, dst, sizeof(dst));
+   CHECK(!dst[0], "empty queue left stale text");
+   msg_queue_deinitialize(&q);
+}
+
 /* Pull's lifetime: duration N returns the message N times, then it is
  * gone; the pointer after expiry is the queue's temporary. */
 static void t_lifetime(void)
@@ -162,10 +350,10 @@ static void t_lifetime(void)
    /* One block per node: message and title live inside it. */
    msg_queue_push(&q, "blk", 2, 5, "ttl", MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
    {
-      const char *base = (const char*)q.elems[1];
-      CHECK(q.elems[1]->msg   > base && q.elems[1]->msg   < base + sizeof(struct queue_elem) + 8, "the message is not in the node's block");
-      CHECK(q.elems[1]->title > base && q.elems[1]->title < base + sizeof(struct queue_elem) + 8, "the title is not in the node's block");
-      CHECK(!strcmp(q.elems[1]->msg, "blk") && !strcmp(q.elems[1]->title, "ttl"), "the block's strings are wrong");
+      const char *text = (const char*)(q.elems[1] + 1);
+      CHECK(q.elems[1]->msg_size == 4 && q.elems[1]->capacity == 8,
+            "wrong stored string sizes");
+      CHECK(!memcmp(text, "blk\0ttl", 8), "the block's strings are wrong");
    }
    msg_queue_clear(&q);
    /* Zero is one pull, not forever: a core's message shorter than a
@@ -199,7 +387,7 @@ static void t_alloc_failure(void)
             "a push whose allocation failed reported success");
       fail_alloc_at = -1;
       CHECK(q.ptr == 2, "allocation %d failed and the queue has %u nodes, not 1", at, (unsigned)(q.ptr - 1));
-      CHECK(q.elems[1] && q.elems[1]->msg && !strcmp(q.elems[1]->msg, "keep"),
+      CHECK(q.elems[1] && q.elems[1]->msg_size == 5 && !strcmp((const char*)(q.elems[1] + 1), "keep"),
             "allocation %d failed and the front changed", at);
       heap_invariants(&q, "after a failed push");
    }
@@ -336,6 +524,10 @@ int main(void)
       printf("   capacity %u, 2000 random push/pull/extract\n", cap);
       t_heap(cap, 2000);
    }
+   t_consume();
+   t_extract_text();
+   t_pull_copy();
+   t_replace();
    printf("   lifetime\n");        t_lifetime();
    printf("   allocation failure\n"); t_alloc_failure();
    printf("   construction\n");     t_msg_init();

@@ -33,6 +33,16 @@ HANDLE CreateEventA(void *sa, BOOL manual, BOOL initial, const char *name)
    e->signaled = initial ? 1 : 0;
    return e;
 }
+/* The simulated notification worker returns immediately. Represent its
+ * completed thread with a handle our wait and close functions own. */
+HANDLE CreateThread(void *sa, size_t stack, void (*entry)(void*),
+      void *data, DWORD flags, DWORD *id)
+{
+   (void)sa; (void)stack; (void)flags;
+   if (id) *id = 1;
+   entry(data);
+   return CreateEventA(NULL, FALSE, TRUE, NULL);
+}
 BOOL CloseHandle(HANDLE h)
 {
    fake_event_t *e = (fake_event_t*)h;
@@ -373,8 +383,20 @@ static HRESULT c_initialize(IAudioClient *t, AUDCLNT_SHAREMODE mode, DWORD flags
    c->stats.period_hns    = c->period_hns;
    return S_OK;
 }
-static HRESULT c_getbuffersize(IAudioClient *t, UINT32 *n) { *n = ((fake_client_t*)t->fake)->buffer_frames; return S_OK; }
-static HRESULT c_getstreamlatency(IAudioClient *t, REFERENCE_TIME *l) { *l = ((fake_client_t*)t->fake)->period_hns; return S_OK; }
+static HRESULT c_getbuffersize(IAudioClient *t, UINT32 *n)
+{
+   fake_client_t *c = (fake_client_t*)t->fake;
+   c->stats.size_queries++;
+   *n = c->buffer_frames;
+   return S_OK;
+}
+static HRESULT c_getstreamlatency(IAudioClient *t, REFERENCE_TIME *l)
+{
+   fake_client_t *c = (fake_client_t*)t->fake;
+   c->stats.latency_queries++;
+   *l = c->period_hns;
+   return S_OK;
+}
 static HRESULT c_getpadding(IAudioClient *t, UINT32 *p)
 {
    fake_client_t *c = (fake_client_t*)t->fake;
@@ -443,8 +465,12 @@ static HRESULT c_getservice(IAudioClient *t, REFIID iid, void **out)
 {
    fake_client_t *c = (fake_client_t*)t->fake;
    if (memcmp(iid, &IID_IAudioRenderClient, sizeof(GUID)) == 0) { c->refs++; *out = &c->render; return S_OK; }
-   if (memcmp(iid, &mmdevice_IID_IAudioClock, sizeof(GUID)) == 0 && c->have_clock)
-   { c->refs++; *out = &c->clock; return S_OK; }
+   if (memcmp(iid, &mmdevice_IID_IAudioClock, sizeof(GUID)) == 0)
+   {
+      c->stats.clock_requests++;
+      if (c->have_clock)
+      { c->refs++; *out = &c->clock; return S_OK; }
+   }
    *out = NULL;
    return E_NOINTERFACE;
 }
@@ -599,7 +625,10 @@ static HRESULT r_releasebuffer(IAudioRenderClient *t, UINT32 n, DWORD flags)
       }
       if (bytes)
       {
-         memcpy(g_cap + g_cap_len, c->buffer, bytes);
+         if (flags & AUDCLNT_BUFFERFLAGS_SILENT)
+            memset(g_cap + g_cap_len, 0, bytes);
+         else
+            memcpy(g_cap + g_cap_len, c->buffer, bytes);
          g_cap_len += bytes;
       }
    }
@@ -615,11 +644,15 @@ static const IAudioRenderClientVtbl render_vtbl = { r_qi, r_addref, r_release, r
 static HRESULT d_qi(IMMDevice *t, REFIID iid, void **out) { (void)t; (void)iid; *out = NULL; return E_NOINTERFACE; }
 static DWORD   d_addref(IMMDevice *t) { (void)t; return 2; }
 static DWORD   d_release(IMMDevice *t) { (void)t; return 1; }
+static unsigned client_activations;
+unsigned fake_client_activations(void) { return client_activations; }
+
 static HRESULT d_activate(IMMDevice *t, REFIID iid, DWORD ctx, void *pa, void **out)
 {
    fake_client_t *c;
    (void)t; (void)ctx; (void)pa;
    if (memcmp(iid, &IID_IAudioClient, sizeof(GUID)) != 0) { *out = NULL; return E_NOINTERFACE; }
+   client_activations++;
    c = (fake_client_t*)calloc(1, sizeof(*c));
    c->client.lpVtbl  = &client_vtbl;  c->client.fake  = c;
    c->client3.lpVtbl = &client3_vtbl; c->client3.fake = c;

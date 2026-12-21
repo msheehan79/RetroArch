@@ -24,8 +24,10 @@
  *                  count must not double what one invocation does.
  *   one-item     - a window that is already exhausted still makes
  *                  progress, so the loader cannot stall.
- *   one read     - a still is read once, by its decode; only a file
- *                  the decode found animated is read for its bytes.
+ *   one read     - every image file is read once: an animated one
+ *                  keeps the bytes its decode read.
+ *   anim off     - with animated images off that file keeps nothing
+ *                  and loads as a still.
  *   error        - a load that fails retires, once, with no overlay.
  *   predecode    - with a threaded task queue a pack's distinct
  *                  images are decoded together across the cores before
@@ -113,16 +115,13 @@ static slock_t  *decode_lock;
 #define MAX_TRACKED_IMAGES 64
 static uint32_t *tracked_pixels[MAX_TRACKED_IMAGES];
 static unsigned  tracked_count;
+static bool check_partial_batch;
 
-/* The decode, which also says whether the file is an animated PNG:
- * here, any file named for one */
-bool image_texture_load_request_ex(struct texture_image *img,
-      const char *path, const image_texture_request_t *req,
-      bool (*should_abort)(void *ud), void *ud, int *png_probe)
+static unsigned still_opens, anim_opens;
+
+/* What both decodes make: a 4x4 image, counted and tracked */
+static bool stub_decode(struct texture_image *img)
 {
-   (void)req; (void)should_abort; (void)ud;
-   if (png_probe)
-      *png_probe = strstr(path, "anim") ? 1 : 0;
    if (decode_lock)
    {
       uintptr_t id = sthread_get_current_thread_id();
@@ -157,6 +156,48 @@ bool image_texture_load_request_ex(struct texture_image *img,
    return true;
 }
 
+/* The decode by path, which reads the file and says whether it is an
+ * animated PNG: here, any file named for one. Its read is counted
+ * with the VFS opens. */
+bool image_texture_load_request_ex(struct texture_image *img,
+      const char *path, const image_texture_request_t *req,
+      bool (*should_abort)(void *ud), void *ud, int *png_probe)
+{
+   (void)req; (void)should_abort; (void)ud;
+   if (png_probe)
+      *png_probe = strstr(path, "anim") ? 1 : 0;
+   /* The predecode fixture creates files next to its config.
+    * A failed read must not pass by falling back to the path stub. */
+   if (decode_lock)
+      return false;
+   if (strstr(path, "still.png"))
+      still_opens++;
+   if (strstr(path, "anim.png"))
+      anim_opens++;
+   return stub_decode(img);
+}
+
+enum image_type_enum image_texture_get_type(const char *path)
+{
+   return strstr(path, ".png") ? IMAGE_TYPE_PNG : IMAGE_TYPE_NONE;
+}
+
+/* The decode of bytes already read: an animated PNG is one whose
+ * bytes after the signature say so */
+bool image_texture_load_buffer_probe(struct data_transfer *keep,
+      bool *kept, struct texture_image *img,
+      enum image_type_enum type, const void *buf, size_t len,
+      const image_texture_request_t *req,
+      bool (*should_abort)(void *ud), void *ud, int *png_probe)
+{
+   (void)keep; (void)type; (void)req; (void)should_abort; (void)ud;
+   if (kept)
+      *kept = false;
+   if (png_probe)
+      *png_probe = len >= 8 && !memcmp((const char*)buf + 4, "anim", 4);
+   return stub_decode(img);
+}
+
 /* image_texture_set.c's own file set, which the loader does not use */
 bool image_texture_load_request(struct texture_image *img,
       const char *path, const image_texture_request_t *req,
@@ -169,6 +210,18 @@ bool image_texture_load_request(struct texture_image *img,
 /* Deliberately a no-op on pixels: see above. */
 void image_texture_free(struct texture_image *img)
 {
+   if (check_partial_batch && img && img->pixels)
+   {
+      unsigned i;
+      for (i = 0; i < tracked_count; i++)
+         if (tracked_pixels[i] == img->pixels)
+         {
+            free(tracked_pixels[i]);
+            tracked_pixels[i] = NULL;
+            break;
+         }
+      CHECK(i < tracked_count, "predecoded image released twice");
+   }
    if (img)
       img->pixels = NULL;
 }
@@ -183,21 +236,22 @@ static void release_tracked_images(void)
 
 unsigned input_config_translate_str_to_bind_id(const char *str)
 {
-   return 0;
+   if (!strcmp(str, "overlay_next"))
+      return RARCH_OVERLAY_NEXT;
+   if (!strcmp(str, "a"))
+      return RETRO_DEVICE_ID_JOYPAD_A;
+   if (!strcmp(str, "b"))
+      return RETRO_DEVICE_ID_JOYPAD_B;
+   return RARCH_BIND_LIST_END;
 }
 
 unsigned input_config_translate_str_to_rk(const char *str, size_t len)
 {
-   return 0;
+   return len == 5 && !strcmp(str, "space") ? RETROK_SPACE : 0;
 }
 
-/* Mirrors input/input_driver.c's implementation exactly.  Note what
- * it does NOT do: a descriptor's image and the entry in
- * load_images are copies of the same texture_image, sharing one
- * pixels allocation, so freeing pixels here would double free.  The
- * image lifetime belongs to the video driver in production; the
- * test's image stub allocates the pixels, so the test frees them
- * once, through load_images. */
+/* Page entries may share pixels. The image stub tracks the unique
+ * allocations and releases each one once after the task completes. */
 void input_overlay_free_overlay(struct overlay *overlay)
 {
    size_t i;
@@ -243,6 +297,11 @@ void RARCH_DBG(const char *fmt, ...) { }
 
 static char fixture_dir[256];
 
+static bool check_eightway;
+static bool check_bindings;
+static bool check_targets;
+static bool missing_target;
+
 /* Writes an overlay config with @overlays overlays of @descs
  * descriptors each, plus the dummy image files they reference. */
 static bool write_fixture(const char *path, unsigned overlays,
@@ -256,15 +315,49 @@ static bool write_fixture(const char *path, unsigned overlays,
    fprintf(f, "overlays = %u\n", overlays);
    for (o = 0; o < overlays; o++)
    {
-      fprintf(f, "overlay%u_name = ol%u\n", o, o);
+      if (check_targets)
+         fprintf(f, "overlay%u_name = %s\n", o,
+               o == 0 ? "landscape" : o == 1 ? "middle" : "portrait");
+      else
+         fprintf(f, "overlay%u_name = ol%u\n", o, o);
       fprintf(f, "overlay%u_full_screen = true\n", o);
-      fprintf(f, "overlay%u_rect = \"0.0,0.0,1.0,1.0\"\n", o);
-      fprintf(f, "overlay%u_overlay = img.png\n", o);
+      if (check_bindings)
+         fprintf(f, "overlay%u_rect = \"0.125,0.25,0.5,0.75\"\n", o);
+      else
+         fprintf(f, "overlay%u_rect = \"0.0,0.0,1.0,1.0\"\n", o);
+      if (check_bindings)
+         fprintf(f, "overlay%u_normalized = true\n", o);
+      else
+         fprintf(f, "overlay%u_overlay = img.png\n", o);
       fprintf(f, "overlay%u_descs = %u\n", o, descs);
       for (d = 0; d < descs; d++)
       {
-         fprintf(f, "overlay%u_desc%u = \"a,0.5,0.5,rect,0.1,0.1\"\n",
-               o, d);
+         if (check_targets)
+         {
+            fprintf(f, "overlay%u_desc%u = \"overlay_next,0.5,0.5,rect,0.1,0.1\"\n", o, d);
+            if (!d)
+               fprintf(f, "overlay%u_desc0_next_target = %s\n", o,
+                     missing_target ? "absent" : o ? "landscape" : "portrait");
+         }
+         else if (check_bindings)
+         {
+            if (d == 0)
+            {
+               fprintf(f, "overlay0_viewport = \"0.25, 0.5 0.75,1,extra\"\n");
+               fprintf(f, "overlay0_desc0 = \"a_enable|nul|b_enable,0.5,0.5,rect,0.1,0.1\"\n");
+            }
+            else
+               fprintf(f, "overlay0_desc1 = \"retrok_space , 0.5,0.5,rect,0.1,0.1\"\n");
+         }
+         else if (check_eightway)
+         {
+            fprintf(f, "overlay0_desc0 = \"dpad_area,0.5,0.5,rect,0.1,0.1\"\n");
+            fprintf(f, "overlay0_desc0_up = \"a||unknown|b|\"\n");
+            fprintf(f, "overlay0_desc0_left = \"\"\n");
+         }
+         else
+            fprintf(f, "overlay%u_desc%u = \"a,0.5,0.5,rect,0.1,0.1\"\n",
+                  o, d);
          fprintf(f, "overlay%u_desc%u_overlay = img.png\n", o, d);
       }
    }
@@ -313,6 +406,62 @@ static void overlay_cb(retro_task_t *task, void *task_data,
    if (!data)
       return;
 
+   if (check_targets && data->size == 3)
+   {
+      unsigned flags = OVERLAY_DESC_TARGET_PORTRAIT | OVERLAY_DESC_TARGET_LANDSCAPE;
+      CHECK(data->active == data->overlays, "wrong initial page");
+      CHECK(data->image_list->size == 1
+            && data->image_list->elems[0].attr.p == data->overlays[0].load_images,
+            "shared background must use the first page slot");
+      for (i = 0; i < 3; i++)
+      {
+         const struct overlay_desc *d = data->overlays[i].descs;
+         CHECK((data->overlays[i].flags & OVERLAY_HAS_BASE_IMAGE)
+               && data->overlays[i].load_images_size == 3
+               && d[0].image_index == 1 && d[1].image_index == 2,
+               "incorrect background or button slots on overlay %u", i);
+         CHECK(data->overlays[i].size == 2 && d[0].next_index == (i ? 0 : 2)
+               && (d[0].flags & flags) == (i ? OVERLAY_DESC_TARGET_LANDSCAPE
+                                              : OVERLAY_DESC_TARGET_PORTRAIT)
+               && d[1].next_index == (i + 1) % 3 && !(d[1].flags & flags),
+               "incorrect page targets on overlay %u", i);
+      }
+   }
+   if (check_bindings && data->size && data->overlays[0].size == 2)
+   {
+      const struct overlay *ol = &data->overlays[0];
+      CHECK(!(ol->flags & OVERLAY_HAS_BASE_IMAGE)
+            && ol->load_images_size == 2 && data->image_list->size == 1
+            && data->image_list->elems[0].attr.p == &ol->load_images[0]
+            && ol->load_images[0].pixels == ol->load_images[1].pixels
+            && (ol->descs[0].flags & OVERLAY_DESC_HAS_IMAGE)
+            && (ol->descs[1].flags & OVERLAY_DESC_HAS_IMAGE)
+            && ol->descs[0].image_index == 0 && ol->descs[1].image_index == 1,
+            "shared button image did not use the first page slot");
+      CHECK(!strcmp(ol->name, "ol0")
+            && ol->x == 0.125f && ol->y == 0.25f
+            && ol->w == 0.5f && ol->h == 0.75f,
+            "overlay name or rectangle lost during viewport parsing");
+      CHECK(BIT256_GET(ol->descs[0].button_mask, RETRO_DEVICE_ID_JOYPAD_A)
+            && BIT256_GET(ol->descs[0].button_mask, RETRO_DEVICE_ID_JOYPAD_B),
+            "legacy button aliases not resolved");
+      CHECK(ol->descs[1].retro_key_idx == RETROK_SPACE, "keyboard name length");
+      CHECK((ol->flags & OVERLAY_HAS_VIEWPORT)
+            && ol->viewport.x == 0.25f && ol->viewport.y == 0.5f
+            && ol->viewport.w == 0.75f && ol->viewport.h == 1.0f,
+            "viewport field parsing");
+   }
+   if (check_eightway && data->size && data->overlays[0].size)
+   {
+      const overlay_eightway_config_t *e = data->overlays[0].descs[0].eightway_config;
+      CHECK(e && BIT256_GET(e->up, RETRO_DEVICE_ID_JOYPAD_A)
+            && BIT256_GET(e->up, RETRO_DEVICE_ID_JOYPAD_B)
+            && !BIT256_GET(e->up, RETRO_DEVICE_ID_JOYPAD_UP)
+            && !BIT256_GET(e->left, RETRO_DEVICE_ID_JOYPAD_LEFT)
+            && BIT256_GET(e->up_right, RETRO_DEVICE_ID_JOYPAD_A)
+            && BIT256_GET(e->up_right, RETRO_DEVICE_ID_JOYPAD_RIGHT),
+            "eightway direction overrides or diagonal masks differ");
+   }
    loaded_overlays = (unsigned)data->size;
    loaded_descs    = 0;
    for (i = 0; i < data->size; i++)
@@ -328,22 +477,13 @@ static void overlay_cb(retro_task_t *task, void *task_data,
     * path above.  The stub used to leave it alone, which is why
     * this oracle could not see a second release of the same list
     * in the loader's cleanup. */
-   string_list_free(data->image_list);
-   /* And the animated images' list with it (dac760d996): the loader
-    * hands that over too and forgets it, so whoever takes the payload
-    * frees the file bytes nobody moved into a pack, then the list. */
-   if (data->anim_list)
+   for (i = 0; i < data->image_list->size; i++)
    {
-      for (i = 0; i < data->anim_list->size; i++)
-      {
-         overlay_anim_src_t *src =
-            (overlay_anim_src_t*)data->anim_list->elems[i].attr.p;
-         if (src)
-            free(src->data);
-         free(src);
-      }
-      string_list_free(data->anim_list);
+      overlay_anim_src_t *src = (overlay_anim_src_t*)data->image_list->elems[i].userdata;
+      if (src)
+         free(src->data);
    }
+   string_list_free(data->image_list);
    free(data);
 }
 
@@ -371,7 +511,7 @@ static unsigned run_load(unsigned overlays, unsigned descs,
    clock_now  = 0;
    clock_step = step;
 
-   if (!task_push_overlay_load_default(overlay_cb, cfg, false, NULL))
+   if (!task_push_overlay_load_default(overlay_cb, cfg, 0, NULL))
    {
       CHECK(false, "overlay task push failed");
       task_queue_deinit();
@@ -389,9 +529,8 @@ static unsigned run_load(unsigned overlays, unsigned descs,
    return ticks;
 }
 
-/* Opens of the pack's image files, counted through the VFS: the decode
- * is faked, so any open of one is a read beyond it */
-static unsigned still_opens, anim_opens;
+/* Reads of the pack's image files: opens through the VFS, and the
+ * decode by path's own */
 static struct retro_vfs_file_handle *counting_open(const char *path,
       unsigned mode, unsigned hints)
 {
@@ -409,15 +548,15 @@ static void anim_cb(retro_task_t *task, void *task_data,
 {
    overlay_task_data_t *data = (overlay_task_data_t*)task_data;
    unsigned i;
-   if (data && data->anim_list && data->image_list)
-      for (i = 0; i < data->anim_list->size; i++)
+   if (data && data->image_list)
+      for (i = 0; i < data->image_list->size; i++)
       {
          overlay_anim_src_t *src =
-            (overlay_anim_src_t*)data->anim_list->elems[i].attr.p;
+            (overlay_anim_src_t*)data->image_list->elems[i].userdata;
          bool anim = strstr(data->image_list->elems[i].data, "anim") != NULL;
-         if (anim && src && src->len == 4)
+         if (anim && src && src->len == 8)
             anim_kept++;
-         if (!anim && !src)
+         if (!src)
             anim_null++;
       }
    overlay_cb(task, task_data, user_data, err);
@@ -427,14 +566,18 @@ static void anim_cb(retro_task_t *task, void *task_data,
 /* Lanes                                                               */
 /* ------------------------------------------------------------------ */
 
-static void lane_still_read_once(void)
+/* flags 0: the animated file is read once and its bytes kept.
+ * OVERLAY_LOADER_NO_ANIM: it is read once and loads a still. */
+static void lane_anim_files(unsigned flags)
 {
+   bool no_anim = (flags & OVERLAY_LOADER_NO_ANIM) != 0;
    static struct retro_vfs_interface iface;
    struct retro_vfs_interface_info info;
    char cfg[512], path[512];
    unsigned had = failures, ticks = 0;
    FILE *f;
    const char *names[2] = { "still.png", "anim.png" };
+   const char *bytes[2] = { "\x89PNG", "\x89PNGanim" };
    unsigned i;
 
    for (i = 0; i < 2; i++)
@@ -442,7 +585,7 @@ static void lane_still_read_once(void)
       snprintf(path, sizeof(path), "%s/%s", fixture_dir, names[i]);
       if ((f = fopen(path, "wb")))
       {
-         fwrite("\x89PNG", 1, 4, f);
+         fwrite(bytes[i], 1, strlen(bytes[i]), f);
          fclose(f);
       }
    }
@@ -474,7 +617,7 @@ static void lane_still_read_once(void)
    task_queue_init(false, NULL);
    clock_now  = 0;
    clock_step = 0;
-   if (task_push_overlay_load_default(anim_cb, cfg, false, NULL))
+   if (task_push_overlay_load_default(anim_cb, cfg, flags, NULL))
       while (queue_busy() && ticks < 100000)
       {
          task_queue_check();
@@ -485,16 +628,18 @@ static void lane_still_read_once(void)
    info.iface = NULL;
    filestream_vfs_init(&info);
 
-   CHECK(still_opens == 0, "a still was read %u times beyond its decode",
+   CHECK(still_opens == 1, "a still was read %u times, wanted 1",
          still_opens);
-   CHECK(anim_opens == 1, "an animated file was read %u times for its "
-         "bytes, wanted 1", anim_opens);
-   CHECK(anim_kept == 1 && anim_null == 1,
-         "the pack kept %u animations and %u stills as stills, wanted 1 "
-         "and 1", anim_kept, anim_null);
+   CHECK(anim_opens == 1, "an animated file was read %u times, wanted 1",
+         anim_opens);
+   CHECK(anim_kept == (no_anim ? 0u : 1u)
+         && anim_null == (no_anim ? 2u : 1u),
+         "the pack kept %u animations and %u stills, wanted %u and %u",
+         anim_kept, anim_null, no_anim ? 0 : 1, no_anim ? 2 : 1);
 
    if (failures == had)
-      fprintf(stderr, "[pass] one-read lane\n");
+      fprintf(stderr, "[pass] %s lane\n",
+            no_anim ? "animations-off" : "one-read");
 }
 
 /* A load that fails retires: its callback runs once, with no overlay. */
@@ -534,7 +679,7 @@ static void lane_error_retires(void)
    task_queue_init(false, NULL);
    clock_now  = 0;
    clock_step = 0;
-   CHECK(task_push_overlay_load_default(error_cb, cfg, false, NULL),
+   CHECK(task_push_overlay_load_default(error_cb, cfg, 0, NULL),
          "overlay task push failed");
    while (queue_busy() && ticks < 100000)
    {
@@ -710,7 +855,7 @@ static void lane_predecode(void)
       task_queue_init(threaded, NULL);
       clock_now  = 0;
       clock_step = 0;
-      if (task_push_overlay_load_default(overlay_cb, cfg, false, NULL))
+      if (task_push_overlay_load_default(overlay_cb, cfg, 0, NULL))
          while (queue_busy() && ticks < 1000000)
          {
             task_queue_check();
@@ -735,6 +880,33 @@ static void lane_predecode(void)
    }
    (void)unthreaded_loaded;
 
+   /* The background transfers to the page before the bad rectangle
+    * stops loading. The other image still belongs to the batch. */
+   if (!(f = fopen(cfg, "wb")))
+   {
+      CHECK(false, "partial batch fixture write failed");
+      return;
+   }
+   fputs("overlays = 1\noverlay0_overlay = p0.png\noverlay0_descs = 1\n"
+         "overlay0_desc0_overlay = p1.png\noverlay0_rect = \"0,0\"\n", f);
+   fclose(f);
+   check_partial_batch = true;
+   ticks = loaded_overlays = images_loaded = 0;
+   task_queue_init(true, NULL);
+   if (task_push_overlay_load_default(overlay_cb, cfg, 0, NULL))
+      while (queue_busy() && ticks < 1000000)
+      {
+         task_queue_check();
+         ticks++;
+      }
+   task_queue_deinit();
+   check_partial_batch = false;
+   CHECK(ticks < 1000000 && !loaded_overlays && images_loaded == 2,
+         "partial batch failed to retire after decoding both images");
+   CHECK(tracked_count == 2 && !tracked_pixels[0] && !tracked_pixels[1],
+         "partial batch retained pixels");
+   release_tracked_images();
+
    if (failures == had)
       fprintf(stderr, "[pass] predecode lane (%u threads)\n",
             decode_threads);
@@ -758,16 +930,34 @@ int main(void)
       return 1;
    }
 
+   check_bindings = true;
+   run_load(1, 2, 0);
+   CHECK(loaded_descs == 2, "binding descriptors missing");
+   check_bindings = false;
+   check_eightway = true;
+   run_load(1, 1, 0);
+   CHECK(loaded_descs == 1, "eightway descriptor missing");
+   check_eightway = false;
    lane_completeness();
    lane_paced_matches_unpaced();
    lane_work_per_tick_does_not_scale();
    lane_exhausted_window_progresses();
-   lane_still_read_once();
+   lane_anim_files(0);
+   lane_anim_files(OVERLAY_LOADER_NO_ANIM);
    lane_error_retires();
    decode_lock = slock_new();
    lane_predecode();
    slock_free(decode_lock);
    decode_lock = NULL;
+
+   check_targets = true;
+   run_load(3, 2, 100000);
+   CHECK(loaded_overlays == 3 && loaded_descs == 6, "page target load failed");
+   missing_target = true;
+   CHECK(run_load(3, 2, 0) < 100000 && !loaded_overlays,
+         "missing target did not retire the task");
+   missing_target = false;
+   check_targets = false;
 
    snprintf(cmd, sizeof(cmd), "rm -rf %s", fixture_dir);
    if (system(cmd) != 0) { }

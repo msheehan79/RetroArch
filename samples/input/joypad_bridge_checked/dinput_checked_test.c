@@ -7,9 +7,7 @@
  * Wine with none. */
 #include "../../../input/drivers_joypad/dinput_joypad.c"
 
-/* the frontend's; the user's list is the settings', here none */
-bool input_device_ignored(uint16_t vid, uint16_t pid)
-{ return input_ignore_devices_check(NULL, vid, pid); }
+#include "dinput_enum_check.h"
 
 #include "bridge_view.h"
 
@@ -27,6 +25,71 @@ static int pov_holds(DWORD pov, uint16_t dir)
    return 0;
 }
 
+static void pad_handoff_done(struct dinput_enum_job *job)
+{
+}
+
+/* The callback's strings expire before the job hands the pad over. */
+static unsigned check_pad_handoff(void)
+{
+   struct dinput_enum_job *job;
+   struct dinput_joypad_data *pad = &g_pads[0];
+   DIDEVICEINSTANCE inst;
+   unsigned bad;
+
+   if (!(job = (struct dinput_enum_job*)calloc(1, sizeof(*job))))
+      return 1;
+
+   memset(&inst, 0, sizeof(inst));
+#ifdef UNICODE
+   memcpy(inst.tszProductName, L"Pad\x00e9", sizeof(L"Pad\x00e9"));
+#else
+   memcpy(inst.tszProductName, "Pad\xc3\xa9", sizeof("Pad\xc3\xa9"));
+#endif
+   memcpy(inst.tszInstanceName, TEXT("player"), sizeof(TEXT("player")));
+   dinput_pad_copy_names(&job->pads[0], &inst);
+   memset(&inst, 0, sizeof(inst));
+   dinput_pad_rebind_rumble(&job->pads[0]);
+   job->cnt         = 1;
+   job->done        = pad_handoff_done;
+   job->pads[1].vid = 123; /* mark the unused tail */
+   retro_atomic_store_release_int(&job->refs, 2);
+   retro_atomic_store_release_int(&job->walk_done, 1);
+   g_dinput_enum_job = job;
+   dinput_enum_job_poll();
+
+   /* The walk drops its last reference after the main thread. */
+   bad = job->cnt || g_joypad_cnt != 1 || job->pads[1].vid != 123
+      || g_pads[1].vid || g_pads[1].rumble_props.rgdwAxes;
+   dinput_enum_job_unref(job);
+   bad += pad->rumble_props.rgdwAxes != &pad->rumble_axis
+      || !pad->joy_name || strcmp(pad->joy_name, "Pad\xc3\xa9")
+      || pad->joy_friendly_name != pad->joy_name + sizeof("Pad\xc3\xa9")
+      || strcmp(pad->joy_friendly_name, "player");
+   dinput_pad_release(pad);
+   g_joypad_cnt = 0;
+   return bad || pad->joy_name || pad->joy_friendly_name;
+}
+
+/* If the driver goes away first, the walk releases its accepted pads. */
+static unsigned check_abandoned_walk(void)
+{
+   struct dinput_enum_job *job;
+   unsigned before = ignored_releases;
+   unsigned i;
+
+   if (!(job = (struct dinput_enum_job*)calloc(1, sizeof(*job))))
+      return 1;
+   retro_atomic_store_release_int(&job->refs, 2);
+   for (i = 0; i < 2; i++)
+      create_ignored_pad(NULL, NULL, &job->pads[i].joypad, NULL);
+   job->cnt = 2;
+   g_dinput_enum_job = job;
+   dinput_enum_job_abandon();
+   dinput_enum_job_unref(job);
+   return ignored_releases != before + 2;
+}
+
 int main(void)
 {
    static const DWORD povs[] = {
@@ -34,6 +97,9 @@ int main(void)
       100, 36000 };
    unsigned n, i, bad = 0;
 
+   bad += check_pad_handoff();
+   bad += check_ignored_pad(enum_joypad_cb);
+   bad += check_abandoned_walk();
    for (n = 0; n < 4000; n++)
    {
       struct dinput_joypad_data *pad = &g_pads[n % 3];

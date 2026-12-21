@@ -363,6 +363,8 @@ static void ac3_bitstream_case(void)
    audio_wasapi.set_nonblock_state(ctx, false);   /* audio sync on: blocking writes */
    fake_device_capture(true);
    audio_wasapi.start(ctx, false);
+   CHECK(audio_wasapi.wait_writable(ctx, frame_bytes) == audio_wasapi.buffer_size(ctx),
+         "empty AC-3 wait returns layout PCM bytes");
    for (i = 0; i < writes; i++)
    {
       unsigned f;
@@ -377,7 +379,31 @@ static void ac3_bitstream_case(void)
          ssize_t n;
          if (getenv("AC3_TRACE"))
             printf("      write %2u: avail %5u frames before\n", i, (unsigned)(audio_wasapi.write_avail(ctx) / frame_bytes));
-         n = audio_wasapi.write(ctx, buf, frames_per_write * frame_bytes);
+         size_t bytes = frames_per_write * frame_bytes;
+         size_t lent = 0;
+         if (!(i & 1))
+         {
+            void *region = NULL;
+            lent = audio_wasapi.write_begin(ctx, bytes, &region);
+            if (!i)
+            {
+               CHECK(lent == bytes, "initial AC-3 lend: %zu bytes", lent);
+               audio_wasapi.write_end(ctx, 0);
+               lent = audio_wasapi.write_begin(ctx, bytes, &region);
+            }
+            if (lent)
+            {
+               memcpy(region, buf, lent);
+               CHECK(audio_wasapi.write_end(ctx, lent) == (ssize_t)lent, "AC-3 lend commit");
+            }
+         }
+         n = (ssize_t)lent;
+         if (lent < bytes)
+            n += audio_wasapi.write(ctx, (uint8_t*)buf + lent, bytes - lent);
+         if (!i)
+            CHECK(audio_wasapi.wait_writable(ctx, frame_bytes) ==
+                  audio_wasapi.buffer_size(ctx) - bytes,
+                  "AC-3 wait counts the partial encoder block");
          CHECK(n == (ssize_t)(frames_per_write * frame_bytes), "write %u took %d of %u bytes", i, (int)n, (unsigned)(frames_per_write * frame_bytes));
       }
    }
@@ -670,6 +696,38 @@ static void pass_case(unsigned seconds)
 
 static void pass_case_3(void) { pass_case(3); }
 
+static void fallback_restart_case(void)
+{
+   settings_t *settings = config_get_ptr();
+   unsigned rate = 0, mode, i;
+   fake_device_configure(48000, 30000, 100000, false);
+   fake_device_configure_clock(0, 0);
+   fake_device_configure_engine(0, 0);
+   for (mode = 0; mode < 2; mode++)
+   {
+      void *ctx;
+      size_t stopped, resumed;
+      settings->bools.audio_wasapi_exclusive_mode = mode != 0;
+      ctx = audio_wasapi.init(NULL, 48000, 64, &rate);
+      CHECK(ctx != NULL, "fallback restart: mode %u init", mode);
+      if (!ctx)
+         continue;
+      for (i = 0; i < 500 && audio_wasapi.frames_consumed(ctx) < 4800; i++)
+         Sleep(2);
+      CHECK(audio_wasapi.stop(ctx), "fallback restart: mode %u stop", mode);
+      stopped = audio_wasapi.frames_consumed(ctx);
+      CHECK(stopped >= 4800, "fallback restart: mode %u initial progress", mode);
+      CHECK(audio_wasapi.start(ctx, false), "fallback restart: mode %u start", mode);
+      for (i = 0; i < 500 && audio_wasapi.frames_consumed(ctx) == stopped; i++)
+         Sleep(2);
+      resumed = audio_wasapi.frames_consumed(ctx);
+      CHECK(resumed > stopped, "fallback restart: mode %u moved from %zu to %zu",
+            mode, stopped, resumed);
+      audio_wasapi.free(ctx);
+   }
+   fake_device_configure_clock(1, 1);
+}
+
 int main(int argc, char **argv)
 {
    /* A device like the reporter's Topping: 3 ms minimum period, 10 ms
@@ -758,7 +816,7 @@ int main(int argc, char **argv)
       /* On the wall clock too, so the same three runs */
       static void (*const rest_cases[])(void) =
          { clock_vs_events_case, device_clock_case, ac3_bitstream_case,
-           pass_case_3 };
+           pass_case_3, fallback_restart_case };
       for (i = 0; i < sizeof(rest_cases) / sizeof(rest_cases[0]); i++)
       {
          unsigned attempt;

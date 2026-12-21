@@ -5,8 +5,10 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <formats/audio.h>
 #include <formats/rwebm.h>
+#include <formats/ropus.h>
 static float pcm[512];
 static size_t tone(void *decoder, enum audio_type_enum type, unsigned wanted)
 {
@@ -310,6 +312,83 @@ static void indexed_aac_seek(const char *path, int indexed)
    free(data);
    puts("PASS AAC late, backward, near-end and early seeks match linear audio");
 }
+static void opus_format_reset(void)
+{
+   /* Two uncoupled mono streams, with a self-delimited first packet. */
+   static const uint8_t head[] = {
+      'O','p','u','s','H','e','a','d', 1,2, 0,0, 0x80,0xbb,0,0,
+      0,0, 1,2,0, 0,1
+   };
+   static const uint8_t silence[] = {0xf8,2,0xff,0xfe, 0xf8,0xff,0xfe};
+   static int16_t fixed[1920], again[1920];
+   static float real[1920];
+   ropus_t *d = ropus_open(head, sizeof(head));
+   assert(d);
+   assert(ropus_decode_s16(d, silence, sizeof(silence), fixed, 1920) == 960);
+   assert(ropus_decode_f32(d, silence, sizeof(silence), real, 1920)
+         == ROPUS_ERR_FMT);
+   ropus_reset(d);
+   assert(ropus_decode_f32(d, silence, sizeof(silence), real, 1920) == 960);
+   assert(ropus_decode_s16(d, silence, sizeof(silence), again, 1920)
+         == ROPUS_ERR_FMT);
+   ropus_reset(d);
+   assert(ropus_decode_s16(d, silence, sizeof(silence), again, 1920) == 960);
+   assert(!memcmp(fixed, again, sizeof(fixed)));
+   /* Six 20 ms frames per stream fill a maximum-duration packet. */
+   {
+      static const uint8_t packet[] = {
+         0xfb,6,2, 0xff,0xfe,0xff,0xfe,0xff,0xfe,0xff,0xfe,0xff,0xfe,0xff,0xfe,
+         0xfb,6,   0xff,0xfe,0xff,0xfe,0xff,0xfe,0xff,0xfe,0xff,0xfe,0xff,0xfe
+      };
+      static float full[2 * ROPUS_MAX_FRAME];
+      int i;
+      memset(full, 0x55, sizeof(full));
+      ropus_reset(d);
+      assert(ropus_decode_f32(d, packet, sizeof(packet), full,
+               2 * ROPUS_MAX_FRAME) == ROPUS_MAX_FRAME);
+      ropus_reset(d);
+      for (i = 0; i < 6; i++)
+      {
+         assert(ropus_decode_f32(d, silence, sizeof(silence), real, 1920) == 960);
+         assert(!memcmp(full + 1920 * i, real, sizeof(real)));
+      }
+   }
+   ropus_close(d);
+
+   /* Duplicate a single mono stream into both output channels. */
+   {
+      uint8_t mono[sizeof(head)];
+      memcpy(mono, head, sizeof(head));
+      mono[19] = 1;
+      mono[22] = 0;
+      d = ropus_open(mono, sizeof(mono));
+      assert(d);
+      memset(again, 0x55, sizeof(again));
+      assert(ropus_decode_s16(d, silence + 4, 3, again, 1920) == 960);
+      assert(!memcmp(fixed, again, sizeof(fixed)));
+   }
+   ropus_close(d);
+}
+
+static void opus_duration(void)
+{
+   /* TOC-only probes. The decoder still checks packet framing. */
+   static const uint8_t silk[] = {0x19};       /* two 60 ms frames */
+   static const uint8_t hybrid[] = {0x66};     /* two 10 ms frames */
+   static const uint8_t celt[] = {0x80};       /* one 2.5 ms frame */
+   uint8_t multi[] = {0x83, 0xf0};            /* 48 with VBR and padding */
+   assert(ropus_packet_frames(NULL, 0) == 0);
+   assert(ropus_packet_frames(silk, 1) == ROPUS_MAX_FRAME);
+   assert(ropus_packet_frames(hybrid, 1) == 960);
+   assert(ropus_packet_frames(celt, 1) == 120);
+   assert(ropus_packet_frames(multi, 1) == 0);
+   assert(ropus_packet_frames(multi, 2) == ROPUS_MAX_FRAME);
+   multi[1] = 49;
+   assert(ropus_packet_frames(multi, 2) == 0);
+   multi[1] = 0;
+   assert(ropus_packet_frames(multi, 2) == 0);
+}
+
 int main(int argc, char **argv)
 {
    setvbuf(stdout, NULL, _IONBF, 0);
@@ -322,6 +401,8 @@ int main(int argc, char **argv)
    assert(audio_transfer_container_track(NULL, AUDIO_TYPE_AAC) == -1);
    fixture("fixtures/aac-mp4.bin", AUDIO_TYPE_AAC);
    fixture("fixtures/aac-webm.bin", AUDIO_TYPE_AAC);
+   opus_duration();
+   opus_format_reset();
    fixture("fixtures/opus.bin", AUDIO_TYPE_OPUS);
    fixture("fixtures/vorbis.bin", AUDIO_TYPE_VORBIS);
    fixture("fixtures/flac.bin", AUDIO_TYPE_FLAC);

@@ -287,11 +287,11 @@ static audio_driver_t scripted = {
  * buffers the frontend really does free - upmix_buf, upmix_i16 -
  * are not here, and must not be: deinit frees them and this would
  * double it. */
-static void *owned[8];
+static void *owned[7];
 
 /* The staging sizes init uses, from audio_driver.c */
 #define HARNESS_FOLD_FRAMES   (AUDIO_CHUNK_SIZE_NONBLOCKING >> 1)
-#define HARNESS_REMAP_INT16S  ((AUDIO_CHUNK_SIZE_NONBLOCKING >> 1) * 16)
+#define HARNESS_REMAP_INT16S  AUDIO_RECORD_REMAP_INT16S
 
 /* The two staging regions every stand-up gets, as init carves them:
  * the fold's fronts, and the recorder's remap at the widest layout
@@ -300,10 +300,10 @@ static void owned_staging(audio_driver_state_t *st)
 {
    st->multi_fold          = malloc(HARNESS_FOLD_FRAMES * 2 * sizeof(float));
    st->multi_fold_frames   = HARNESS_FOLD_FRAMES;
-   st->record_remap        = (int16_t*)malloc(2 * HARNESS_REMAP_INT16S * sizeof(int16_t));
+   st->record_remap        = (int16_t*)malloc(HARNESS_REMAP_INT16S * sizeof(int16_t));
    st->record_remap_frames = HARNESS_REMAP_INT16S;
-   owned[6]                = st->multi_fold;
-   owned[7]                = st->record_remap;
+   owned[5]                = st->multi_fold;
+   owned[6]                = st->record_remap;
 }
 
 
@@ -370,8 +370,9 @@ static bool up(bool core_float, uint32_t layout, bool float_dev)
    if (dev_channels > 2)
    {
       size_t frames = st->output_samples_buf_length / (2 * sizeof(float));
-      st->upmix_buf = (float*)malloc(frames * dev_channels * sizeof(float));
-      st->upmix_i16 = (int16_t*)malloc(frames * dev_channels * sizeof(int16_t));
+      if (!audio_driver_alloc_upmix(st, frames, dev_channels))
+         return false;
+      CHECK((st->upmix_i16 == NULL) == float_dev, "unexpected PCM scratch allocation");
       audio_upmix_init(&st->upmix, layout, 48000);
       st->out_layout   = layout;
       st->out_channels = dev_channels;
@@ -409,18 +410,16 @@ static void consumer(void *arg)
    while (retro_atomic_load_acquire_int(&consumer_run))
       audio_driver_pipeline_consume(&audio_driver_st);
 }
-static bool pipe_up(bool core_float, bool float_dev)
+static bool pipe_up_layout(bool core_float, bool float_dev, uint32_t layout)
 {
    audio_driver_state_t *st = &audio_driver_st;
-   if (!up(core_float, AUDIO_LAYOUT_5POINT1, float_dev))
+   if (!up(core_float, layout, float_dev))
       return false;
    scripted_threaded = scripted;
    scripted_threaded.wait_writable = dev_wait_writable;
    st->current_audio     = &scripted_threaded;
    st->pipe_scratch      = (uint8_t*)malloc(65536);
-   st->pipe_conv         = (uint8_t*)malloc(65536);
    owned[4]              = st->pipe_scratch;
-   owned[5]              = st->pipe_conv;
    st->pipe_pass_frames  = 800;
    st->pipe_float        = float_dev;
    /* a multi-channel core and a 5.1 device: the canonical wide
@@ -441,6 +440,11 @@ static bool pipe_up(bool core_float, bool float_dev)
    st->pipe_priming   = false;
    AUDIO_FLAGS_SET(st, AUDIO_FLAG_PIPELINE_THREADED);
    return st->state_lock != NULL;
+}
+
+static bool pipe_up(bool core_float, bool float_dev)
+{
+   return pipe_up_layout(core_float, float_dev, AUDIO_LAYOUT_5POINT1);
 }
 
 static void discrete_case(bool core_float, bool float_dev)
@@ -602,7 +606,7 @@ static bool rec_push_audio(void *d, const struct record_audio_data *a)
    rec_frames += a->frames;
    return true;
 }
-static record_driver_t rec_driver = { NULL, NULL, NULL, rec_push_audio, NULL, "capture" };
+static record_driver_t rec_driver = { NULL, NULL, NULL, rec_push_audio, NULL, "capture", NULL };
 
 /* A 5.1 core recorded: the recorder opened in the core's layout gets
  * its six channels as they are; a stereo batch meanwhile lands in the
@@ -668,6 +672,21 @@ static void record_case(void)
       fl = tone_energy(r, frames, 2, 0, REC_HZ(tone_hz[0]));
       bl = tone_energy(r, frames, 2, 0, REC_HZ(tone_hz[4]));
       CHECK(fabs(bl / fl - 0.5) < 0.1, "the fold to the stereo recording is not -3 dB on BL (%.3f of %.3f)", bl, fl);
+      {
+         int16_t *packed = (int16_t*)malloc(frames * 6 * sizeof(int16_t));
+         int16_t *expected = (int16_t*)malloc(frames * 2 * sizeof(int16_t));
+         CHECK(packed && expected, "recording reference buffers");
+         if (packed && expected)
+         {
+            convert_float_to_s16(packed, inf, frames * 6);
+            audio_layout_remap_s16(expected, AUDIO_LAYOUT_STEREO, packed,
+                  AUDIO_LAYOUT_5POINT1, frames);
+            CHECK(!memcmp(rec_cap, expected, frames * 2 * sizeof(int16_t)),
+                  "recording remap differs from narrowing before the fold");
+         }
+         free(expected);
+         free(packed);
+      }
       free(r);
    }
    rs->driver = NULL; rs->data = NULL;
@@ -739,8 +758,7 @@ static void ac3_bitstream_case(void)
    CHECK(st->out_channels == 6, "the driver reports %u channels", st->out_channels);
    {
       size_t up = st->output_samples_buf_length / (2 * sizeof(float));
-      st->upmix_buf    = (float*)malloc(up * st->out_channels * sizeof(float));
-      st->upmix_i16    = (int16_t*)malloc(up * st->out_channels * sizeof(int16_t));
+      CHECK(audio_driver_alloc_upmix(st, up, st->out_channels), "WASAPI upmix storage");
       st->upmix_frames = up;
       audio_upmix_init(&st->upmix, st->out_layout, 48000);
    }
@@ -895,6 +913,122 @@ static void ac3_bitstream_case(void)
    st->context_audio_data = NULL;
 }
 
+static union
+{
+   float f[17 * 2];
+   int16_t i[34 * 2];
+} short_lend;
+
+static size_t short_lend_begin(void *d, size_t bytes, void **region)
+{
+   (void)d;
+   *region = dev_float ? (void*)short_lend.f : (void*)short_lend.i;
+   return MIN(bytes, sizeof(short_lend));
+}
+
+static ssize_t short_lend_end(void *d, size_t bytes)
+{
+   return dev_write(d, dev_float ? (void*)short_lend.f : (void*)short_lend.i, bytes);
+}
+
+static void virtual_pcm_identity_case(bool float_device)
+{
+   enum { frames = 129 };
+   static audio_driver_t driver;
+   audio_driver_state_t *st = &audio_driver_st;
+   int16_t input[frames * 6], fronts[frames * 2], rear[frames * 4];
+   float expected[frames * 2];
+   audio_binaural_t reference;
+   size_t f, pass;
+   for (f = 0; f < frames; f++)
+   {
+      unsigned c;
+      for (c = 0; c < 6; c++)
+         input[f * 6 + c] = (int16_t)((int)((6 * f + c) * 317 % 32000) - 16000);
+      memcpy(fronts + f * 2, input + f * 6, 2 * sizeof(int16_t));
+      memcpy(rear + f * 4, input + f * 6 + 2, 4 * sizeof(int16_t));
+   }
+   for (pass = 0; pass < 4; pass++)
+   {
+      bool ready = pass == 2 ? pipe_up_layout(false, float_device, AUDIO_LAYOUT_STEREO)
+                            : up(false, AUDIO_LAYOUT_STEREO, float_device);
+      CHECK(ready, "PCM headphone stand-up");
+      if (!ready) return;
+      CHECK(audio_upmix_init(&st->upmix, AUDIO_LAYOUT_5POINT1, 48000), "PCM upmix");
+      CHECK(audio_binaural_init(&st->binaural, AUDIO_LAYOUT_5POINT1, 48000), "PCM ears");
+      st->virtualize = true;
+      st->upmix_frames = frames;
+      st->src_ratio_orig = st->src_ratio_curr = 1.0;
+      st->input = 48000;
+      if (!pass)
+      {
+         st->extra.channels = 4;
+         st->extra.positions = AUDIO_LAYOUT_5POINT1 & ~AUDIO_LAYOUT_STEREO;
+         st->extra.read_i = rear;
+         st->extra.read_int16 = true;
+         st->extra.out_frames = frames;
+         audio_driver_write_frames(st, &scripted, fronts, frames, false, false);
+         CHECK(cap_frames == frames, "PCM headphone reference length");
+         memcpy(expected, cap, sizeof(expected));
+         reference = st->binaural;
+      }
+      else
+      {
+         uint8_t *scratch = pass == 2 ? st->pipe_scratch : (uint8_t*)st->multi_fold;
+         if (pass == 3)
+         {
+            config_get_ptr()->bools.audio_fastpath_s16 = true;
+            st->resampler_data_int16 = audio_driver_int16_resampler_new(st);
+            st->resampler_int16_process = sinc_resampler_int16_process;
+            st->resampler_int16_free = sinc_resampler_int16_free;
+            st->resampler_int16_reset = sinc_resampler_int16_reset;
+            snap_pause(false);
+            CHECK(audio_driver_mixer_use_s16(false), "PCM headphone integer path unavailable");
+         }
+         if (float_device)
+         {
+            driver = *st->current_audio;
+            driver.write_begin = short_lend_begin;
+            driver.write_end = short_lend_end;
+            driver.lend_complete = true;
+            st->current_audio = &driver;
+            st->pipe_float = false;
+            st->pipe_frame_bytes = AUDIO_PIPE_CANON_CHANNELS * sizeof(int16_t);
+            memset(st->output_samples_buf, 0xa5, sizeof(expected));
+         }
+         memset(scratch, 0xa5, sizeof(fronts));
+         if (pass == 2)
+         {
+            int16_t canonical[frames * AUDIO_PIPE_CANON_CHANNELS] = {0};
+            for (f = 0; f < frames; f++)
+               memcpy(canonical + f * AUDIO_PIPE_CANON_CHANNELS, input + f * 6, 6 * sizeof(int16_t));
+            audio_driver_pipeline_render(st, canonical, frames, AUDIO_LAYOUT_5POINT1, 0);
+         }
+         else
+            audio_driver_sample_batch_multi_int16(input, frames, 6, AUDIO_LAYOUT_5POINT1);
+         CHECK(cap_frames == frames && !memcmp(cap, expected, sizeof(expected)),
+               "PCM headphone output changed");
+         CHECK(!memcmp(&reference, &st->binaural, sizeof(reference)), "PCM headphone state");
+         CHECK(st->pause_hist_fill == frames, "PCM headphone history length");
+         for (f = 0; f < frames * 2; f++)
+            CHECK(st->pause_hist[f] == fronts[f] / 32768.0f, "PCM headphone history");
+         if (float_device)
+            for (f = 0; f < sizeof(expected); f++)
+               if (((uint8_t*)st->output_samples_buf)[f] != 0xa5)
+               {
+                  CHECK(0, "PCM headphone fronts widened into scratch");
+                  break;
+               }
+         for (f = 0; f < sizeof(fronts); f++)
+            if (scratch[f] != 0xa5)
+            {
+               CHECK(0, "PCM headphone fronts staged");
+               break;
+            }
+      }
+   }
+}
+
 /* Headphones: a stereo device with the virtual surround on. The
  * binaural stage renders a 5.1 to two ears, and that 5.1 was always
  * the upmix's guess - the stereo widened, its rears a copy of its
@@ -917,12 +1051,7 @@ static void virtual_surround_case(void)
    /* The virtual 5.1, as audio_driver_init stands it up. */
    {
       size_t up_frames = st->output_samples_buf_length / (2 * sizeof(float));
-      st->virt_buf     = (float*)malloc(up_frames * 6 * sizeof(float));
-      free(st->upmix_buf);
-      free(st->upmix_i16);
-      st->upmix_buf    = (float*)malloc(up_frames * 2 * sizeof(float));
-      st->upmix_i16    = (int16_t*)malloc(up_frames * 6 * sizeof(int16_t));
-      CHECK(st->virt_buf && st->upmix_buf && st->upmix_i16, "no room for the virtual 5.1");
+      CHECK(!st->upmix_buf && !st->upmix_i16, "headphones allocated upmix scratch");
       CHECK(audio_upmix_init(&st->upmix, AUDIO_LAYOUT_5POINT1, 48000), "upmix");
       CHECK(audio_binaural_init(&st->binaural, AUDIO_LAYOUT_5POINT1, 48000), "binaural");
       st->virtualize   = true;
@@ -948,10 +1077,18 @@ static void virtual_surround_case(void)
 
    audio_driver_sample_batch_multi_float(inf, 735, 6, AUDIO_LAYOUT_5POINT1);
 
-   /* virt_buf holds the 5.1 the binaural stage was handed for the
-    * last write. */
-   front_energy = tone_energy(st->virt_buf, 700, 6, 0, tone_hz[4]);
-   rear_energy  = tone_energy(st->virt_buf, 700, 6, 4, tone_hz[4]);
+   /* Read the virtual speakers in time order from the renderer's ring. */
+   {
+      float pair[2 * AUDIO_BINAURAL_MAX_DELAY];
+      for (f = 0; f < AUDIO_BINAURAL_MAX_DELAY; f++)
+      {
+         unsigned at = (st->binaural.at + f) % AUDIO_BINAURAL_MAX_DELAY;
+         pair[2 * f] = st->binaural.delay[0][at];
+         pair[2 * f + 1] = st->binaural.delay[4][at];
+      }
+      front_energy = tone_energy(pair, AUDIO_BINAURAL_MAX_DELAY, 2, 0, tone_hz[4]);
+      rear_energy  = tone_energy(pair, AUDIO_BINAURAL_MAX_DELAY, 2, 1, tone_hz[4]);
+   }
    printf("      the virtual 5.1: front left %.4f, back left %.4f, at the rear's frequency\n",
          front_energy, rear_energy);
    CHECK(rear_energy > 0.01,
@@ -960,6 +1097,136 @@ static void virtual_surround_case(void)
          "the virtual front holds %.4f of a rear-only sound against %.4f behind: the rears were invented from a fold, not carried",
          front_energy, rear_energy);
    free(inf);
+}
+
+static void float_fold_rounding_case(void)
+{
+   const float input[] = {
+      -0.5f / 32768, 0.5f / 32768, -1.5f / 32768, 1.5f / 32768,
+      -32767.5f / 32768, 32767.5f / 32768, -2.0f, 2.0f
+   };
+   const int16_t expected[] = { -1, 1, -2, 2, -32768, 32767, -32768, 32767 };
+   int16_t out[16];
+   unsigned j;
+   audio_downmix_f32_to_s16(out, input, 8, AUDIO_SPEAKER_FRONT_CENTER, 1);
+   for (j = 0; j < 8; j++)
+      CHECK(out[2 * j] == expected[j] && out[2 * j + 1] == expected[j],
+            "mono fold rounding at frame %u", j);
+}
+
+/* A one-frame call always takes the scalar tail. Compare it with
+ * paired frames for every speaker mask, including odd channel counts. */
+static void pcm_fold_case(void)
+{
+   int16_t input[5 * AUDIO_PIPE_CANON_CHANNELS], packed[10], scalar[10];
+   unsigned layout, j;
+   for (layout = 1; layout < (1u << AUDIO_PIPE_CANON_CHANNELS); layout++)
+   {
+      unsigned channels = audio_layout_channels(layout);
+      for (j = 0; j < channels * 5; j++)
+         input[j] = j < channels ? INT16_MIN : j < channels * 2 ? INT16_MAX
+               : (int16_t)(j * 9193u + layout);
+      audio_downmix_s16(packed, input, 5, layout, channels);
+      for (j = 0; j < 5; j++)
+         audio_downmix_s16(scalar + 2 * j, input + channels * j, 1, layout, channels);
+      CHECK(!memcmp(packed, scalar, sizeof(packed)), "PCM fold mask=%x", layout);
+   }
+}
+
+static void mono_pcm_fold_case(void)
+{
+   int16_t input[256], pcm[512], reverse[512];
+   float scaled[512], backwards[512];
+   unsigned base, i;
+   for (base = 0; base < 65536; base += 256)
+   {
+      for (i = 0; i < 256; i++)
+         input[i] = (int16_t)((int)(base + i) - 32768);
+      audio_downmix_s16(pcm, input, 256, AUDIO_SPEAKER_FRONT_CENTER, 1);
+      audio_downmix_s16_to_float(scaled, input, 256, AUDIO_SPEAKER_FRONT_CENTER, 1, 1.25f);
+      audio_downmix_rewind(reverse, false, input, false, 256, AUDIO_SPEAKER_FRONT_CENTER, 1);
+      audio_downmix_rewind(backwards, true, input, false, 256, AUDIO_SPEAKER_FRONT_CENTER, 1);
+      for (i = 0; i < 512; i++)
+      {
+         int16_t v = input[i / 2], r = input[255 - i / 2];
+         CHECK(pcm[i] == v && scaled[i] == v * (1.25f / 32768.0f) &&
+               reverse[i] == r && backwards[i] == r / 32768.0f,
+               "mono PCM fold at %u", base + i / 2);
+      }
+   }
+}
+
+static void stereo_lfe_pcm_fold_case(void)
+{
+   const unsigned layout = AUDIO_LAYOUT_STEREO | AUDIO_SPEAKER_LOW_FREQUENCY;
+   int16_t input[768], pcm[512], reverse[512];
+   float scaled[512], backwards[512];
+   unsigned base, i;
+   for (base = 0; base < 65536; base += 256)
+   {
+      for (i = 0; i < 256; i++)
+      {
+         int v = (int)(base + i) - 32768;
+         input[3 * i]     = (int16_t)v;
+         input[3 * i + 1] = (int16_t)(-1 - v);
+         input[3 * i + 2] = (i & 1) ? 32767 : -32768;
+      }
+      audio_downmix_s16(pcm, input, 256, layout, 3);
+      audio_downmix_s16_to_float(scaled, input, 256, layout, 3, 1.25f);
+      audio_downmix_rewind(reverse, false, input, false, 256, layout, 3);
+      audio_downmix_rewind(backwards, true, input, false, 256, layout, 3);
+      for (i = 0; i < 512; i++)
+      {
+         int16_t v = input[3 * (i / 2) + i % 2];
+         unsigned r = 2 * (255 - i / 2) + i % 2;
+         CHECK(pcm[i] == v && scaled[i] == v * (1.25f / 32768.0f) &&
+               reverse[r] == v && backwards[r] == v / 32768.0f,
+               "2.1 PCM fold at %u", base + i / 2);
+      }
+   }
+}
+
+static void wide_fold_case(void)
+{
+   const unsigned layouts[] = { AUDIO_LAYOUT_QUAD, AUDIO_LAYOUT_5POINT1,
+      AUDIO_LAYOUT_7POINT1, AUDIO_SPEAKER_FRONT_CENTER,
+      AUDIO_LAYOUT_STEREO | AUDIO_SPEAKER_LOW_FREQUENCY };
+   enum { stride = AUDIO_PIPE_CANON_CHANNELS };
+   float input[17 * 8];
+   int16_t pcm[17 * 8];
+   union { float f[17 * stride + 2]; int16_t i[17 * stride + 2]; } out, packed, ref;
+   unsigned l, mode, n, j;
+   for (j = 0; j < 17 * 8; j++)
+   {
+      pcm[j] = (int16_t)(j * 9193);
+      input[j] = pcm[j] / 16384.0f;
+   }
+   for (l = 0; l < ARRAY_SIZE(layouts); l++)
+      for (mode = 0; mode < 4; mode++)
+         for (n = 0; n <= 17; n++)
+         {
+            unsigned layout = layouts[l], channels = audio_layout_channels(layout);
+            size_t bytes = mode & 1 ? sizeof(float) : sizeof(int16_t);
+            memset(&out, 0xa5, sizeof(out));
+            memset(&ref, 0xa5, sizeof(ref));
+            memset((char*)&ref + bytes, 0, n * stride * bytes);
+            if (mode == 0)
+               audio_downmix_s16(packed.i, pcm, n, layout, channels);
+            else if (mode == 1)
+               audio_downmix_s16_to_float(packed.f, pcm, n, layout, channels, 1.0f);
+            else if (mode == 2)
+               audio_downmix_f32_to_s16(packed.i, input, n, layout, channels);
+            else
+               audio_downmix_f32(packed.f, input, n, layout, channels);
+            for (j = 0; j < n; j++)
+               memcpy((char*)&ref + (1 + j * stride) * bytes,
+                     (char*)&packed + j * 2 * bytes, 2 * bytes);
+            audio_downmix_wide((char*)&out + bytes, mode & 1,
+                  mode & 2 ? (void*)input : (void*)pcm, !!(mode & 2),
+                  n, layout, channels, stride);
+            CHECK(!memcmp(&out, &ref, sizeof(out)),
+                  "wide fold channels=%u mode=%u frames=%u", channels, mode, n);
+         }
 }
 
 static void fold_case(void)
@@ -1313,6 +1580,20 @@ static void stereo_ring_fold_case(bool source_float, bool ring_float,
       ini[f] = (int16_t)((int)(f * 7919 % 65536) - 32768);
       inf[f] = ini[f] / 20000.0f;
    }
+   /* Conversion after the fold must keep the bulk converter's rounding,
+    * saturation and NaN result for both vector pairs and the odd tail. */
+   if (source_float && !ring_float)
+   {
+      static const uint32_t bits[] = {
+         0x37800000u, 0xb7800000u, 0x7f800000u, 0xff800000u, 0x7fc00000u
+      };
+      for (f = 0; f < sizeof(bits) / sizeof(bits[0]); f++)
+      {
+         memset(inf + f * 6, 0, 6 * sizeof(float));
+         memcpy(inf + f * 6, &bits[f], sizeof(float));
+      }
+      memmove(inf + (frames - 1) * 6, inf, 6 * sizeof(float));
+   }
    audio_downmix_s16(fi, ini, frames, AUDIO_LAYOUT_5POINT1, 6);
    audio_downmix_f32(ff, inf, frames, AUDIO_LAYOUT_5POINT1, 6);
    if (source_float == ring_float)
@@ -1415,11 +1696,447 @@ static void full_wide_ring_case(bool floating)
 
 }
 
+static const void *expected_packed;
+static ssize_t packed_write(void *d, const void *buf, size_t size)
+{
+   CHECK(buf == expected_packed, "packed PCM was reinterleaved");
+   return dev_write(d, buf, size);
+}
+
+static int16_t packed_lend[3 * 8];
+static size_t packed_retried;
+
+static size_t packed_begin(void *d, size_t size, void **region)
+{
+   (void)d;
+   *region = packed_lend;
+   return MIN(size, 3 * dev_channels * sizeof(int16_t));
+}
+
+static ssize_t packed_end(void *d, size_t size)
+{
+   (void)d;
+   CHECK(size >= 3 && !memcmp(packed_lend, expected_packed, size), "packed lend contents");
+   memset(packed_lend, 0, sizeof(packed_lend));
+   return 3;
+}
+
+static ssize_t packed_retry(void *d, const void *buf, size_t size)
+{
+   (void)d;
+   CHECK(buf == (const uint8_t*)expected_packed + 3, "packed retry offset");
+   packed_retried += size;
+   return (ssize_t)size;
+}
+
+static void check_packed_pcm_identity(void)
+{
+   static const struct { unsigned source, device; } routes[] = {
+      { AUDIO_LAYOUT_QUAD, AUDIO_LAYOUT_QUAD },
+      { AUDIO_LAYOUT_5POINT1, AUDIO_LAYOUT_5POINT1 },
+      { AUDIO_LAYOUT_5POINT1_SURROUND, AUDIO_LAYOUT_5POINT1_SURROUND },
+      { AUDIO_LAYOUT_7POINT1, AUDIO_LAYOUT_7POINT1 },
+      { AUDIO_LAYOUT_5POINT1, AUDIO_LAYOUT_5POINT1_SURROUND },
+      { AUDIO_LAYOUT_5POINT1_SURROUND, AUDIO_LAYOUT_5POINT1 }
+   };
+   static audio_driver_t driver;
+   audio_driver_state_t *st = &audio_driver_st;
+   int16_t input[257 * 8], fronts[257 * 2], scratch[257 * 8];
+   size_t i, pass;
+   for (i = 0; i < ARRAY_SIZE(input); i++)
+      input[i] = (int16_t)((int)(i * 997 % 65536) - 32768);
+   for (pass = 0; pass < 2 * ARRAY_SIZE(routes); pass++)
+   {
+      unsigned ch = audio_layout_channels(routes[pass / 2].source);
+      audio_upmix_t reference;
+      CHECK(up(false, routes[pass / 2].device, false), "packed PCM stand-up");
+      driver = scripted;
+      driver.write = packed_write;
+      st->current_audio = &driver;
+      st->input = 48000;
+      st->src_ratio_orig = st->src_ratio_curr = 1.0;
+      if (pass & 1)
+      {
+         config_get_ptr()->bools.audio_fastpath_s16 = true;
+         st->resampler_data_int16 = audio_driver_int16_resampler_new(st);
+         st->resampler_int16_process = sinc_resampler_int16_process;
+         st->resampler_int16_free = sinc_resampler_int16_free;
+         st->resampler_int16_reset = sinc_resampler_int16_reset;
+         snap_pause(false);
+         CHECK(audio_driver_mixer_use_s16(false), "packed integer path unavailable");
+      }
+      reference = st->upmix;
+      for (i = 0; i < 257; i++)
+         memcpy(fronts + 2 * i, input + ch * i, 2 * sizeof(int16_t));
+      if (ch > 4)
+         audio_upmix_process_s16(&reference, scratch, fronts, 257);
+      st->pause_hist_pos = AUDIO_PAUSE_HIST_FRAMES - 17;
+      memset(st->multi_fold, 0xa5, sizeof(fronts));
+      expected_packed = input;
+      audio_driver_sample_batch_multi_int16(input, 257, ch, routes[pass / 2].source);
+      CHECK(cap_frames == 257, "packed PCM frame count");
+      CHECK(st->pause_hist_pos == 240 && st->pause_hist_fill == 257, "packed history cursor");
+      for (i = 0; i < sizeof(fronts); i++)
+         if (((uint8_t*)st->multi_fold)[i] != 0xa5)
+         {
+            CHECK(0, "packed PCM staged fronts");
+            break;
+         }
+      for (i = 0; i < ARRAY_SIZE(fronts); i++)
+      {
+         size_t pos = (2 * (AUDIO_PAUSE_HIST_FRAMES - 17) + i) % (2 * AUDIO_PAUSE_HIST_FRAMES);
+         CHECK(st->pause_hist[pos] == fronts[i] / 32768.0f, "packed PCM history");
+      }
+      CHECK(reference.lfe_state_q30 == st->upmix.lfe_state_q30, "packed PCM bass history");
+      for (i = 0; i < cap_frames * ch; i++)
+         if (cap[i] != input[i] / 32768.0f)
+         {
+            CHECK(0, "packed PCM mismatch at %u", (unsigned)i);
+            break;
+         }
+      /* Reject the suffix in the middle of the second PCM sample. */
+      driver.write_begin = packed_begin;
+      driver.write_end = packed_end;
+      driver.write = packed_retry;
+      driver.lend_complete = false;
+      packed_retried = 0;
+      audio_driver_sample_batch_multi_int16(input, 257, ch, routes[pass / 2].source);
+      CHECK(packed_retried == 257 * ch * sizeof(int16_t) - 3, "packed retry length");
+      st->current_audio = &scripted;
+   }
+   expected_packed = NULL;
+}
+
+static void remapped_pcm_identity_case(void)
+{
+   enum { frames = 67 };
+   static const struct { unsigned source, device; } routes[] = {
+      { AUDIO_LAYOUT_QUAD, AUDIO_LAYOUT_5POINT1 },
+      { AUDIO_LAYOUT_5POINT1_SURROUND, AUDIO_LAYOUT_7POINT1 },
+      { AUDIO_LAYOUT_7POINT1, AUDIO_LAYOUT_QUAD },
+      { AUDIO_LAYOUT_7POINT1, AUDIO_LAYOUT_5POINT1 },
+      { 0x407u, AUDIO_LAYOUT_5POINT1_SURROUND }
+   };
+   audio_driver_state_t *st = &audio_driver_st;
+   int16_t input[frames * 8], fronts[frames * 2], extra[frames * 6];
+   static audio_driver_t driver;
+   float expected[frames * 8];
+   size_t i, mode;
+   for (i = 0; i < ARRAY_SIZE(input); i++)
+      input[i] = (int16_t)((int)(i * 997 % 65536) - 32768);
+   for (mode = 0; mode < ARRAY_SIZE(routes) * 4; mode++)
+   {
+      unsigned src = routes[mode / 4].source, dst = routes[mode / 4].device;
+      unsigned ch = audio_layout_channels(src);
+      bool floating = (mode & 1) != 0;
+      bool canonical = (mode & 2) != 0;
+      uint8_t *scratch;
+      audio_upmix_t reference;
+      for (i = 0; i < frames; i++)
+      {
+         memcpy(fronts + 2 * i, input + ch * i, 2 * sizeof(int16_t));
+         memcpy(extra + (ch - 2) * i, input + ch * i + 2, (ch - 2) * sizeof(int16_t));
+      }
+      CHECK(up(false, dst, floating), "remap reference stand-up");
+      st->extra.channels = ch - 2;
+      st->extra.positions = src & ~AUDIO_LAYOUT_STEREO;
+      st->extra.read_i = extra;
+      st->extra.read_int16 = true;
+      st->extra.out_frames = frames;
+      audio_driver_write_frames(st, &scripted, fronts, frames, false, false);
+      reference = st->upmix;
+      CHECK(cap_frames == frames, "remap reference length");
+      memcpy(expected, cap, frames * dev_channels * sizeof(float));
+      CHECK(canonical ? pipe_up_layout(false, floating, dst) : up(false, dst, floating),
+            "remap stand-up");
+      driver = *st->current_audio;
+      driver.write_begin = short_lend_begin;
+      driver.write_end = short_lend_end;
+      driver.lend_complete = true;
+      st->current_audio = &driver;
+      st->input = 48000;
+      st->src_ratio_orig = st->src_ratio_curr = 1.0;
+      scratch = canonical ? st->pipe_scratch : (uint8_t*)st->multi_fold;
+      memset(scratch, 0xa5, sizeof(fronts));
+      if (canonical)
+      {
+         int16_t wide[frames * AUDIO_PIPE_CANON_CHANNELS] = {0};
+         unsigned bit, c = 0;
+         st->pipe_float = false;
+         st->pipe_frame_bytes = AUDIO_PIPE_CANON_CHANNELS * sizeof(int16_t);
+         for (bit = 0; bit < AUDIO_PIPE_CANON_CHANNELS; bit++)
+            if (src & (1u << bit))
+            {
+               for (i = 0; i < frames; i++)
+                  wide[i * AUDIO_PIPE_CANON_CHANNELS + bit] = input[i * ch + c];
+               c++;
+            }
+         audio_driver_pipeline_render(st, wide, frames, src, 0);
+      }
+      else
+         audio_driver_sample_batch_multi_int16(input, frames, ch, src);
+      CHECK(cap_frames == frames && !memcmp(cap, expected, frames * dev_channels * sizeof(float)),
+            "remapped PCM output changed at mode %u", (unsigned)mode);
+      CHECK(st->upmix.lfe_state == reference.lfe_state &&
+            st->upmix.lfe_state_q30 == reference.lfe_state_q30, "remapped bass history");
+      for (i = 0; i < sizeof(fronts); i++)
+         if (scratch[i] != 0xa5)
+         {
+            CHECK(0, "remapped fronts staged at mode %u", (unsigned)mode);
+            break;
+         }
+   }
+}
+
+static void check_muted_fronts(void)
+{
+   audio_driver_state_t *st = &audio_driver_st;
+   struct resampler_data src = {0};
+   float wide[9 * 6], out[16];
+   int16_t pcm[9 * 6];
+   unsigned pass, i;
+   CHECK(up(true, AUDIO_LAYOUT_STEREO, true), "muted fronts stand-up");
+   for (i = 0; i < ARRAY_SIZE(wide); i++)
+   {
+      pcm[i] = (int16_t)(i * 1103 - 29000);
+      wide[i] = pcm[i] / 32768.0f;
+   }
+   for (pass = 0; pass < 4; pass++)
+   {
+      bool sanitized;
+      size_t frames;
+      unsigned mute = pass < 2 ? 3 : 10;
+      st->pause_mute_frames = mute;
+      st->fade_in_frames = 2;
+      for (i = 0; i < 16; i++)
+         out[i] = 9.0f;
+      frames = audio_driver_flush_produce(st, &src, pass & 1 ? NULL : wide,
+            pass & 1 ? pcm : NULL, 6, 2.0f, 1, 8, out, true,
+            AUDIO_FLAG_USE_FLOAT, &sanitized, NULL);
+      CHECK(frames == 8, "muted fronts frame count");
+      for (i = 0; i < 16 && i < mute * 2; i++)
+         CHECK(out[i] == 9.0f, "muted front gathered");
+      audio_driver_flush_finish(st, out, 8, sanitized, AUDIO_FLAG_USE_FLOAT);
+      for (i = 0; i < 16; i++)
+      {
+         float v = wide[(1 + i / 2) * 6 + i % 2] * 2.0f;
+         float expected = i < mute * 2 ? 0.0f : MAX(-1.0f, MIN(v, 1.0f));
+         CHECK(out[i] == expected, "muted front output");
+      }
+      CHECK(!st->fade_in_frames && st->pause_mute_frames == (mute > 8 ? mute - 8 : 0),
+            "muted front ramp timing");
+   }
+}
+
+static void enable_integer_pcm(audio_driver_state_t *st)
+{
+   config_get_ptr()->bools.audio_fastpath_s16 = true;
+   st->resampler_data_int16 = audio_driver_int16_resampler_new(st);
+   st->resampler_int16_process = sinc_resampler_int16_process;
+   st->resampler_int16_free = sinc_resampler_int16_free;
+   st->resampler_int16_reset = sinc_resampler_int16_reset;
+   snap_pause(false);
+   CHECK(audio_driver_mixer_use_s16(false), "integer PCM unity unavailable");
+}
+
+static void check_wide_pcm_destination(void)
+{
+   static const float gains[] = {1.0f, 0.75f, 2.0f, 0.0f};
+   static audio_driver_t driver;
+   audio_driver_state_t *st = &audio_driver_st;
+   int16_t input[33 * 6], expected[66], scratch[66];
+   unsigned i, pass;
+   for (i = 0; i < ARRAY_SIZE(input); i++)
+      input[i] = (int16_t)(i * 997 - 32768);
+   for (pass = 0; pass < 2 * ARRAY_SIZE(gains); pass++)
+   {
+      struct audio_front_view view;
+      float gain = gains[pass / 2];
+      CHECK(up(false, AUDIO_LAYOUT_STEREO, false), "PCM destination stand-up");
+      enable_integer_pcm(st);
+      driver = scripted;
+      if (pass & 1)
+      {
+         driver.write_begin = short_lend_begin;
+         driver.write_end = short_lend_end;
+         driver.lend_complete = true;
+      }
+      st->current_audio = &driver;
+      st->input = 48000;
+      st->src_ratio_orig = st->src_ratio_curr = 1.0;
+      st->volume_gain = gain;
+      st->pause_mute_frames = 3;
+      memset(scratch, 0xa5, sizeof(scratch));
+      memset(st->output_samples_int16, 0x5a, sizeof(scratch));
+      audio_driver_render_fronts(&view, scratch, input, 6);
+      audio_driver_flush_view(st, 1.0f, scratch, 66, false, false, false, &view);
+      CHECK(cap_frames == 33, "PCM destination frame count");
+      for (i = 0; i < 66; i++)
+         expected[i] = i < 6 ? 0 : input[i / 2 * 6 + i % 2];
+      audio_driver_gain_s16(expected, expected, 66, gain);
+      for (i = 0; i < 66; i++)
+      {
+         CHECK(scratch[i] == (int16_t)0xa5a5, "PCM fronts staged");
+         if (pass & 1)
+            CHECK(st->output_samples_int16[i] == 0x5a5a, "PCM lend staged");
+         if (cap_frames == 33)
+            CHECK(cap[i] == expected[i] / 32768.0f, "PCM destination sample");
+      }
+   }
+}
+
+static void check_wide_pcm_unity(void)
+{
+   audio_driver_state_t *st = &audio_driver_st;
+   static const float gains[] = {1.0f, 0.75f, 2.0f};
+   static audio_driver_t driver;
+   int16_t input[257 * 6];
+   size_t i, pass;
+   for (i = 0; i < ARRAY_SIZE(input); i++)
+      input[i] = (int16_t)((int)(i * 997 % 65536) - 32768);
+   for (pass = 0; pass < 2 * ARRAY_SIZE(gains); pass++)
+   {
+      float gain = gains[pass / 2];
+      CHECK(up(false, AUDIO_LAYOUT_5POINT1, true), "PCM unity stand-up");
+      if (pass & 1)
+         enable_integer_pcm(st);
+      driver = scripted;
+      driver.write_begin = short_lend_begin;
+      driver.write_end = short_lend_end;
+      driver.lend_complete = true;
+      st->current_audio = &driver;
+      st->input = 48000;
+      st->src_ratio_orig = st->src_ratio_curr = 1.0;
+      st->volume_gain = gain;
+      memset(st->output_samples_buf, 0xa5, 257 * 2 * sizeof(float));
+      memset(st->multi_fold, 0xa5, 257 * 2 * sizeof(int16_t));
+      audio_driver_sample_batch_multi_int16(input, 257, 6, AUDIO_LAYOUT_5POINT1);
+      CHECK(cap_frames == 257, "PCM unity frame count");
+      if (gain == 1.0f)
+      {
+         audio_upmix_t reference;
+         float front[257 * 2], surround[257 * 6];
+         CHECK(audio_upmix_init(&reference, AUDIO_LAYOUT_5POINT1, 48000), "PCM bass reference");
+         for (i = 0; i < ARRAY_SIZE(front); i++)
+            front[i] = input[i / 2 * 6 + i % 2] / 32768.0f;
+         audio_upmix_process(&reference, surround, front, 257);
+         CHECK(st->upmix.lfe_state == reference.lfe_state && !st->upmix.lfe_state_q30,
+               "PCM float lends changed bass history");
+      }
+      if (gain == 1.0f)
+         for (i = 0; i < 257 * 2 * sizeof(float); i++)
+            if (((uint8_t*)st->output_samples_buf)[i] != 0xa5)
+            {
+               CHECK(0, "packed PCM widened into stereo scratch");
+               break;
+            }
+      for (i = 0; i < 257 * 2 * sizeof(int16_t); i++)
+         if (((uint8_t*)st->multi_fold)[i] != 0xa5)
+         {
+            CHECK(0, "PCM unity staged fronts at gain %f", gain);
+            break;
+         }
+      for (i = 0; i < cap_frames * 6; i++)
+      {
+         float v = input[i] / 32768.0f;
+         if (i % 6 < 2) v *= gain;
+         if (v > 1.0f) v = 1.0f;
+         if (v < -1.0f) v = -1.0f;
+         if (cap[i] != v)
+         {
+            CHECK(0, "PCM unity mismatch at %u, gain %f", (unsigned)i, gain);
+            break;
+         }
+      }
+   }
+}
+
+#ifdef AUDIO_MIX_HAVE_AVX2_TARGET
+static void check_wide_float_gain(void)
+{
+   audio_driver_state_t *st = &audio_driver_st;
+   unsigned (*saved)(float *, const float *, unsigned, float) = audio_driver_scale_clamp;
+   float input[257 * 6], scaled[257 * 6], expected[512 * 6];
+   static const unsigned counts[] = {257, 257, 63, 64, 65};
+   unsigned (*saved_wide)(float *, const float *, unsigned) = audio_driver_wide_clamp;
+   bool saved_gather = audio_driver_gather_avx2;
+   bool saved_clamp = audio_clamp_simd_enabled;
+   bool saved_upmix = audio_upmix_simd_enabled;
+   size_t i, n, pass;
+   for (i = 0; i < ARRAY_SIZE(input); i++)
+   {
+      input[i] = ((int)(i % 101) - 50) / 32.0f;
+      scaled[i] = i % 6 < 2 ? input[i] * 0.75f : input[i];
+   }
+   for (pass = 0; pass < ARRAY_SIZE(counts); pass++)
+   {
+      unsigned frames = counts[pass];
+      CHECK(up(true, AUDIO_LAYOUT_5POINT1, true), "float gain stand-up");
+#if defined(__GNUC__) || defined(__clang__)
+      if (pass >= 2 && __builtin_cpu_supports("avx2"))
+      {
+         audio_upmix_simd_enabled = true;
+         audio_clamp_simd_enabled = true;
+         audio_driver_gather_avx2 = true;
+         audio_driver_wide_clamp = audio_driver_clamp_avx2;
+      }
+#endif
+      if (pass)
+      {
+         st->input = 48000;
+         st->src_ratio_orig = st->src_ratio_curr = 1.0;
+      }
+      st->volume_gain = 0.75f;
+      audio_driver_scale_clamp = audio_driver_scale_clamp_sse2;
+      memset(st->multi_fold, 0xa5, sizeof(float) * frames * 2);
+      audio_driver_sample_batch_multi_float(input, frames, 6, AUDIO_LAYOUT_5POINT1);
+      for (i = 0; i < sizeof(float) * frames * 2; i++)
+         if (((uint8_t*)st->multi_fold)[i] != 0xa5)
+         {
+            CHECK(0, "wide float gain staged fronts (unity %u)", (unsigned)pass);
+            break;
+         }
+      n = cap_frames;
+      CHECK(n && n <= ARRAY_SIZE(expected) / 6, "float gain output size");
+      if (!n || n > ARRAY_SIZE(expected) / 6) continue;
+      memcpy(expected, cap, n * 6 * sizeof(float));
+      /* Compare against a unity-gain batch with pre-scaled fronts. */
+      CHECK(up(true, AUDIO_LAYOUT_5POINT1, true), "float gain reference");
+      if (pass)
+      {
+         st->input = 48000;
+         st->src_ratio_orig = st->src_ratio_curr = 1.0;
+      }
+      audio_driver_gather_avx2 = false;
+      audio_driver_wide_clamp = NULL;
+      audio_driver_scale_clamp = NULL;
+      memset(st->multi_fold, 0xa5, sizeof(float) * frames * 2);
+      memset(st->output_samples_buf, 0xa5, sizeof(float) * frames * 2);
+      audio_driver_sample_batch_multi_float(scaled, frames, 6, AUDIO_LAYOUT_5POINT1);
+      for (i = 0; i < sizeof(float) * frames * 2; i++)
+         if (((uint8_t*)st->multi_fold)[i] != 0xa5 ||
+               (pass && ((uint8_t*)st->output_samples_buf)[i] != 0xa5))
+         {
+            CHECK(0, "wide unity gain used redundant scratch (unity rate %u)", (unsigned)pass);
+            break;
+         }
+      CHECK(n == cap_frames && !memcmp(cap, expected, n * 6 * sizeof(float)),
+            "wide float gain changed samples at %u frames", frames);
+   }
+   audio_upmix_simd_enabled = saved_upmix;
+   audio_clamp_simd_enabled = saved_clamp;
+   audio_driver_gather_avx2 = saved_gather;
+   audio_driver_wide_clamp = saved_wide;
+   audio_driver_scale_clamp = saved;
+}
+#endif
+
 static bool record_gate_drop(void) { return true; }
 static void record_folded_playback_case(bool floating, uint32_t source_layout,
       uint32_t device_layout)
 {
    const size_t frames = 4099;
+   bool scaled = floating && source_layout == AUDIO_LAYOUT_5POINT1;
    unsigned channels = audio_layout_channels(source_layout);
    size_t i;
    audio_driver_state_t *st = &audio_driver_st;
@@ -1429,6 +2146,7 @@ static void record_folded_playback_case(bool floating, uint32_t source_layout,
    CHECK(input && input_f, "record fold allocation");
    if (!input || !input_f) goto end;
    CHECK(up(floating, device_layout, false), "record fold stand-up");
+   if (scaled) st->volume_gain = 0.5f;
    free(rec_cap); rec_cap = NULL; rec_cap_frames = rec_frames = 0;
    rs->driver = &rec_driver; rs->data = rs; rs->layout = source_layout;
    rs->channels = rec_channels = channels;
@@ -1437,6 +2155,7 @@ static void record_folded_playback_case(bool floating, uint32_t source_layout,
       input[i] = (int16_t)((int)(i * 37 % 20000) - 10000);
       input_f[i] = input[i] / 32768.0f;
    }
+   memset(st->multi_fold, 0xa5, st->multi_fold_frames * 2 * sizeof(float));
    if (floating)
    {
       audio_driver_sample_batch_multi_float(input_f, frames, channels, source_layout);
@@ -1444,6 +2163,13 @@ static void record_folded_playback_case(bool floating, uint32_t source_layout,
    }
    else
       audio_driver_sample_batch_multi_int16(input, frames, channels, source_layout);
+   if (channels == 6 && device_layout == AUDIO_LAYOUT_5POINT1)
+      for (i = 0; i < st->multi_fold_frames * 2 * sizeof(float); i++)
+         if (((uint8_t*)st->multi_fold)[i] != 0xa5)
+         {
+            CHECK(0, "classic fronts staged before float resampling");
+            break;
+         }
    CHECK(rec_frames == frames, "record fold lost or duplicated frames");
    if (rec_frames == frames)
       CHECK(!memcmp(rec_cap, input, frames * channels * sizeof(int16_t)),
@@ -1458,6 +2184,27 @@ static void record_folded_playback_case(bool floating, uint32_t source_layout,
       st->float_gate = NULL;
    }
    rs->driver = NULL; rs->data = NULL;
+   /* Recording must leave the entire source available for playback. */
+   if (device_layout == AUDIO_LAYOUT_5POINT1 && channels == 6)
+   {
+      size_t recorded_frames = cap_frames;
+      size_t bytes = recorded_frames * dev_channels * sizeof(*cap);
+      float *recorded = (float*)malloc(bytes);
+      CHECK(recorded && recorded_frames, "no playback while recording");
+      if (recorded && recorded_frames)
+      {
+         memcpy(recorded, cap, bytes);
+         CHECK(up(floating, device_layout, false), "playback reference stand-up");
+         if (scaled) st->volume_gain = 0.5f;
+         if (floating)
+            audio_driver_sample_batch_multi_float(input_f, frames, channels, source_layout);
+         else
+            audio_driver_sample_batch_multi_int16(input, frames, channels, source_layout);
+         CHECK(cap_frames == recorded_frames && !memcmp(recorded, cap, bytes),
+               "recording changed surround playback (float %d, layout %x)", floating, source_layout);
+      }
+      free(recorded);
+   }
 end:
    free(input_f); free(input);
 }
@@ -1709,6 +2456,276 @@ static size_t short_device_wait(void *data, size_t bytes)
    return bytes < limit ? bytes : limit;
 }
 
+static void pending_identity_case(bool wide)
+{
+   audio_driver_state_t *st = &audio_driver_st;
+   int16_t input[64 * AUDIO_PIPE_CANON_CHANNELS], expected[64 * 2];
+   unsigned f, channels = wide ? AUDIO_PIPE_CANON_CHANNELS : 2;
+   CHECK(pipe_up(false, false), "identity retry stand-up");
+   st->src_ratio_orig = st->src_ratio_curr = 1.0;
+   dev_layout = st->out_layout = AUDIO_LAYOUT_STEREO;
+   dev_channels = st->out_channels = 2;
+   st->pipe_channels = channels;
+   st->pipe_frame_bytes = channels * sizeof(int16_t);
+   scripted_threaded.write = short_device_write;
+   scripted_threaded.wait_writable = short_device_wait;
+   short_zero = short_no_room = short_fail = false;
+   memset(input, 0, sizeof(input));
+   for (f = 0; f < 64; f++)
+   {
+      input[f * channels] = expected[2 * f] = (int16_t)(f * 97);
+      input[f * channels + 1] = expected[2 * f + 1] = (int16_t)(-53 * (int)f);
+   }
+   audio_driver_pipeline_render(st, input, 64, AUDIO_LAYOUT_STEREO, 0);
+   CHECK(st->pipe_pending == st->pipe_scratch + (wide ? 31 * 4 : 0)
+         && st->pipe_pending_bytes == 33 * 4, "identity retry tail location");
+   memset(input, 0x5a, sizeof(input));
+   if (st->pipe_pending_bytes == 33 * 4)
+      CHECK(!memcmp(st->pipe_pending, expected + 62, 33 * 4), "retained identity samples");
+   audio_driver_pipeline_retry(st);
+   audio_driver_pipeline_retry(st);
+   CHECK(!st->pipe_pending_bytes && cap_frames == 64, "identity retry frame count");
+   if (cap_frames == 64)
+      for (f = 0; f < 128; f++)
+         CHECK(cap[f] == expected[f] / 32768.0f, "identity retry sample order");
+#ifdef HAVE_MENU
+   if (!wide)
+   {
+      memset(st->pipe_scratch, 0x5a, 64 * 4);
+      audio_driver_pipeline_render(st, audio_menu_silence_int16, 64,
+            AUDIO_LAYOUT_STEREO, 0);
+      CHECK(st->pipe_pending == (const uint8_t*)(audio_menu_silence_int16 + 62)
+            && st->pipe_pending_bytes == 33 * 4, "menu retry borrows static silence");
+      audio_driver_pipeline_retry(st);
+      audio_driver_pipeline_retry(st);
+      CHECK(!st->pipe_pending_bytes && cap_frames == 128, "menu retry frame count");
+      for (f = 0; f < 64 * 4; f++)
+         CHECK(st->pipe_scratch[f] == 0x5a, "menu retry staged silence");
+      if (cap_frames == 128)
+         for (f = 128; f < 256; f++)
+            CHECK(cap[f] == 0.0f, "menu retry silence changed");
+   }
+#endif
+}
+
+static ssize_t canonical_byte_retry(void *d, const void *buf, size_t size)
+{
+   (void)d;
+   CHECK(size == 5 * dev_channels * sizeof(int16_t) - 3 &&
+         !memcmp(buf, (const uint8_t*)expected_packed + 3, size),
+         "canonical retry lost a partial sample");
+   return (ssize_t)size;
+}
+
+#ifdef __SSE2__
+static void discrete_pack_case(void)
+{
+   static const uint32_t layouts[] = { AUDIO_LAYOUT_QUAD, AUDIO_LAYOUT_5POINT1,
+      AUDIO_LAYOUT_5POINT1_SURROUND, AUDIO_LAYOUT_7POINT1 };
+   static audio_driver_state_t st;
+   uint64_t features = cpu_features_get();
+   unsigned saved = dev_channels, l, pass, i, n;
+   float front[40], extras[20 * 11], wide[20 * 8];
+   int16_t pcm[20 * 11], expected[20 * 8], actual[20 * 8];
+   audio_stage_upmix_src_t u = {0};
+   audio_driver_t driver = {0};
+   struct audio_record_source core = {0};
+   if (!(features & RETRO_SIMD_SSE2))
+      return;
+   driver.write_begin = packed_begin;
+   driver.write_end = packed_end;
+   driver.write = canonical_byte_retry;
+   u.floating = u.merge = true;
+   u.in = front;
+   u.front_stride = 2;
+   st.upmix_buf = wide;
+   st.upmix_i16 = actual;
+   st.upmix_frames = 20;
+   for (i = 0; i < ARRAY_SIZE(extras); i++)
+   {
+      pcm[i] = (int16_t)(i * 7919);
+      extras[i] = pcm[i] / 26000.0f;
+      if (i < ARRAY_SIZE(front))
+         front[i] = extras[i];
+   }
+   front[2] = 0.5f / 32768;
+   front[3] = -0.5f / 32768;
+   extras[3] = NAN;
+   extras[4] = INFINITY;
+   for (l = 0; l < ARRAY_SIZE(layouts); l++)
+   {
+      dev_channels = st.out_channels = audio_layout_channels(layouts[l]);
+      st.out_layout = core.layout = layouts[l];
+      st.extra.positions = core.layout & ~AUDIO_LAYOUT_STEREO;
+      st.extra.channels = dev_channels - 2;
+      audio_upmix_init(&st.upmix, core.layout, 48000);
+      for (pass = 0; pass < 12; pass++)
+      {
+         audio_upmix_init_simd(pass < 6 ? RETRO_SIMD_SSE2 : features);
+         if (pass == 0 || pass == 6)
+         {
+            unsigned last = dev_channels == 4 || core.layout == AUDIO_LAYOUT_5POINT1 ? 4 : 9;
+            core.data = pcm;
+            audio_upmix_init_simd(pass ? features : 0);
+            for (n = 0; n <= 17; n++)
+            {
+               actual[n * dev_channels] = 123;
+               audio_stage_canonical_s16(&st, actual, 1, n, &core);
+               CHECK(actual[n * dev_channels] == 123, "canonical output boundary");
+               for (i = 0; i < n * dev_channels; i++)
+               {
+                  unsigned slot = i % dev_channels;
+                  if (slot >= dev_channels - 2)
+                     slot += last - (dev_channels - 2);
+                  CHECK(actual[i] == pcm[(1 + i / dev_channels) * 11 + slot],
+                        "canonical device order");
+               }
+            }
+            audio_upmix_init_simd(pass ? features : RETRO_SIMD_SSE2);
+         }
+         st.extra.read_int16 = (pass & 1) != 0;
+         st.extra.read_i = pcm;
+         st.extra.read_f = extras;
+         core.borrow_extras = pass % 6 >= 2;
+         core.channels = pass % 6 >= 4 ? 11 : dev_channels;
+         core.floating = !st.extra.read_int16;
+         core.data = core.floating ? (const void*)extras : (const void*)pcm;
+         st.extra.render_source = core.borrow_extras ? &core : NULL;
+         for (n = 1; n <= 17; n++)
+         {
+            float bass;
+            st.upmix.lfe_state = 0.25f;
+            audio_stage_upmix_f32_s16(&st, expected, 1, n, &u);
+            bass = st.upmix.lfe_state;
+            st.upmix.lfe_state = 0.25f;
+            actual[n * dev_channels] = 123;
+            audio_stage_pack_discrete(&st, actual, 1, n, &u);
+            CHECK(!memcmp(actual, expected, n * dev_channels * sizeof(*actual))
+                  && actual[n * dev_channels] == 123 && st.upmix.lfe_state == bass,
+                  "direct surround samples and bass");
+         }
+         {
+            size_t bytes = 5 * dev_channels * sizeof(*actual);
+            float bass;
+            st.upmix.lfe_state = 0.25f;
+            audio_stage_upmix_f32_s16(&st, expected, 0, 5, &u);
+            bass = st.upmix.lfe_state;
+            st.upmix.lfe_state = 0.25f;
+            st.extra.out_frames = 5;
+            wide[0] = 42.0f;
+            expected_packed = expected;
+            CHECK(audio_driver_write_frames(&st, &driver, front, 5, true, false)
+                     == (ssize_t)bytes && wide[0] == 42.0f && st.upmix.lfe_state == bass,
+                  "direct surround retry repeated bass or staged float");
+            expected_packed = NULL;
+         }
+      }
+   }
+   dev_channels = saved;
+   audio_upmix_init_simd(features);
+}
+#endif
+
+static ssize_t canonical_short_end(void *d, size_t size)
+{
+   size_t fb = dev_channels * sizeof(int16_t);
+   ssize_t accepted = dev_write(d, packed_lend, cap_frames ? MIN(size, fb) : size);
+   memset(packed_lend, 0, sizeof(packed_lend));
+   return accepted;
+}
+
+static void pending_surround_pair_case(bool floating, bool float_device, uint32_t layout, uint32_t device)
+{
+   audio_driver_state_t *st = &audio_driver_st;
+   union { float f[65 * 11]; int16_t i[65 * 11]; } input;
+   unsigned f, c, channels = audio_layout_channels(layout);
+   if (!pipe_up_layout(floating, float_device, device))
+   {
+      CHECK(false, "surround pair retry stand-up");
+      return;
+   }
+   st->src_ratio_orig = st->src_ratio_curr = 1.0;
+   st->pipe_float = floating;
+   st->pipe_frame_bytes = 11 * (floating ? sizeof(float) : sizeof(int16_t));
+   memset(st->output_samples_buf, 0xa5, 65 * 2 * sizeof(float));
+   scripted_threaded.write = short_device_write;
+   scripted_threaded.wait_writable = short_device_wait;
+   if (!float_device)
+   {
+      scripted_threaded.write_begin = packed_begin;
+      scripted_threaded.write_end = canonical_short_end;
+      memset(st->upmix_i16, 0xa5, 65 * channels * sizeof(int16_t));
+      scripted_threaded.lend_complete = false;
+      scripted_threaded.lend_tail_readable = false;
+   }
+   short_zero = short_no_room = short_fail = false;
+   for (f = 0; f < 65 * 11; f++)
+   {
+      if (floating) input.f[f] = (f + 1) / 32768.0f;
+      else input.i[f] = (int16_t)(f + 1);
+   }
+   if (!float_device)
+   {
+      struct audio_record_source core = {0};
+      audio_driver_t driver = scripted_threaded;
+      int16_t expected[5 * 8], scratch[5 * 8];
+      size_t fb = channels * sizeof(int16_t);
+      core.data = input.i;
+      core.layout = layout;
+      driver.write_end = packed_end;
+      driver.write = canonical_byte_retry;
+      audio_stage_canonical_s16(st, expected, 0, 5, &core);
+      expected_packed = expected;
+      memset(scratch, 0xa5, sizeof(scratch));
+      CHECK(audio_driver_stage_write(st, &driver, audio_stage_canonical_s16,
+            &core, 5, fb, (uint8_t*)scratch, false) == (ssize_t)(5 * fb),
+            "canonical byte retry length");
+      expected_packed = NULL;
+   }
+   memset(st->pipe_scratch, 0xa5, 65 * 2 * sizeof(int16_t));
+   audio_driver_pipeline_render(st, &input, 65, layout, 0);
+   if (!floating)
+      for (f = 0; f < 65 * 2 * sizeof(int16_t); f++)
+         if (st->pipe_scratch[f] != 0xa5)
+         {
+            CHECK(0, "canonical PCM staged stereo fronts");
+            break;
+         }
+   CHECK(!st->extra.render_source && (channels == 4 || (!st->extra.in_i && !st->extra.in_f)),
+         "surround pair retained or packed the source");
+   if (!floating && float_device)
+      for (f = 0; f < 65 * 2 * sizeof(float); f++)
+         if (((uint8_t*)st->output_samples_buf)[f] != 0xa5)
+         {
+            CHECK(0, "canonical PCM widened into stereo scratch");
+            break;
+         }
+   /* The first three-frame lend and one frame of the second succeeded.
+    * Only the rejected suffix belongs in owned retry storage. */
+   if (!float_device)
+      for (f = 0; f < 4 * channels * sizeof(int16_t); f++)
+         if (((uint8_t*)st->upmix_i16)[f] != 0xa5)
+         {
+            CHECK(0, "canonical PCM copied committed frames");
+            break;
+         }
+   CHECK(st->pipe_pending_bytes != 0, "surround pair missed partial write");
+   memset(&input, 0, sizeof(input));
+   for (f = 0; f < 8 && st->pipe_pending_bytes; f++)
+      audio_driver_pipeline_retry(st);
+   CHECK(!st->pipe_pending_bytes && cap_frames == 65, "surround pair retry length");
+   if (cap_frames == 65)
+      for (f = 0; f < 65; f++)
+         for (c = 0; c < channels; c++)
+         {
+            unsigned slot = c;
+            if (c >= channels - 2)
+               slot = (channels == 4 || layout == AUDIO_LAYOUT_5POINT1 ? 4 : 9) + c - (channels - 2);
+            CHECK(cap[f * channels + c] == (f * 11 + slot + 1) / 32768.0f,
+                  "surround pair canonical channel order");
+         }
+}
+
 static void pending_output_case(bool floating, bool stereo)
 {
    union { float f[512 * 6]; int16_t i[512 * 6]; } input;
@@ -1753,6 +2770,9 @@ static void pending_output_case(bool floating, bool stereo)
          }
          CHECK(!st->pipe_pending_bytes, "pending output did not progress");
          audio_driver_pipeline_consume(st);
+         CHECK(!st->extra.render_source, "consumer retained a released ring span");
+         if (!stereo)
+            CHECK(!st->extra.in_i && !st->extra.in_f, "canonical 5.1 packed its input");
          if (partial)
          {
             const uint8_t *pointer = st->pipe_pending;
@@ -1844,20 +2864,286 @@ static void pending_lifecycle_case(bool floating)
    config_get_ptr()->bools.audio_sync = sync;
 }
 
+static void stereo_widen_blocks_case(void)
+{
+   static const unsigned counts[] = {255, 256, 257, 512, 515, 800};
+   static int16_t input[2 * 800 + 1];
+   static float output[800 * AUDIO_PIPE_CANON_CHANNELS + 2];
+   unsigned i, n, f, c;
+   for (i = 0; i < 1600; i++)
+      input[i + 1] = (int16_t)(i * 9193u);
+   for (n = 0; n < ARRAY_SIZE(counts); n++)
+   {
+      unsigned frames = counts[n];
+      for (i = 0; i < ARRAY_SIZE(output); i++)
+         output[i] = 2.0f;
+      audio_driver_pipe_widen_stereo(output + 1, input + 1, frames,
+            AUDIO_PIPE_CANON_CHANNELS, false, true);
+      for (f = 0; f < frames; f++)
+         for (c = 0; c < AUDIO_PIPE_CANON_CHANNELS; c++)
+         {
+            float expected = c < 2 ? input[1 + 2 * f + c] / 32768.0f : 0.0f;
+            CHECK(output[1 + f * AUDIO_PIPE_CANON_CHANNELS + c] == expected,
+                  "stereo widening changed frame %u channel %u", f, c);
+         }
+      CHECK(output[0] == 2.0f && output[1 + frames * AUDIO_PIPE_CANON_CHANNELS] == 2.0f,
+            "stereo widening overran %u frames", frames);
+   }
+}
+
+static void canonical_widen_case(void)
+{
+   static const unsigned layouts[] = { AUDIO_LAYOUT_STEREO, AUDIO_LAYOUT_QUAD, AUDIO_LAYOUT_5POINT1,
+      AUDIO_LAYOUT_5POINT1_SURROUND, AUDIO_LAYOUT_7POINT1,
+      AUDIO_LAYOUT_STEREO | AUDIO_SPEAKER_FRONT_CENTER,
+      AUDIO_LAYOUT_STEREO | AUDIO_SPEAKER_LOW_FREQUENCY,
+      AUDIO_LAYOUT_5POINT1 & ~AUDIO_SPEAKER_LOW_FREQUENCY,
+      AUDIO_LAYOUT_5POINT1_SURROUND & ~AUDIO_SPEAKER_LOW_FREQUENCY,
+      AUDIO_LAYOUT_7POINT1 & ~AUDIO_SPEAKER_LOW_FREQUENCY };
+   static const int16_t values[] = { INT16_MIN, INT16_MAX, -1, 0, 1, -32767, 12345 };
+   static audio_driver_state_t st;
+   int16_t input[6 * 8 + 1];
+   float output[5 * AUDIO_PIPE_CANON_CHANNELS];
+   unsigned l, round, i;
+   st.pipe_channels = AUDIO_PIPE_CANON_CHANNELS;
+   st.pipe_float = true;
+   st.pipe_frame_bytes = AUDIO_PIPE_CANON_CHANNELS * sizeof(float);
+   if (!retro_spsc_init(&st.pipe_ring, 256))
+   {
+      CHECK(false, "canonical float ring allocation");
+      return;
+   }
+   for (l = 0; l < sizeof(layouts) / sizeof(layouts[0]); l++)
+   {
+      unsigned slots[8], channels = 0;
+#if defined(__SSE2__) || defined(AUDIO_HAVE_NEON)
+      bool direct = audio_upmix_simd_enabled && layouts[l] != AUDIO_LAYOUT_STEREO;
+#ifndef __SSE2__
+      direct = direct && audio_layout_supported(layouts[l]);
+#endif
+#endif
+      for (i = 0; i < AUDIO_PIPE_CANON_CHANNELS; i++)
+         if (layouts[l] & (1u << i))
+            slots[channels++] = i;
+#if defined(__SSE2__) || defined(AUDIO_HAVE_NEON)
+      /* Stereo has its own writer. A rejected layout must not touch
+       * the reservation before the caller takes the fallback. */
+      for (i = 0; i < channels; i++)
+         input[1 + i] = (int16_t)(i + 1);
+      output[0] = output[AUDIO_PIPE_CANON_CHANNELS] = 2.0f;
+      CHECK(audio_upmix_widen_canonical(output, input + 1, 1, channels,
+               layouts[l]) == direct, "direct widening layout %x", layouts[l]);
+      CHECK(output[AUDIO_PIPE_CANON_CHANNELS] == 2.0f &&
+            (direct || output[0] == 2.0f), "direct widening crossed reservation");
+#endif
+      for (round = 0; round < 32; round++)
+      {
+         unsigned f;
+         for (i = 0; i < 6 * channels; i++)
+            input[1 + i] = values[(i + round) % (sizeof(values) / sizeof(values[0]))];
+         CHECK(audio_driver_pipe_write_mapped(&st, input + 1, 6, channels,
+                  layouts[l], slots, false) == sizeof(output), "canonical float write length");
+         CHECK(retro_spsc_read_avail(&st.pipe_ring) == sizeof(output),
+               "canonical float partial frame");
+         CHECK(retro_spsc_read(&st.pipe_ring, output, sizeof(output)) == sizeof(output),
+               "canonical float ring drain");
+         for (f = 0; f < 5; f++)
+         {
+            unsigned c = 0;
+            for (i = 0; i < AUDIO_PIPE_CANON_CHANNELS; i++)
+            {
+               float expected = layouts[l] & (1u << i)
+                     ? input[1 + f * channels + c++] / 32768.0f : 0.0f;
+               CHECK(output[f * AUDIO_PIPE_CANON_CHANNELS + i] == expected,
+                     "canonical float sample or padding changed");
+            }
+         }
+      }
+   }
+   retro_spsc_free(&st.pipe_ring);
+}
+
+static void packed_prefix_wrap_case(void)
+{
+   static audio_driver_state_t st;
+   retro_spsc_t *q = &st.pipe_ring;
+   const unsigned slots[] = {0, 1, 2, 3, 4, 5};
+   uint8_t input[2 * 6 * sizeof(float)];
+   uint8_t output[AUDIO_PIPE_CANON_CHANNELS * sizeof(float)];
+   unsigned floating, channels;
+   size_t i;
+   if (!retro_spsc_init(q, 256))
+   {
+      CHECK(false, "prefix wrap ring allocation");
+      return;
+   }
+   for (i = 0; i < sizeof(input); i++)
+      input[i] = (uint8_t)(i * 73 + 1);
+   st.pipe_channels = AUDIO_PIPE_CANON_CHANNELS;
+   for (floating = 0; floating < 2; floating++)
+   {
+      size_t sample = floating ? sizeof(float) : sizeof(int16_t);
+      size_t fb = sample * AUDIO_PIPE_CANON_CHANNELS;
+      st.pipe_float = floating != 0;
+      st.pipe_frame_bytes = fb;
+      for (channels = 2; channels <= 6; channels++)
+      {
+         size_t split;
+         for (split = 1; split < fb; split++)
+         {
+            size_t head = 2 * q->capacity - split;
+            size_t held = q->capacity - fb + 1;
+            unsigned layout = (1u << channels) - 1u;
+            retro_atomic_size_init(&q->head, head);
+            retro_atomic_size_init(&q->tail, head - held);
+            q->cached_head = head;
+            q->cached_tail = head - held;
+            CHECK(!audio_driver_pipe_write_mapped(&st, input, 2, channels,
+                     layout, slots, st.pipe_float) && retro_spsc_read_avail(q) == held,
+                  "prefix wrap published a partial frame");
+            retro_spsc_skip(q, 1);
+            CHECK(audio_driver_pipe_write_mapped(&st, input, 2, channels,
+                     layout, slots, st.pipe_float) == fb,
+                  "prefix wrap did not accept exactly one frame");
+            retro_spsc_skip(q, held - 1);
+            CHECK(retro_spsc_read(q, output, fb) == fb && !retro_spsc_read_avail(q),
+                  "prefix wrap drain");
+            for (i = 0; i < fb; i++)
+               CHECK(output[i] == (i < channels * sample ? input[i] : 0),
+                     "prefix split at %u changed byte %u", (unsigned)split, (unsigned)i);
+         }
+      }
+   }
+   retro_spsc_free(q);
+}
+
+static void stereo_narrow_wrap_case(void)
+{
+   static audio_driver_state_t st;
+   const unsigned slots[] = {0, 1};
+   float input[12];
+   int16_t expected[12], output[5 * AUDIO_PIPE_CANON_CHANNELS];
+   unsigned round, i;
+   st.pipe_channels = AUDIO_PIPE_CANON_CHANNELS;
+   st.pipe_frame_bytes = AUDIO_PIPE_CANON_CHANNELS * sizeof(int16_t);
+   if (!retro_spsc_init(&st.pipe_ring, 128))
+   {
+      CHECK(false, "stereo PCM ring allocation");
+      return;
+   }
+   for (round = 0; round < 64; round++)
+   {
+      for (i = 0; i < 12; i++)
+         input[i] = ((int)((i * 7919 + round * 233) % 90000) - 45000 + 0.5f) / 32768.0f;
+      convert_float_to_s16(expected, input, 12);
+      CHECK(audio_driver_pipe_write_mapped(&st, input, 6, 2, AUDIO_LAYOUT_STEREO,
+               slots, true) == sizeof(output), "stereo PCM reservation length");
+      CHECK(retro_spsc_read_avail(&st.pipe_ring) == sizeof(output),
+            "stereo PCM published a partial frame");
+      CHECK(retro_spsc_read(&st.pipe_ring, output, sizeof(output)) == sizeof(output),
+            "stereo PCM ring drain");
+      for (i = 0; i < 5 * AUDIO_PIPE_CANON_CHANNELS; i++)
+      {
+         unsigned slot = i % AUDIO_PIPE_CANON_CHANNELS;
+         int16_t sample = slot < 2 ? expected[2 * (i / AUDIO_PIPE_CANON_CHANNELS) + slot] : 0;
+         CHECK(output[i] == sample, "stereo PCM sample or padding changed across wrap");
+      }
+   }
+   retro_spsc_free(&st.pipe_ring);
+}
+
+static void canonical_narrow_case(void)
+{
+   static const unsigned layouts[] = { AUDIO_LAYOUT_QUAD, AUDIO_LAYOUT_5POINT1,
+      AUDIO_LAYOUT_5POINT1_SURROUND, AUDIO_LAYOUT_7POINT1, AUDIO_LAYOUT_STEREO,
+      AUDIO_LAYOUT_5POINT1 & ~AUDIO_SPEAKER_LOW_FREQUENCY,
+      AUDIO_LAYOUT_5POINT1_SURROUND & ~AUDIO_SPEAKER_LOW_FREQUENCY,
+      AUDIO_LAYOUT_7POINT1 & ~AUDIO_SPEAKER_LOW_FREQUENCY,
+      AUDIO_SPEAKER_FRONT_CENTER,
+      AUDIO_SPEAKER_FRONT_CENTER | AUDIO_SPEAKER_LOW_FREQUENCY,
+      AUDIO_LAYOUT_STEREO | AUDIO_SPEAKER_LOW_FREQUENCY,
+      AUDIO_LAYOUT_STEREO | AUDIO_SPEAKER_FRONT_CENTER };
+   static const uint32_t bits[] = { 0x7fc01234u, 0x7f800000u, 0xff800000u,
+      0x37800000u, 0xb7800000u, 0x3f800000u, 0xbf800000u, 0x3e800000u,
+      0xbe800000u, 0x7fa12345u, 0x80000000u, 0xffc01234u, 0xffa12345u };
+   float input[257 * 8 + 1];
+   int16_t output[257 * AUDIO_PIPE_CANON_CHANNELS + 2], packed[257 * 8];
+   unsigned l, n, i;
+   for (i = 1; i < sizeof(input) / sizeof(input[0]); i++)
+      memcpy(input + i, bits + i % (sizeof(bits) / sizeof(bits[0])), sizeof(float));
+   for (l = 0; l < sizeof(layouts) / sizeof(layouts[0]); l++)
+   {
+      unsigned slots[8], channels = 0;
+#if defined(__SSE2__) || defined(AUDIO_HAVE_NEON)
+      bool supported = audio_layout_supported(layouts[l]);
+#endif
+      for (i = 0; i < AUDIO_PIPE_CANON_CHANNELS; i++)
+         if (layouts[l] & (1u << i))
+            slots[channels++] = i;
+#if defined(__SSE2__) || defined(AUDIO_HAVE_NEON)
+#ifdef __SSE2__
+      supported = supported || layouts[l] == (AUDIO_LAYOUT_STEREO | AUDIO_SPEAKER_FRONT_CENTER)
+            || layouts[l] == (AUDIO_LAYOUT_STEREO | AUDIO_SPEAKER_LOW_FREQUENCY)
+            || layouts[l] == (AUDIO_LAYOUT_5POINT1 & ~AUDIO_SPEAKER_LOW_FREQUENCY)
+            || layouts[l] == (AUDIO_LAYOUT_5POINT1_SURROUND & ~AUDIO_SPEAKER_LOW_FREQUENCY)
+            || layouts[l] == (AUDIO_LAYOUT_7POINT1 & ~AUDIO_SPEAKER_LOW_FREQUENCY);
+#endif
+      /* Exercise the direct path explicitly so fallback cannot hide a
+       * missed layout. A rejected mapping must leave the span intact. */
+      memset(output, 0x5a, sizeof(output));
+      CHECK(audio_upmix_narrow_canonical(output + 1, input + 1, 1, channels,
+               layouts[l]) == (audio_upmix_simd_enabled && supported),
+            "unexpected direct narrowing support for mask %x", layouts[l]);
+      if (!audio_upmix_simd_enabled || !supported)
+         for (i = 0; i < AUDIO_PIPE_CANON_CHANNELS; i++)
+            CHECK(output[i + 1] == 0x5a5a, "rejected layout changed reservation");
+#endif
+      for (n = 0; n <= 257; n += n < 17 ? 1 : 16)
+      {
+         unsigned f;
+         memset(output, 0x5a, sizeof(output));
+         convert_float_to_s16(packed, input + 1, n * channels);
+         audio_driver_pipe_narrow_mapped(output + 1, input + 1, n, channels,
+               AUDIO_PIPE_CANON_CHANNELS, layouts[l], slots);
+         CHECK(output[0] == 0x5a5a && output[1 + n * AUDIO_PIPE_CANON_CHANNELS] == 0x5a5a,
+               "canonical narrowing crossed reservation");
+         for (f = 0; f < n; f++)
+         {
+            unsigned c = 0;
+            for (i = 0; i < AUDIO_PIPE_CANON_CHANNELS; i++)
+            {
+               int16_t expected = layouts[l] & (1u << i) ? packed[f * channels + c++] : 0;
+               CHECK(output[1 + f * AUDIO_PIPE_CANON_CHANNELS + i] == expected,
+                     "canonical narrowing changed PCM or padding");
+            }
+         }
+      }
+   }
+}
+
 static void canonical_prefix_case(void)
 {
    static uint8_t input[1024 * 8 * sizeof(float) + 2];
    static uint8_t saved[sizeof(input)];
    static uint8_t output[1024 * AUDIO_PIPE_CANON_CHANNELS * sizeof(float) + 2];
-   static const size_t counts[] = { 0, 1, 32, 512, 1024 };
+   static const size_t counts[] = { 0, 1, 2, 3, 17, 32, 512, 1024 };
    static const uint32_t bits[] = { 0, 0x80000000u, 0x7fc01234u, 0x7fa12345u,
       0x7f800000u, 0xff800000u, 1, 0xffffffffu };
-   unsigned floating, channels, count;
+   static const unsigned layouts[] = { AUDIO_LAYOUT_STEREO,
+      AUDIO_LAYOUT_STEREO | AUDIO_SPEAKER_FRONT_CENTER,
+      AUDIO_LAYOUT_STEREO | AUDIO_SPEAKER_LOW_FREQUENCY,
+      AUDIO_LAYOUT_5POINT1 & ~AUDIO_SPEAKER_LOW_FREQUENCY,
+      AUDIO_LAYOUT_5POINT1_SURROUND & ~AUDIO_SPEAKER_LOW_FREQUENCY,
+      AUDIO_LAYOUT_7POINT1 & ~AUDIO_SPEAKER_LOW_FREQUENCY,
+      AUDIO_LAYOUT_QUAD, AUDIO_LAYOUT_5POINT1,
+      AUDIO_LAYOUT_5POINT1_SURROUND, AUDIO_LAYOUT_7POINT1 };
+   unsigned floating, l, count;
    size_t i, f, sample, frames, bytes;
    for (floating = 0; floating < 2; floating++)
-      for (channels = 6; channels <= 8; channels += 2)
+      for (l = 0; l < sizeof(layouts) / sizeof(layouts[0]); l++)
          for (count = 0; count < sizeof(counts) / sizeof(counts[0]); count++)
          {
+            unsigned channels = audio_layout_channels(layouts[l]);
             sample = floating ? sizeof(float) : sizeof(int16_t);
             frames = counts[count];
             bytes = frames * AUDIO_PIPE_CANON_CHANNELS * sample;
@@ -1868,19 +3154,26 @@ static void canonical_prefix_case(void)
             memcpy(saved, input, sizeof(input));
             memset(output, 0xa5, sizeof(output));
             CHECK(audio_driver_pipe_widen_prefix(output + 1, input + 1, frames, channels,
-                     channels == 6 ? AUDIO_LAYOUT_5POINT1 : AUDIO_LAYOUT_7POINT1, floating),
+                     layouts[l], floating),
                   "canonical prefix refused native layout");
             for (f = 0; f < frames; f++)
             {
                size_t offset = 1 + f * AUDIO_PIPE_CANON_CHANNELS * sample;
-               CHECK(!memcmp(output + offset, input + 1 + f * channels * sample, 6 * sample),
-                     "canonical prefix changed source bits");
-               if (channels == 8)
-                  CHECK(!memcmp(output + offset + 9 * sample,
-                           input + 1 + (f * channels + 6) * sample, 2 * sample),
-                        "canonical side channels changed source bits");
-               for (i = 6 * sample; i < (channels == 8 ? 9 : AUDIO_PIPE_CANON_CHANNELS) * sample; i++)
-                  CHECK(output[offset + i] == 0, "canonical absent position is not silent");
+               unsigned slot, c = 0;
+               for (slot = 0; slot < AUDIO_PIPE_CANON_CHANNELS; slot++)
+               {
+                  if (layouts[l] & (1u << slot))
+                  {
+                     CHECK(!memcmp(output + offset + slot * sample,
+                              input + 1 + (f * channels + c) * sample, sample),
+                           "canonical slot changed source bits");
+                     c++;
+                  }
+                  else
+                     for (i = 0; i < sample; i++)
+                        CHECK(output[offset + slot * sample + i] == 0,
+                              "canonical absent position is not silent");
+               }
             }
             CHECK(output[0] == 0xa5, "canonical prefix underflow");
             for (i = bytes + 1; i < sizeof(output); i++)
@@ -1888,8 +3181,8 @@ static void canonical_prefix_case(void)
             CHECK(!memcmp(saved, input, sizeof(input)), "canonical prefix modified source");
          }
    memset(output, 0xa5, sizeof(output));
-   CHECK(!audio_driver_pipe_widen_prefix(output, input, 32, 6, AUDIO_LAYOUT_5POINT1_SURROUND, true),
-         "non-prefix layout skipped general remapping");
+   CHECK(!audio_driver_pipe_widen_prefix(output, input, 32, 4, AUDIO_LAYOUT_5POINT1_SURROUND, true),
+         "mismatched channel count accepted");
    for (i = 0; i < sizeof(output); i++) CHECK(output[i] == 0xa5, "rejected prefix changed output");
 }
 
@@ -3252,6 +4545,198 @@ static void inline_core_thread_case(void)
 #include "inline_wide.h"
 #include "producer_spans.h"
 
+static void float_fold_dispatch_case(uint64_t features, unsigned layout)
+{
+   static const uint32_t bits[] = {
+#ifdef __FAST_MATH__
+      0, /* Scalar and vector folds may disagree on the sign of zero. */
+#else
+      0x80000000u,
+#endif
+      0x7fc01234u, 0x7f800000u, 0xff800000u,
+      0x37800000u, 0xb7800000u, 0x3f800000u, 0xbf800000u,
+      0x3e800000u, 0xbe800000u, 0x3fc00000u, 0xbfc00000u
+   };
+   enum { count = 19, stride = AUDIO_PIPE_CANON_CHANNELS };
+   union { float f[count * stride + 2]; int16_t i[count * stride + 2]; } result[2];
+   unsigned channels = audio_layout_channels(layout);
+   float input[count * 8 + 1];
+   unsigned n, mode, pass;
+   for (n = 0; n < count * channels; n++)
+      input[1 + n] = ((int)(n * 9193u % 65536) - 32768) / 32768.0f;
+   /* One special value per frame, including zero-weight channels. */
+   for (n = 0; n < ARRAY_SIZE(bits); n++)
+      memcpy(input + 1 + n * channels + n % channels, bits + n, sizeof(float));
+   for (mode = 0; mode < 6; mode++)
+      for (n = 0; n <= count; n++)
+      {
+         memset(result, 0xa5, sizeof(result));
+         for (pass = 0; pass < 2; pass++)
+         {
+            void *dst = mode & 1 ? (void*)(result[pass].f + 1)
+                                 : (void*)(result[pass].i + 1);
+            audio_upmix_init_simd(pass ? features : 0);
+            if (mode >= 4)
+               audio_downmix_rewind(dst, mode & 1, input + 1, true,
+                     n, layout, channels);
+            else if (mode == 1)
+               audio_downmix_f32((float*)dst, input + 1, n, layout, channels);
+            else
+               audio_downmix_wide(dst, mode & 1, input + 1, true,
+                     n, layout, channels, mode < 2 ? 2 : stride);
+         }
+         CHECK(!memcmp(result, result + 1, sizeof(result[0])),
+               "float fold mask %x changed mode %u at %u frames", layout, mode, n);
+      }
+}
+
+static void surround_pcm_dispatch_case(uint64_t features, unsigned layout)
+{
+   enum { count = 257, stride = AUDIO_PIPE_CANON_CHANNELS };
+   unsigned channels = audio_layout_channels(layout);
+   int16_t input[count * 8 + 1];
+   union { float f[count * stride + 2]; int16_t i[count * stride + 2]; } result[2];
+   unsigned base, mode, pass, j;
+   /* Sweep every center or rear value against both clipping limits and changing
+    * front samples. Vary the final SIMD group's remainder as well. */
+   for (base = 0; base < 65536; base += 254)
+   {
+      unsigned n = 254 + (base / 254) % 4;
+      for (j = 0; j < n; j++)
+      {
+         int16_t *p = input + 1 + j * channels;
+         p[0] = j & 1 ? INT16_MIN : INT16_MAX;
+         p[1] = (int16_t)(j * 9193u + base);
+         if (channels == 5 || channels == 7)
+         {
+            p[2] = j & 2 ? (int16_t)(base + j) : (int16_t)(j * 3319u);
+            p++;
+         }
+         else if (channels >= 6)
+         {
+            /* Exercise cancellation after the weighted sum exceeds s16.
+             * The LFE channel must have no effect on either output. */
+            p[2] = j & 2 ? (int16_t)(base + j) : (int16_t)(j * 3319u);
+            p[3] = (int16_t)(base * 17u + j * 777u);
+            p += 2;
+         }
+         p[2] = (int16_t)(base + j);
+         if (channels > 3)
+            p[3] = (int16_t)(65535u - base - j);
+         if (channels == 7 || channels == 8)
+         {
+            /* Aligned peaks overflow a 32-bit Q15 accumulator. Also
+             * vary the side pair independently to catch slot swaps. */
+            p[4] = j & 2 ? p[2] : (int16_t)(base - j * 739u);
+            p[5] = j & 2 ? p[3] : (int16_t)(base + j * 971u);
+         }
+      }
+      for (mode = 0; mode < 6; mode++)
+      {
+         memset(result, 0xa5, sizeof(result));
+         for (pass = 0; pass < 2; pass++)
+         {
+            void *dst = mode & 1 ? (void*)(result[pass].f + 1)
+                                 : (void*)(result[pass].i + 1);
+            audio_upmix_init_simd(pass ? features : 0);
+            if (mode >= 4)
+               audio_downmix_rewind(dst, mode & 1, input + 1, false,
+                     n, layout, channels);
+            else if (mode >= 2)
+               audio_downmix_wide(dst, mode & 1, input + 1, false,
+                     n, layout, channels, stride);
+            else if (mode)
+               audio_downmix_s16_to_float((float*)dst, input + 1,
+                     n, layout, channels, 1.25f);
+            else
+               audio_downmix_s16((int16_t*)dst, input + 1, n, layout, channels);
+         }
+         CHECK(!memcmp(result, result + 1, sizeof(result[0])),
+               "PCM fold mask %x changed mode %u at %u", layout, mode, base);
+      }
+   }
+}
+
+static void gather_fronts_case(void)
+{
+   int16_t input[8 * 17 + 1], output[2 * 17 + 2];
+   unsigned ch, n, i;
+   for (i = 0; i < 8 * 17 + 1; i++)
+      input[i] = (int16_t)(i * 5917);
+   for (ch = 3; ch <= 8; ch++)
+      for (n = 0; n <= 17; n++)
+      {
+         output[0] = output[2 * n + 1] = 123;
+         audio_gather_fronts_s16(output + 1, input + 1, ch, n);
+         CHECK(output[0] == 123 && output[2 * n + 1] == 123, "front pair bounds");
+         for (i = 0; i < 2 * n; i++)
+            CHECK(output[i + 1] == input[1 + (i / 2) * ch + i % 2],
+                  "front pair gather");
+      }
+}
+
+static void runtime_simd_case(void)
+{
+   uint64_t features = cpu_features_get();
+   int16_t pcm[30], scalar[10], selected[10];
+   float input[30];
+   unsigned i;
+   for (i = 0; i < 30; i++)
+   {
+      pcm[i] = (int16_t)(i * 5917);
+      input[i] = pcm[i] / 32768.0f;
+   }
+   audio_upmix_init_simd(0);
+   CHECK(!audio_upmix_simd_enabled, "zero feature mask enabled SIMD");
+   gather_fronts_case();
+   canonical_prefix_case();
+   stereo_widen_blocks_case();
+   canonical_widen_case();
+   canonical_narrow_case();
+   audio_downmix_s16(scalar, pcm, 5, AUDIO_LAYOUT_5POINT1, 6);
+   audio_upmix_init_simd(features);
+#if defined(__SSE2__)
+   CHECK(audio_upmix_simd_enabled == !!(features & RETRO_SIMD_SSE2), "SSE2 dispatch");
+#elif defined(AUDIO_HAVE_NEON)
+   CHECK(audio_upmix_simd_enabled == !!(features & RETRO_SIMD_NEON), "NEON dispatch");
+#elif defined(__ALTIVEC__)
+   CHECK(audio_upmix_simd_enabled == !!(features & RETRO_SIMD_VMX), "VMX dispatch");
+#endif
+   gather_fronts_case();
+   canonical_prefix_case();
+   stereo_widen_blocks_case();
+   audio_downmix_s16(selected, pcm, 5, AUDIO_LAYOUT_5POINT1, 6);
+   CHECK(!memcmp(scalar, selected, sizeof(scalar)), "PCM dispatch changed fold");
+   audio_upmix_init_simd(0);
+   audio_downmix_f32_to_s16(scalar, input, 5, AUDIO_LAYOUT_5POINT1, 6);
+   audio_upmix_init_simd(features);
+   audio_downmix_f32_to_s16(selected, input, 5, AUDIO_LAYOUT_5POINT1, 6);
+   CHECK(!memcmp(scalar, selected, sizeof(scalar)), "float dispatch changed fold");
+   float_fold_dispatch_case(features, AUDIO_SPEAKER_FRONT_CENTER);
+   float_fold_dispatch_case(features, AUDIO_LAYOUT_STEREO);
+   float_fold_dispatch_case(features, AUDIO_SPEAKER_FRONT_CENTER |
+         AUDIO_SPEAKER_LOW_FREQUENCY);
+   float_fold_dispatch_case(features, AUDIO_LAYOUT_STEREO | AUDIO_SPEAKER_LOW_FREQUENCY);
+   float_fold_dispatch_case(features, AUDIO_LAYOUT_STEREO | AUDIO_SPEAKER_FRONT_CENTER);
+   float_fold_dispatch_case(features, AUDIO_LAYOUT_QUAD);
+   float_fold_dispatch_case(features, AUDIO_LAYOUT_5POINT1 & ~AUDIO_SPEAKER_LOW_FREQUENCY);
+   float_fold_dispatch_case(features, AUDIO_LAYOUT_5POINT1_SURROUND & ~AUDIO_SPEAKER_LOW_FREQUENCY);
+   float_fold_dispatch_case(features, AUDIO_LAYOUT_5POINT1);
+   float_fold_dispatch_case(features, AUDIO_LAYOUT_5POINT1_SURROUND);
+   float_fold_dispatch_case(features, AUDIO_LAYOUT_7POINT1 & ~AUDIO_SPEAKER_LOW_FREQUENCY);
+   float_fold_dispatch_case(features, AUDIO_LAYOUT_7POINT1);
+   float_fold_dispatch_case(features, AUDIO_LAYOUT_STEREO |
+         AUDIO_SPEAKER_FRONT_CENTER | AUDIO_SPEAKER_LOW_FREQUENCY);
+   surround_pcm_dispatch_case(features, AUDIO_LAYOUT_STEREO | AUDIO_SPEAKER_FRONT_CENTER);
+   surround_pcm_dispatch_case(features, AUDIO_LAYOUT_QUAD);
+   surround_pcm_dispatch_case(features, AUDIO_LAYOUT_5POINT1 & ~AUDIO_SPEAKER_LOW_FREQUENCY);
+   surround_pcm_dispatch_case(features, AUDIO_LAYOUT_5POINT1_SURROUND & ~AUDIO_SPEAKER_LOW_FREQUENCY);
+   surround_pcm_dispatch_case(features, AUDIO_LAYOUT_5POINT1);
+   surround_pcm_dispatch_case(features, AUDIO_LAYOUT_5POINT1_SURROUND);
+   surround_pcm_dispatch_case(features, AUDIO_LAYOUT_7POINT1 & ~AUDIO_SPEAKER_LOW_FREQUENCY);
+   surround_pcm_dispatch_case(features, AUDIO_LAYOUT_7POINT1);
+}
+
 int main(void)
 {
    /* One case at a time, for when a single one is being worked on:
@@ -3259,6 +4744,9 @@ int main(void)
    const char *only = getenv("DM_ONLY");
 #define RUN(tag, call) do { if (!only || strstr(only, tag)) { call; } } while (0)
    printf("discrete multi-channel:\n");
+#ifdef __SSE2__
+   RUN("discretepack", discrete_pack_case());
+#endif
    RUN("rewindframes", rewind_frame_cases());
    RUN("multireverse", multi_rewind_cases());
    RUN("mixedreverse", rewind_mixed_cases());
@@ -3293,9 +4781,27 @@ int main(void)
    RUN("suspended", suspended_multichannel_case(false, true));
    RUN("suspended", suspended_multichannel_case(true, false));
    RUN("suspended", suspended_multichannel_case(false, false));
+   RUN("prefix", runtime_simd_case());
+   RUN("prefix", canonical_widen_case());
+   RUN("prefix", packed_prefix_wrap_case());
+   RUN("prefix", stereo_narrow_wrap_case());
+   RUN("prefix", canonical_narrow_case());
    RUN("prefix", canonical_prefix_case());
    RUN("pending", pending_lifecycle_case(false));
    RUN("pending", pending_lifecycle_case(true));
+   RUN("pending", pending_surround_pair_case(false, true, AUDIO_LAYOUT_QUAD, AUDIO_LAYOUT_QUAD));
+   RUN("pending", pending_surround_pair_case(false, true, AUDIO_LAYOUT_5POINT1, AUDIO_LAYOUT_5POINT1_SURROUND));
+   RUN("pending", pending_surround_pair_case(false, true, AUDIO_LAYOUT_5POINT1_SURROUND, AUDIO_LAYOUT_5POINT1));
+   RUN("pending", pending_surround_pair_case(false, true, AUDIO_LAYOUT_7POINT1, AUDIO_LAYOUT_7POINT1));
+   RUN("pending", pending_surround_pair_case(false, false, AUDIO_LAYOUT_QUAD, AUDIO_LAYOUT_QUAD));
+   RUN("pending", pending_surround_pair_case(true, true, AUDIO_LAYOUT_QUAD, AUDIO_LAYOUT_QUAD));
+   RUN("pending", pending_surround_pair_case(false, false, AUDIO_LAYOUT_7POINT1, AUDIO_LAYOUT_7POINT1));
+   RUN("pending", pending_surround_pair_case(true, true, AUDIO_LAYOUT_7POINT1, AUDIO_LAYOUT_7POINT1));
+   RUN("pending", pending_surround_pair_case(false, false, AUDIO_LAYOUT_5POINT1, AUDIO_LAYOUT_5POINT1_SURROUND));
+   RUN("pending", pending_surround_pair_case(false, false, AUDIO_LAYOUT_5POINT1_SURROUND, AUDIO_LAYOUT_5POINT1));
+   RUN("pending", pending_surround_pair_case(true, true, AUDIO_LAYOUT_5POINT1_SURROUND, AUDIO_LAYOUT_5POINT1_SURROUND));
+   RUN("pending", pending_identity_case(false));
+   RUN("pending", pending_identity_case(true));
    RUN("pending", pending_output_case(false, false));
    RUN("pending", pending_output_case(true, false));
    RUN("pending", pending_output_case(false, true));
@@ -3326,6 +4832,14 @@ int main(void)
    RUN("threaded", threaded_case(false, false));
    RUN("threaded", stereo_on_wide_ring_case());
    RUN("record",   record_case());
+   RUN("rawcapture", check_packed_pcm_identity());
+   RUN("rawcapture", remapped_pcm_identity_case());
+   RUN("rawcapture", check_muted_fronts());
+   RUN("rawcapture", check_wide_pcm_destination());
+   RUN("rawcapture", check_wide_pcm_unity());
+#ifdef AUDIO_MIX_HAVE_AVX2_TARGET
+   RUN("rawcapture", check_wide_float_gain());
+#endif
    RUN("rawcapture", record_folded_playback_case(false, AUDIO_LAYOUT_5POINT1, AUDIO_LAYOUT_STEREO));
    RUN("rawcapture", record_folded_playback_case(false, AUDIO_LAYOUT_5POINT1, AUDIO_LAYOUT_5POINT1));
    RUN("rawcapture", record_folded_playback_case(false, AUDIO_LAYOUT_5POINT1_SURROUND, AUDIO_LAYOUT_STEREO));
@@ -3348,7 +4862,14 @@ int main(void)
    RUN("recordentry", record_stereo_entry_case(2, AUDIO_LAYOUT_5POINT1));
    RUN("recordentry", record_stereo_entry_case(2, AUDIO_LAYOUT_7POINT1));
    RUN("ac3",      ac3_bitstream_case());
+   RUN("virtual",  virtual_pcm_identity_case(false));
+   RUN("virtual",  virtual_pcm_identity_case(true));
    RUN("virtual",  virtual_surround_case());
+   RUN("fold",     float_fold_rounding_case());
+   RUN("fold",     pcm_fold_case());
+   RUN("fold",     mono_pcm_fold_case());
+   RUN("fold",     stereo_lfe_pcm_fold_case());
+   RUN("fold",     wide_fold_case());
    RUN("fold",     fold_case());
    RUN("ringfold", stereo_ring_fold_case(false, false, false));
    RUN("ringfold", stereo_ring_fold_case(true, true, false));

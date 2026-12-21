@@ -23,6 +23,7 @@
  * which the SIMD paths below test. */
 #include <retro_environment.h>
 
+#include <retro_inline.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -34,103 +35,122 @@
 #endif
 
 #include <features/features_cpu.h>
+#include <audio/conversion/simd.h>
 #include <audio/conversion/float_to_s16.h>
 
-#if (defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(HAVE_NEON))
+/* The scalar rule every vector body matches: x * 32768, NaN -> 0,
+ * round half away from zero, saturate. */
+static int16_t float_to_s16_sample(float value)
+{
+   float scaled = value * 0x8000;
+   uint32_t bits;
+   /* Test the representation since fast-math can discard a NaN comparison. */
+   memcpy(&bits, &scaled, sizeof(bits));
+   if ((bits & 0x7fffffffu) > 0x7f800000u)
+      return 0;
+   scaled += scaled >= 0.0f ? 0.5f : -0.5f;
+   if (scaled > 32767.0f)
+      return INT16_MAX;
+   if (scaled < -32768.0f)
+      return INT16_MIN;
+   return (int16_t)(int32_t)scaled;
+}
+
+static AUDIO_SIMD_BASE void float_to_s16_scalar(int16_t *s, const float *in, size_t len)
+{
+   size_t i;
+   for (i = 0; i < len; i++)
+      s[i] = float_to_s16_sample(in[i]);
+}
+
+#if (defined(AUDIO_HAVE_NEON) || defined(HAVE_NEON))
 static bool float_to_s16_neon_enabled = false;
 #ifdef HAVE_ARM_NEON_ASM_OPTIMIZATIONS
 void convert_float_s16_asm(int16_t *s, const float *in, size_t len);
 #else
 #include <arm_neon.h>
-#endif
+#define FLOAT_TO_S16_NEON_INTRINSICS 1
 
-void convert_float_to_s16(int16_t *s, const float *in, size_t len)
+static AUDIO_NEON_TARGET INLINE int16x4_t float_to_s16_neon_four(float32x4_t input)
 {
-   size_t i           = 0;
-   if (float_to_s16_neon_enabled)
+   float32x4_t scaled = vmulq_n_f32(input, 32768.0f);
+   uint32x4_t sign = vandq_u32(vreinterpretq_u32_f32(scaled),
+         vdupq_n_u32(0x80000000u));
+   float32x4_t bias = vreinterpretq_f32_u32(vorrq_u32(sign,
+         vreinterpretq_u32_f32(vdupq_n_f32(0.5f))));
+   return vqmovn_s32(vcvtq_s32_f32(vaddq_f32(scaled, bias)));
+}
+
+static AUDIO_NEON_TARGET INLINE int16x8_t float_to_s16_neon_eight(const float *in)
+{
+   return vcombine_s16(float_to_s16_neon_four(vld1q_f32(in)),
+         float_to_s16_neon_four(vld1q_f32(in + 4)));
+}
+
+static AUDIO_NEON_TARGET void float_to_s16_left_neon(int16_t *dst,
+      const float *in, size_t count)
+{
+   size_t i;
+   for (i = 0; i < count; i += 4)
    {
-#ifndef HAVE_ARM_NEON_ASM_OPTIMIZATIONS
-      /* arm_neon.h is only included when the intrinsic path is built,
-       * so these NEON-typed locals must be scoped to it as well - the
-       * asm path calls out to float_to_s16_neon.S and needs none of
-       * them. s16_to_float.c already keeps its equivalents inside the
-       * #else for the same reason. */
-      float        gf    = (1<<15);
-      float32x4_t vgf    = {gf, gf, gf, gf};
-      float32x4_t vhalf  = vdupq_n_f32(0.5f);
-      uint32x4_t  vsign  = vdupq_n_u32(0x80000000u);
+      float32x4x2_t stereo = vld2q_f32(in + 2 * i);
+      vst1_s16(dst + i, float_to_s16_neon_four(stereo.val[0]));
+   }
+}
+
+static AUDIO_NEON_TARGET void float_to_s16_add_neon(int16_t *dst,
+      const float *in, size_t count)
+{
+   size_t i;
+   for (i = 0; i < count; i += 8)
+   {
+      int16x8_t pcm = float_to_s16_neon_eight(in + i);
+      vst1q_s16(dst + i, vqaddq_s16(vld1q_s16(dst + i), pcm));
+   }
+}
 #endif
-      while (len >= 8)
-      {
+
+static AUDIO_NEON_TARGET void float_to_s16_neon(int16_t *s, const float *in, size_t len)
+{
 #ifdef HAVE_ARM_NEON_ASM_OPTIMIZATIONS
-         size_t aligned_samples = len & ~7;
-         if (aligned_samples)
-            convert_float_s16_asm(s, in, aligned_samples);
-
-         s        += aligned_samples;
-         in       += aligned_samples;
-         len      -= aligned_samples;
-         i         = 0;
+   convert_float_s16_asm(s, in, len);
 #else
-         int16x4x2_t oreg;
-         int32x4x2_t creg;
-         float32x4x2_t inreg = vld2q_f32(in);
-         float32x4_t   sc0   = vmulq_f32(inreg.val[0], vgf);
-         float32x4_t   sc1   = vmulq_f32(inreg.val[1], vgf);
-         float32x4_t   b0    = vreinterpretq_f32_u32(vorrq_u32(
-               vandq_u32(vreinterpretq_u32_f32(sc0), vsign),
-               vreinterpretq_u32_f32(vhalf)));
-         float32x4_t   b1    = vreinterpretq_f32_u32(vorrq_u32(
-               vandq_u32(vreinterpretq_u32_f32(sc1), vsign),
-               vreinterpretq_u32_f32(vhalf)));
-         creg.val[0]         = vcvtq_s32_f32(vaddq_f32(sc0, b0));
-         creg.val[1]         = vcvtq_s32_f32(vaddq_f32(sc1, b1));
-         oreg.val[0]         = vqmovn_s32(creg.val[0]);
-         oreg.val[1]         = vqmovn_s32(creg.val[1]);
-         vst2_s16(s, oreg);
-         in      += 8;
-         s       += 8;
-         len     -= 8;
+   while (len >= 8)
+   {
+      vst1q_s16(s, float_to_s16_neon_eight(in));
+      in  += 8;
+      s   += 8;
+      len -= 8;
+   }
 #endif
-      }
+}
+
+AUDIO_SIMD_BASE void convert_float_to_s16(int16_t *s, const float *in, size_t len)
+{
+   if (float_to_s16_neon_enabled && len >= 8)
+   {
+      size_t count = len & ~(size_t)7;
+      float_to_s16_neon(s, in, count);
+      s += count;
+      in += count;
+      len -= count;
    }
 
-   for (; i < len; i++)
-   {
-      float    scaled = in[i] * 0x8000;
-      uint32_t bits;
-      /* Casting a non-finite or out-of-int32-range float is undefined,
-       * and on x86 it yields the "integer indefinite" INT32_MIN, which
-       * then saturates to -32768 - so a NaN or a large positive sample
-       * came out as full-scale negative. The NEON and AltiVec paths
-       * already give NaN -> 0 with correct saturation; match them. The
-       * NaN test is on the bit pattern rather than (scaled != scaled)
-       * because -ffast-math is entitled to fold the latter to false. */
-      memcpy(&bits, &scaled, sizeof(bits));
-      if ((bits & 0x7FFFFFFFu) > 0x7F800000u)
-         s[i]         = 0;
-      else
-      {
-         scaled      += (scaled >= 0.0f ? 0.5f : -0.5f);
-         if (scaled >  32767.0f)
-            s[i]      =  0x7FFF;
-         else if (scaled < -32768.0f)
-            s[i]      = -0x8000;
-         else
-            s[i]      = (int16_t)(int32_t)scaled;
-      }
-   }
+   float_to_s16_scalar(s, in, len);
 }
 
 void convert_float_to_s16_init_simd(void)
 {
    uint64_t cpu = cpu_features_get();
 
-   if (cpu & RETRO_SIMD_NEON)
-      float_to_s16_neon_enabled = true;
+   float_to_s16_neon_enabled = (cpu & RETRO_SIMD_NEON) != 0;
 }
 #else
-/* AVX2 and AVX-512 forms of the SSE2 loop below, built per function and
+#if defined(__SSE2__) || defined(__ALTIVEC__)
+static bool float_to_s16_base_simd;
+#endif
+
+/* AVX, AVX2 and AVX-512 forms of the SSE2 loop below, built per function and
  * chosen by convert_float_to_s16_init_simd(), so older CPUs keep SSE2
  * and compilers without per-function targets leave them out. They run
  * the SSE2 arithmetic step for step, so every target still yields the
@@ -141,6 +161,7 @@ void convert_float_to_s16_init_simd(void)
 #if _MSC_VER >= 1911
 #define FLOAT_TO_S16_HAVE_WIDE 1
 #define FLOAT_TO_S16_HAVE_AVX512 1
+#define FLOAT_TO_S16_TARGET_AVX
 #define FLOAT_TO_S16_TARGET_AVX2
 #define FLOAT_TO_S16_TARGET_AVX512
 #endif
@@ -151,6 +172,7 @@ void convert_float_to_s16_init_simd(void)
  * it (PS5's Zen 2 keeps AVX2, PS4's Jaguar has neither). */
 #ifdef __AVX2__
 #define FLOAT_TO_S16_HAVE_WIDE 1
+#define FLOAT_TO_S16_TARGET_AVX
 #define FLOAT_TO_S16_TARGET_AVX2
 #ifdef __AVX512F__
 #define FLOAT_TO_S16_HAVE_AVX512 1
@@ -161,6 +183,7 @@ void convert_float_to_s16_init_simd(void)
    || (defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 5)
 #define FLOAT_TO_S16_HAVE_WIDE 1
 #define FLOAT_TO_S16_HAVE_AVX512 1
+#define FLOAT_TO_S16_TARGET_AVX    __attribute__((target("avx")))
 #define FLOAT_TO_S16_TARGET_AVX2   __attribute__((target("avx2")))
 #define FLOAT_TO_S16_TARGET_AVX512 __attribute__((target("avx512f")))
 #endif
@@ -168,8 +191,9 @@ void convert_float_to_s16_init_simd(void)
 
 #ifdef FLOAT_TO_S16_HAVE_WIDE
 #include <immintrin.h>
+#include <boolean.h>
 
-/* 0 = SSE2, 1 = AVX2, 2 = AVX-512F; set once by init, before audio runs. */
+/* 0 = SSE2, 1 = AVX, 2 = AVX2, 3 = AVX-512F; set once by init, before audio runs. */
 static int float_to_s16_tier = 0;
 
 #ifdef FLOAT_TO_S16_TEST_HOOKS
@@ -183,12 +207,41 @@ int float_to_s16_tier_cap = -1;
 #define FLOAT_TO_S16_ZEROUPPER()
 #endif
 
-/* Sixteen samples a step; returns how many it converted, leaving the
- * rest (under 16) to the SSE2 loop and the scalar tail. */
-FLOAT_TO_S16_TARGET_AVX2
-static size_t float_to_s16_avx2(int16_t *s, const float *in, size_t len)
+/* AVX can round eight samples at once. Pack and optionally add
+ * in 128-bit lanes. Keep SSE2's integer NaN test on fast-math builds
+ * where the compiler may discard the ordered comparison. */
+#if !defined(_M_FP_FAST) && (!defined(__FINITE_MATH_ONLY__) || !__FINITE_MATH_ONLY__)
+#define FLOAT_TO_S16_HAVE_AVX 1
+FLOAT_TO_S16_TARGET_AVX
+static void float_to_s16_avx(int16_t *dst, const float *in, size_t count,
+      bool add)
 {
    size_t i;
+   const __m256 sign = _mm256_castsi256_ps(_mm256_set1_epi32(INT32_MIN));
+   for (i = 0; i < count; i += 8)
+   {
+      __m256i rounded;
+      __m128i pcm;
+      __m256 x = _mm256_mul_ps(_mm256_loadu_ps(in + i), _mm256_set1_ps(32768.0f));
+      x = _mm256_and_ps(x, _mm256_cmp_ps(x, x, _CMP_ORD_Q));
+      x = _mm256_add_ps(x, _mm256_or_ps(_mm256_and_ps(x, sign),
+               _mm256_set1_ps(0.5f)));
+      x = _mm256_min_ps(x, _mm256_set1_ps(32767.0f));
+      rounded = _mm256_cvttps_epi32(_mm256_max_ps(x, _mm256_set1_ps(-32768.0f)));
+      pcm = _mm_packs_epi32(_mm256_castsi256_si128(rounded),
+            _mm256_extractf128_si256(rounded, 1));
+      if (add)
+         pcm = _mm_adds_epi16(_mm_loadu_si128((const __m128i*)(dst + i)), pcm);
+      _mm_storeu_si128((__m128i*)(dst + i), pcm);
+   }
+   FLOAT_TO_S16_ZEROUPPER();
+}
+#endif
+
+/* Convert two vectors and pack them in sample order. */
+FLOAT_TO_S16_TARGET_AVX2
+static __m256i float_to_s16_pair(const float *in)
+{
    const __m256 factor   = _mm256_set1_ps((float)0x8000);
    const __m256 half     = _mm256_set1_ps(0.5f);
    const __m256 signmask = _mm256_castsi256_ps(
@@ -196,26 +249,53 @@ static size_t float_to_s16_avx2(int16_t *s, const float *in, size_t len)
    const __m256 vmax     = _mm256_set1_ps( 32767.0f);
    const __m256 vmin     = _mm256_set1_ps(-32768.0f);
 
-   for (i = 0; i + 16 <= len; i += 16)
-   {
-      __m256 a = _mm256_mul_ps(_mm256_loadu_ps(in + i), factor);
-      __m256 b = _mm256_mul_ps(_mm256_loadu_ps(in + i + 8), factor);
-      __m256i packed;
-      a = _mm256_and_ps(a, _mm256_cmp_ps(a, a, _CMP_ORD_Q));
-      b = _mm256_and_ps(b, _mm256_cmp_ps(b, b, _CMP_ORD_Q));
-      a = _mm256_max_ps(_mm256_min_ps(_mm256_add_ps(a, _mm256_or_ps(
-                  _mm256_and_ps(a, signmask), half)), vmax), vmin);
-      b = _mm256_max_ps(_mm256_min_ps(_mm256_add_ps(b, _mm256_or_ps(
-                  _mm256_and_ps(b, signmask), half)), vmax), vmin);
-      /* packs works per 128-bit lane: a0-3 b0-3 a4-7 b4-7; the
-       * permute restores sample order. */
-      packed = _mm256_packs_epi32(_mm256_cvttps_epi32(a),
-            _mm256_cvttps_epi32(b));
-      _mm256_storeu_si256((__m256i*)(s + i),
-            _mm256_permute4x64_epi64(packed, 0xD8));
-   }
+   __m256 a = _mm256_mul_ps(_mm256_loadu_ps(in), factor);
+   __m256 b = _mm256_mul_ps(_mm256_loadu_ps(in + 8), factor);
+   __m256i packed;
+#if defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__
+   /* Clang can fold ordered comparisons to true under fast-math. */
+   __m256i limit = _mm256_set1_epi32(0x7f800000);
+   __m256i mask  = _mm256_set1_epi32(INT32_MAX);
+   a = _mm256_andnot_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(
+            _mm256_and_si256(_mm256_castps_si256(a), mask), limit)), a);
+   b = _mm256_andnot_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(
+            _mm256_and_si256(_mm256_castps_si256(b), mask), limit)), b);
+#else
+   a = _mm256_and_ps(a, _mm256_cmp_ps(a, a, _CMP_ORD_Q));
+   b = _mm256_and_ps(b, _mm256_cmp_ps(b, b, _CMP_ORD_Q));
+#endif
+   a = _mm256_max_ps(_mm256_min_ps(_mm256_add_ps(a, _mm256_or_ps(
+               _mm256_and_ps(a, signmask), half)), vmax), vmin);
+   b = _mm256_max_ps(_mm256_min_ps(_mm256_add_ps(b, _mm256_or_ps(
+               _mm256_and_ps(b, signmask), half)), vmax), vmin);
+   /* packs works per 128-bit lane: a0-3 b0-3 a4-7 b4-7; the
+    * permute restores sample order. */
+   packed = _mm256_packs_epi32(_mm256_cvttps_epi32(a),
+         _mm256_cvttps_epi32(b));
+   return _mm256_permute4x64_epi64(packed, 0xD8);
+}
+
+FLOAT_TO_S16_TARGET_AVX2
+static size_t float_to_s16_avx2(int16_t *s, const float *in, size_t len)
+{
+   size_t i;
+   for (i = 0; len - i >= 16; i += 16)
+      _mm256_storeu_si256((__m256i*)(s + i), float_to_s16_pair(in + i));
    FLOAT_TO_S16_ZEROUPPER();
    return i;
+}
+
+FLOAT_TO_S16_TARGET_AVX2
+static void float_to_s16_add_avx2(int16_t *dst, const float *in, size_t len)
+{
+   size_t i;
+   for (i = 0; i < len; i += 16)
+   {
+      __m256i base = _mm256_loadu_si256((const __m256i*)(dst + i));
+      __m256i pcm = float_to_s16_pair(in + i);
+      _mm256_storeu_si256((__m256i*)(dst + i), _mm256_adds_epi16(base, pcm));
+   }
+   FLOAT_TO_S16_ZEROUPPER();
 }
 
 /* Sixteen samples a step, the last step masked: the loads and the
@@ -223,64 +303,64 @@ static size_t float_to_s16_avx2(int16_t *s, const float *in, size_t len)
  * scalar tail, so it converts the whole buffer. */
 #ifdef FLOAT_TO_S16_HAVE_AVX512
 FLOAT_TO_S16_TARGET_AVX512
-static void float_to_s16_avx512(int16_t *s, const float *in, size_t len)
+static __m512i float_to_s16_vector(__m512 input)
 {
-   size_t i;
    const __m512  factor   = _mm512_set1_ps((float)0x8000);
    const __m512i half     = _mm512_castps_si512(_mm512_set1_ps(0.5f));
    const __m512i signmask = _mm512_set1_epi32((int)0x80000000);
    const __m512  vmax     = _mm512_set1_ps( 32767.0f);
    const __m512  vmin     = _mm512_set1_ps(-32768.0f);
 
+   __m512 x = _mm512_mul_ps(input, factor);
+   __m512    bias;
+#if defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__
+   __m512i magnitude = _mm512_andnot_si512(signmask, _mm512_castps_si512(x));
+   __mmask16 ordered = _mm512_cmple_epi32_mask(magnitude,
+         _mm512_set1_epi32(0x7f800000));
+#else
+   __mmask16 ordered = _mm512_cmp_ps_mask(x, x, _CMP_ORD_Q);
+#endif
+   bias = _mm512_castsi512_ps(_mm512_or_si512(
+            _mm512_and_si512(_mm512_castps_si512(x), signmask), half));
+   /* Compute the bias independently and silence NaNs during rounding. */
+   x = _mm512_maskz_add_ps(ordered, x, bias);
+   x = _mm512_max_ps(_mm512_min_ps(x, vmax), vmin);
+   return _mm512_cvttps_epi32(x);
+}
+
+FLOAT_TO_S16_TARGET_AVX512
+static void float_to_s16_add_avx512(int16_t *dst, const float *in, size_t len)
+{
+   size_t i;
    for (i = 0; i < len; i += 16)
    {
-      size_t    left = len - i;
-      __mmask16 m    = (left >= 16) ? (__mmask16)0xffff
-         : (__mmask16)((1u << left) - 1u);
-      __m512    x    = _mm512_mul_ps(_mm512_maskz_loadu_ps(m, in + i),
-            factor);
-      __m512    bias;
-      /* NaN to +0, as the SSE2 cmpord/and does. */
-      x    = _mm512_maskz_mov_ps(_mm512_cmp_ps_mask(x, x, _CMP_ORD_Q), x);
-      bias = _mm512_castsi512_ps(_mm512_or_si512(
-               _mm512_and_si512(_mm512_castps_si512(x), signmask), half));
-      x    = _mm512_max_ps(_mm512_min_ps(_mm512_add_ps(x, bias), vmax),
-            vmin);
-      _mm512_mask_cvtsepi32_storeu_epi16(s + i, m, _mm512_cvttps_epi32(x));
+      __m256i base = _mm256_loadu_si256((const __m256i*)(dst + i));
+      __m512i pcm = float_to_s16_vector(_mm512_loadu_ps(in + i));
+      __m256i sum = _mm256_adds_epi16(base, _mm512_cvtsepi32_epi16(pcm));
+      _mm256_storeu_si256((__m256i*)(dst + i), sum);
+   }
+   FLOAT_TO_S16_ZEROUPPER();
+}
+
+FLOAT_TO_S16_TARGET_AVX512
+static void float_to_s16_avx512(int16_t *s, const float *in, size_t len)
+{
+   size_t i;
+   for (i = 0; len - i >= 16; i += 16)
+   {
+      __m512i pcm = float_to_s16_vector(_mm512_loadu_ps(in + i));
+      _mm512_mask_cvtsepi32_storeu_epi16(s + i, 0xffff, pcm);
+   }
+   if (i < len)
+   {
+      __mmask16 m = (__mmask16)((1u << (len - i)) - 1u);
+      __m512i pcm = float_to_s16_vector(_mm512_maskz_loadu_ps(m, in + i));
+      _mm512_mask_cvtsepi32_storeu_epi16(s + i, m, pcm);
    }
    FLOAT_TO_S16_ZEROUPPER();
 }
 #endif
 #endif
-
-/* The scalar rule every vector body matches: x * 32768, NaN -> 0,
- * round half away from zero, saturate. */
-static void float_to_s16_scalar(int16_t *s, const float *in, size_t len)
-{
-   size_t i;
-   for (i = 0; i < len; i++)
-   {
-      float    scaled = in[i] * 0x8000;
-      uint32_t bits;
-      /* Casting a non-finite or out-of-int32-range float is undefined,
-       * and on x86 it yields the "integer indefinite" INT32_MIN. The
-       * NaN test is on the bit pattern rather than (scaled != scaled)
-       * because -ffast-math is entitled to fold the latter to false. */
-      memcpy(&bits, &scaled, sizeof(bits));
-      if ((bits & 0x7FFFFFFFu) > 0x7F800000u)
-         s[i]         = 0;
-      else
-      {
-         scaled      += (scaled >= 0.0f ? 0.5f : -0.5f);
-         if (scaled >  32767.0f)
-            s[i]      =  0x7FFF;
-         else if (scaled < -32768.0f)
-            s[i]      = -0x8000;
-         else
-            s[i]      = (int16_t)(int32_t)scaled;
-      }
-   }
-}
 
 #if defined(_MIPS_ARCH_ALLEGREX)
 /* Eight samples from c100/c110 to s16 pairs in c100, by the scalar
@@ -311,13 +391,10 @@ static void float_to_s16_scalar(int16_t *s, const float *in, size_t len)
    "sv.q     c100,  0(%1)            \n"
 #endif
 
-/* The SSE2 / AltiVec / Allegrex loop and the scalar tail. */
-static void convert_float_to_s16_base(int16_t *s, const float *in, size_t len)
-{
-   size_t i          = 0;
 #if defined(__SSE2__)
+static INLINE __m128i float_to_s16_sse2_pack(__m128 a, __m128 b)
+{
    __m128 factor     = _mm_set1_ps((float)0x8000);
-   /* Initialize a 4D vector with 32768.0 for its elements */
    __m128 half       = _mm_set1_ps(0.5f);
    __m128 signmask   = _mm_castsi128_ps(_mm_set1_epi32((int)0x80000000));
    __m128 vmax       = _mm_set1_ps( 32767.0f);
@@ -332,40 +409,51 @@ static void convert_float_to_s16_base(int16_t *s, const float *in, size_t len)
     * NaN and for anything outside int32, which _mm_packs_epi32 then
     * saturates to -32768 - so a NaN or a large positive sample became
     * full-scale negative. NEON and AltiVec already give NaN -> 0 with
-    * correct saturation. _mm_cmpord_ps survives -ffast-math (it lowers
-    * straight to cmpordps); a plain float compare would not. */
+    * correct saturation. */
 
-   for (i = 0; i + 8 <= len; i += 8, in += 8, s += 8)
-   { /* Skip forward 8 samples at a time... */
-      __m128 res_a   = _mm_mul_ps(_mm_loadu_ps(in + 0), factor); /* next four samples * 32768 */
-      __m128 res_b   = _mm_mul_ps(_mm_loadu_ps(in + 4), factor); /* the *next* next four   */
-      __m128 bias_a, bias_b;
-      __m128i ints_a, ints_b, packed;
-      res_a          = _mm_and_ps(res_a, _mm_cmpord_ps(res_a, res_a));
-      res_b          = _mm_and_ps(res_b, _mm_cmpord_ps(res_b, res_b));
-      bias_a         = _mm_or_ps(_mm_and_ps(res_a, signmask), half); /* copysign(0.5, res) */
-      bias_b         = _mm_or_ps(_mm_and_ps(res_b, signmask), half);
-      res_a          = _mm_max_ps(_mm_min_ps(_mm_add_ps(res_a, bias_a), vmax), vmin);
-      res_b          = _mm_max_ps(_mm_min_ps(_mm_add_ps(res_b, bias_b), vmax), vmin);
-      ints_a         = _mm_cvttps_epi32(res_a); /* rounded, truncating cvt */
-      ints_b         = _mm_cvttps_epi32(res_b);
-      packed         = _mm_packs_epi32(ints_a, ints_b); /* Then to 16-bit, clamping to [-32768, 32767] */
+   __m128 res_a   = _mm_mul_ps(a, factor); /* next four samples * 32768 */
+   __m128 res_b   = _mm_mul_ps(b, factor); /* the *next* next four   */
+   __m128 bias_a, bias_b;
+   __m128i ints_a, ints_b;
+#if defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__
+   /* Clang can fold ordered comparisons to true under fast-math. */
+   __m128i limit = _mm_set1_epi32(0x7f800000);
+   __m128i mask  = _mm_set1_epi32(INT32_MAX);
+   res_a = _mm_andnot_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(
+            _mm_and_si128(_mm_castps_si128(res_a), mask), limit)), res_a);
+   res_b = _mm_andnot_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(
+            _mm_and_si128(_mm_castps_si128(res_b), mask), limit)), res_b);
+#else
+   res_a          = _mm_and_ps(res_a, _mm_cmpord_ps(res_a, res_a));
+   res_b          = _mm_and_ps(res_b, _mm_cmpord_ps(res_b, res_b));
+#endif
+   bias_a         = _mm_or_ps(_mm_and_ps(res_a, signmask), half); /* copysign(0.5, res) */
+   bias_b         = _mm_or_ps(_mm_and_ps(res_b, signmask), half);
+   res_a          = _mm_max_ps(_mm_min_ps(_mm_add_ps(res_a, bias_a), vmax), vmin);
+   res_b          = _mm_max_ps(_mm_min_ps(_mm_add_ps(res_b, bias_b), vmax), vmin);
+   ints_a         = _mm_cvttps_epi32(res_a); /* rounded, truncating cvt */
+   ints_b         = _mm_cvttps_epi32(res_b);
+   return _mm_packs_epi32(ints_a, ints_b);
+}
 
-      _mm_storeu_si128((__m128i *)s, packed); /* Then put the result in the output array */
-   }
+static __m128i float_to_s16_sse2_pair(const float *in)
+{
+   return float_to_s16_sse2_pack(_mm_loadu_ps(in), _mm_loadu_ps(in + 4));
+}
+#endif
 
-   len               = len - i;
-   i                 = 0;
-   /* If there are any stray samples at the end, we need to convert them
-    * (maybe the original array didn't contain a multiple of 8 samples) */
+/* The SSE2 / AltiVec / Allegrex loop and the scalar tail. */
+static AUDIO_SIMD_BASE void convert_float_to_s16_base(int16_t *s, const float *in, size_t len)
+{
+   size_t i          = 0;
+#if defined(__SSE2__)
+   for (; float_to_s16_base_simd && len - i >= 8; i += 8)
+      _mm_storeu_si128((__m128i*)(s + i), float_to_s16_sse2_pair(in + i));
 #elif defined(__ALTIVEC__)
-   int samples_in    = len;
-
    /* Unaligned loads/store is a bit expensive,
     * so we optimize for the good path (very likely). */
-   if (((uintptr_t)s & 15) + ((uintptr_t)in & 15) == 0)
+   if (float_to_s16_base_simd && ((uintptr_t)s & 15) + ((uintptr_t)in & 15) == 0)
    {
-      size_t i;
       const vector float        vscale =
          (vector float){32768.0f, 32768.0f, 32768.0f, 32768.0f};
       const vector float        vzero  =
@@ -376,7 +464,7 @@ static void convert_float_to_s16_base(int16_t *s, const float *in, size_t len)
          (vector unsigned int){0x80000000u, 0x80000000u,
                                0x80000000u, 0x80000000u};
       /* Round half away from zero, matching the scalar/SSE2/NEON paths. */
-      for (i = 0; i + 8 <= len; i += 8, in += 8, s += 8)
+      for (; len >= 8; len -= 8, in += 8, s += 8)
       {
          vector float       input0  = vec_ld( 0, in);
          vector float       input1  = vec_ld(16, in);
@@ -392,12 +480,7 @@ static void convert_float_to_s16_base(int16_t *s, const float *in, size_t len)
          vector signed int  result1 = vec_cts(vec_add(sc1, b1), 0);
          vec_st(vec_packs(result0, result1), 0, s);
       }
-
-      samples_in    -= i;
    }
-
-   len               = samples_in;
-   i                 = 0;
 #elif defined(_MIPS_ARCH_ALLEGREX)
    /* lv.q and sv.q take only 16-byte aligned addresses, and callers
     * convert into ring and lent regions at any offset. The head runs
@@ -447,22 +530,40 @@ static void convert_float_to_s16_base(int16_t *s, const float *in, size_t len)
    float_to_s16_scalar(s + i, in + i, len - i);
 }
 
-void convert_float_to_s16(int16_t *s, const float *in, size_t len)
-{
 #ifdef FLOAT_TO_S16_HAVE_WIDE
+static int float_to_s16_active_tier(void)
+{
    int tier = float_to_s16_tier;
 #ifdef FLOAT_TO_S16_TEST_HOOKS
    if (float_to_s16_tier_cap >= 0 && tier > float_to_s16_tier_cap)
       tier = float_to_s16_tier_cap;
 #endif
+   return tier;
+}
+#endif
+
+AUDIO_SIMD_BASE void convert_float_to_s16(int16_t *s, const float *in, size_t len)
+{
+#ifdef FLOAT_TO_S16_HAVE_WIDE
+   int tier = float_to_s16_active_tier();
 #ifdef FLOAT_TO_S16_HAVE_AVX512
-   if (tier == 2)
+   if (tier == 3)
    {
       float_to_s16_avx512(s, in, len);
       return;
    }
 #endif
-   if (tier == 1)
+#ifdef FLOAT_TO_S16_HAVE_AVX
+   if (tier == 1 && len >= 32)
+   {
+      size_t done = len & ~(size_t)7;
+      float_to_s16_avx(s, in, done, false);
+      s   += done;
+      in  += done;
+      len -= done;
+   }
+#endif
+   if (tier == 2)
    {
       size_t done = float_to_s16_avx2(s, in, len);
       s          += done;
@@ -475,15 +576,128 @@ void convert_float_to_s16(int16_t *s, const float *in, size_t len)
 
 void convert_float_to_s16_init_simd(void)
 {
+#if defined(__SSE2__) || defined(__ALTIVEC__)
+   uint64_t cpu = cpu_features_get();
+#if defined(__SSE2__)
+   float_to_s16_base_simd = (cpu & RETRO_SIMD_SSE2) != 0;
+#else
+   float_to_s16_base_simd = (cpu & RETRO_SIMD_VMX) != 0;
+#endif
+#endif
 #ifdef FLOAT_TO_S16_HAVE_WIDE
-   uint64_t cpu      = cpu_features_get();
    float_to_s16_tier = 0;
-   if (cpu & RETRO_SIMD_AVX2)
+#ifdef FLOAT_TO_S16_HAVE_AVX
+   if (cpu & RETRO_SIMD_AVX)
       float_to_s16_tier = 1;
+#endif
+   if (cpu & RETRO_SIMD_AVX2)
+      float_to_s16_tier = 2;
 #ifdef FLOAT_TO_S16_HAVE_AVX512
    if (cpu & RETRO_SIMD_AVX512)
-      float_to_s16_tier = 2;
+      float_to_s16_tier = 3;
 #endif
 #endif
 }
 #endif
+
+AUDIO_SIMD_BASE void convert_float_to_s16_left(int16_t *dst,
+      const float *in, size_t frames)
+{
+   size_t i = 0;
+#ifdef FLOAT_TO_S16_NEON_INTRINSICS
+   if (float_to_s16_neon_enabled && frames >= 4)
+   {
+      i = frames & ~(size_t)3;
+      float_to_s16_left_neon(dst, in, i);
+   }
+#elif defined(__SSE2__)
+   if (float_to_s16_base_simd)
+      for (; frames - i >= 8; i += 8)
+      {
+         const float *p = in + 2 * i;
+         __m128 a = _mm_shuffle_ps(_mm_loadu_ps(p), _mm_loadu_ps(p + 4),
+               _MM_SHUFFLE(2, 0, 2, 0));
+         __m128 b = _mm_shuffle_ps(_mm_loadu_ps(p + 8), _mm_loadu_ps(p + 12),
+               _MM_SHUFFLE(2, 0, 2, 0));
+         _mm_storeu_si128((__m128i*)(dst + i), float_to_s16_sse2_pack(a, b));
+      }
+#endif
+   for (; i < frames; i++)
+      dst[i] = float_to_s16_sample(in[2 * i]);
+}
+
+AUDIO_SIMD_BASE void convert_float_to_s16_add(int16_t *dst, const float *in, size_t len)
+{
+#ifdef FLOAT_TO_S16_HAVE_WIDE
+   int tier = float_to_s16_active_tier();
+   size_t count = len & ~(size_t)15;
+   if (tier >= 2 && count)
+   {
+#ifdef FLOAT_TO_S16_HAVE_AVX512
+      if (tier == 3)
+         float_to_s16_add_avx512(dst, in, count);
+      else
+#endif
+         float_to_s16_add_avx2(dst, in, count);
+      dst += count;
+      in  += count;
+      len -= count;
+   }
+#ifdef FLOAT_TO_S16_HAVE_AVX
+   else if (tier == 1 && len >= 32)
+   {
+      count = len & ~(size_t)7;
+      float_to_s16_avx(dst, in, count, true);
+      dst += count;
+      in  += count;
+      len -= count;
+   }
+#endif
+#endif
+#ifdef __SSE2__
+   while (float_to_s16_base_simd && len >= 8)
+   {
+      __m128i base = _mm_loadu_si128((const __m128i*)dst);
+      __m128i pcm  = float_to_s16_sse2_pair(in);
+      _mm_storeu_si128((__m128i*)dst, _mm_adds_epi16(base, pcm));
+      dst += 8;
+      in  += 8;
+      len -= 8;
+   }
+#elif defined(FLOAT_TO_S16_NEON_INTRINSICS)
+   if (float_to_s16_neon_enabled && len >= 8)
+   {
+      size_t count = len & ~(size_t)7;
+      float_to_s16_add_neon(dst, in, count);
+      dst += count;
+      in  += count;
+      len -= count;
+   }
+#endif
+#if defined(__SSE2__) || defined(FLOAT_TO_S16_NEON_INTRINSICS)
+   while (len)
+   {
+      int32_t sum = (int32_t)*dst + float_to_s16_sample(*in++);
+      *dst++ = sum > INT16_MAX ? INT16_MAX :
+            (sum < INT16_MIN ? INT16_MIN : (int16_t)sum);
+      len--;
+   }
+#else
+   while (len)
+   {
+      size_t i = 0;
+      int16_t pcm[128];
+      size_t n = len < 128 ? len : 128;
+      convert_float_to_s16(pcm, in, n);
+      for (; i < n; i++)
+      {
+         int32_t sum = (int32_t)dst[i] + pcm[i];
+         dst[i] = sum > INT16_MAX ? INT16_MAX :
+               (sum < INT16_MIN ? INT16_MIN : (int16_t)sum);
+      }
+      in += n;
+      dst += n;
+      len -= n;
+   }
+#endif
+}

@@ -172,9 +172,66 @@ done:
    remove(path); remove(refpath);
 }
 
+static void probe_case(void)
+{
+   static float pcm[1536 * 6];
+   static uint8_t expected[RAC3_MAX_FRAME_BYTES], actual[RAC3_MAX_FRAME_BYTES];
+   rac3_encoder_t *enc = rac3_encoder_new(44100, 0x60f, 384);
+   rac3_encoder_t *ref = rac3_encoder_new(44100, 0x60f, 384);
+   static uint8_t silence[RAC3_MAX_FRAME_BYTES];
+   size_t n, m, silent_bytes;
+   unsigned i;
+   if (!enc || !ref) { CHECK(0, "probe: encoder creation failed"); goto done; }
+   silent_bytes = n = rac3_encode_frame(ref, pcm, silence, sizeof(silence));
+   CHECK(n && !rac3_encoder_probe(enc, actual, n - 1), "probe: short output accepted");
+   m = rac3_encoder_probe(enc, actual, sizeof(actual));
+   CHECK(n && n == m && !memcmp(silence, actual, n), "probe: silence mismatch");
+   rac3_encoder_reset(ref);
+   make_signal(pcm, 1536, 6, 44100, SIG_TONES, 3);
+   for (i = 0; i < 3; i++)
+   {
+      m = rac3_encoder_probe(enc, actual, sizeof(actual));
+      CHECK(m == silent_bytes && !memcmp(silence, actual, m), "probe: repeated silence mismatch %u", i);
+      n = rac3_encode_frame(ref, pcm, expected, sizeof(expected));
+      m = rac3_encode_frame(enc, pcm, actual, sizeof(actual));
+      CHECK(n && n == m && !memcmp(expected, actual, n), "probe: changed live frame %u", i);
+   }
+   rac3_encoder_reset(enc);
+   m = rac3_encoder_probe(enc, actual, sizeof(actual));
+   CHECK(m == silent_bytes && !memcmp(silence, actual, m), "probe: silence mismatch after reset");
+   rac3_encoder_free(enc);
+   enc = rac3_encoder_new(48000, 0x60f, 32);
+   memset(actual, 0xa5, sizeof(actual));
+   memset(expected, 0xa5, sizeof(expected));
+   CHECK(enc && !rac3_encoder_probe(enc, actual, sizeof(actual)), "probe: impossible bit budget accepted");
+   CHECK(enc && !rac3_encode_frame(enc, pcm, actual, sizeof(actual)), "live: impossible bit budget accepted");
+   CHECK(!memcmp(actual, expected, sizeof(actual)), "impossible bit budget changed output");
+done:
+   rac3_encoder_free(enc);
+   rac3_encoder_free(ref);
+}
+
+static void reset_case(void)
+{
+   static float pcm[1536 * 6];
+   static uint8_t first[RAC3_MAX_FRAME_BYTES], again[RAC3_MAX_FRAME_BYTES];
+   rac3_encoder_t *enc = rac3_encoder_new(44100, 0x60f, 384);
+   size_t n, m;
+   if (!enc) { CHECK(0, "reset: encoder creation failed"); return; }
+   make_signal(pcm, 1536, 6, 44100, SIG_TONES, 3);
+   n = rac3_encode_frame(enc, pcm, first, sizeof(first));
+   rac3_encoder_reset(enc);
+   m = rac3_encode_frame(enc, pcm, again, sizeof(again));
+   CHECK(n && n == m && !memcmp(first, again, n),
+         "reset: first frame changed after restarting the encoder");
+   rac3_encoder_free(enc);
+}
+
 int main(void)
 {
    printf("rac3 encode:\n");
+   reset_case();
+   probe_case();
    if (!have_ffmpeg())
    {
       printf("   (ffmpeg not installed: skipped)\n");

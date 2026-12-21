@@ -51,10 +51,24 @@
 #include "../retroarch.h"
 #include "../runloop.h"
 
+/* Both queued operations begin with their immutable port and sequence. */
 typedef struct
 {
-   char *dir_autoconfig;
-   char *dir_driver_autoconfig;
+   unsigned port;
+   unsigned seq;
+} autoconfig_port_event_t;
+
+typedef struct
+{
+   autoconfig_port_event_t event;
+   bool notify;
+   /* The saved display name follows the header in the same allocation. */
+} autoconfig_disconnect_t;
+
+typedef struct
+{
+   autoconfig_port_event_t event;
+   const char *scan_dirs[2]; /* Base directory, then driver fallback. */
    config_file_t *autoconfig_file;
    /* External scan, carried between ticks.  The directory listing is
     * walked a slice at a time rather than in one go: on a cold cache
@@ -74,13 +88,6 @@ typedef struct
    unsigned       scan_dir_start_affinity;
    unsigned       scan_max_affinity;
    unsigned       scan_dir_idx;
-   unsigned       port;
-   /* Place of this connect or disconnect in its port's sequence (see
-    * autoconfig_port_seq), and a hash of the name the driver
-    * reported.  Both are fixed before the task is queued, so a finder
-    * can read them while the handler is running: the handler
-    * rewrites device_info.name during the fallback-name scan. */
-   unsigned       seq;
    uint32_t       name_hash;
    input_device_info_t device_info; /* unsigned alignment */
    uint8_t flags;
@@ -127,12 +134,12 @@ typedef struct
    uint8_t  reconnect;
 } autoconfig_port_pending_t;
 
-/* Whether @handle's operation is still the newest on its port */
+/* Whether the operation is still the newest on its port. */
 static bool autoconfig_handle_is_current(
-      const autoconfig_handle_t *autoconfig_handle)
+      const autoconfig_port_event_t *event)
 {
-   return autoconfig_handle->seq == (unsigned)retro_atomic_load_acquire_int(
-         &autoconfig_port_seq[autoconfig_handle->port]);
+   return event->seq == (unsigned)retro_atomic_load_acquire_int(
+         &autoconfig_port_seq[event->port]);
 }
 
 /*********************/
@@ -161,18 +168,6 @@ static void free_autoconfig_handle(autoconfig_handle_t *autoconfig_handle)
    {
       config_file_free(autoconfig_handle->scan_best);
       autoconfig_handle->scan_best = NULL;
-   }
-
-   if (autoconfig_handle->dir_autoconfig)
-   {
-      free(autoconfig_handle->dir_autoconfig);
-      autoconfig_handle->dir_autoconfig = NULL;
-   }
-
-   if (autoconfig_handle->dir_driver_autoconfig)
-   {
-      free(autoconfig_handle->dir_driver_autoconfig);
-      autoconfig_handle->dir_driver_autoconfig = NULL;
    }
 
    if (autoconfig_handle->autoconfig_file)
@@ -213,8 +208,7 @@ static void input_autoconfigure_free(retro_task_t *task)
 static unsigned input_autoconfigure_tuple_affinity(
       autoconfig_handle_t *autoconfig_handle,
       uint16_t config_vid, uint16_t config_pid,
-      const char *config_device, const char *config_phys,
-      int alt)
+      bool name_match, const char *config_phys, int alt)
 {
    unsigned affinity = 0;
 
@@ -242,10 +236,7 @@ static unsigned input_autoconfigure_tuple_affinity(
 #endif
 
    /* Check for matching device name */
-   if (     config_device
-         && *config_device
-         && string_is_equal(config_device,
-               autoconfig_handle->device_info.name))
+   if (name_match)
       affinity += 20;
 
    /* Check for matching physical location */
@@ -266,72 +257,76 @@ static unsigned input_autoconfigure_tuple_affinity(
    return affinity;
 }
 
+static void input_autoconfigure_index_collect(
+      autoconfig_handle_t *autoconfig_handle,
+      uint16_t config_vid, uint16_t config_pid,
+      const char *config_device, const char *config_phys, int i);
+
 static unsigned input_autoconfigure_get_config_file_affinity(
       autoconfig_handle_t *autoconfig_handle,
-      config_file_t *config)
+      config_file_t *config, const char *match_name, bool collect)
 {
-   int i;
-   char config_key[30];
-   unsigned max_affinity           = 0;
-
-   /* One main entry and up to 9 alternatives */
-   for (i = 0; i < 10; i++)
+#define AUTOCONFIG_PROFILE_KEYS(suffix) { "input_vendor_id" suffix, \
+      "input_product_id" suffix, "input_device" suffix, "input_phys" suffix }
+   static const struct
    {
-      size_t _len;
-      char config_key_postfix[7];
+      char vid[sizeof("input_vendor_id_alt9")];
+      char pid[sizeof("input_product_id_alt9")];
+      char device[sizeof("input_device_alt9")];
+      char phys[sizeof("input_phys_alt9")];
+   } keys[] = {
+      AUTOCONFIG_PROFILE_KEYS(""),
+      AUTOCONFIG_PROFILE_KEYS("_alt1"),
+      AUTOCONFIG_PROFILE_KEYS("_alt2"),
+      AUTOCONFIG_PROFILE_KEYS("_alt3"),
+      AUTOCONFIG_PROFILE_KEYS("_alt4"),
+      AUTOCONFIG_PROFILE_KEYS("_alt5"),
+      AUTOCONFIG_PROFILE_KEYS("_alt6"),
+      AUTOCONFIG_PROFILE_KEYS("_alt7"),
+      AUTOCONFIG_PROFILE_KEYS("_alt8"),
+      AUTOCONFIG_PROFILE_KEYS("_alt9")
+   };
+#undef AUTOCONFIG_PROFILE_KEYS
+   unsigned i;
+   unsigned max_affinity = 0;
+
+   for (i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+   {
       struct config_entry_list *entry = NULL;
       uint16_t config_vid = 0;
       uint16_t config_pid = 0;
       int tmp_int         = 0;
       unsigned affinity   = 0;
-      const char *config_device = NULL;
-      const char *config_phys   = NULL;
+      const char *config_device = "";
+      const char *config_phys   = "";
 
-      if (i == 0)
-         config_key_postfix[0] = '\0';
-      else
-         snprintf(config_key_postfix, sizeof(config_key_postfix),
-                  "_alt%d",i);
-
-      /* Parse config file */
-      _len  = strlcpy_lit(config_key, "input_vendor_id",
-               sizeof(config_key));
-      strlcpy(config_key  + _len, config_key_postfix,
-            sizeof(config_key) - _len);
-      if (config_get_int(config, config_key, &tmp_int))
+      if (config_get_int(config, keys[i].vid, &tmp_int))
          config_vid = (uint16_t)tmp_int;
-
-      _len  = strlcpy_lit(config_key, "input_product_id",
-               sizeof(config_key));
-      strlcpy(config_key  + _len, config_key_postfix,
-               sizeof(config_key) - _len);
-      if (config_get_int(config, config_key, &tmp_int))
+      if (config_get_int(config, keys[i].pid, &tmp_int))
          config_pid = (uint16_t)tmp_int;
-
-      _len  = strlcpy_lit(config_key, "input_device",
-               sizeof(config_key));
-      strlcpy(config_key  + _len, config_key_postfix,
-            sizeof(config_key) - _len);
-      if (     (entry  = config_get_entry(config, config_key))
-            && (entry->value))
+      if ((entry = config_get_entry(config, keys[i].device)) && entry->value)
          config_device = entry->value;
-
-      _len  = strlcpy_lit(config_key, "input_phys",
-               sizeof(config_key));
-      _len += strlcpy(config_key + _len, config_key_postfix,
-               sizeof(config_key) - _len);
-      if (     (entry = config_get_entry(config, config_key))
-            && (entry->value))
+      /* An alternate without an identity cannot match or enter the index. */
+      if (i && !config_vid && !config_pid && !*config_device)
+         continue;
+      if ((entry = config_get_entry(config, keys[i].phys)) && entry->value)
          config_phys = entry->value;
+
+      if (collect && autoconfig_handle->index_build)
+         input_autoconfigure_index_collect(autoconfig_handle,
+               config_vid, config_pid, config_device, config_phys, i);
 
       affinity = input_autoconfigure_tuple_affinity(
             autoconfig_handle, config_vid, config_pid,
-            config_device, config_phys, i);
+            *config_device && string_is_equal(config_device, match_name),
+            config_phys, i);
 
       if (max_affinity < affinity)
          max_affinity = affinity;
    }
 
+   if (collect && autoconfig_handle->index_build)
+      autoconfig_handle->index_build_count++;
    return max_affinity;
 }
 
@@ -516,35 +511,29 @@ static int input_autoconfigure_index_dir_fingerprint(const char *dir,
    return count;
 }
 
-/* Record one profile's identity tuples into the index being built.
- * Reads exactly the keys input_autoconfigure_get_config_file_affinity
- * reads, and stores them verbatim (tab-separated inside the quoted
- * value; a device name containing a tab or quote would corrupt only
- * its own entry, which the verify step then rejects). */
-static void input_autoconfigure_index_collect(
+static bool input_autoconfigure_index_begin(
       autoconfig_handle_t *autoconfig_handle,
-      const char *entry_name, int64_t f_size, config_file_t *config)
+      const char *entry_name, int64_t f_size)
 {
-   int i;
    char index_key[32];
-   char index_val[NAME_MAX_LENGTH + 128];
+   char index_val[32];
    unsigned file_idx = autoconfig_handle->index_build_count;
 
    if (autoconfig_handle->index_build_abandoned)
-      return;
+      return false;
 
    if (!autoconfig_handle->index_build)
    {
       if (!(autoconfig_handle->index_build = config_file_new_alloc()))
-         return;
+         return false;
       autoconfig_handle->index_build->flags |=
-            CONF_FILE_FLG_GUARANTEED_NO_DUPLICATES;
+            CONF_FILE_FLG_GUARANTEED_NO_DUPLICATES | CONF_FILE_FLG_POOL_STRINGS;
    }
 
    snprintf(index_key, sizeof(index_key), "f%u", file_idx);
    config_set_string(autoconfig_handle->index_build, index_key,
          entry_name);
-   snprintf(index_key, sizeof(index_key), "s%u", file_idx);
+   index_key[0] = 's';
    /* Written as int to stay symmetric with the config_get_int the
     * verify step reads it back with; a profile anywhere near that
     * bound is not a profile.  Oversized files record 0, which the
@@ -554,101 +543,56 @@ static void input_autoconfigure_index_collect(
    config_set_string(autoconfig_handle->index_build, index_key,
          index_val);
 
-   for (i = 0; i < 10; i++)
+   return true;
+}
+
+/* Borrow the profile strings only until config_set_string copies the tuple. */
+static void input_autoconfigure_index_collect(
+      autoconfig_handle_t *autoconfig_handle,
+      uint16_t config_vid, uint16_t config_pid,
+      const char *config_device, const char *config_phys, int i)
+{
+   char index_key[32];
+   char index_val[NAME_MAX_LENGTH + 128];
+   unsigned file_idx = autoconfig_handle->index_build_count;
+
+   snprintf(index_key, sizeof(index_key), "i%u_%d", file_idx, i);
+   /* Device names and physical locations come from the file and
+    * are not length-bounded, so the composed tuple can overflow
+    * this buffer.  A truncated tuple must never be stored: the
+    * verify step only catches an index that *overstates* a
+    * candidate (real < claimed), and truncation can just as
+    * easily understate one - a clipped physical location can
+    * drop the +10 phys bonus, and a clipped separator makes the
+    * parser skip the tuple entirely, hiding the profile from
+    * ranking.  Either way the index could rank the true winner
+    * below a rival whose own claim is honest, so the rival would
+    * verify successfully and be selected where a full scan would
+    * not have chosen it.  Abandon the whole index for this
+    * directory instead; connects then scan in full, exactly as
+    * they did before this mechanism existed. */
+   if ((size_t)snprintf(index_val, sizeof(index_val),
+            "%u\t%u\t%s\t%s",
+            (unsigned)config_vid, (unsigned)config_pid,
+            config_device, config_phys) >= sizeof(index_val))
    {
-      size_t _len;
-      char config_key[30];
-      char config_key_postfix[7];
-      struct config_entry_list *entry = NULL;
-      uint16_t config_vid       = 0;
-      uint16_t config_pid       = 0;
-      int tmp_int               = 0;
-      const char *config_device = "";
-      const char *config_phys   = "";
-
-      if (i == 0)
-         config_key_postfix[0] = '\0';
-      else
-         snprintf(config_key_postfix, sizeof(config_key_postfix),
-                  "_alt%d", i);
-
-      _len  = strlcpy_lit(config_key, "input_vendor_id",
-               sizeof(config_key));
-      strlcpy(config_key + _len, config_key_postfix,
-            sizeof(config_key) - _len);
-      if (config_get_int(config, config_key, &tmp_int))
-         config_vid = (uint16_t)tmp_int;
-
-      _len  = strlcpy_lit(config_key, "input_product_id",
-               sizeof(config_key));
-      strlcpy(config_key + _len, config_key_postfix,
-            sizeof(config_key) - _len);
-      if (config_get_int(config, config_key, &tmp_int))
-         config_pid = (uint16_t)tmp_int;
-
-      _len  = strlcpy_lit(config_key, "input_device",
-               sizeof(config_key));
-      strlcpy(config_key + _len, config_key_postfix,
-            sizeof(config_key) - _len);
-      if (     (entry = config_get_entry(config, config_key))
-            && (entry->value))
-         config_device = entry->value;
-
-      _len  = strlcpy_lit(config_key, "input_phys",
-               sizeof(config_key));
-      strlcpy(config_key + _len, config_key_postfix,
-            sizeof(config_key) - _len);
-      if (     (entry = config_get_entry(config, config_key))
-            && (entry->value))
-         config_phys = entry->value;
-
-      /* Absent alternatives are not stored */
-      if (     (i > 0)
-            && (config_vid == 0)
-            && (config_pid == 0)
-            && (*config_device == '\0'))
-         continue;
-
-      snprintf(index_key, sizeof(index_key), "i%u_%d", file_idx, i);
-      /* Device names and physical locations come from the file and
-       * are not length-bounded, so the composed tuple can overflow
-       * this buffer.  A truncated tuple must never be stored: the
-       * verify step only catches an index that *overstates* a
-       * candidate (real < claimed), and truncation can just as
-       * easily understate one - a clipped physical location can
-       * drop the +10 phys bonus, and a clipped separator makes the
-       * parser skip the tuple entirely, hiding the profile from
-       * ranking.  Either way the index could rank the true winner
-       * below a rival whose own claim is honest, so the rival would
-       * verify successfully and be selected where a full scan would
-       * not have chosen it.  Abandon the whole index for this
-       * directory instead; connects then scan in full, exactly as
-       * they did before this mechanism existed. */
-      if ((size_t)snprintf(index_val, sizeof(index_val),
-               "%u\t%u\t%s\t%s",
-               (unsigned)config_vid, (unsigned)config_pid,
-               config_device, config_phys) >= sizeof(index_val))
-      {
-         autoconfig_handle->index_build_abandoned = 1;
-         config_file_free(autoconfig_handle->index_build);
-         autoconfig_handle->index_build           = NULL;
-         autoconfig_handle->index_build_count     = 0;
-         return;
-      }
-      config_set_string(autoconfig_handle->index_build, index_key,
-            index_val);
+      autoconfig_handle->index_build_abandoned = 1;
+      config_file_free(autoconfig_handle->index_build);
+      autoconfig_handle->index_build           = NULL;
+      autoconfig_handle->index_build_count     = 0;
+      return;
    }
-
-   autoconfig_handle->index_build_count++;
+   config_set_string(autoconfig_handle->index_build, index_key,
+         index_val);
 }
 
 /* Write the accumulated index beside the profiles.  Failure (read
  * only directory, out of space) is ignored: the index is an
  * optimisation, and without one every connect scans as before. */
 static void input_autoconfigure_index_write(
-      autoconfig_handle_t *autoconfig_handle, const char *dir)
+      autoconfig_handle_t *autoconfig_handle, const char *dir,
+      char *index_path, size_t path_size)
 {
-   char index_path[PATH_MAX_LENGTH];
    char index_val[32];
    config_file_t *index_build = autoconfig_handle->index_build;
    int64_t total_size         = 0;
@@ -691,7 +635,7 @@ static void input_autoconfigure_index_write(
    config_set_string(index_build, "__newest_mtime", index_val);
 
    fill_pathname_join_special(index_path, dir,
-         AUTOCONFIG_INDEX_NAME, sizeof(index_path));
+         AUTOCONFIG_INDEX_NAME, path_size);
    index_build->flags |= CONF_FILE_FLG_MODIFIED;
    /* Not fatal - a missing index just means the next connect does
     * the full directory scan - but silently rebuilding it on every
@@ -711,9 +655,8 @@ static void input_autoconfigure_index_write(
  * miss or doubt, and the caller performs the full scan. */
 static config_file_t *input_autoconfigure_index_try(
       autoconfig_handle_t *autoconfig_handle, const char *dir,
-      unsigned *affinity)
+      unsigned *affinity, char *path, size_t path_size)
 {
-   char index_path[PATH_MAX_LENGTH];
    config_file_t *index_conf = NULL;
    config_file_t *winner     = NULL;
    struct config_entry_list *fp_entry;
@@ -723,12 +666,13 @@ static config_file_t *input_autoconfigure_index_try(
    int dir_count             = 0;
    int version               = 0;
    int best_file             = -1;
+   size_t name_len;
    unsigned best_affinity    = 0;
    unsigned fi;
 
-   fill_pathname_join_special(index_path, dir,
-         AUTOCONFIG_INDEX_NAME, sizeof(index_path));
-   if (!(index_conf = config_file_new(index_path)))
+   fill_pathname_join_special(path, dir,
+         AUTOCONFIG_INDEX_NAME, path_size);
+   if (!(index_conf = config_file_new(path)))
       return NULL;
 
    /* Header */
@@ -800,22 +744,31 @@ static config_file_t *input_autoconfigure_index_try(
    }
 
    /* Rank every recorded tuple with the real affinity function */
+   name_len = strlen(autoconfig_handle->device_info.name);
    for (fi = 0; fi < (unsigned)file_count; fi++)
    {
       int i;
       char index_key[32];
+      int key_len = snprintf(index_key, sizeof(index_key), "i%u_0", fi);
+
+      if (key_len <= 0 || (size_t)key_len >= sizeof(index_key))
+      {
+         config_file_free(index_conf);
+         return NULL;
+      }
+
+      /* Only the last digit changes across a profile's ten slots. */
       for (i = 0; i < 10; i++)
       {
          struct config_entry_list *entry;
          const char *p;
          const char *tab;
          char *endp;
-         char config_device[NAME_MAX_LENGTH];
          unsigned config_vid, config_pid, a;
          const char *config_phys;
          size_t device_len;
 
-         snprintf(index_key, sizeof(index_key), "i%u_%d", fi, i);
+         index_key[key_len - 1] = (char)('0' + i);
          if (     !(entry = config_get_entry(index_conf, index_key))
                || !entry->value)
             continue;
@@ -833,15 +786,16 @@ static config_file_t *input_autoconfigure_index_try(
          if (!(tab = strchr(p, '\t')))
             continue;
          device_len = (size_t)(tab - p);
-         if (device_len >= sizeof(config_device))
-            device_len = sizeof(config_device) - 1;
-         memcpy(config_device, p, device_len);
-         config_device[device_len] = '\0';
+         /* Preserve the old name limit while borrowing the index field. */
+         if (device_len >= NAME_MAX_LENGTH)
+            device_len = NAME_MAX_LENGTH - 1;
          config_phys = tab + 1;
 
          a = input_autoconfigure_tuple_affinity(autoconfig_handle,
                (uint16_t)config_vid, (uint16_t)config_pid,
-               config_device, config_phys, i);
+               name_len && device_len == name_len &&
+               !memcmp(p, autoconfig_handle->device_info.name, name_len),
+               config_phys, i);
          if (a > best_affinity)
          {
             best_affinity = a;
@@ -864,7 +818,6 @@ static config_file_t *input_autoconfigure_index_try(
    /* Open only the winner and verify the claim against the file */
    {
       char index_key[32];
-      char profile_path[PATH_MAX_LENGTH];
       struct config_entry_list *entry;
       int64_t f_size    = 0;
       int64_t f_len     = 0;
@@ -879,10 +832,10 @@ static config_file_t *input_autoconfigure_index_try(
          config_file_free(index_conf);
          return NULL;
       }
-      fill_pathname_join_special(profile_path, dir, entry->value,
-            sizeof(profile_path));
+      fill_pathname_join_special(path, dir, entry->value,
+            path_size);
 
-      snprintf(index_key, sizeof(index_key), "s%d", best_file);
+      index_key[0] = 's';
       {
          int tmp_int = 0;
          if (config_get_int(index_conf, index_key, &tmp_int))
@@ -890,7 +843,7 @@ static config_file_t *input_autoconfigure_index_try(
       }
       config_file_free(index_conf);
 
-      if (     !filestream_read_file(profile_path,
+      if (     !filestream_read_file(path,
                   (void**)&f_buf, &f_len)
             || !f_buf)
          return NULL;
@@ -902,12 +855,13 @@ static config_file_t *input_autoconfigure_index_try(
          return NULL;
       }
 
-      if (!(winner = config_file_new_take_string(f_buf, 0,
-            profile_path)))
+      if (!(winner = config_file_new_take_string(f_buf, (size_t)f_len,
+            path)))
          return NULL;
 
       real_affinity = input_autoconfigure_get_config_file_affinity(
-            autoconfig_handle, winner);
+            autoconfig_handle, winner,
+            autoconfig_handle->device_info.name, false);
       if (real_affinity < best_affinity)
       {
          /* The index lied (in-place edit): scan in full instead */
@@ -937,33 +891,26 @@ static config_file_t *input_autoconfigure_index_try(
 static bool input_autoconfigure_scan_config_files_external(
       autoconfig_handle_t *autoconfig_handle)
 {
-   const char *dir_autoconfig        = autoconfig_handle->dir_autoconfig;
-   const char *dir_driver_autoconfig = autoconfig_handle->dir_driver_autoconfig;
-   const char *dirs[2];
-   unsigned    num_dirs = 0;
-   unsigned    budget   = AUTOCONFIG_SCAN_ENTRIES_PER_TICK;
+   unsigned budget = AUTOCONFIG_SCAN_ENTRIES_PER_TICK;
+   const unsigned num_dirs = sizeof(autoconfig_handle->scan_dirs) /
+         sizeof(autoconfig_handle->scan_dirs[0]);
 
-   if (     (dir_autoconfig && *dir_autoconfig)
-         && path_is_directory(dir_autoconfig))
-      dirs[num_dirs++] = dir_autoconfig;
-
-   if (     (dir_driver_autoconfig && *dir_driver_autoconfig)
-         && path_is_directory(dir_driver_autoconfig))
-      dirs[num_dirs++] = dir_driver_autoconfig;
-
-   while (budget > 0)
+   while (budget > 0 && autoconfig_handle->scan_dir_idx < num_dirs)
    {
+      const char *dir = autoconfig_handle->scan_dirs[autoconfig_handle->scan_dir_idx];
       const char *entry_name;
+      /* Index and profile loads each keep their own path. */
       char        config_file_path[PATH_MAX_LENGTH];
       config_file_t *config = NULL;
       unsigned    affinity  = 0;
 
-      if (autoconfig_handle->scan_dir_idx >= num_dirs)
-         break;                            /* every directory walked */
-
       if (!autoconfig_handle->scan_rdir)
       {
-         const char *dir = dirs[autoconfig_handle->scan_dir_idx];
+         if (!dir || !*dir || !path_is_directory(dir))
+         {
+            autoconfig_handle->scan_dir_idx++;
+            continue;
+         }
 
          /* Entering a new directory: try its index first.  A
           * verified hit answers the connect with two file
@@ -976,7 +923,8 @@ static bool input_autoconfigure_scan_config_files_external(
          autoconfig_handle->scan_dir_start_affinity  =
                autoconfig_handle->scan_max_affinity;
          if ((config = input_autoconfigure_index_try(
-               autoconfig_handle, dir, &affinity)))
+               autoconfig_handle, dir, &affinity, config_file_path,
+               sizeof(config_file_path))))
          {
             if (autoconfig_handle->scan_best)
                config_file_free(autoconfig_handle->scan_best);
@@ -1013,7 +961,8 @@ static bool input_autoconfigure_scan_config_files_external(
                      && (autoconfig_handle->scan_max_affinity >
                           autoconfig_handle->scan_dir_start_affinity)))
             input_autoconfigure_index_write(autoconfig_handle,
-                  dirs[autoconfig_handle->scan_dir_idx]);
+                  dir,
+                  config_file_path, sizeof(config_file_path));
          else if (autoconfig_handle->index_build)
          {
             config_file_free(autoconfig_handle->index_build);
@@ -1037,7 +986,7 @@ static bool input_autoconfigure_scan_config_files_external(
          continue;
 
       fill_pathname_join_special(config_file_path,
-            dirs[autoconfig_handle->scan_dir_idx], entry_name,
+            dir, entry_name,
             sizeof(config_file_path));
 
       /* Read and parse every profile.  An earlier revision skipped
@@ -1049,6 +998,7 @@ static bool input_autoconfigure_scan_config_files_external(
        * substring heuristics, which were a standing source of
        * false-negative encodings. */
       {
+         bool     collect;
          int64_t  buf_len = 0;
          char    *buf     = NULL;
 
@@ -1056,16 +1006,16 @@ static bool input_autoconfigure_scan_config_files_external(
                   (void**)&buf, &buf_len) || !buf)
             continue;
 
-         if (!(config = config_file_new_take_string(buf, 0,
+         if (!(config = config_file_new_take_string(buf, (size_t)buf_len,
                config_file_path)))
             continue;
 
-         input_autoconfigure_index_collect(autoconfig_handle,
-               entry_name, buf_len, config);
+         collect = input_autoconfigure_index_begin(autoconfig_handle,
+               entry_name, buf_len);
+         affinity = input_autoconfigure_get_config_file_affinity(
+               autoconfig_handle, config, autoconfig_handle->device_info.name,
+               collect);
       }
-
-      affinity = input_autoconfigure_get_config_file_affinity(
-            autoconfig_handle, config);
 
       if (affinity > autoconfig_handle->scan_max_affinity)
       {
@@ -1136,12 +1086,12 @@ static bool input_autoconfigure_scan_config_files_external(
  * input_autoconfigure_tuple_affinity like the parsed profile would.
  * Any other leading line ranks as a candidate, left to the parse. */
 static unsigned input_autoconfigure_builtin_affinity(
-      autoconfig_handle_t *autoconfig_handle, const char *conf)
+      autoconfig_handle_t *autoconfig_handle, const char *conf,
+      const char *name)
 {
    static const char dev_key[] = "input_device = \"";
    static const char pid_key[] = "input_product_id = ";
    static const char vid_key[] = "\ninput_vendor_id = ";
-   const char *name = autoconfig_handle->device_info.name;
    char *end        = NULL;
    long pid, vid;
 
@@ -1153,10 +1103,9 @@ static unsigned input_autoconfigure_builtin_affinity(
       if (!q)
          return 1;
       _len = (size_t)(q - s);
-      /* An equal name is passed as the device's own string */
       if (_len && !strncmp(name, s, _len) && name[_len] == '\0')
          return input_autoconfigure_tuple_affinity(
-               autoconfig_handle, 0, 0, name, NULL, 0);
+               autoconfig_handle, 0, 0, true, NULL, 0);
       return 0;
    }
 
@@ -1169,11 +1118,11 @@ static unsigned input_autoconfigure_builtin_affinity(
    if (*end != '\n')
       return 1;
    return input_autoconfigure_tuple_affinity(autoconfig_handle,
-         (uint16_t)vid, (uint16_t)pid, NULL, NULL, 0);
+         (uint16_t)vid, (uint16_t)pid, false, NULL, 0);
 }
 
 static bool input_autoconfigure_scan_config_files_internal(
-      autoconfig_handle_t *autoconfig_handle)
+      autoconfig_handle_t *autoconfig_handle, const char *match_name)
 {
    size_t i;
 
@@ -1192,7 +1141,7 @@ static bool input_autoconfigure_scan_config_files_internal(
       /* Only a candidate is copied and parsed */
       if (     autoconfig_handle
             && !input_autoconfigure_builtin_affinity(
-               autoconfig_handle, input_builtin_autoconfs[i]))
+               autoconfig_handle, input_builtin_autoconfs[i], match_name))
          continue;
 
       /* The builtin is const and the parse mutates, so the copy is
@@ -1205,7 +1154,7 @@ static bool input_autoconfigure_scan_config_files_internal(
       /* Check for a match */
       if (autoconfig_handle && config)
          affinity = input_autoconfigure_get_config_file_affinity(
-               autoconfig_handle, config);
+               autoconfig_handle, config, match_name, false);
 
       /* > In the case of internal autoconfigs, any kind
        *   of match is considered to be a success */
@@ -1250,12 +1199,8 @@ static void reallocate_leading_ports(
       const char *device_display_name)
 {
    int player;
-   char settings_value[NAME_MAX_LENGTH];
-   char settings_value_device_name[NAME_MAX_LENGTH];
    unsigned prev_assigned_player_slots[MAX_USERS];
    unsigned holder;
-   unsigned int settings_value_vendor_id  = 0;
-   unsigned int settings_value_product_id = 0;
    unsigned first_free_player_slot        = MAX_USERS + 1;
    bool device_has_reserved_slot          = false;
    bool no_reservation_at_all             = true;
@@ -1311,18 +1256,15 @@ static void reallocate_leading_ports(
 
    for (player = 0; player < MAX_USERS; player++)
    {
-      if (leader[player] != player)
-         settings_value[0] = '\0';
-      else if (settings->uints.input_device_reservation_type[player] != INPUT_DEVICE_RESERVATION_NONE)
-         strlcpy(settings_value, settings->arrays.input_reserved_devices[player],
-                 sizeof(settings_value));
-      else
-         settings_value[0] = '\0';
+      const char *settings_value = settings->arrays.input_reserved_devices[player];
 
-      if (*settings_value)
+      if (     leader[player] == player
+            && settings->uints.input_device_reservation_type[player] != INPUT_DEVICE_RESERVATION_NONE
+            && *settings_value)
       {
          unsigned long parsed_vid;
          unsigned long parsed_pid;
+         bool by_id;
 
          RARCH_DBG("[Autoconf] Examining reserved device for player %d "
                    "type %d: \"%s\" against \"%04x:%04x\".\n",
@@ -1330,32 +1272,26 @@ static void reallocate_leading_ports(
                    settings->uints.input_device_reservation_type[player],
                    settings_value, vendor_id, product_id);
 
-         if (input_config_parse_vid_pid(settings_value,
-                  &parsed_vid, &parsed_pid, NULL))
-         {
-            settings_value_vendor_id  = (unsigned int)parsed_vid;
-            settings_value_product_id = (unsigned int)parsed_pid;
-            device_has_reserved_slot  = (  vendor_id  == settings_value_vendor_id
-                                        && product_id == settings_value_product_id);
-         }
+         by_id = input_config_parse_vid_pid(settings_value,
+               &parsed_vid, &parsed_pid, NULL);
+         if (by_id)
+            device_has_reserved_slot = vendor_id == parsed_vid
+                                    && product_id == parsed_pid;
          else
-         {
-            strlcpy(settings_value_device_name, settings_value,
-                    sizeof(settings_value_device_name));
             device_has_reserved_slot =
-                  string_is_equal(device_name, settings_value_device_name)
-               || string_is_equal(device_display_name, settings_value_device_name);
-         }
+                  string_is_equal(device_name, settings_value)
+               || string_is_equal(device_display_name, settings_value);
 
          if (device_has_reserved_slot)
          {
             unsigned prev_assigned_port = settings->uints.input_joypad_index[player];
             const char *a = input_config_get_device_name(prev_assigned_port);
             if (     detected_port != prev_assigned_port
-                 && (a && *a)
-                 && (( settings_value_vendor_id  == input_config_get_device_vid(prev_assigned_port)
-                 && settings_value_product_id == input_config_get_device_pid(prev_assigned_port))
-                 || strcmp(a, settings_value_device_name) == 0))
+                  && a && *a
+                  && (by_id
+                     ? (   parsed_vid == input_config_get_device_vid(prev_assigned_port)
+                        && parsed_pid == input_config_get_device_pid(prev_assigned_port))
+                     : string_is_equal(a, settings_value)))
             {
                RARCH_DBG("[Autoconf] Same type of device already took this slot, continuing search...\n");
                device_has_reserved_slot = false;
@@ -1538,11 +1474,11 @@ static void cb_input_autoconfigure_connect(
 
    /* A newer connect or disconnect was queued for this port while
     * this one ran; that one owns the port's state */
-   if (!autoconfig_handle_is_current(autoconfig_handle))
+   if (!autoconfig_handle_is_current(&autoconfig_handle->event))
       return;
 
    /* Use local copy of port index for brevity... */
-   port = autoconfig_handle->port;
+   port = autoconfig_handle->event.port;
 
    /* We perform the actual 'connect' in this
     * callback, to ensure it occurs on the main
@@ -1697,7 +1633,7 @@ static void input_autoconfigure_connect_handler(retro_task_t *task)
 
    if (!(match_found = (autoconfig_handle->autoconfig_file != NULL)))
       match_found = input_autoconfigure_scan_config_files_internal(
-         autoconfig_handle);
+            autoconfig_handle, autoconfig_handle->device_info.name);
 
    /* If no match was found, attempt to use
     * fallback mapping
@@ -1736,30 +1672,8 @@ static void input_autoconfigure_connect_handler(retro_task_t *task)
           && !string_is_equal(autoconfig_handle->device_info.name,
                fallback_device_name))
       {
-         /* Save/restore device_info.name around the fallback-name
-          * autoconfig scan.  device_info.name is a fixed-size
-          * char[128] ivar, not a heap pointer, so the previous
-          * strdup + free was unnecessary heap traffic, and carried
-          * a NULL-deref-on-OOM failure mode (strdup returning NULL
-          * was not checked before strlcpy(name, name_backup, ...)
-          * below).  A stack buffer of matching size sidesteps both
-          * issues. */
-         char name_backup[sizeof(autoconfig_handle->device_info.name)];
-         bool fallback_matched;
-
-         strlcpy(name_backup, autoconfig_handle->device_info.name,
-               sizeof(name_backup));
-
-         strlcpy(autoconfig_handle->device_info.name,
-               fallback_device_name,
-               sizeof(autoconfig_handle->device_info.name));
-
-         /* Apply the fallback built-in profile. */
-         fallback_matched = input_autoconfigure_scan_config_files_internal(autoconfig_handle);
-
-         strlcpy(autoconfig_handle->device_info.name,
-               name_backup,
-               sizeof(autoconfig_handle->device_info.name));
+         bool fallback_matched = input_autoconfigure_scan_config_files_internal(
+               autoconfig_handle, fallback_device_name);
 
          if (fallback_matched && (autoconfig_handle->flags & AUTOCONF_FLAG_HAS_STANDARD_MAPPING))
             match_found = true;
@@ -1790,7 +1704,7 @@ static void input_autoconfigure_connect_handler(retro_task_t *task)
             snprintf(task_title, sizeof(task_title),
                   msg_hash_to_str(MSG_DEVICE_CONFIGURED_IN_PORT_NR),
                   device_display_name,
-                  autoconfig_handle->port + 1);
+                  autoconfig_handle->event.port + 1);
       }
       /* Device is autoconfigured, but a (most likely
        * incorrect) fallback definition was used... */
@@ -1820,7 +1734,7 @@ static void input_autoconfigure_connect_handler(retro_task_t *task)
       task->style = TASK_STYLE_NEGATIVE;
       snprintf(task_title, sizeof(task_title),
             msg_hash_to_str(MSG_INPUT_DS3_NEEDS_ENABLING),
-            device_display_name, autoconfig_handle->port + 1);
+            device_display_name, autoconfig_handle->event.port + 1);
    }
 #endif
 
@@ -1828,8 +1742,8 @@ static void input_autoconfigure_connect_handler(retro_task_t *task)
     * reconnect: that one shows its own */
    task_free_title(task);
    if (     *task_title
-         && autoconfig_handle->seq != (unsigned)retro_atomic_load_acquire_int(
-               &autoconfig_port_replaced[autoconfig_handle->port]))
+         && autoconfig_handle->event.seq != (unsigned)retro_atomic_load_acquire_int(
+               &autoconfig_port_replaced[autoconfig_handle->event.port]))
    {
       task_set_title(task, strdup(task_title));
       RARCH_LOG("[Autoconf] %s.\n", task_title);
@@ -1851,6 +1765,7 @@ typedef struct
    unsigned port;
    unsigned vid;
    unsigned pid;
+   uint32_t name_hash;
    uint32_t ident;
    char     tag[INPUT_PAD_TAG_LEN + 1];
    uint8_t  flags;
@@ -1861,29 +1776,16 @@ typedef struct
 typedef char input_device_info_tag_fits[
    (sizeof(((input_device_info_t*)0)->tag) == INPUT_PAD_TAG_LEN + 1) ? 1 : -1];
 
-static bool input_autoconfigure_connect_main(const char *name,
+static bool input_autoconfigure_connect_main(const char *name, uint32_t name_hash,
       const char *display_name, const char *phys, const char *driver,
       unsigned port, unsigned vid, unsigned pid, uint8_t flags,
       uint32_t ident, const char *tag);
 static bool input_autoconfigure_disconnect_main(unsigned port,
       const char *name);
 
-static void free_autoconfig_handoff(autoconfig_handoff_t *handoff)
+static void input_autoconfigure_state_free(retro_task_t *task)
 {
-   free(handoff->name);
-   free(handoff->display_name);
-   free(handoff->phys);
-   free(handoff->driver);
-   free(handoff);
-}
-
-static void input_autoconfigure_handoff_free(retro_task_t *task)
-{
-   autoconfig_handoff_t *handoff = (autoconfig_handoff_t*)task->state;
-
-   if (!handoff)
-      return;
-   free_autoconfig_handoff(handoff);
+   free(task->state);
    task->state = NULL;
 }
 
@@ -1903,7 +1805,7 @@ static void cb_input_autoconfigure_handoff(retro_task_t *task,
    if (!handoff || (task_get_flags(task) & RETRO_TASK_FLG_CANCELLED))
       return;
    if (handoff->is_connect)
-      input_autoconfigure_connect_main(handoff->name,
+      input_autoconfigure_connect_main(handoff->name, handoff->name_hash,
             handoff->display_name, handoff->phys, handoff->driver,
             handoff->port, handoff->vid, handoff->pid, handoff->flags,
             handoff->ident, handoff->tag);
@@ -1911,47 +1813,79 @@ static void cb_input_autoconfigure_handoff(retro_task_t *task,
       input_autoconfigure_disconnect_main(handoff->port, handoff->name);
 }
 
-static bool input_autoconfigure_handoff_dup(char **dst, const char *s)
+static bool autoconfig_handoff_measure(const char *s, size_t capacity, size_t *len,
+      size_t *total)
 {
-   if (s && *s && !(*dst = strdup(s)))
+   *len = (s && *s) ? strlen(s) + 1 : 0;
+   if (*len > capacity)
+      *len = capacity;
+   if (*len > (size_t)-1 - *total)
       return false;
+   *total += *len;
    return true;
 }
 
+static char *autoconfig_handoff_store(char **next, const char *s, size_t len)
+{
+   char *dst = *next;
+   if (!len)
+      return NULL;
+   memcpy(dst, s, len - 1);
+   dst[len - 1] = '\0';
+   *next += len;
+   return dst;
+}
+
 /* True once queued; the main thread decides what it does. */
-static bool input_autoconfigure_handoff(bool is_connect,
+static bool input_autoconfigure_handoff(bool is_connect, uint32_t name_hash,
       const char *name, const char *display_name, const char *phys,
       const char *driver, unsigned port, unsigned vid, unsigned pid,
       uint8_t flags, uint32_t ident, const char *tag)
 {
    retro_task_t *task;
-   autoconfig_handoff_t *handoff = (autoconfig_handoff_t*)
-      calloc(1, sizeof(*handoff));
+   autoconfig_handoff_t *handoff;
+   size_t total = sizeof(*handoff);
+   size_t name_len, display_len, phys_len, driver_len;
+   char *next;
 
-   if (!handoff)
+   /* The hash covers the full connect name; its stored prefix is enough for the remaining consumers. */
+   if (   !autoconfig_handoff_measure(name,
+               sizeof(((input_device_info_t*)0)->name),
+               &name_len, &total)
+       || !autoconfig_handoff_measure(display_name,
+               sizeof(((input_device_info_t*)0)->display_name), &display_len, &total)
+       || !autoconfig_handoff_measure(phys,
+               sizeof(((input_device_info_t*)0)->phys), &phys_len, &total)
+       || !autoconfig_handoff_measure(driver,
+               sizeof(((input_device_info_t*)0)->joypad_driver), &driver_len, &total))
       return false;
+   if (!(handoff = (autoconfig_handoff_t*)malloc(total)))
+      return false;
+
+   /* Driver strings can expire before the callback. Keep them in the tail. */
+   next = (char*)(handoff + 1);
+   handoff->name = autoconfig_handoff_store(&next, name, name_len);
+   handoff->display_name = autoconfig_handoff_store(&next, display_name,
+         display_len);
+   handoff->phys = autoconfig_handoff_store(&next, phys, phys_len);
+   handoff->driver = autoconfig_handoff_store(&next, driver, driver_len);
    handoff->port       = port;
    handoff->vid        = vid;
    handoff->pid        = pid;
    handoff->ident      = ident;
+   handoff->name_hash  = name_hash;
    handoff->flags      = flags;
-   if (tag)
-      strlcpy(handoff->tag, tag, sizeof(handoff->tag));
+   strlcpy(handoff->tag, tag ? tag : "", sizeof(handoff->tag));
    handoff->is_connect = is_connect ? 1 : 0;
 
-   if (     !input_autoconfigure_handoff_dup(&handoff->name, name)
-         || !input_autoconfigure_handoff_dup(&handoff->display_name,
-               display_name)
-         || !input_autoconfigure_handoff_dup(&handoff->phys, phys)
-         || !input_autoconfigure_handoff_dup(&handoff->driver, driver)
-         || !(task = task_init()))
+   if (!(task = task_init()))
    {
-      free_autoconfig_handoff(handoff);
+      free(handoff);
       return false;
    }
    task->handler  = input_autoconfigure_handoff_handler;
    task->callback = cb_input_autoconfigure_handoff;
-   task->cleanup  = input_autoconfigure_handoff_free;
+   task->cleanup  = input_autoconfigure_state_free;
    task->state    = handoff;
    task_set_flags(task, RETRO_TASK_FLG_MAIN_THREAD, true);
    task_queue_push(task);
@@ -1965,7 +1899,7 @@ static void input_autoconfigure_disconnect_handler(retro_task_t *task);
  * fields it reads are all fixed before the task is queued. */
 static bool autoconfigure_port_finder(retro_task_t *task, void *user_data)
 {
-   autoconfig_handle_t *autoconfig_handle = NULL;
+   const autoconfig_port_event_t *event;
    autoconfig_port_pending_t *pending     = (autoconfig_port_pending_t*)user_data;
    bool is_connect;
 
@@ -1976,23 +1910,26 @@ static bool autoconfigure_port_finder(retro_task_t *task, void *user_data)
    if (!is_connect && task->handler != input_autoconfigure_disconnect_handler)
       return false;
 
-   if (!(autoconfig_handle = (autoconfig_handle_t*)task->state))
+   if (!(event = (const autoconfig_port_event_t*)task->state))
       return false;
 
-   if (autoconfig_handle->port != pending->port)
+   if (event->port != pending->port)
       return false;
 
-   if (pending->found && autoconfig_handle->seq <= pending->seq)
+   if (pending->found && event->seq <= pending->seq)
       return false;
 
    pending->found      = 1;
    pending->is_connect = is_connect ? 1 : 0;
-   pending->reconnect  = (autoconfig_handle->flags
-         & AUTOCONF_FLAG_RECONNECT) ? 1 : 0;
-   pending->seq        = autoconfig_handle->seq;
-   pending->vid        = autoconfig_handle->device_info.vid;
-   pending->pid        = autoconfig_handle->device_info.pid;
-   pending->name_hash  = autoconfig_handle->name_hash;
+   pending->seq        = event->seq;
+   if (is_connect)
+   {
+      const autoconfig_handle_t *handle = (const autoconfig_handle_t*)task->state;
+      pending->reconnect = (handle->flags & AUTOCONF_FLAG_RECONNECT) ? 1 : 0;
+      pending->vid       = handle->device_info.vid;
+      pending->pid       = handle->device_info.pid;
+      pending->name_hash = handle->name_hash;
+   }
    return false;
 }
 
@@ -2032,13 +1969,16 @@ static bool input_autoconfigure_connect_id(
       uint32_t ident,
       const char *tag)
 {
+   uint32_t name_hash;
+
    if (port >= MAX_INPUT_DEVICES)
       return false;
+   name_hash = djb2_calculate(name ? name : "");
    /* Reported on a driver's own thread. */
    if (!task_is_on_main_thread())
-      return input_autoconfigure_handoff(true, name, display_name, phys,
+      return input_autoconfigure_handoff(true, name_hash, name, display_name, phys,
             driver, port, vid, pid, flags, ident, tag);
-   return input_autoconfigure_connect_main(name, display_name, phys,
+   return input_autoconfigure_connect_main(name, name_hash, display_name, phys,
          driver, port, vid, pid, flags, ident, tag);
 }
 
@@ -2102,7 +2042,7 @@ bool input_autoconfigure_connect_ex(
 }
 
 static bool input_autoconfigure_connect_main(
-      const char *name,
+      const char *name, uint32_t name_hash,
       const char *display_name,
       const char *phys,
       const char *driver,
@@ -2115,10 +2055,10 @@ static bool input_autoconfigure_connect_main(
 {
    task_finder_data_t find_data;
    autoconfig_port_pending_t pending;
-   uint32_t name_hash;
    retro_task_t *task                     = NULL;
    autoconfig_handle_t *autoconfig_handle = NULL;
-   bool driver_valid                      = false;
+   size_t base_size                       = 0;
+   size_t driver_size                     = 0;
    bool replaces                          = false;
    settings_t *settings                   = config_get_ptr();
    bool autoconfig_enabled                = settings ?
@@ -2140,7 +2080,6 @@ static bool input_autoconfigure_connect_main(
     * however long the earlier scan takes. A driver's report is not
     * dropped behind a reconnect either: the reconnect takes no Plays
     * As entry, and a joypad driver restart's report must. */
-   name_hash          = djb2_calculate((name && *name) ? name : "");
    memset(&pending, 0, sizeof(pending));
    pending.port       = port;
    find_data.func     = autoconfigure_port_finder;
@@ -2158,12 +2097,28 @@ static bool input_autoconfigure_connect_main(
       replaces = true;
    }
 
-   /* Configure handle */
+   if (autoconfig_enabled)
+      flags |= AUTOCONF_FLAG_AUTOCONFIG_ENABLED;
+
+   /* Snapshot both paths in the handle for the entire asynchronous scan. */
+   if (     (flags & AUTOCONF_FLAG_AUTOCONFIG_ENABLED)
+         && dir_autoconfig && *dir_autoconfig)
+   {
+      base_size = strlen(dir_autoconfig) + 1;
+      if (driver && *driver)
+      {
+         /* The base terminator leaves room for the separator. */
+         driver_size = base_size + sizeof(autoconfig_handle->device_info.joypad_driver);
+         if (driver_size > DIR_MAX_LENGTH)
+            driver_size = DIR_MAX_LENGTH;
+      }
+   }
+
    if (!(autoconfig_handle = (autoconfig_handle_t*)
-            calloc(1, sizeof(autoconfig_handle_t))))
+            calloc(1, sizeof(*autoconfig_handle) + base_size + driver_size)))
       return false;
 
-   autoconfig_handle->port                         = port;
+   autoconfig_handle->event.port                         = port;
    autoconfig_handle->name_hash                    = name_hash;
    autoconfig_handle->device_info.vid              = vid;
    autoconfig_handle->device_info.pid              = pid;
@@ -2178,14 +2133,10 @@ static bool input_autoconfigure_connect_main(
    strlcpy(autoconfig_handle->device_info.tag, tag ? tag : "",
          sizeof(autoconfig_handle->device_info.tag));
    autoconfig_handle->flags                        = flags;
-   if (autoconfig_enabled)
-      autoconfig_handle->flags |= AUTOCONF_FLAG_AUTOCONFIG_ENABLED;
    if (!notification_show_autoconfig)
       autoconfig_handle->flags |= AUTOCONF_FLAG_SUPPRESS_NOTIFICATIONS;
    if (!notification_show_autoconfig_fails)
       autoconfig_handle->flags |= AUTOCONF_FLAG_SUPPRESS_FAILURE_NOTIF;
-   autoconfig_handle->dir_autoconfig               = NULL;
-   autoconfig_handle->dir_driver_autoconfig        = NULL;
    autoconfig_handle->autoconfig_file              = NULL;
 
    if (name && *name)
@@ -2200,33 +2151,21 @@ static bool input_autoconfigure_connect_main(
        strlcpy(autoconfig_handle->device_info.phys, phys,
              sizeof(autoconfig_handle->device_info.phys));
 
-   if ((driver_valid = (driver && *driver)))
+   if (driver && *driver)
       strlcpy(autoconfig_handle->device_info.joypad_driver,
             driver, sizeof(autoconfig_handle->device_info.joypad_driver));
 
-   /* > Have to cache both the base autoconfig directory
-    *   and the driver-specific autoconfig directory
-    *   - Driver-specific directory is scanned by
-    *     default, if available
-    *   - If driver-specific directory is unavailable,
-    *     we scan the base autoconfig directory as
-    *     a fallback */
-   if (dir_autoconfig && *dir_autoconfig)
+   if (base_size)
    {
-      autoconfig_handle->dir_autoconfig = strdup(dir_autoconfig);
-
-      if (driver_valid)
+      char *base = (char*)(autoconfig_handle + 1);
+      memcpy(base, dir_autoconfig, base_size);
+      autoconfig_handle->scan_dirs[0] = base;
+      if (driver_size)
       {
-         char dir_driver_autoconfig[DIR_MAX_LENGTH];
-         /* Generate driver-specific autoconfig directory */
-         fill_pathname_join_special(dir_driver_autoconfig,
-               dir_autoconfig,
-               autoconfig_handle->device_info.joypad_driver,
-               sizeof(dir_driver_autoconfig));
-
-         if (*dir_driver_autoconfig)
-            autoconfig_handle->dir_driver_autoconfig =
-                  strdup(dir_driver_autoconfig);
+         char *joined = base + base_size;
+         fill_pathname_join_special(joined, base,
+               autoconfig_handle->device_info.joypad_driver, driver_size);
+         autoconfig_handle->scan_dirs[1] = joined;
       }
    }
 
@@ -2280,7 +2219,7 @@ static bool input_autoconfigure_connect_main(
    if (replaces)
       retro_atomic_store_release_int(&autoconfig_port_replaced[port],
             (int)pending.seq);
-   autoconfig_handle->seq = (unsigned)retro_atomic_fetch_add_int(
+   autoconfig_handle->event.seq = (unsigned)retro_atomic_fetch_add_int(
          &autoconfig_port_seq[port], 1) + 1;
    task_queue_push(task);
 
@@ -2334,21 +2273,21 @@ static void cb_input_autoconfigure_disconnect(
       void *user_data, const char *err)
 {
    unsigned port;
-   autoconfig_handle_t *autoconfig_handle = NULL;
+   autoconfig_disconnect_t *disconnect = NULL;
 
    if (!task)
       return;
 
-   if (!(autoconfig_handle = (autoconfig_handle_t*)task->state))
+   if (!(disconnect = (autoconfig_disconnect_t*)task->state))
       return;
 
    /* A newer connect or disconnect was queued for this port while
     * this one waited; that one owns the port's state */
-   if (!autoconfig_handle_is_current(autoconfig_handle))
+   if (!autoconfig_handle_is_current(&disconnect->event))
       return;
 
    /* Use local copy of port index for brevity... */
-   port = autoconfig_handle->port;
+   port = disconnect->event.port;
 
    /* We perform the actual 'disconnect' in this
     * callback, to ensure it occurs on the main thread */
@@ -2373,12 +2312,12 @@ static void cb_input_autoconfigure_disconnect(
 
 static void input_autoconfigure_disconnect_handler(retro_task_t *task)
 {
-   autoconfig_handle_t *autoconfig_handle = NULL;
+   autoconfig_disconnect_t *disconnect = NULL;
 
    if (!task)
       return;
 
-   if ((autoconfig_handle = (autoconfig_handle_t*)task->state))
+   if ((disconnect = (autoconfig_disconnect_t*)task->state))
    {
       char task_title[NAME_MAX_LENGTH + 16];
       const char *device_display_name = NULL;
@@ -2386,20 +2325,18 @@ static void input_autoconfigure_disconnect_handler(retro_task_t *task)
       task->style = TASK_STYLE_NEGATIVE;
 
       /* Get display name for task status message */
-      device_display_name = autoconfig_handle->device_info.display_name;
-      if (!device_display_name || !*device_display_name)
-         device_display_name = autoconfig_handle->device_info.name;
-      if (!device_display_name || !*device_display_name)
+      device_display_name = (const char*)(disconnect + 1);
+      if (!*device_display_name)
          device_display_name = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NOT_AVAILABLE);
 
       /* Set task title */
       snprintf(task_title, sizeof(task_title),
             msg_hash_to_str(MSG_DEVICE_DISCONNECTED_FROM_PORT_NR),
             device_display_name,
-            autoconfig_handle->port + 1);
+            disconnect->event.port + 1);
 
       task_free_title(task);
-      if (!(autoconfig_handle->flags & AUTOCONF_FLAG_SUPPRESS_NOTIFICATIONS))
+      if (disconnect->notify)
          task_set_title(task, strdup(task_title));
       if (*task_title)
          RARCH_LOG("[Autoconf] %s.\n", task_title);
@@ -2422,7 +2359,7 @@ bool input_autoconfigure_disconnect(unsigned port, const char *name)
    if (port >= MAX_INPUT_DEVICES)
       return false;
    if (!task_is_on_main_thread())
-      return input_autoconfigure_handoff(false, name, NULL, NULL, NULL,
+      return input_autoconfigure_handoff(false, 0, name, NULL, NULL, NULL,
             port, 0, 0, 0, 0, NULL);
    return input_autoconfigure_disconnect_main(port, name);
 }
@@ -2433,7 +2370,10 @@ static bool input_autoconfigure_disconnect_main(unsigned port,
    task_finder_data_t find_data;
    autoconfig_port_pending_t pending;
    retro_task_t *task                     = NULL;
-   autoconfig_handle_t *autoconfig_handle = NULL;
+   autoconfig_disconnect_t *disconnect = NULL;
+   const char *display_name;
+   size_t name_len;
+   char *saved_name;
    settings_t *settings                   = config_get_ptr();
    bool notification_show_autoconfig      = settings ? settings->bools.notification_show_autoconfig : true;
    bool pause_on_disconnect               = settings ? settings->bools.pause_on_disconnect : true;
@@ -2455,40 +2395,37 @@ static bool input_autoconfigure_disconnect_main(unsigned port,
    if (pending.found && !pending.is_connect)
       return false;
 
-   /* Configure handle */
-   autoconfig_handle = (autoconfig_handle_t*)calloc(1, sizeof(autoconfig_handle_t));
+   display_name = input_config_get_device_display_name(port);
+   if (!display_name)
+      display_name = name ? name : "";
+   name_len = strlen(display_name);
+   if (name_len >= sizeof(((input_device_info_t*)0)->name))
+      name_len = sizeof(((input_device_info_t*)0)->name) - 1;
 
-   if (!autoconfig_handle)
+   disconnect = (autoconfig_disconnect_t*)malloc(sizeof(*disconnect) + name_len + 1);
+   if (!disconnect)
       return false;
 
-   autoconfig_handle->port      = port;
-   if (!notification_show_autoconfig)
-      autoconfig_handle->flags |= AUTOCONF_FLAG_SUPPRESS_NOTIFICATIONS;
-
-   /* Use display_name as name instead since autoconfig display_name
-    * is destroyed already, and real name does not matter at this point */
-   if (input_config_get_device_display_name(port))
-      strlcpy(autoconfig_handle->device_info.name,
-            input_config_get_device_display_name(port),
-            sizeof(autoconfig_handle->device_info.name));
-   else if (name && *name)
-      strlcpy(autoconfig_handle->device_info.name,
-            name, sizeof(autoconfig_handle->device_info.name));
+   disconnect->event.port = port;
+   disconnect->notify = notification_show_autoconfig;
+   saved_name = (char*)(disconnect + 1);
+   memcpy(saved_name, display_name, name_len);
+   saved_name[name_len] = '\0';
 
    /* Configure task */
    if (!(task = task_init()))
    {
-      free_autoconfig_handle(autoconfig_handle);
+      free(disconnect);
       return false;
    }
 
    task->handler  = input_autoconfigure_disconnect_handler;
-   task->state    = autoconfig_handle;
+   task->state    = disconnect;
    task->title    = NULL;
    task->callback = cb_input_autoconfigure_disconnect;
-   task->cleanup  = input_autoconfigure_free;
+   task->cleanup  = input_autoconfigure_state_free;
 
-   autoconfig_handle->seq = (unsigned)retro_atomic_fetch_add_int(
+   disconnect->event.seq = (unsigned)retro_atomic_fetch_add_int(
          &autoconfig_port_seq[port], 1) + 1;
    task_queue_push(task);
 

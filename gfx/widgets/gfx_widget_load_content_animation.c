@@ -54,6 +54,31 @@ enum gfx_widget_load_content_animation_status
    GFX_WIDGET_LOAD_CONTENT_FADE_OUT
 };
 
+/* A start or a progress update from any thread, applied by the
+ * widgets' owner in iterate(). A start carries what was resolved for
+ * it on the producer's thread, under the names the widget keeps. */
+struct load_content_cmd
+{
+   mpsc_stack_node_t link;  /* first: the stack's, from push to drain */
+   bool   start;
+   int8_t progress;         /* not a start */
+};
+
+/* Progress updates need only the common header. */
+#define LOAD_CONTENT_NAME_SIZE 512
+struct load_content_start_cmd
+{
+   struct load_content_cmd base;
+   size_t content_name_len;
+   size_t system_name_len;
+   bool   resolved;
+   bool   has_icon;
+   char   content_name[LOAD_CONTENT_NAME_SIZE + sizeof("  100%") - 1];
+   char   system_name[55]; /* 54 displayed bytes plus terminator */
+   size_t icon_file_offset;
+   char   icon_path[PATH_MAX_LENGTH];
+};
+
 struct gfx_widget_load_content_animation_state
 {
    /* Hot fields - accessed every frame in _frame() */
@@ -89,10 +114,6 @@ struct gfx_widget_load_content_animation_state
    float content_name_y;
    float system_name_y;
 
-   float bg_alpha;
-   float bg_underlay_alpha;
-   float bg_shadow_alpha;
-
    float bg_color[16];
    float bg_underlay_color[16];
    float bg_shadow_top_color[16];
@@ -103,27 +124,13 @@ struct gfx_widget_load_content_animation_state
 
    enum gfx_widget_load_content_animation_status status;
 
-   size_t content_name_len;
-   size_t system_name_len;
+   /* Own the resolved start command until the animation resets. */
+   struct load_content_start_cmd *current;
 
-   bool has_icon;
-
-   /* Read progress as a percentage, drawn after the content name.
-    * -1 means "no progress to show": the state for a load that did
-    * not stream its content in ahead of time, and the state this
-    * widget has always been in.  Read every frame while a load is
-    * streaming, so it belongs with the hot fields rather than the
-    * cold ones below. */
+   /* Layout measures the base name. Drawing includes the optional
+    * percentage suffix, updated by the widget owner on progress changes. */
    int8_t progress;
-
-   /* Cold fields - only touched at startup/layout, not per-frame.
-    * Kept at end to avoid polluting cache lines used by _frame(). */
-   char content_name[512];
-   char system_name[512];
-   char icon_directory[DIR_MAX_LENGTH];
-   char icon_file[NAME_MAX_LENGTH];
-
-   char icon_path[PATH_MAX_LENGTH];
+   uint8_t progress_len;
 };
 
 typedef struct gfx_widget_load_content_animation_state gfx_widget_load_content_animation_state_t;
@@ -161,32 +168,19 @@ static gfx_widget_load_content_animation_state_t p_w_load_content_animation_st =
    0.0f,                               /* content_name_y */
    0.0f,                               /* system_name_y */
 
-   0.95f,                              /* bg_alpha */
-   0.5f,                               /* bg_underlay_alpha */
-   0.4f,                               /* bg_shadow_alpha */
-
-   COLOR_HEX_TO_FLOAT(0x000000, 1.0f), /* bg_color */
-   COLOR_HEX_TO_FLOAT(0x505050, 1.0f), /* bg_underlay_color */
-   COLOR_HEX_TO_FLOAT(0x000000, 0.0f), /* bg_shadow_top_color */
-   COLOR_HEX_TO_FLOAT(0x000000, 0.0f), /* bg_shadow_bottom_color */
-   COLOR_HEX_TO_FLOAT(0x000000, 0.0f), /* margin_shadow_left_color */
-   COLOR_HEX_TO_FLOAT(0x000000, 0.0f), /* margin_shadow_right_color */
+   COLOR_HEX_TO_FLOAT(0x000000, 0.95f), /* bg_color */
+   COLOR_HEX_TO_FLOAT(0x505050, 0.5f),  /* bg_underlay_color */
+   { 0,0,0,0.4f, 0,0,0,0.4f, 0,0,0,0,    0,0,0,0    }, /* top */
+   { 0,0,0,0,    0,0,0,0,    0,0,0,0.4f, 0,0,0,0.4f }, /* bottom */
+   { 0,0,0,1,    0,0,0,0,    0,0,0,1,    0,0,0,0    }, /* left */
+   { 0,0,0,0,    0,0,0,1,    0,0,0,0,    0,0,0,1    }, /* right */
    COLOR_HEX_TO_FLOAT(0xE0E0E0, 1.0f), /* icon_color */
 
    GFX_WIDGET_LOAD_CONTENT_IDLE,       /* status */
 
-   0,                                  /* content_name_len */
-   0,                                  /* system_name_len */
-
-   false,                              /* has_icon */
-
+   NULL,                               /* current */
    -1,                                 /* progress */
-
-   {'\0'},                             /* content_name */
-   {'\0'},                             /* system_name */
-   {'\0'},                             /* icon_directory */
-   {'\0'},                             /* icon_file */
-   {'\0'}                              /* icon_path */
+   0                                   /* progress_len */
 };
 
 /* Utilities */
@@ -207,15 +201,12 @@ static void gfx_widget_load_content_animation_reset(void)
    state->status             = GFX_WIDGET_LOAD_CONTENT_IDLE;
    state->alpha              = 0.0f;
    state->slide_offset       = 0.0f;
-   state->content_name[0]    = '\0';
-   state->system_name[0]     = '\0';
    state->progress           = -1;
-   state->icon_file[0]       = '\0';
-   state->has_icon           = false;
+   state->progress_len       = 0;
    state->content_name_width = 0;
    state->system_name_width  = 0;
-   state->content_name_len   = 0;
-   state->system_name_len    = 0;
+   free(state->current);
+   state->current = NULL;
 
    gfx_surface_free(state->icon_texture);
    state->icon_texture = NULL;
@@ -230,13 +221,19 @@ static void gfx_widget_load_content_animation_load_icon(void)
    state->icon_texture = NULL;
 
    /* If widget has a valid icon set, load it */
-   if (state->has_icon)
+   if (state->current && state->current->has_icon)
    {
-      char path[PATH_MAX_LENGTH];
-      fill_pathname_join_special(path, state->icon_directory,
-            state->icon_file, sizeof(path));
+      const struct load_content_start_cmd *cmd = state->current;
+      struct texture_image img = {0};
+      bool ready = false;
       state->icon_texture = gfx_surface_new_still(
             gfx_display_texture_filter());
+      if (!state->icon_texture)
+         return;
+      img.supports_rgba = gfx_surface_wants_rgba();
+#if defined(HAVE_MENU) && defined(HAVE_XMB)
+      ready = xmb_monochrome_image(cmd->icon_path + cmd->icon_file_offset, &img);
+#endif
       /* At the size it is drawn: a theme's system icon is a few
        * hundred pixels square for a box some seventy across, so the
        * rest was only decoded, uploaded and minified away.  The rows
@@ -244,36 +241,30 @@ static void gfx_widget_load_content_animation_load_icon(void)
        * main thread as before - the animation plays while the content
        * loads, when a task could not be relied on to land in time.
        * No size yet (layout has not run): the icon whole. */
-      if (state->icon_size)
+      if (!ready && cmd->icon_file_offset)
       {
-         image_texture_request_t req;
-         /* On the heap: gfx_surface_submit_image takes the image,
-          * struct and pixels both, and frees it once uploaded */
-         struct texture_image *img = (struct texture_image*)
-            calloc(1, sizeof(*img));
-         req.rgba            = gfx_surface_wants_rgba();
-         req.want_10bit      = false;
-         req.want_fp16       = false;
-         req.want_compressed = false;
-         if (img)
+         if (state->icon_size)
          {
-            img->supports_rgba = req.rgba;
-            if (image_texture_load_request_sink(img, path, &req,
-                     state->icon_size, &image_texture_downscale_sink))
-            {
-               image_texture_scale(img, 0, state->icon_size);
-               gfx_surface_submit_image(state->icon_texture, img);
-            }
-            else
-            {
-               image_texture_free(img);
-               free(img);
-            }
+            image_texture_request_t req;
+            req.rgba            = img.supports_rgba;
+            req.want_10bit      = false;
+            req.want_fp16       = false;
+            req.want_compressed = false;
+            req.jpeg_thumbnail  = true;
+            ready = image_texture_load_request_sink(&img, cmd->icon_path, &req,
+                  state->icon_size, &image_texture_downscale_sink);
          }
+         else
+            gfx_surface_submit_file(state->icon_texture, cmd->icon_path,
+                  img.supports_rgba);
       }
-      else
-         gfx_surface_submit_file(state->icon_texture, path,
-               gfx_surface_wants_rgba());
+      if (ready)
+      {
+         if (state->icon_size)
+            image_texture_scale(&img, 0, state->icon_size);
+         gfx_surface_take_image(state->icon_texture, &img);
+      }
+      image_texture_free(&img);
       state->icon_loaded_size = state->icon_size;
    }
 }
@@ -350,28 +341,30 @@ static void gfx_widget_load_content_animation_fade_in_cb(void *userdata)
  * with, and the reset on start clears it. */
 static void gfx_widget_set_load_content_progress_state(int8_t progress)
 {
-   p_w_load_content_animation_st.progress =
-         (progress > 100) ? 100 : progress;
-}
+   gfx_widget_load_content_animation_state_t *state = &p_w_load_content_animation_st;
+   char *suffix;
 
-/* A start or a progress update from any thread, applied by the
- * widgets' owner in iterate(). A start carries what was resolved for
- * it on the producer's thread, under the names the widget keeps. */
-struct load_content_cmd
-{
-   mpsc_stack_node_t link;  /* first: the stack's, from push to drain */
-   size_t content_name_len;
-   size_t system_name_len;
-   bool   start;
-   bool   resolved;         /* a start with something to show */
-   bool   has_icon;
-   int8_t progress;         /* not a start */
-   char   content_name[512];
-   char   system_name[512];
-   char   icon_directory[DIR_MAX_LENGTH];
-   char   icon_file[NAME_MAX_LENGTH];
-   char   icon_path[PATH_MAX_LENGTH];
-};
+   if (!state->current)
+      return;
+   suffix = state->current->content_name + state->current->content_name_len;
+
+   if (progress > 100)
+      progress = 100;
+   if (progress == state->progress)
+      return;
+   state->progress = progress;
+   state->progress_len = 0;
+   if (progress >= 0 && state->current->content_name_len)
+   {
+      int written = snprintf(suffix, sizeof("  100%"), "  %d%%", (int)progress);
+      if (written > 0 && (size_t)written < sizeof("  100%"))
+      {
+         state->progress_len = (uint8_t)written;
+         return;
+      }
+   }
+   *suffix = '\0';
+}
 
 static mpsc_stack_t load_content_pending;
 
@@ -386,29 +379,37 @@ void gfx_widget_set_load_content_progress(int8_t progress)
    mpsc_stack_push(&load_content_pending, &cmd->link);
 }
 
+static bool load_content_icon_available(const struct load_content_start_cmd *cmd)
+{
+#if defined(HAVE_MENU) && defined(HAVE_XMB)
+   if (xmb_monochrome_image(cmd->icon_path + cmd->icon_file_offset, NULL))
+      return true;
+#endif
+   return cmd->icon_file_offset && path_is_valid(cmd->icon_path);
+}
+
 static bool gfx_widget_start_load_content_animation_resolve(
-      struct load_content_cmd *state)
+      struct load_content_start_cmd *state)
 {
 
+   /* Borrow only while resolving. The queued path owns its bytes. */
+   const char *icon_directory = dispwidget_get_ptr()->monochrome_png_path;
    const char *content_path                         = path_get(RARCH_PATH_CONTENT);
    const char *core_path                            = path_get(RARCH_PATH_CORE);
    playlist_t *playlist                             = playlist_get_cached();
    core_info_t *core_info                           = NULL;
 
-   bool playlist_entry_found                        = false;
    bool has_content                                 = false;
-   bool has_system                                  = false;
+   char system_path[512];
+   char *icon_file;
+   size_t icon_room;
+   const char *system_name                          = NULL;
    bool has_db_name                                 = false;
 
    state->content_name[0]   = '\0';
-   state->system_name[0]    = '\0';
-   /* The directory the widgets set at init, before any start */
-   strlcpy(state->icon_directory, dispwidget_get_ptr()->monochrome_png_path,
-         sizeof(state->icon_directory));
-   state->icon_file[0]      = '\0';
+   state->icon_file_offset  = 0;
    state->icon_path[0]      = '\0';
    state->content_name_len  = 0;
-   state->system_name_len   = 0;
    state->has_icon          = false;
 
    /* Sanity check - we require a valid core path,
@@ -472,60 +473,44 @@ static bool gfx_widget_start_load_content_animation_resolve(
        * available information */
       if (entry)
       {
-         playlist_entry_found = true;
-
          /* Get entry label */
          if (entry->label && *entry->label)
          {
             state->content_name_len = strlcpy(state->content_name,
-                  entry->label, sizeof(state->content_name));
+                  entry->label, LOAD_CONTENT_NAME_SIZE);
             has_content = true;
          }
 
          /* Get entry db_name, */
          if (entry->db_name && *entry->db_name)
          {
-            state->system_name_len = fill_pathname(
-                  state->system_name, entry->db_name, "",
-                  sizeof(state->system_name));
-
-            has_system  = true;
-            has_db_name = true;
+            fill_pathname(system_path, entry->db_name, "", sizeof(system_path));
+            system_name = system_path;
          }
       }
 
       /* If content was found in playlist but the entry
        * did not have a db_name, use playlist name itself
        * as the system name */
-      if (      playlist_entry_found
-            && !has_system)
+      if (entry && !system_name)
       {
          const char *playlist_path = playlist_get_conf_path(playlist);
 
          if (playlist_path && *playlist_path)
          {
             size_t system_name_len;
-            char new_system_name[512];
-
-            fill_pathname(new_system_name, playlist_path, "", sizeof(new_system_name));
-            system_name_len = fill_pathname_base(
-                  state->system_name, new_system_name,
-                  sizeof(state->system_name));
+            size_t path_len = fill_pathname(system_path, playlist_path,
+                  "", sizeof(system_path));
+            system_name = path_basename(system_path);
+            system_name_len = path_len - (system_name - system_path);
 
             /* Exclude history and favourites playlists */
-            if (   string_ends_with_size(state->system_name, "_history",
+            if (   !system_name_len
+                || string_ends_with_size(system_name, "_history",
                      system_name_len, STRLEN_CONST("_history"))
-                || string_ends_with_size(state->system_name, "_favorites",
+                || string_ends_with_size(system_name, "_favorites",
                      system_name_len, STRLEN_CONST("_favorites")))
-               state->system_name[0] = '\0';
-
-            /* Check whether a valid system name was found */
-            if (*state->system_name)
-            {
-               state->system_name_len = system_name_len;
-               has_system  = true;
-               has_db_name = true;
-            }
+               system_name = NULL;
          }
       }
    }
@@ -538,52 +523,42 @@ static bool gfx_widget_start_load_content_animation_resolve(
       if (content_path && *content_path)
          state->content_name_len = fill_pathname(
                state->content_name, path_basename(content_path),
-               "", sizeof(state->content_name));
+               "", LOAD_CONTENT_NAME_SIZE);
       else if (core_info->display_name && *core_info->display_name)
          state->content_name_len = strlcpy(state->content_name,
-               core_info->display_name, sizeof(state->content_name));
+               core_info->display_name, LOAD_CONTENT_NAME_SIZE);
       else
          state->content_name_len = strlcpy_lit(state->content_name,
-               "RetroArch", sizeof(state->content_name));
+               "RetroArch", LOAD_CONTENT_NAME_SIZE);
    }
 
    /* Check whether system name has been set or if the name
     * is a copy of info file database with multiple entries */
-   if (!has_system || memchr(state->system_name, '|', state->system_name_len))
+   has_db_name = system_name != NULL;
+   if (!system_name || strchr(system_name, '|'))
+      system_name = (core_info->display_name && *core_info->display_name)
+            ? core_info->display_name : "RetroArch";
+
+   /* Keep the filename even without an assets directory. Never
+    * probe the working directory or a truncated path for a PNG. */
+   if (*icon_directory)
    {
-      /* Use core display name, if available */
-      if (core_info->display_name && *core_info->display_name)
-         state->system_name_len = strlcpy(state->system_name,
-               core_info->display_name, sizeof(state->system_name));
-      /* Otherwise, just use 'RetroArch' as a fallback */
-      else
-         state->system_name_len = strlcpy_lit(state->system_name,
-               "RetroArch", sizeof(state->system_name));
+      size_t offset = fill_pathname_join_special(state->icon_path,
+            icon_directory, "", sizeof(state->icon_path));
+      if (offset < sizeof(state->icon_path))
+         state->icon_file_offset = offset;
    }
-
-   /* > Content name has been determined
-    * > System name has been determined
-    * All that remains is the icon */
-
-   /* Skip all icon filesystem checks if no icon directory
-    * is set */
-   if (!*state->icon_directory)
-      goto icon_done;
+   icon_file = state->icon_path + state->icon_file_offset;
+   icon_room = sizeof(state->icon_path) - state->icon_file_offset;
+   if (icon_room > NAME_MAX_LENGTH)
+      icon_room = NAME_MAX_LENGTH;
 
    /* Get icon filename
     * > Use db_name, if available */
    if (has_db_name)
    {
-      fill_pathname(state->icon_file,
-            state->system_name,
-            ".png",
-            sizeof(state->icon_file));
-
-      fill_pathname_join_special(state->icon_path,
-            state->icon_directory, state->icon_file,
-            sizeof(state->icon_path));
-
-      state->has_icon = path_is_valid(state->icon_path);
+      state->has_icon = fill_pathname(icon_file, system_name, ".png", icon_room)
+            < icon_room && load_content_icon_available(state);
    }
 
    /* > If db_name is unavailable (or was extracted
@@ -603,18 +578,10 @@ static bool gfx_widget_start_load_content_animation_resolve(
          core_db_name = databases_list->elems[0].data;
 
       if (   (core_db_name && *core_db_name)
-          && !string_is_equal(core_db_name, state->system_name))
+          && !string_is_equal(core_db_name, system_name))
       {
-         fill_pathname(state->icon_file,
-               core_db_name,
-               ".png",
-               sizeof(state->icon_file));
-
-         fill_pathname_join_special(state->icon_path,
-               state->icon_directory, state->icon_file,
-               sizeof(state->icon_path));
-
-         state->has_icon = path_is_valid(state->icon_path);
+         state->has_icon = fill_pathname(icon_file, core_db_name, ".png", icon_room)
+               < icon_room && load_content_icon_available(state);
       }
    }
 
@@ -622,17 +589,18 @@ static bool gfx_widget_start_load_content_animation_resolve(
     *   use default 'retroarch' icon as a fallback */
    if (!state->has_icon)
    {
-      strlcpy_lit(state->icon_file, "retroarch.png", sizeof(state->icon_file));
-      fill_pathname_join_special(state->icon_path,
-            state->icon_directory, state->icon_file,
-            sizeof(state->icon_path));
-
-      state->has_icon = path_is_valid(state->icon_path);
+      state->has_icon = strlcpy_lit(icon_file, "retroarch.png", icon_room)
+            < icon_room && load_content_icon_available(state);
    }
 
-icon_done:
+   /* Copy helpers can return the untruncated source length. */
+   if (state->content_name_len >= LOAD_CONTENT_NAME_SIZE)
+      state->content_name_len = strlen(state->content_name);
 
-   /* Truncate long system names */
+   /* Keep the unabridged name for icon lookup above. Only the
+    * displayed label needs to survive the producer. */
+   state->system_name_len = strlcpy(state->system_name, system_name,
+         sizeof(state->system_name));
    if (state->system_name_len > 54)
    {
       state->system_name[51]  = '.';
@@ -648,15 +616,15 @@ icon_done:
 bool gfx_widget_start_load_content_animation(void)
 {
    bool resolved;
-   struct load_content_cmd *cmd = (struct load_content_cmd*)
+   struct load_content_start_cmd *cmd = (struct load_content_start_cmd*)
       malloc(sizeof(*cmd));
    if (!cmd)
       return false;
    resolved      = gfx_widget_start_load_content_animation_resolve(cmd);
-   cmd->start    = true;
+   cmd->base.start = true;
    cmd->resolved = resolved;
    /* The owner may free it from here on */
-   mpsc_stack_push(&load_content_pending, &cmd->link);
+   mpsc_stack_push(&load_content_pending, &cmd->base.link);
    return resolved;
 }
 
@@ -671,32 +639,23 @@ static void gfx_widget_load_content_animation_apply_pending(void)
 
    while (link)
    {
-      struct load_content_cmd *cmd = (struct load_content_cmd*)link;
-      link                         = link->next;
-      if (!cmd->start)
-         gfx_widget_set_load_content_progress_state(cmd->progress);
+      struct load_content_cmd *base = (struct load_content_cmd*)link;
+      link = link->next;
+      if (!base->start)
+         gfx_widget_set_load_content_progress_state(base->progress);
       else
       {
+         struct load_content_start_cmd *cmd = (struct load_content_start_cmd*)base;
          gfx_widget_load_content_animation_reset();
          if (cmd->resolved)
          {
-            strlcpy(state->content_name, cmd->content_name,
-                  sizeof(state->content_name));
-            strlcpy(state->system_name, cmd->system_name,
-                  sizeof(state->system_name));
-            strlcpy(state->icon_directory, cmd->icon_directory,
-                  sizeof(state->icon_directory));
-            strlcpy(state->icon_file, cmd->icon_file,
-                  sizeof(state->icon_file));
-            strlcpy(state->icon_path, cmd->icon_path,
-                  sizeof(state->icon_path));
-            state->content_name_len = cmd->content_name_len;
-            state->system_name_len  = cmd->system_name_len;
-            state->has_icon         = cmd->has_icon;
-            state->status           = GFX_WIDGET_LOAD_CONTENT_BEGIN;
+            base->link.next = NULL;
+            state->current  = cmd;
+            state->status   = GFX_WIDGET_LOAD_CONTENT_BEGIN;
+            continue; /* Released by reset, including on replacement. */
          }
       }
-      free(cmd);
+      free(base);
    }
 }
 
@@ -719,11 +678,11 @@ static void gfx_widget_load_content_animation_calculate(
    /* Get overall text width
     * > Uses cached string lengths to avoid per-call strlen() */
    content_name_width = font_driver_get_message_width(
-         font_bold->font, state->content_name,
-         state->content_name_len, 1.0f);
+         font_bold->font, state->current->content_name,
+         state->current->content_name_len, 1.0f);
    system_name_width = font_driver_get_message_width(
-         font_regular->font, state->system_name,
-         state->system_name_len, 1.0f);
+         font_regular->font, state->current->system_name,
+         state->current->system_name_len, 1.0f);
 
    state->content_name_width = (content_name_width > 0) ?
          (unsigned)content_name_width : 0;
@@ -766,8 +725,8 @@ static void gfx_widget_load_content_animation_layout(
     * is made again */
    if (state->icon_texture && state->icon_loaded_size != state->icon_size)
       gfx_widget_load_content_animation_load_icon();
-   state->icon_x_start = (float)(last_video_width  - state->icon_size) * 0.5f;
-   state->icon_y       = (float)(last_video_height - state->icon_size) * 0.5f;
+   state->icon_x_start = ((float)last_video_width  - state->icon_size) * 0.5f;
+   state->icon_y       = ((float)last_video_height - state->icon_size) * 0.5f;
    /* > Note: cannot determine state->icon_x_end
     *   until text strings are set */
 
@@ -775,7 +734,7 @@ static void gfx_widget_load_content_animation_layout(
    state->bg_width  = last_video_width;
    state->bg_height = state->icon_size + (widget_padding * 2);
    state->bg_x      = 0.0f;
-   state->bg_y      = (float)(last_video_height - state->bg_height) * 0.5f;
+   state->bg_y      = ((float)last_video_height - state->bg_height) * 0.5f;
 
    /* Background shadow layout */
    state->bg_shadow_height   = (unsigned)((float)state->bg_height * 0.3f);
@@ -785,7 +744,7 @@ static void gfx_widget_load_content_animation_layout(
    /* Margin shadow layout */
    state->margin_shadow_width   = widget_padding;
    state->margin_shadow_left_x  = 0.0f;
-   state->margin_shadow_right_x = (float)(last_video_width - widget_padding);
+   state->margin_shadow_right_x = (float)last_video_width - widget_padding;
 
    /* Text layout */
    state->text_x_start   = state->icon_x_start +
@@ -828,16 +787,6 @@ static void gfx_widget_load_content_animation_iterate(void *user_data,
       /* Calculate positions */
       gfx_widget_load_content_animation_calculate(p_dispwidget, state);
 
-      /* Pre-set color alpha values for the bg_alpha == 1.0
-       * case (FADE_IN, SLIDE, WAIT states). The _frame() function
-       * will only recalculate these when bg_alpha < 1.0 (FADE_OUT). */
-      state->bg_shadow_top_color[3]     = state->bg_shadow_alpha;
-      state->bg_shadow_top_color[7]     = state->bg_shadow_alpha;
-      state->bg_shadow_bottom_color[11] = state->bg_shadow_alpha;
-      state->bg_shadow_bottom_color[15] = state->bg_shadow_alpha;
-      gfx_display_set_alpha(state->bg_color, state->bg_alpha);
-      gfx_display_set_alpha(state->bg_underlay_color, state->bg_underlay_alpha);
-
       /* Trigger fade in animation */
       state->alpha                 = 0.0f;
 
@@ -852,6 +801,21 @@ static void gfx_widget_load_content_animation_iterate(void *user_data,
       gfx_animation_push_widget(&animation_entry);
       state->status = GFX_WIDGET_LOAD_CONTENT_FADE_IN;
    }
+}
+
+/* Borrow fixed vertex colours at full opacity. Only the video thread's
+ * scratch space is modified during fades, preserving gradient edges. */
+static INLINE float *load_content_tint(float *base, float alpha, float *scratch)
+{
+   if (alpha == 1.0f)
+      return base;
+
+   memcpy(scratch, base, 16 * sizeof(float));
+   scratch[3]  *= alpha;
+   scratch[7]  *= alpha;
+   scratch[11] *= alpha;
+   scratch[15] *= alpha;
+   return scratch;
 }
 
 /* Widget frame() */
@@ -881,33 +845,9 @@ static void gfx_widget_load_content_animation_frame(void *data, void *user_data)
       gfx_display_t            *p_disp     = state->p_disp;
       gfx_display_ctx_driver_t *dispctx    = p_disp->dispctx;
 
-      /* Frame-local copies of the tintable colours.  This function runs
-       * on the video thread, while gfx_widgets_iterate() and the
-       * gfx_animation_update() callbacks own
-       * p_w_load_content_animation_st on the main thread.  Tinting in
-       * place made the video thread a second writer to that struct. */
-      float bg_color[16];
-      float bg_underlay_color[16];
-      float bg_shadow_top_color[16];
-      float bg_shadow_bottom_color[16];
-      float icon_color[16];
-      float margin_shadow_left_color[16];
-      float margin_shadow_right_color[16];
+      float faded[7][16];
       unsigned content_name_color          = state->content_name_color;
       unsigned system_name_color           = state->system_name_color;
-
-      memcpy(bg_color, state->bg_color, sizeof(bg_color));
-      memcpy(bg_underlay_color, state->bg_underlay_color,
-            sizeof(bg_underlay_color));
-      memcpy(bg_shadow_top_color, state->bg_shadow_top_color,
-            sizeof(bg_shadow_top_color));
-      memcpy(bg_shadow_bottom_color, state->bg_shadow_bottom_color,
-            sizeof(bg_shadow_bottom_color));
-      memcpy(icon_color, state->icon_color, sizeof(icon_color));
-      memcpy(margin_shadow_left_color, state->margin_shadow_left_color,
-            sizeof(margin_shadow_left_color));
-      memcpy(margin_shadow_right_color, state->margin_shadow_right_color,
-            sizeof(margin_shadow_right_color));
 
 #ifdef HAVE_MENU
       /* Draw nothing if menu is currently active */
@@ -968,24 +908,6 @@ static void gfx_widget_load_content_animation_frame(void *data, void *user_data)
       /* Draw background */
       if (bg_alpha > 0.0f)
       {
-         /* > Set opacity
-          * Only recompute alpha values when bg_alpha < 1.0
-          * (FADE_OUT state). During FADE_IN, SLIDE, WAIT and BEGIN,
-          * bg_alpha is 1.0 and the default color values already
-          * have the correct opacity from layout/init. */
-         if (bg_alpha < 1.0f)
-         {
-            float shadow_a = bg_alpha * state->bg_shadow_alpha;
-            bg_shadow_top_color[3]     = shadow_a;
-            bg_shadow_top_color[7]     = shadow_a;
-            bg_shadow_bottom_color[11] = shadow_a;
-            bg_shadow_bottom_color[15] = shadow_a;
-
-            gfx_display_set_alpha(bg_color, bg_alpha * state->bg_alpha);
-            gfx_display_set_alpha(bg_underlay_color,
-                  bg_alpha * state->bg_underlay_alpha);
-         }
-
          /* > Background underlay */
          gfx_display_draw_quad(
                p_disp,
@@ -995,7 +917,7 @@ static void gfx_widget_load_content_animation_frame(void *data, void *user_data)
                0,
                VIDEO_SCALE_PACK(video_width, video_height),
                VIDEO_SCALE_PACK(video_width, video_height),
-               bg_underlay_color,
+               load_content_tint(state->bg_underlay_color, bg_alpha, faded[0]),
                NULL);
 
          /* > Background shadow */
@@ -1007,7 +929,7 @@ static void gfx_widget_load_content_animation_frame(void *data, void *user_data)
                state->bg_shadow_top_y,
                VIDEO_SCALE_PACK(state->bg_width, state->bg_shadow_height),
                VIDEO_SCALE_PACK(video_width, video_height),
-               bg_shadow_top_color,
+               load_content_tint(state->bg_shadow_top_color, bg_alpha, faded[1]),
                NULL);
 
          gfx_display_draw_quad(
@@ -1018,7 +940,7 @@ static void gfx_widget_load_content_animation_frame(void *data, void *user_data)
                state->bg_shadow_bottom_y,
                VIDEO_SCALE_PACK(state->bg_width, state->bg_shadow_height),
                VIDEO_SCALE_PACK(video_width, video_height),
-               bg_shadow_bottom_color,
+               load_content_tint(state->bg_shadow_bottom_color, bg_alpha, faded[2]),
                NULL);
 
          /* > Background */
@@ -1030,14 +952,14 @@ static void gfx_widget_load_content_animation_frame(void *data, void *user_data)
                state->bg_y,
                VIDEO_SCALE_PACK(state->bg_width, state->bg_height),
                VIDEO_SCALE_PACK(video_width, video_height),
-               bg_color,
+               load_content_tint(state->bg_color, bg_alpha, faded[3]),
                NULL);
       }
 
       /* Draw icon */
       if (icon_alpha > 0.0f)
       {
-         gfx_display_set_alpha(icon_color, icon_alpha);
+         float *icon_color = load_content_tint(state->icon_color, icon_alpha, faded[4]);
 
          if (GFX_SURFACE_HANDLE(state->icon_texture))
          {
@@ -1090,45 +1012,27 @@ static void gfx_widget_load_content_animation_frame(void *data, void *user_data)
 
          /* > Content name, with the read percentage after it while
           *   the content is still streaming in */
-         if (state->content_name_len > 0)
+         if (state->current->content_name_len > 0)
          {
-            if (state->progress >= 0)
-            {
-               char with_progress[540];
-               size_t _len = strlcpy(with_progress, state->content_name,
-                     sizeof(with_progress));
-               snprintf(with_progress + _len,
-                     sizeof(with_progress) - _len, "  %d%%",
-                     (int)state->progress);
-               gfx_widgets_draw_text(
-                     font_bold,
-                     with_progress,
-                     text_x,
-                     state->content_name_y,
-                     VIDEO_SCALE_PACK(video_width, video_height),
-                     content_name_color,
-                     TEXT_ALIGN_LEFT,
-                     true);
-            }
-            else
-               gfx_widgets_draw_text(
-                     font_bold,
-                     state->content_name,
-                     text_x,
-                     state->content_name_y,
-                     VIDEO_SCALE_PACK(video_width, video_height),
-                     content_name_color,
-                     TEXT_ALIGN_LEFT,
-                     true);
+            gfx_widgets_draw_text_len(
+                  font_bold,
+                  state->current->content_name,
+                  state->current->content_name_len + state->progress_len,
+                  text_x,
+                  state->content_name_y,
+                  VIDEO_SCALE_PACK(video_width, video_height),
+                  content_name_color,
+                  TEXT_ALIGN_LEFT,
+                  true);
             text_drawn = true;
          }
 
          /* > System name */
-         if (state->system_name_len > 0)
+         if (state->current->system_name_len > 0)
          {
-            gfx_widgets_draw_text(
+            gfx_widgets_draw_text_len(
                   font_regular,
-                  state->system_name,
+                  state->current->system_name, state->current->system_name_len,
                   text_x,
                   state->system_name_y,
                   VIDEO_SCALE_PACK(video_width, video_height),
@@ -1174,13 +1078,6 @@ static void gfx_widget_load_content_animation_frame(void *data, void *user_data)
        *   the screen */
       if (bg_alpha > 0.0f)
       {
-         /* > Set opacity */
-         margin_shadow_left_color[3]   = bg_alpha;
-         margin_shadow_left_color[11]  = bg_alpha;
-         margin_shadow_right_color[7]  = bg_alpha;
-         margin_shadow_right_color[15] = bg_alpha;
-
-         /* > Left */
          gfx_display_draw_quad(
                p_disp,
                userdata,
@@ -1189,7 +1086,7 @@ static void gfx_widget_load_content_animation_frame(void *data, void *user_data)
                state->bg_y,
                VIDEO_SCALE_PACK(state->margin_shadow_width, state->bg_height),
                VIDEO_SCALE_PACK(video_width, video_height),
-               margin_shadow_left_color,
+               load_content_tint(state->margin_shadow_left_color, bg_alpha, faded[5]),
 	       NULL);
 
          /* > Right */
@@ -1201,7 +1098,7 @@ static void gfx_widget_load_content_animation_frame(void *data, void *user_data)
                state->bg_y,
                VIDEO_SCALE_PACK(state->margin_shadow_width, state->bg_height),
                VIDEO_SCALE_PACK(video_width, video_height),
-               margin_shadow_right_color,
+               load_content_tint(state->margin_shadow_right_color, bg_alpha, faded[6]),
 	       NULL);
       }
    }
@@ -1218,12 +1115,27 @@ static void gfx_widget_load_content_animation_context_reset(
 {
    gfx_widget_load_content_animation_state_t *state = &p_w_load_content_animation_st;
 
-   /* Cache icon directory */
-   if (!menu_png_path || !*menu_png_path)
-      state->icon_directory[0] = '\0';
-   else
-      strlcpy(state->icon_directory, menu_png_path,
-            sizeof(state->icon_directory));
+   /* A context reset may select a different artwork directory. */
+   if (state->current && state->current->has_icon)
+   {
+      struct load_content_start_cmd *cmd = state->current;
+      char file[NAME_MAX_LENGTH];
+      size_t len = strlcpy(file, cmd->icon_path + cmd->icon_file_offset,
+            sizeof(file));
+      size_t joined = fill_pathname_join_special(cmd->icon_path,
+            menu_png_path ? menu_png_path : "", file, sizeof(cmd->icon_path));
+      if (joined >= sizeof(cmd->icon_path))
+      {
+         /* Keep the filename for the next reset, but never submit
+          * a truncated path to the loader. */
+         memcpy(cmd->icon_path, file, len + 1);
+         cmd->icon_file_offset = 0;
+         gfx_surface_free(state->icon_texture);
+         state->icon_texture = NULL;
+         return;
+      }
+      cmd->icon_file_offset = joined - len;
+   }
 
    /* Reload icon texture */
    gfx_widget_load_content_animation_load_icon();

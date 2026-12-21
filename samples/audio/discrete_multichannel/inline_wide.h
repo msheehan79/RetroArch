@@ -107,7 +107,7 @@ static void independent_lpf_cases(void)
       {
          float *reference = NULL;
          size_t reference_frames = 0;
-         for (mode = 0; mode < 2; mode++)
+         for (mode = 0; mode < 3; mode++)
          {
             audio_speed_lpf_t lpf;
             struct audio_inline_transport *saved;
@@ -124,6 +124,7 @@ static void independent_lpf_cases(void)
                st->resampler_int16_free = sinc_resampler_int16_free;
                st->resampler_int16_reset = sinc_resampler_int16_reset;
             }
+            st->core_multi = mode == 2;
             snap_pause(false);
             settings->bools.audio_time_stretch = false;
             settings->bools.audio_time_stretch_lowpass = mode != 0;
@@ -133,6 +134,8 @@ static void independent_lpf_cases(void)
             CHECK(audio_driver_transport_configure(settings), "LPF-only configure");
             saved = st->inline_transport;
             CHECK((saved != NULL) == (mode != 0), "LPF-only preparation policy");
+            if (mode == 2 && saved)
+               memset(saved->output, 0x5a, 64);
             audio_speed_lpf_init(&lpf, (unsigned)st->input, 2, native);
             cutoff = audio_speed_lpf_cutoff((unsigned)st->input, tempo);
             if (cutoff) audio_speed_lpf_set(&lpf, true, cutoff);
@@ -176,6 +179,13 @@ static void independent_lpf_cases(void)
                      "LPF-only differs from native LPF plus ordinary SRC");
                CHECK(saved && audio_stretch_stream_quiescent(saved->stream)
                      && saved->cutoff == cutoff, "LPF-only retained WSOLA history");
+               if (mode == 2 && saved)
+               {
+                  unsigned byte;
+                  for (byte = 0; byte < 64; byte++)
+                     CHECK(((const uint8_t*)saved->output)[byte] == 0x5a,
+                           "wide filter-only playback wrote a second output buffer");
+               }
                CHECK(audio_driver_stop() && audio_driver_start(false), "LPF-only stop/restart");
             }
             audio_driver_deinit_internal(true);
@@ -187,7 +197,7 @@ static void independent_lpf_cases(void)
    settings->floats.slowmotion_ratio = 1;
    runloop_state_get_ptr()->flags = 0;
    audio_driver_publish_runloop();
-   printf("independent native lowpass: 10 cases, %u failures\n", failures - before);
+   printf("independent native lowpass, %u failures\n", failures - before);
 }
 
 extern bool test_frame_reversed;
@@ -461,11 +471,12 @@ static void multi_rewind_cases(void)
    audio_driver_state_t *st = &audio_driver_st;
    settings_t *settings = config_get_ptr();
    recording_state_t *rs = recording_state_get_ptr();
-   unsigned native, mode, l, before = failures;
-   for (native = 0; native < 2; native++)
+   unsigned formats, mode, l, before = failures;
+   for (formats = 0; formats < 4; formats++)
       for (mode = 0; mode < 3; mode++)
          for (l = 0; l < 3; l++)
          {
+            unsigned native = formats & 1, source = formats >> 1;
             unsigned channels = audio_layout_channels(layouts[l]), c, allocations;
             size_t f, sample = native ? sizeof(float) : sizeof(int16_t);
             CHECK(mode == 2 ? pipe_up(native, native) : up(native, AUDIO_LAYOUT_7POINT1, native),
@@ -477,16 +488,28 @@ static void multi_rewind_cases(void)
                settings->bools.audio_time_stretch = true;
                CHECK(audio_driver_transport_configure(settings), "multi rewind prepare");
             }
-            CHECK(audio_driver_multi_fold_room(st, 1024, sample), "multi rewind fold reserve");
+            st->multi_fold_frames = 0; /* rewind writes directly into its own storage */
             for (f = 0; f < 1057; f++)
                for (c = 0; c < channels; c++)
                {
                   int16_t v = (int16_t)((int)((f * 127 + c * 733) % 10000) - 5000);
-                  if (native) input.f[f*channels+c] = v / 32768.0f + 0.000001f;
+                  if (source) input.f[f*channels+c] = v / 32768.0f + 0.000001f;
                   else input.i[f*channels+c] = v;
                }
-            if (native) audio_downmix_f32(folded.f, input.f, 1057, layouts[l], channels);
-            else audio_downmix_s16(folded.i, input.i, 1057, layouts[l], channels);
+            if (source)
+            {
+               float tmp[1057 * 2];
+               audio_downmix_f32(tmp, input.f, 1057, layouts[l], channels);
+               if (native) memcpy(folded.f, tmp, sizeof(tmp));
+               else convert_float_to_s16(folded.i, tmp, 1057 * 2);
+            }
+            else
+            {
+               int16_t tmp[1057 * 2];
+               audio_downmix_s16(tmp, input.i, 1057, layouts[l], channels);
+               if (native) convert_s16_to_float(folded.f, tmp, 1057 * 2, 1.0f);
+               else memcpy(folded.i, tmp, sizeof(tmp));
+            }
             for (f = 0; f < 1031; f++)
                memcpy((uint8_t*)&expected + f*2*sample,
                      (const uint8_t*)&folded + (1030-f)*2*sample, 2*sample);
@@ -501,14 +524,14 @@ static void multi_rewind_cases(void)
             test_frame_reversed = true;
             canonical_track = true; allocations = canonical_reallocations;
             AUDIO_FLAGS_SET(st, AUDIO_FLAG_SUSPENDED);
-            if (native) audio_driver_sample_batch_multi_float(input.f, 17, channels, layouts[l]);
+            if (source) audio_driver_sample_batch_multi_float(input.f, 17, channels, layouts[l]);
             else audio_driver_sample_batch_multi_int16(input.i, 17, channels, layouts[l]);
             CHECK(st->rewind_ptr == st->rewind_size, "suspended multi rewind retained input");
             AUDIO_FLAGS_CLEAR(st, AUDIO_FLAG_SUSPENDED);
-            CHECK((native ? audio_driver_sample_batch_multi_float(input.f, 113, channels, layouts[l])
+            CHECK((source ? audio_driver_sample_batch_multi_float(input.f, 113, channels, layouts[l])
                   : audio_driver_sample_batch_multi_int16(input.i, 113, channels, layouts[l])) == 113,
                   "multi rewind first batch accounting");
-            CHECK((native ? audio_driver_sample_batch_multi_float(input.f + 113*channels, 944, channels, layouts[l])
+            CHECK((source ? audio_driver_sample_batch_multi_float(input.f + 113*channels, 944, channels, layouts[l])
                   : audio_driver_sample_batch_multi_int16(input.i + 113*channels, 944, channels, layouts[l])) == 944,
                   "multi rewind clipped batch accounting");
             canonical_track = false;
@@ -529,7 +552,7 @@ static void multi_rewind_cases(void)
             audio_driver_deinit_internal(true);
             settings->bools.audio_time_stretch = false;
          }
-   printf("cached multichannel rewind: 18 cases, %u failures\n", failures - before);
+   printf("cached multichannel rewind: 36 cases, %u failures\n", failures - before);
 }
 
 static void rewind_bounds_cases(void)
@@ -749,6 +772,108 @@ static void inline_slot_order(void)
       }
 }
 
+/* A multichannel-capable core may send ordinary stereo batches. At
+ * unity the wide transport must sound like the stereo transport. */
+static void inline_raw_stereo_cases(void)
+{
+   audio_driver_state_t *st = &audio_driver_st;
+   float fin[514], reference[1024];
+   int16_t pcm[514];
+   unsigned native, wide, i;
+   size_t count = 0;
+   for (i = 0; i < 514; i++)
+   {
+      pcm[i] = (int16_t)((int)(i * 193 % 32768) - 16384);
+      fin[i] = pcm[i] / 32768.0f;
+   }
+   for (native = 0; native < 2; native++)
+      for (wide = 0; wide < 2; wide++)
+      {
+         struct audio_inline_transport *t;
+         CHECK(up(native, AUDIO_LAYOUT_STEREO, native), "unity stereo setup");
+         st->core_multi = wide;
+         CHECK(audio_driver_inline_prepare(st, native, wide ? AUDIO_PIPE_CANON_CHANNELS : 2),
+               "unity stereo transport");
+         t = st->inline_transport;
+         if (!t) return;
+         if (wide)
+         {
+            memset(t->source, 0x5a, 64);
+            memset(t->front, 0x5a, 64);
+         }
+         if (native) audio_driver_sample_batch_float(fin, 257);
+         else audio_driver_sample_batch(pcm, 257);
+         CHECK(cap_frames && cap_frames <= 512 && t->source_progress, "unity stereo output");
+         if (!wide && cap_frames <= 512)
+         {
+            count = cap_frames;
+            memcpy(reference, cap, count * 2 * sizeof(float));
+         }
+         if (wide)
+         {
+            CHECK(count == cap_frames && !memcmp(reference, cap, count * 2 * sizeof(float)),
+                  "unity stereo changed on the wide transport");
+            for (i = 0; i < 64; i++)
+               CHECK(((uint8_t*)t->source)[i] == 0x5a && ((uint8_t*)t->front)[i] == 0x5a,
+                     "unity stereo touched wide staging");
+         }
+      }
+}
+
+/* A sparse layout puts side speakers in different slots in packed
+ * and canonical frames. Compare the public batch with canonical render. */
+static void inline_raw_multi_cases(void)
+{
+   const unsigned layout = AUDIO_LAYOUT_5POINT1_SURROUND;
+   audio_driver_state_t *st = &audio_driver_st;
+   static float input_f[257 * 6], expected[512 * 6];
+   static int16_t input_i[257 * 6];
+   unsigned native, fold, pass, i;
+   size_t expected_frames = 0;
+   for (i = 0; i < 257 * 6; i++)
+   {
+      input_i[i] = (int16_t)((int)(i * 193 % 32768) - 16384);
+      input_f[i] = input_i[i] / 32768.0f;
+   }
+   for (native = 0; native < 2; native++)
+      for (fold = 0; fold < 2; fold++)
+         for (pass = 0; pass < 2; pass++)
+         {
+            struct audio_inline_transport *t;
+            CHECK(up(native, fold ? AUDIO_LAYOUT_STEREO : layout, native), "packed setup");
+            st->core_multi = true;
+            st->core_layout = layout;
+            CHECK(audio_driver_inline_prepare(st, native, AUDIO_PIPE_CANON_CHANNELS),
+                  "packed transport");
+            t = st->inline_transport;
+            if (!t) return;
+            if (!pass)
+            {
+               audio_driver_inline_pack(t, native ? (const void*)input_f : (const void*)input_i,
+                     257, 6, layout);
+               audio_driver_inline_render(st, t->source, 257, layout, t->channels,
+                     1.0f, false, false);
+               CHECK(cap_frames && cap_frames <= 512, "canonical output");
+               if (!cap_frames || cap_frames > 512) return;
+               expected_frames = cap_frames;
+               memcpy(expected, cap, cap_frames * dev_channels * sizeof(float));
+            }
+            else
+            {
+               memset(t->source, 0x5a, 64);
+               if (native) audio_driver_sample_batch_multi_float(input_f, 257, 6, layout);
+               else audio_driver_sample_batch_multi_int16(input_i, 257, 6, layout);
+               CHECK(cap_frames == expected_frames && !memcmp(expected, cap,
+                     expected_frames * dev_channels * sizeof(float)), "packed speaker output");
+               for (i = 0; i < 64; i++)
+                  CHECK(((uint8_t*)t->source)[i] == 0x5a, "packed source was expanded");
+            }
+            CHECK(!st->extra.render_source, "inline retained input after flush");
+            if (!fold)
+               CHECK(!st->extra.in_i && !st->extra.in_f, "inline packed side channels");
+         }
+}
+
 static void inline_wide_cases(void)
 {
    static const unsigned layouts[] = {AUDIO_LAYOUT_QUAD, AUDIO_LAYOUT_5POINT1,
@@ -758,6 +883,8 @@ static void inline_wide_cases(void)
    settings_t *settings = config_get_ptr();
    unsigned native, l, fold, speed, cases = 0, before = failures;
    inline_slot_order();
+   inline_raw_stereo_cases();
+   inline_raw_multi_cases();
    for (native = 0; native < 2; native++)
       for (l = 0; l < 4; l++)
          for (fold = 0; fold < 2; fold++)
@@ -812,6 +939,11 @@ static void inline_wide_cases(void)
                   CHECK((native ? audio_driver_sample_batch_multi_float(input.f, n, channels, layouts[l])
                         : audio_driver_sample_batch_multi_int16(input.i, n, channels, layouts[l])) == n,
                         "wide inline source accounting");
+                  CHECK(!st->extra.render_source && !st->extra.pending,
+                        "wide inline retained borrowed channels");
+                  if (!fold && channels > 4)
+                     CHECK(!st->extra.in_i && !st->extra.in_f,
+                           "wide inline allocated packed extras");
                   CHECK(!audio_stretch_stream_peek(saved->stream, &pending) && !pending,
                         "wide inline retained source view");
                   done += n;

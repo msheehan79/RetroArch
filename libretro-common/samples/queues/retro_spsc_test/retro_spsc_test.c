@@ -330,6 +330,44 @@ static int run_frame_stress(int use_spans)
    return 0;
 }
 
+static int run_byte_wrap_checks(void)
+{
+   retro_spsc_t q;
+   uint8_t input[96], output[98];
+   size_t i, split;
+   if (!retro_spsc_init(&q, 128)) return 1;
+   for (i = 0; i < sizeof(input); i++)
+      input[i] = (uint8_t)(i * 73 + 5);
+   for (split = 1; split <= sizeof(input); split++)
+   {
+      size_t start = q.capacity - split;
+      retro_atomic_size_init(&q.head, start);
+      retro_atomic_size_init(&q.tail, start);
+      q.cached_head = q.cached_tail = start;
+      memset(output, 0, sizeof(output));
+      if (retro_spsc_write(&q, input, sizeof(input)) != sizeof(input)
+            || retro_spsc_peek(&q, output + 1, sizeof(input)) != sizeof(input)
+            || retro_spsc_read_avail(&q) != sizeof(input)
+            || memcmp(output + 1, input, sizeof(input))
+            || output[0] || output[sizeof(output) - 1])
+         break;
+      memset(output, 0, sizeof(output));
+      if (retro_spsc_read(&q, output + 1, sizeof(input)) != sizeof(input)
+            || retro_spsc_read_avail(&q)
+            || memcmp(output + 1, input, sizeof(input))
+            || output[0] || output[sizeof(output) - 1])
+         break;
+   }
+   retro_spsc_free(&q);
+   if (split <= sizeof(input))
+   {
+      fprintf(stderr, "FAIL: byte copy split at %u\n", (unsigned)split);
+      return 1;
+   }
+   puts("[pass] byte writes, peeks and reads at every split");
+   return 0;
+}
+
 static int run_frame_checks(void)
 {
    static const size_t widths[] = {1, 4, 8, 22, 44, 129};
@@ -351,6 +389,9 @@ static int run_frame_checks(void)
          for (cycle = 0; cycle < 128; cycle++)
          {
             size_t i, n, take, expected, requested = cycle % 3 ? 8 : SIZE_MAX;
+            /* The first overflowing product wraps to less than one frame. */
+            if (cycle == 0 && width > 1)
+               requested = SIZE_MAX / width + 1;
             for (i = 0; i < sizeof(input); i++) input[i] = (uint8_t)(cycle * 13 + i);
             expected = (q.capacity - held) / width;
             if (expected > requested) expected = requested;
@@ -821,9 +862,34 @@ static int run_grow_into_case(int mirrored)
    return 0;
 }
 
+static int run_peek_suffix(void)
+{
+   retro_spsc_t q;
+   const void *view;
+   uint8_t input[64], replacement[32];
+   size_t i, span;
+   int failed;
+   for (i = 0; i < sizeof(input); i++)
+      input[i] = (uint8_t)i;
+   memset(replacement, 0xff, sizeof(replacement));
+   if (!retro_spsc_init(&q, sizeof(input))) return 1;
+   failed = retro_spsc_peek_available(&q, &view, &span) != 0 || span != 0
+         || retro_spsc_write(&q, input, 64) != 64
+         || retro_spsc_peek_span(&q, &view) != 64
+         || retro_spsc_skip(&q, 32) != 32
+         || retro_spsc_write(&q, replacement, 32) != 32
+         || memcmp((const uint8_t*)view + 32, input + 32, 32)
+         || retro_spsc_peek_available(&q, &view, &span) != 64 || span != 32
+         || memcmp(view, input + 32, 32)
+         || retro_spsc_read_avail(&q) != 64;
+   retro_spsc_free(&q);
+   if (failed) fprintf(stderr, "FAIL: peeked suffix after prefix reuse\n");
+   return failed;
+}
+
 int main(void)
 {
-   if (run_layout_checks() != 0)
+   if (run_layout_checks() != 0 || run_peek_suffix() != 0)
       return 1;
    if (run_grow_case(0) != 0 || run_grow_case(1) != 0
          || run_grow_into_case(0) != 0 || run_grow_into_case(1) != 0)
@@ -831,6 +897,7 @@ int main(void)
    if (     run_mirror_case(1024) != 0 || run_mirror_case(65536) != 0
          || run_mirror_stress(1024) != 0 || run_mirror_stress(4096) != 0)
       return 1;
+   if (run_byte_wrap_checks() != 0) return 1;
    if (run_frame_checks() != 0 || run_frame_span_checks() != 0
          || run_frame_stress(0) != 0 || run_frame_stress(1) != 0) return 1;
    if (run_property_checks() != 0)

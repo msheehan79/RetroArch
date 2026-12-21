@@ -127,6 +127,10 @@
 
 #ifdef HAVE_MENU
 #include "menu/menu_driver.h"
+#if defined(HAVE_THREADS) && defined(HAVE_LANGEXTRA) && (defined(HAVE_RGUI) || defined(HAVE_PIX16))
+#define HAVE_MENU_HAN_PRELOAD
+#include "menu/drivers/rgui_bitmapfont.h"
+#endif
 #endif
 
 #include "location_driver.h"
@@ -229,6 +233,7 @@
 #include "verbosity.h"
 
 #include "gfx/video_driver.h"
+#include "gfx/video_screen_images.h"
 #ifdef HAVE_TEMPORAL_UPSCALER
 #include "gfx/video_upscaler.h"
 #endif
@@ -1799,6 +1804,94 @@ void driver_set_nonblock_state(void)
       audio_driver_set_nonblock_state(audio_sync ? enable : true);
 }
 
+#if defined(HAVE_MENU) && defined(HAVE_THREADS) && \
+      (defined(HAVE_XMB) || defined(HAVE_OZONE) || defined(HAVE_MATERIALUI) || \
+       defined(HAVE_MENU_HAN_PRELOAD))
+#define HAVE_MENU_FONT_PRELOAD
+/* Resolve paths on the main thread. The live menu takes its own
+ * references by path, so a change of theme still loads the right face. */
+static font_preload_t *menu_preload_fonts(const settings_t *settings)
+{
+   const char *driver = menu_driver_ident();
+   const char *lang = font_driver_language_font_file();
+   const char *assets = settings->paths.directory_assets;
+   char first[PATH_MAX_LENGTH];
+   char second[PATH_MAX_LENGTH];
+   if (!driver || !*assets)
+      return NULL;
+#ifdef HAVE_MENU_HAN_PRELOAD
+   /* RGUI uses all four CJK sheets. Pix16 only needs Han for
+    * Chinese and Japanese. Leave smaller sheets on demand. */
+   if (string_is_equal(driver, "rgui") || string_is_equal(driver, "pix16"))
+   {
+      unsigned language = *msg_hash_get_uint(MSG_HASH_USER_LANGUAGE);
+      if (language == RETRO_LANGUAGE_JAPANESE
+            || language == RETRO_LANGUAGE_CHINESE_SIMPLIFIED
+            || language == RETRO_LANGUAGE_CHINESE_TRADITIONAL
+            || (language == RETRO_LANGUAGE_KOREAN && string_is_equal(driver, "rgui")))
+         menu_state_get_ptr()->han_preload = bitmapfont_han_begin();
+      return NULL;
+   }
+#endif
+#ifdef HAVE_MATERIALUI
+   if (string_is_equal(driver, "glui"))
+   {
+      /* MaterialUI shares one face across the title, list and hint. */
+      if (!lang)
+      {
+         fill_pathname_menu_font(first, sizeof(first), assets, NULL);
+         return font_driver_preload_begin(first, NULL);
+      }
+   }
+   else
+#endif
+#ifdef HAVE_OZONE
+   if (string_is_equal(driver, "ozone"))
+   {
+      if (*settings->paths.path_menu_ozone_font)
+         return font_driver_preload_begin(settings->paths.path_menu_ozone_font, NULL);
+      if (!lang)
+      {
+         /* Join each component as Ozone and the widgets do. */
+         fill_pathname_join_special(first, assets, "ozone", sizeof(first));
+         fill_pathname_join_special(second, first, "bold.ttf", sizeof(second));
+         fill_pathname_join_special(first, first, "regular.ttf", sizeof(first));
+         return font_driver_preload_begin(second, first);
+      }
+   }
+   else
+#endif
+#ifdef HAVE_XMB
+   if (string_is_equal(driver, "xmb"))
+   {
+      if (*settings->paths.path_menu_xmb_font)
+         return font_driver_preload_begin(settings->paths.path_menu_xmb_font, NULL);
+      if (!lang)
+      {
+         fill_pathname_application_special(first, sizeof(first),
+               APPLICATION_SPECIAL_DIRECTORY_ASSETS_XMB_FONT);
+         return font_driver_preload_begin(first, NULL);
+      }
+   }
+   else
+#endif
+      return NULL;
+   fill_pathname_join_special(first, assets, "pkg", sizeof(first));
+   fill_pathname_join_special(second, first, lang, sizeof(second));
+   return font_driver_preload_begin(second, NULL);
+}
+
+static void menu_preload_fonts_end(font_preload_t *fonts)
+{
+#ifdef HAVE_MENU_HAN_PRELOAD
+   struct menu_state *menu_st = menu_state_get_ptr();
+   bitmapfont_han_end(menu_st->han_preload);
+   menu_st->han_preload = NULL;
+#endif
+   font_driver_preload_end(fonts);
+}
+#endif
+
 void drivers_init(
       settings_t *settings,
       int flags,
@@ -1819,6 +1912,9 @@ void drivers_init(
    bool video_is_threaded         = VIDEO_DRIVER_IS_THREADED_INTERNAL(video_st);
    gfx_display_t *p_disp          = disp_get_ptr();
    double carried_input           = 0.0;
+#ifdef HAVE_MENU_FONT_PRELOAD
+   font_preload_t *menu_fonts     = NULL;
+#endif
 #if defined(HAVE_GFX_WIDGETS)
    bool video_font_enable         = settings->bools.video_font_enable;
    bool menu_enable_widgets       = settings->bools.menu_enable_widgets;
@@ -1843,6 +1939,12 @@ void drivers_init(
       struct retro_hw_render_callback *hwr   =
          VIDEO_DRIVER_GET_HW_CONTEXT_INTERNAL(video_st);
 
+      bool video_ready;
+#if defined(HAVE_DINPUT) && defined(HAVE_THREADS) && !defined(_XBOX)
+      static bool dinput_started;
+      sthread_t *warmup = NULL;
+#endif
+
       video_st->frame_time_count = 0;
 
 #ifdef HAVE_OPENXR
@@ -1856,9 +1958,33 @@ void drivers_init(
       video_driver_filter_free();
 #endif
       video_driver_cached_frame_invalidate();
-      if (!video_driver_init_internal(&video_is_threaded,
-               verbosity_enabled))
+#ifdef HAVE_MENU_FONT_PRELOAD
+      if ((flags & DRIVER_MENU_MASK) && !menu_st->driver_data)
+         menu_fonts = menu_preload_fonts(settings);
+#endif
+#if defined(HAVE_DINPUT) && defined(HAVE_THREADS) && !defined(_XBOX)
+      /* Overlap the first DirectInput startup with graphics setup.
+       * A failed worker launch leaves the normal input path intact. */
+      if (!dinput_started && input_st->current_driver == &input_dinput
+            && !input_st->current_data)
+      {
+         dinput_started = true;
+         warmup = sthread_create(dinput_warmup, NULL);
+      }
+#endif
+      video_ready = video_driver_init_internal(&video_is_threaded,
+            verbosity_enabled);
+#if defined(HAVE_DINPUT) && defined(HAVE_THREADS) && !defined(_XBOX)
+      if (warmup)
+         sthread_join(warmup);
+#endif
+      if (!video_ready)
+      {
+#ifdef HAVE_MENU_FONT_PRELOAD
+         menu_preload_fonts_end(menu_fonts);
+#endif
          retroarch_fail(1, "video_driver_init_internal()");
+      }
       /* An input driver kept across the restart has been handed back
        * by now; if nothing took it, it is not left behind. */
       input_driver_drop_kept();
@@ -1952,7 +2078,12 @@ void drivers_init(
       AUDIO_FLAGS_SET(audio_st, AUDIO_FLAG_ACTIVE);
       if (!audio_driver_find_driver(settings->arrays.audio_driver,
                "audio driver", verbosity_enabled))
+      {
+#ifdef HAVE_MENU_FONT_PRELOAD
+         menu_preload_fonts_end(menu_fonts);
+#endif
          retroarch_fail(1, "audio_driver_find()");
+      }
       if (carried_input > 0.0)
          audio_st->input = (float)carried_input;
       flags |= DRIVER_AUDIO_MASK;
@@ -1992,7 +2123,12 @@ void drivers_init(
             camera_driver_preview_release();
             if (!camera_driver_find_driver("camera driver",
                      verbosity_enabled))
+            {
+#ifdef HAVE_MENU_FONT_PRELOAD
+               menu_preload_fonts_end(menu_fonts);
+#endif
                retroarch_fail(1, "find_camera_driver()");
+            }
 
             if (camera_st->driver)
             {
@@ -2109,6 +2245,9 @@ void drivers_init(
       {
          if (!menu_driver_init(video_is_threaded))
              RARCH_ERR("Unable to init menu driver.\n");
+#ifdef HAVE_MENU_FONT_PRELOAD
+         menu_preload_fonts_end(menu_fonts);
+#endif
 
 #ifdef HAVE_LIBRETRODB
          menu_explore_context_init();
@@ -2219,6 +2358,9 @@ void driver_uninit(int flags, enum driver_lifetime_flags lifetime_flags)
       p_dispwidget->active = false;
    }
 #endif
+
+   if (flags & DRIVER_VIDEO_MASK)
+      video_screen_images_driver_free();
 
 #ifdef HAVE_MENU
    if (flags & DRIVER_MENU_MASK)
@@ -3295,8 +3437,20 @@ static void ram_state_to_file(void)
 
 enum rarch_content_type path_is_media_type(const char *path)
 {
-   const char *ext;
-   char ext_lower[16];
+   return path_is_media_type_ext(path, path ? path_get_extension(path) : "");
+}
+
+static INLINE char media_extension_lower(char c)
+{
+   return (c >= 'A' && c <= 'Z') ? (char)(c | 0x20) : c;
+}
+
+enum rarch_content_type path_is_media_type_ext(const char *path,
+      const char *ext)
+{
+   char folded[16];
+   const char *ext_lower = ext;
+   enum msg_file_type file_type;
 
    if (!path || !*path)
       return RARCH_CONTENT_NONE;
@@ -3327,37 +3481,57 @@ enum rarch_content_type path_is_media_type(const char *path)
          break;
    }
 
-   ext = path_get_extension(path);
    if (!ext || !*ext)
       return RARCH_CONTENT_NONE;
 
-   /* Lowercase the extension into a tiny stack buffer so the
-    * value-table lookup matches the lowercase entries regardless
-    * of what case the filesystem returned (e.g. "MP4" vs "mp4").
-    * Real file extensions are short; truncate at 15 chars. */
+   /* Borrow common three-byte extensions directly when already
+    * lowercase. Keep the 15-byte limit for longer extensions. */
+   if (ext[1] && ext[2] && !ext[3])
+   {
+      char a = media_extension_lower(ext[0]);
+      char b = media_extension_lower(ext[1]);
+      char c = media_extension_lower(ext[2]);
+      if (a != ext[0] || b != ext[1] || c != ext[2])
+      {
+         folded[0] = a;
+         folded[1] = b;
+         folded[2] = c;
+         folded[3] = 0;
+         ext_lower = folded;
+      }
+   }
+   else
    {
       size_t i;
-      for (i = 0; i < sizeof(ext_lower) - 1 && ext[i]; i++)
-      {
-         unsigned char c = (unsigned char)ext[i];
-         ext_lower[i] = (c >= 'A' && c <= 'Z') ? (char)(c | 0x20) : (char)c;
-      }
-      ext_lower[i] = '\0';
+      for (i = 0; i < sizeof(folded) - 1 && ext[i]; i++)
+         folded[i] = media_extension_lower(ext[i]);
+      folded[i] = 0;
+      ext_lower = folded;
    }
 
 #if defined(HAVE_RWMA) && (defined(HAVE_WEBMPLAYER) || defined(HAVE_AUDIOMIXER))
    if (string_is_equal(ext_lower, "wma") || string_is_equal(ext_lower, "xwma") || string_is_equal(ext_lower, "xma"))
       return RARCH_CONTENT_MUSIC;
 #endif
-   switch (msg_hash_to_file_type(ext_lower))
+   file_type = msg_hash_to_file_type(ext_lower);
+   switch (file_type)
    {
 #if defined(HAVE_WEBMPLAYER) && !defined(HAVE_FFMPEG) && !defined(HAVE_MPV)
+#ifdef HAVE_RAVI
+      case FILE_TYPE_AVI:
+#endif
       case FILE_TYPE_MKV:
       case FILE_TYPE_WEBM:
+#ifdef HAVE_RDVDPLAYER
+      case FILE_TYPE_VOB:
+#endif
 #ifdef HAVE_RMP4
       /* the built-in player also handles ISO-BMFF containers */
       case FILE_TYPE_MP4:
       case FILE_TYPE_MOV:
+#ifdef HAVE_RMPEG4
+      case FILE_TYPE_FLV:
+#endif
 #endif
          return RARCH_CONTENT_MOVIE;
 #endif
@@ -3392,7 +3566,7 @@ enum rarch_content_type path_is_media_type(const char *path)
          if (!libretro_ffmpeg_ffmpeg_core_supports_extension(ext_lower))
             return RARCH_CONTENT_NONE;
 #endif
-         return (msg_hash_to_file_type(ext_lower) == FILE_TYPE_MOVIE_OTHER)
+         return (file_type == FILE_TYPE_MOVIE_OTHER)
             ? RARCH_CONTENT_MOVIE : RARCH_CONTENT_MUSIC;
       case FILE_TYPE_WMA:
       case FILE_TYPE_M4A:
@@ -3424,6 +3598,9 @@ enum rarch_content_type path_is_media_type(const char *path)
 #if defined(HAVE_AUDIOMIXER) && defined(HAVE_RAAC)
       case FILE_TYPE_AAC:
 #endif
+#if defined(HAVE_AUDIOMIXER) && defined(HAVE_RDTS_DECODER)
+      case FILE_TYPE_DTS:
+#endif
 #if defined(HAVE_AUDIOMIXER) && defined(HAVE_RAC3)
       case FILE_TYPE_AC3:
 #endif
@@ -3441,6 +3618,7 @@ enum rarch_content_type path_is_media_type(const char *path)
 #endif
 #if defined(HAVE_IMAGEVIEWER) || defined(HAVE_MENU)
       case FILE_TYPE_JPEG:
+      case FILE_TYPE_PDF:
       case FILE_TYPE_PNG:
       case FILE_TYPE_TGA:
       case FILE_TYPE_BMP:
@@ -4745,6 +4923,9 @@ bool command_event(enum event_command cmd, void *data)
             rarch_system_info_t *sys_info   = &runloop_st->system;
             uint8_t flags                   = content_get_flags();
 
+            if (task_content_cancel_session_load(load_dummy_core
+                     ? CONTENT_SESSION_CANCEL_UNLOAD : CONTENT_SESSION_CANCEL_CLOSE))
+               return true;
             runloop_st->flags              &= ~RUNLOOP_FLAG_CORE_RUNNING;
 
             /* Persist core options before anything below calls
@@ -4818,8 +4999,12 @@ bool command_event(enum event_command cmd, void *data)
             if (    (flags & CONTENT_ST_FLAG_IS_INITED)
                   && load_dummy_core)
             {
-               if (!task_push_start_dummy_core(&content_info))
+               if (!task_push_unload_dummy_core(&content_info))
+               {
+                  task_notify_fire(&content_state_get_ptr()->unload_notify, NULL,
+                        msg_hash_to_str(MSG_FAILED_TO_LOAD_CONTENT));
                   return false;
+               }
             }
 #ifdef HAVE_PRESENCE
             {
@@ -4868,6 +5053,8 @@ bool command_event(enum event_command cmd, void *data)
                   task_push_cloud_sync(NULL, NULL);
             }
 #endif
+            if (load_dummy_core && !task_content_load_pending())
+               task_notify_fire(&content_state_get_ptr()->unload_notify, NULL, NULL);
          }
 
 #ifdef HAVE_MENU
@@ -4878,9 +5065,6 @@ bool command_event(enum event_command cmd, void *data)
             menu_driver_ctl(MENU_NAVIGATION_CTL_CLEAR, &pending_push);
          }
 #endif
-         /* through already, unless it started the dummy core's load */
-         if (!task_content_load_pending())
-            task_content_load_notify_finish(NULL);
          break;
       case CMD_EVENT_CLOSE_CONTENT:
 #ifdef HAVE_MENU
@@ -4892,6 +5076,7 @@ bool command_event(enum event_command cmd, void *data)
             break;
          }
 
+         task_content_cancel_session_load(CONTENT_SESSION_CANCEL_CLOSE);
          /* Closing content via hotkey requires toggling menu
           * and resetting the position later on to prevent
           * going to empty Quick Menu */
@@ -5048,7 +5233,8 @@ bool command_event(enum event_command cmd, void *data)
             if (rcheevos_hardcore_active())
                return false;
 #endif
-            if (core_session_states_refused())
+            /* no buffer once linked; the toggle tells the user why */
+            if (core_session_linked())
                return false;
             /* a session's buffer waits for every console */
             if (core_session_pending() && !core_session_up())
@@ -5072,6 +5258,9 @@ bool command_event(enum event_command cmd, void *data)
                {
                   state_manager_event_init(&runloop_st->rewind_st,
                         (unsigned)rewind_buf_size);
+#ifdef HAVE_RUNAHEAD
+                  preempt_rewind_init(runloop_st);
+#endif
                }
             }
          }
@@ -5819,7 +6008,7 @@ bool command_event(enum event_command cmd, void *data)
             if (     menu_st->driver_ctx
                   && menu_st->driver_ctx->refresh_thumbnail_image)
                menu_st->driver_ctx->refresh_thumbnail_image(
-                     menu_st->userdata, i);
+                     menu_st->userdata, i, MENU_THUMBNAIL_REFRESH_CONTENT);
 #endif
 
             _msg = msg_hash_to_str(MSG_RESET_CORE_ASSOCIATION);
@@ -7236,6 +7425,14 @@ void retroarch_save_for_suspend(void)
     * background, e.g. swiped away from Recents. No-op when no core
     * with options is loaded. */
    runloop_core_options_save();
+#ifdef HAVE_CONFIGFILE
+   /* The running core's screen choices, likewise */
+   {
+      video_driver_state_t *video_st = video_state_get_ptr();
+      config_save_video_screen_prefs(video_st->screen_prefs.library_name,
+            &video_st->screen_prefs, &video_st->screen_shaders);
+   }
+#endif
 
    if (settings->bools.config_save_on_exit)
    {
@@ -7290,6 +7487,7 @@ void retroarch_save_for_suspend(void)
  * 'when') do not hold the wait and are dropped as designed. */
 void retroarch_drain_tasks_for_exit(void)
 {
+   task_content_cancel_session_load(CONTENT_SESSION_CANCEL_QUIT);
 #ifdef HAVE_AUDIOMIXER
    /* Streaming feeders own the decoder windows until their sounds are
     * released. Stop playback before waiting for those tasks to finish. */
@@ -9119,7 +9317,7 @@ static bool retroarch_parse_input_and_config(
 #endif
 
 #ifndef HAVE_MENU
-   if (argc == 1)
+   if (argc == 1 && !runloop_st->content_switching)
    {
       printf("%s\n", msg_hash_to_str(MSG_NO_ARGUMENTS_SUPPLIED_AND_NO_MENU_BUILTIN));
       retroarch_print_help(argv[0]);
@@ -9812,6 +10010,16 @@ static bool retroarch_parse_input_and_config(
                    * would set up for it, then the queue until it reports. */
                   drivers_init(settings, reinit_flags, (enum driver_lifetime_flags)0, false);
                   retroarch_init_task_queue();
+#ifdef HAVE_THREADS
+                  /* Threaded for this run whatever the setting: the
+                   * unthreaded queue's wait polls the transfers back to
+                   * back. */
+                  if (!task_queue_is_threaded())
+                  {
+                     task_queue_set_threaded();
+                     task_queue_check();
+                  }
+#endif
                   cloud_sync_find_driver(settings->arrays.cloud_sync_driver,
                         "cloud sync driver", verbosity_is_enabled());
 
@@ -9876,7 +10084,11 @@ static bool retroarch_parse_input_and_config(
                (unsigned)(argc - optind),
                !path_is_empty(RARCH_PATH_SUBSYSTEM), &why))
       {
-         RARCH_ERR("%s\n", msg_hash_to_str(why));
+         const char *_msg = msg_hash_to_str(why);
+         RARCH_ERR("%s\n", _msg);
+         if (runloop_is_inited() || runloop_st->content_switching)
+            runloop_msg_queue_push(_msg, strlen(_msg), 1, 180, true, NULL,
+                  MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_ERROR);
          retroarch_fail(1, "retroarch_parse_input()");
       }
    }
@@ -10098,6 +10310,12 @@ enum rarch_core_type retroarch_builtin_core_type(const char *fullpath)
 #endif
    bool builtin_mediaplayer          = settings->bools.multimedia_builtin_mediaplayer_enable;
 
+#if defined(HAVE_RDVDPLAYER) && defined(HAVE_WEBMPLAYER)
+   if (builtin_mediaplayer && (string_is_equal_noncase(path_get_extension(fullpath), "ifo")
+            || string_is_equal_noncase(path_get_extension(fullpath), "vob")))
+      return CORE_TYPE_WEBM;
+#endif
+
    switch (cont_type)
    {
       case RARCH_CONTENT_MOVIE:
@@ -10174,7 +10392,7 @@ static void retroarch_detect_cli_core(const char *content_path)
    }
 
 #ifdef HAVE_MENU
-   if (menu_driver_detect_core_open(content_path))
+   if (!core_session_pending() && menu_driver_detect_core_open(content_path))
    {
       path_clear(RARCH_PATH_CONTENT);
       path_clear(RARCH_PATH_BASENAME);
@@ -10289,55 +10507,51 @@ bool retroarch_main_init_core(int argc, char *argv[],
    if (verbosity_enabled)
    {
       {
-         char str_output[384];
          const char *cpu_model  = frontend_driver_get_cpu_model_name();
-         size_t _len = strlcpy_lit(str_output,
-               "=== Build =================================================\n",
-               sizeof(str_output));
 
+         /* TODO/FIXME - localize */
          if (cpu_model && *cpu_model)
-         {
-            /* TODO/FIXME - localize */
-            _len += strlcpy(str_output + _len,
-                  FILE_PATH_LOG_INFO " CPU Model Name: ",
-                  sizeof(str_output)   - _len);
-            _len += strlcpy(str_output + _len,
-                  cpu_model,
-                  sizeof(str_output) - _len);
-            str_output[  _len] = '\n';
-            str_output[++_len] = '\0';
-         }
-
-         RARCH_LOG_OUTPUT("%s", str_output);
+            RARCH_LOG_OUTPUT(
+                  "=== Build =================================================\n"
+                  FILE_PATH_LOG_INFO " CPU Model Name: %s\n", cpu_model);
+         else
+            RARCH_LOG_OUTPUT(
+                  "=== Build =================================================\n");
       }
 
       {
-         char str_output[256];
          /* Wide enough for every name the mask can name at once, so
           * the log does not stop mid-list on a CPU that reports a lot
           * of them. */
          char str[192];
-         int len;
+         struct tm tm_now;
+         time_t now = time(NULL);
+
          retroarch_get_capabilities(RARCH_CAPABILITIES_CPU, str, sizeof(str));
 
-         len = snprintf(str_output, sizeof(str_output),
-            "%s: %s\n"
-            FILE_PATH_LOG_INFO " Version: " PACKAGE_VERSION "\n",
-            msg_hash_to_str(MSG_CAPABILITIES),
-            str);
 #ifdef HAVE_GIT_VERSION
-         len += snprintf(str_output + len, sizeof(str_output) - len,
-            FILE_PATH_LOG_INFO " Git: %s\n",
-            retroarch_git_version);
+         RARCH_LOG_OUTPUT("%s: %s\n"
+               FILE_PATH_LOG_INFO " Version: " PACKAGE_VERSION "\n"
+               FILE_PATH_LOG_INFO " Git: %s\n",
+               msg_hash_to_str(MSG_CAPABILITIES), str,
+               retroarch_git_version);
+#else
+         RARCH_LOG_OUTPUT("%s: %s\n"
+               FILE_PATH_LOG_INFO " Version: " PACKAGE_VERSION "\n",
+               msg_hash_to_str(MSG_CAPABILITIES), str);
 #endif
-         snprintf(str_output + len, sizeof(str_output) - len,
-               FILE_PATH_LOG_INFO " Built: " __DATE__ "\n");
-         RARCH_LOG_OUTPUT("%s", str_output);
+
+         memset(&tm_now, 0, sizeof(tm_now));
+         rtime_localtime(&now, &tm_now);
+         /* No strftime(): LC_TIME may be the host's by a later init */
+         RARCH_LOG_OUTPUT("Built: " __DATE__ "\n"
+               FILE_PATH_LOG_INFO " Started: %04d-%02d-%02d %02d:%02d:%02d\n",
+               tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
+               tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec);
       }
 
 #if defined(ANDROID)
       {
-         char str_output[128];
          char manufacturer_model[PROP_VALUE_MAX * 2];
          int32_t major = 0;
          int32_t minor = 0;
@@ -10365,8 +10579,8 @@ bool retroarch_main_init_core(int argc, char *argv[],
          frontend_android_get_manufacturer_model(
             manufacturer_model, sizeof(manufacturer_model));
 
-         snprintf(str_output, sizeof(str_output),
-            FILE_PATH_LOG_INFO " Running on: Android v%d.%d.%d (%s, %s)\n"
+         RARCH_LOG_OUTPUT(
+            "Running on: Android v%d.%d.%d (%s, %s)\n"
             FILE_PATH_LOG_INFO " Device: %s\n",
             major,
             minor,
@@ -10374,32 +10588,24 @@ bool retroarch_main_init_core(int argc, char *argv[],
             build_type,
             abi,
             manufacturer_model);
-         RARCH_LOG_OUTPUT("%s", str_output);
       }
 #elif defined(WEBOS)
       {
-         char str_output[256];
-         char osbuf[128];
-         int major = 0, minor = 0;
          frontend_state_t *frontend_st = frontend_state_get_ptr();
+         frontend_ctx_driver_t *frontend = frontend_st
+            ? frontend_st->current_frontend_ctx : NULL;
 
-         if (frontend_st)
+         if (frontend && frontend->get_os)
          {
-            frontend_ctx_driver_t *frontend = frontend_st->current_frontend_ctx;
-            if (frontend && frontend->get_os)
-            {
-               frontend->get_os(osbuf, sizeof(osbuf), &major, &minor);
-
+            char osbuf[128];
+            int major = 0, minor = 0;
+            osbuf[0]  = '\0';
+            frontend->get_os(osbuf, sizeof(osbuf), &major, &minor);
 #ifdef __aarch64__
-               const char *arch = " (64-bit)";
+            RARCH_LOG_OUTPUT("Running on: %s (64-bit)\n", osbuf);
 #else
-               const char *arch = " (32-bit)";
+            RARCH_LOG_OUTPUT("Running on: %s (32-bit)\n", osbuf);
 #endif
-               snprintf(str_output, sizeof(str_output),
-                  "Running on: %s%s\n",
-                  osbuf, arch);
-               RARCH_LOG_OUTPUT("%s", str_output);
-            }
          }
       }
 #elif defined(HAVE_LIBNX)
@@ -10415,26 +10621,16 @@ bool retroarch_main_init_core(int argc, char *argv[],
             int major = 0, minor = 0;
             frontend->get_name(name, sizeof(name));
             frontend->get_os(osbuf, sizeof(osbuf), &major, &minor);
-            RARCH_LOG_OUTPUT(FILE_PATH_LOG_INFO
-                  " Running on: %s (%s %d.%d)\n",
+            RARCH_LOG_OUTPUT("Running on: %s (%s %d.%d)\n",
                   name, osbuf, major, minor);
          }
       }
 #endif
 #ifdef HAVE_OPENXR
-      {
-         char str_output[128];
-         strlcpy(str_output, "OpenXR support: enabled\n",
-               sizeof(str_output));
-         RARCH_LOG_OUTPUT("%s", str_output);
-      }
+      RARCH_LOG_OUTPUT("OpenXR support: enabled\n");
 #endif
-      {
-         char str_output[64];
-         snprintf(str_output, sizeof(str_output),
+      RARCH_LOG_OUTPUT(
             "===========================================================\n");
-         RARCH_LOG_OUTPUT("%s", str_output);
-      }
 #ifdef HAVE_LIBNX
       libnx_log_boot_clocks();
 #endif
@@ -10481,8 +10677,10 @@ bool retroarch_main_init_core(int argc, char *argv[],
 #endif
       if (fullpath && *fullpath)
       {
+         bool session = core_session_pending() != 0;
 #ifdef HAVE_MENU
-         if (!(runloop_st->flags & RUNLOOP_FLAG_HAS_SET_CORE)
+         if (     !session
+               && !(runloop_st->flags & RUNLOOP_FLAG_HAS_SET_CORE)
                && !retroarch_override_setting_is_set(
                   RARCH_OVERRIDE_SETTING_LIBRETRO, NULL)
                && menu_driver_media_open(fullpath))
@@ -10495,7 +10693,7 @@ bool retroarch_main_init_core(int argc, char *argv[],
 #endif
          {
             enum rarch_core_type builtin_type =
-               retroarch_builtin_core_type(fullpath);
+               session ? CORE_TYPE_PLAIN : retroarch_builtin_core_type(fullpath);
             if (builtin_type != CORE_TYPE_PLAIN)
             {
                retroarch_override_setting_set(RARCH_OVERRIDE_SETTING_LIBRETRO, NULL);
@@ -11412,16 +11610,12 @@ size_t retroarch_get_capabilities(enum rarch_capabilities type,
                if (!(cpu & simd_names[i].bit))
                   continue;
 
-               /* Stop while the remaining count is still a count.
-                * strlcpy() reports what it would have written, so
-                * adding its return once it has truncated carries _len
-                * past len and turns every later len - _len into a
-                * very large size_t. */
                nlen = strlen(simd_names[i].name);
                if (_len + nlen >= len)
                   break;
 
-               _len += strlcpy(s + _len, simd_names[i].name, len - _len);
+               memcpy(s + _len, simd_names[i].name, nlen + 1);
+               _len += nlen;
             }
          }
          break;
@@ -11523,6 +11717,7 @@ static bool retroarch_main_quit_begin(void)
    bool config_save_on_exit      = settings->bools.config_save_on_exit;
 #endif
 
+   task_content_cancel_session_load(CONTENT_SESSION_CANCEL_QUIT);
    /* Let the desktop companion snapshot its window/dock layout into
     * settings_t before the config is written below; its own
     * deinit runs only after the run loop has left, too late. */

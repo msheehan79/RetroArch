@@ -47,6 +47,7 @@ static uint8_t data[LEN];
 static void test_stable_read_and_map(void)
 {
    libretro_vfs_implementation_file *s;
+   char path[] = FILE_A;
    struct retro_vfs_file_identity id;
    const uint8_t *p, *q;
    uint8_t buf[100];
@@ -55,11 +56,14 @@ static void test_stable_read_and_map(void)
    struct stat st;
 #endif
 
-   s = retro_vfs_file_open_impl(FILE_A, RETRO_VFS_FILE_ACCESS_READ,
+   s = retro_vfs_file_open_impl(path, RETRO_VFS_FILE_ACCESS_READ,
          RETRO_VFS_FILE_ACCESS_HINT_IMPL_STABLE);
    CHECK(s != NULL);
    if (!s)
       return;
+   memset(path, 0, sizeof(path));
+   CHECK(retro_vfs_file_get_path_impl(s) != NULL
+         && !strcmp(retro_vfs_file_get_path_impl(s), FILE_A));
    CHECK(retro_vfs_file_size_impl(s) == LEN);
 
    CHECK(retro_vfs_file_identity_impl(s, &id));
@@ -329,6 +333,37 @@ static void test_stat_identity(void)
    CHECK(symlink("a.bin", DIR_NAME "/link") == 0);
    CHECK(retro_vfs_stat_identity_impl(DIR_NAME "/link", &b) == 1);
    CHECK(!memcmp(b.id, a.id, sizeof(a.id)) && b.dev == a.dev);
+#if defined(__linux__)
+   {
+      libretro_vfs_implementation_dir *dir;
+      unsigned seen = 0;
+      CHECK(symlink(".", DIR_NAME "/folder-link") == 0);
+      dir = retro_vfs_opendir_impl(DIR_NAME, true);
+      CHECK(dir != NULL);
+      if (dir && rename(DIR_NAME, DIR_NAME "-moved") == 0)
+      {
+         while (retro_vfs_readdir_impl(dir))
+         {
+            const char *name = retro_vfs_dirent_get_name_impl(dir);
+            if (!strcmp(name, "folder-link"))
+            {
+               CHECK(retro_vfs_dirent_is_dir_impl(dir));
+               seen |= 1;
+            }
+            else if (!strcmp(name, "link"))
+            {
+               CHECK(!retro_vfs_dirent_is_dir_impl(dir));
+               seen |= 2;
+            }
+         }
+         CHECK(rename(DIR_NAME "-moved", DIR_NAME) == 0);
+      }
+      if (dir)
+         retro_vfs_closedir_impl(dir);
+      CHECK(seen == 3);
+      unlink(DIR_NAME "/folder-link");
+   }
+#endif
    unlink(DIR_NAME "/link");
    /* A FIFO is there, and is neither */
    CHECK(mkfifo(DIR_NAME "/fifo2", 0600) == 0);

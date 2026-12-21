@@ -128,6 +128,7 @@ typedef struct
     * NULL when the info file names no system */
    char *system_name;
    bool is_experimental;
+   uint16_t supported_extensions_len; /* Zero if unknown */
 } core_updater_info_t;
 
 typedef struct
@@ -136,6 +137,7 @@ typedef struct
    char *all_ext;
    size_t count;
    size_t info_count;
+   size_t all_ext_len; /* Unique pipe-separated extensions, excluding NUL. */
 } core_info_list_t;
 
 typedef struct core_info_ctx_firmware
@@ -201,6 +203,10 @@ bool core_info_list_update_missing_firmware(core_info_ctx_firmware_t *info);
 
 bool core_info_find(const char *core_path,
       core_info_t **core_info);
+
+/* The core at exactly @path, not matched by file ID: an explicit core
+ * may share an installed core's ID. NULL if none. */
+core_info_t *core_info_find_path(const char *path);
 
 /* Writes the file id of 'core_filename' (no extension or
  * platform suffix) to 's'; returns its length */

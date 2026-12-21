@@ -3,6 +3,7 @@
 #include "record_session_mediacodec.h"
 #include "record_mediacodec_file.h"
 #include <retro_atomic.h>
+#include <audio/conversion/float_to_s16.h>
 #include <stdlib.h>
 
 struct record_session_mediacodec
@@ -55,7 +56,7 @@ record_session_mediacodec_t *record_session_mediacodec_new(JNIEnv *env,
    if (audio)
    {
       s->audio = record_mediacodec_encoder_audio_new(rate, channels, bitrate);
-      s->pcm = record_audio_queue_new(
+      s->pcm = record_audio_queue_new_mirrored(
             channels, max_audio_frames, audio_capacity);
       s->probe = record_aac_probe_new(rate, channels);
       if (!s->audio || !s->pcm || !s->probe)
@@ -104,12 +105,15 @@ void record_session_mediacodec_cancel(record_session_mediacodec_t *s)
 }
 
 int record_session_mediacodec_audio(record_session_mediacodec_t *s,
-      const int16_t *samples, size_t frames, uint64_t timestamp)
+      const void *samples, size_t frames, bool floating, uint64_t timestamp)
 {
    if (!s || retro_atomic_load_acquire_int(&s->audio_closed)
          || record_session_mediacodec_cancelled(s))
       return RECORD_AUDIO_ERROR;
-   return record_audio_queue_push(s->pcm, samples, frames, timestamp);
+   if (floating)
+      return record_audio_queue_push_float(s->pcm, (const float *)samples,
+            frames, timestamp, convert_float_to_s16);
+   return record_audio_queue_push(s->pcm, (const int16_t *)samples, frames, timestamp);
 }
 
 bool record_session_mediacodec_audio_finish(
@@ -239,7 +243,7 @@ int record_session_mediacodec_step(record_session_mediacodec_t *s)
       return RECORD_MC_WORKER_BUSY;
    if (s->pcm)
    {
-      result = record_audio_queue_peek(s->pcm, &samples, &frames, &timestamp);
+      result = record_audio_queue_peek_lend(s->pcm, &samples, &frames, &timestamp);
       if (result == RECORD_AUDIO_OK)
       {
          if (!record_audio_queue_ack(s->pcm))

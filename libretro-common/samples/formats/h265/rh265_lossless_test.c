@@ -341,6 +341,8 @@ static void oracle_case(const char *name, const char *src, int frames,
    size_t rlen;
    int nf = 0;
    long bad;
+   /* Monochrome output lends neutral U/V planes to planar consumers. */
+   const char *reference_pix = !strcmp(pix, "gray") ? "yuv420p" : pix;
    g_expected_slices = strstr(x265, "slices=2") ? 2 : 0;
    snprintf(mp4, sizeof(mp4), "%s/%s.mp4", dir, name);
    snprintf(yuv, sizeof(yuv), "%s/%s.yuv", dir, name);
@@ -348,8 +350,8 @@ static void oracle_case(const char *name, const char *src, int frames,
          name, pix, x265);
    if (run("ffmpeg -v error -y -f lavfi -i \"%s\" -frames:v %d -c:v libx265 "
            "-pix_fmt %s %s -tag:v hvc1 '%s' && "
-           "ffmpeg -v error -y -i '%s' -fps_mode passthrough -f rawvideo -pix_fmt %s '%s'",
-           src, frames, pix, x265, mp4, mp4, pix, yuv) != 0
+           "ffmpeg -v error -y -i '%s' -fps_mode passthrough %s -f rawvideo -pix_fmt %s '%s'",
+           src, frames, pix, x265, mp4, mp4, !strcmp(pix, "gray") ? "-vf scale=in_range=full:out_range=full" : "", reference_pix, yuv) != 0
        || !(ref = slurp(yuv, &rlen)))
    {
       check(label, 0);
@@ -405,9 +407,10 @@ static void oracle_param_change(const char *name, int frames,
            "-c:v libx265 -pix_fmt yuv420p %s -f hevc '%s_b.hevc' && "
            "cat '%s_a.hevc' '%s_b.hevc' > '%s.hevc' && "
            "ffmpeg -v error -y -f hevc -i '%s.hevc' -c copy -tag:v hev1 '%s.mp4' && "
-           "ffmpeg -v error -y -i '%s.hevc' -f rawvideo -pix_fmt yuv420p '%s.yuv'",
+           "ffmpeg -v error -i '%s_a.hevc' -f rawvideo -pix_fmt yuv420p - > '%s.yuv' && "
+           "ffmpeg -v error -i '%s_b.hevc' -f rawvideo -pix_fmt yuv420p - >> '%s.yuv'",
            frames, x265_a, base, frames, x265_b, base,
-           base, base, base, base, base, base, base) != 0)
+           base, base, base, base, base, base, base, base, base) != 0)
    {
       check(label, 0);
       return;
@@ -544,6 +547,20 @@ int main(void)
          "-x265-params crf=22:sao=1:deblock=1:bframes=2:wpp=1:frame-threads=1");
    oracle_case("lossy_10_b",    "mandelbrot=s=176x144:r=10", 8, "yuv420p10le",
          "-x265-params crf=22:sao=1:deblock=1:bframes=2:wpp=0:frame-threads=1");
+   g_sw_only = 1;
+   oracle_case("lossless_444", "testsrc2=s=174x138:r=10", 8, "yuv444p",
+         "-x265-params lossless=1:bframes=2:pools=none");
+   oracle_case("lossy_444_12", "mandelbrot=s=256x256:r=10", 12, "yuv444p12le",
+         "-x265-params crf=22:sao=1:deblock=1:scaling-list=default:bframes=2:wpp=1:pools=1");
+   oracle_case("lossless_422", "testsrc2=s=174x138:r=10", 8, "yuv422p",
+         "-x265-params lossless=1:bframes=2:pools=none");
+   oracle_case("lossy_422_wpp", "mandelbrot=s=256x256:r=10", 12, "yuv422p10le",
+         "-x265-params crf=22:sao=1:deblock=1:weightp=1:weightb=1:bframes=2:wpp=1:pools=1");
+   oracle_case("mono_b", "testsrc2=s=174x138:r=10", 8, "gray",
+         "-x265-params crf=22:sao=1:weightp=1:weightb=1:bframes=2:pools=none");
+   oracle_case("lossy_12_b",    "mandelbrot=s=176x144:r=10", 8, "yuv420p12le",
+         "-x265-params crf=22:sao=1:deblock=1:bframes=2:wpp=0:frame-threads=1");
+   g_sw_only = getenv("RH265_SW_ONLY") != NULL;
    oracle_case("weighted_b", "testsrc2=s=176x144:r=10,fade=t=in:st=0:d=1.5", 16,
          "yuv420p",
          "-x265-params crf=24:bframes=2:weightb=1:weightp=1:wpp=0:frame-threads=1:pools=none");
@@ -571,7 +588,7 @@ int main(void)
          "-x265-params crf=24:ctu=16:sao=0:deblock=1:bframes=2:wpp=1:frame-threads=1");
    oracle_param_change("param_change_up", 8,
          "-x265-params crf=24:ctu=16:sao=0:deblock=1:bframes=2:wpp=1:frame-threads=1",
-         "-x265-params crf=22:ctu=32:sao=1:deblock=1:bframes=2:wpp=0:frame-threads=1");
+         "-x265-params crf=22:ctu=32:sao=1:deblock=1:bframes=2:wpp=0:frame-threads=1 -bsf:v hevc_metadata=crop_right=4:crop_bottom=2");
    #ifdef HAVE_THREADS
    if (g_pool)
       tpool_destroy((tpool_t*)g_pool);

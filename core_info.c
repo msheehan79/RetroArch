@@ -2186,6 +2186,7 @@ static core_info_list_t *core_info_list_new(const char *path,
    core_info_list->count      = 0;
    core_info_list->info_count = 0;
    core_info_list->all_ext    = NULL;
+   core_info_list->all_ext_len = 0;
 
    if (!(core_info = (core_info_t*)calloc(path_list->core_list->size,
          sizeof(*core_info))))
@@ -2326,7 +2327,7 @@ static core_info_list_t *core_info_list_new(const char *path,
          core_info_cache_list->refresh = true;
    }
 
-   core_info_list_resolve_all_extensions(core_info_list);
+   core_info_list->all_ext_len = core_info_list_resolve_all_extensions(core_info_list);
 
    /* If info cache is enabled
     * > Check whether any cached cores have been
@@ -2668,6 +2669,27 @@ bool core_info_find(const char *core_path,
    return true;
 }
 
+core_info_t *core_info_find_path(const char *path)
+{
+   core_info_list_t *list = core_info_st.curr_list;
+   size_t i;
+   if (!list || !path || !*path)
+      return NULL;
+   for (i = 0; i < list->count; i++)
+   {
+      core_info_t *info = &list->list[i];
+      if (     info->path
+#ifdef _WIN32
+            && string_is_equal_noncase(path, info->path)
+#else
+            && string_is_equal(path, info->path)
+#endif
+         )
+         return info;
+   }
+   return NULL;
+}
+
 core_info_t *core_info_get(core_info_list_t *list, size_t i)
 {
    core_info_t *info = NULL;
@@ -2896,8 +2918,8 @@ bool core_info_get_core_updater_info(const char *info_path,
    info->licenses = config_take_string(conf, "license");
 
    /* > supported_extensions */
-   info->supported_extensions = config_take_string(conf,
-         "supported_extensions");
+   info->supported_extensions = config_take_string_cached(conf,
+         "supported_extensions", &info->supported_extensions_len);
 
    /* > system_name: the manufacturer goes in front unless it says
     *   nothing ("N/A", "Various", in any case), lists several makers,
@@ -2959,6 +2981,7 @@ void core_info_clear_core_updater_info(core_updater_info_t *info)
    info->description          = NULL;
    info->licenses             = NULL;
    info->supported_extensions = NULL;
+   info->supported_extensions_len = 0;
    info->system_name          = NULL;
 }
 
@@ -2971,12 +2994,11 @@ static int core_info_qsort_func_path(const core_info_t *a,
    return strcasecmp(a->path, b->path);
 }
 
-static int core_info_qsort_func_display_name(const core_info_t *a,
-      const core_info_t *b)
+static int core_info_qsort_func_display_name(const void *lhs, const void *rhs)
 {
-   if (     !a
-         || !b
-         || (!a->display_name || !*a->display_name)
+   const core_info_t *a = (const core_info_t*)lhs;
+   const core_info_t *b = (const core_info_t*)rhs;
+   if (     (!a->display_name || !*a->display_name)
          || (!b->display_name || !*b->display_name))
       return 0;
    return strcasecmp(a->display_name, b->display_name);
@@ -3024,12 +3046,22 @@ void core_info_qsort(core_info_list_t *core_info_list,
                core_info_qsort_func_path);
          break;
       case CORE_INFO_LIST_SORT_DISPLAY_NAME:
+      {
+         size_t i;
+         /* Reopening a core picker often finds the same order. Leave
+          * ties and missing names to qsort as before. */
+         for (i = 1; i < core_info_list->count; i++)
+            if (core_info_qsort_func_display_name(&core_info_list->list[i - 1],
+                     &core_info_list->list[i]) >= 0)
+               break;
+         if (i == core_info_list->count)
+            return;
          qsort(core_info_list->list,
                core_info_list->count,
                sizeof(core_info_t),
-               (int (*)(const void *, const void *))
                core_info_qsort_func_display_name);
          break;
+      }
       case CORE_INFO_LIST_SORT_CORE_NAME:
          qsort(core_info_list->list,
                core_info_list->count,

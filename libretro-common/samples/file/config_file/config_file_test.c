@@ -24,10 +24,13 @@
 #include <string.h>
 #include <time.h>
 #include <stdio.h>
+#include <limits.h>
 #include <ctype.h>
 #include <errno.h>
 
+#include <array/rhmap.h>
 #include <file/config_file.h>
+#include <file/config_file_userdata.h>
 #include <file/file_path.h>
 
 static void test_config_file_parse_contains(
@@ -385,17 +388,116 @@ static void test_config_file_high_bit_bytes_smoke(void)
    printf("[SUCCESS] high-bit byte in config parsed without crash\n");
 }
 
+/* A wrapped cluster can contain an entry at home between the hole
+ * and an entry that must move. Exercise both key ownership modes. */
+static void test_config_map_removal(void)
+{
+   int borrow;
+   for (borrow = 0; borrow <= 1; borrow++)
+   {
+      static const char *const names[] = {"first", "home", "third", "fourth"};
+      int *map = NULL;
+      int i;
+      uint32_t last;
+      if (borrow)
+         RHMAP_BORROW_KEYS(map);
+      RHMAP_FIT(map, 4);
+      last = (uint32_t)RHMAP_MAX(map);
+      for (i = 0; i < 4; i++)
+         RHMAP_SET_FULL(map, last + (i == 1), names[i], (i + 1) * 11);
+      RHMAP_DEL_IDX(map, last);
+      if (RHMAP_LEN(map) != 3 || RHMAP_HAS_FULL(map, last, "first")
+            || RHMAP_IDX_FULL(map, last + 1, "home") != 0
+            || RHMAP_IDX_FULL(map, last, "third") != last || map[last] != 33
+            || RHMAP_IDX_FULL(map, last, "fourth") != 1 || map[1] != 44)
+         abort();
+      if (!RHMAP_DEL_FULL(map, last, "third")
+            || RHMAP_DEL_FULL(map, last, "third")
+            || RHMAP_LEN(map) != 2
+            || map[0] != 22
+            || RHMAP_IDX_FULL(map, last, "fourth") != last || map[last] != 44)
+         abort();
+      RHMAP_FREE(map);
+   }
+}
+
+static void test_config_duplicate_at_capacity(void)
+{
+   char text[] = "a = first\nb = 2\nc = 3\nd = 4\ne = 5\nf = 6\ng = 7\nh = 8\n"
+      "a = duplicate\n";
+   config_file_t *cfg = config_file_new_from_string(text, NULL);
+   struct config_entry_list *entry;
+   /* The initial 16 slots hold eight keys without growing. */
+   if (!cfg || RHMAP_CAP(cfg->entries_map) != 16
+         || RHMAP_LEN(cfg->entries_map) != 8
+         || !(entry = config_get_entry(cfg, "a"))
+         || strcmp(entry->value, "first")
+         || !cfg->tail || strcmp(cfg->tail->value, "duplicate"))
+      abort();
+   config_file_free(cfg);
+}
+
+/* These keys have the same internal hash on little-endian hosts.
+ * Exercise the read probe across growth and deletion of the first
+ * key, which can move the second key into its slot. */
+static void test_config_lookup_collision(void)
+{
+   static const char first[] = "option_77876";
+   static const char second[] = "option_152064";
+   char text[] = "option_77876 = first\noption_152064 = second\n"
+      "option_77876 = duplicate\n";
+   config_file_t *cfg = config_file_new_from_string(text, NULL);
+   struct config_entry_list *entry;
+   if (!cfg || RHMAP_LEN(cfg->entries_map) != 2
+         || !(entry = config_get_entry(cfg, first))
+         || strcmp(entry->value, "first")
+         || !(entry = config_get_entry(cfg, second))
+         || strcmp(entry->value, "second")
+         || !entry->next || strcmp(entry->next->value, "duplicate"))
+      abort();
+   config_file_free(cfg);
+
+   cfg = config_file_new_alloc();
+   if (!cfg || config_get_entry(cfg, first)
+         || config_get_entry_len(cfg, second, sizeof(second) - 1))
+      abort();
+   config_unset(cfg, first);
+   if (cfg->flags & CONF_FILE_FLG_MODIFIED)
+      abort();
+   config_set_string(cfg, first, "first");
+   if (config_get_entry(cfg, second))
+      abort();
+   config_set_string(cfg, second, "second");
+   config_file_reserve(cfg, 1024);
+   config_set_string(cfg, second, "changed");
+   entry = config_get_entry_len(cfg, second, sizeof(second) - 1);
+   if (!entry || strcmp(entry->value, "changed")
+         || !config_get_entry(cfg, first)
+         || strcmp(config_get_entry(cfg, first)->value, "first"))
+      abort();
+   config_unset(cfg, first);
+   if (config_get_entry(cfg, first) || config_get_entry(cfg, second) != entry)
+      abort();
+   config_unset(cfg, second);
+   if (config_get_entry(cfg, second))
+      abort();
+   /* The map is empty but the list still has its old tail. */
+   cfg->flags &= ~CONF_FILE_FLG_MODIFIED;
+   config_unset(cfg, second);
+   if ((cfg->flags & CONF_FILE_FLG_MODIFIED) || cfg->tail != entry)
+      abort();
+   config_set_string(cfg, first, "again");
+   if (!entry->next || entry->next != cfg->tail
+         || config_get_entry(cfg, first) != cfg->tail
+         || strcmp(cfg->tail->value, "again"))
+      abort();
+   config_file_free(cfg);
+}
+
 static void test_config_file_hash_map_agreement(void)
 {
-   /* The parser computes each entry's map hash inline during its key
-    * scan instead of re-walking the key with rhmap_hash_string; every
-    * *lookup* still hashes with the real rhmap_hash_string.  So if the
-    * inline fold ever diverges from rhmap_hash_string for any key
-    * byte, the entry becomes unfindable through the map while still
-    * sitting in the entry list.  Parse a corpus that covers the whole
-    * accepted key alphabet (0x21..0x7e), then require that every
-    * listed key resolves through config_get_entry to the entry
-    * holding it. */
+   /* Every parsed key must resolve through the same internal hash
+    * used for lookups, across all key lengths and ASCII bytes. */
    char *cfgtext = (char*)malloc(8192);
    const size_t capacity = 8192;
    size_t _len   = 0;
@@ -440,7 +542,7 @@ static void test_config_file_hash_map_agreement(void)
             const struct config_entry_list *hit =
                   config_get_entry(cfg, ent.key);
             checked++;
-            if (!hit)
+            if (!hit || config_get_entry_len(cfg, ent.key, strlen(ent.key)) != hit)
                misses++;
             /* The map keeps the *first* entry for a duplicated
              * key; for unique keys the value must match. */
@@ -469,7 +571,7 @@ static void test_config_file_stream_matches_from_string(void)
     * sizes that cross every line boundary (1 and 7 bytes) plus one
     * larger than the whole text, and require the entry list to
     * match from_string exactly.  The window logic (tail retention,
-    * NUL displacement, slide-back) has its off-by-ones exercised
+    * line termination) has its off-by-ones exercised
     * hardest by the 1-byte case. */
    static const char *cfgtext =
          "alpha = \"1\"\n"
@@ -601,6 +703,43 @@ static void test_config_file_pathless_reference_no_crash(void)
       abort();
    }
    printf("[SUCCESS] pathless '#reference' recorded verbatim without UB\n");
+   config_file_free(cfg);
+}
+
+static void test_config_file_stream_reference(void)
+{
+   static const char text[] = "#reference \"dir/one two.cfg\"\n";
+   static const char more[] =
+      "#reference \"second.cfg\"\n"
+      "plain = first\ntabs\t=\tsecond#comment\r\n"
+      "quoted = \"a#b\"\nempty = \nlast =#tail";
+   config_file_stream_t *stream = config_file_stream_new(NULL);
+   config_file_t *cfg;
+   if (!stream || !config_file_stream_push(stream, text, sizeof(text) - 1)
+         || !config_file_stream_push(stream, more, sizeof(more) - 1))
+      abort();
+   cfg = config_file_stream_finish(stream);
+   if (!cfg || !cfg->references || !cfg->references->path
+         || strcmp(cfg->references->path, "dir/one two.cfg")
+         || config_file_add_reference(cfg, "third.cfg") != 9
+         || !cfg->references->next
+         || strcmp(cfg->references->next->path, "second.cfg")
+         || !cfg->references->next->next
+         || strcmp(cfg->references->next->next->path, "third.cfg")
+         || cfg->references->next->next->next
+         || !cfg->entries || cfg->entries->key || cfg->entries->value
+         || cfg->entries->key_len || cfg->entries->value_len
+         || !config_get_entry(cfg, "quoted")
+         || strcmp(config_get_entry(cfg, "quoted")->value, "a#b")
+         || !config_get_entry(cfg, "plain")
+         || strcmp(config_get_entry(cfg, "plain")->value, "first")
+         || !config_get_entry(cfg, "tabs")
+         || strcmp(config_get_entry(cfg, "tabs")->value, "second")
+         || !config_get_entry(cfg, "empty")
+         || *config_get_entry(cfg, "empty")->value
+         || !config_get_entry(cfg, "last")
+         || *config_get_entry(cfg, "last")->value)
+      abort();
    config_file_free(cfg);
 }
 
@@ -752,6 +891,219 @@ static void test_config_file_take_string(void)
    printf("[SUCCESS] take_string parses identically and owns its buffer\n");
 }
 
+static void test_config_userdata_arrays(void)
+{
+   struct config_file_userdata usr = { NULL, { "filter0", "filter" } };
+   const float fallback = 3.5f;
+   float *floats;
+   int *ints;
+   unsigned n;
+   char text[] =
+         "filter0_gain = \" 1.5  -2  \"\n"
+         "filter_gain = \"10\"\n"
+         "filter_steps = \"0x10  -3\"\n"
+         "filter0_empty = \"\"\n"
+         "filter_empty = \"42\"\n";
+   usr.conf = config_file_new_from_string(text, NULL);
+   if (!usr.conf)
+      abort();
+
+   if (config_userdata_get_float_array(&usr, "empty", &floats, &n,
+            &fallback, 1) || n != 1 || floats[0] != fallback)
+      abort();
+   free(floats);
+   if (!config_userdata_get_int_array(&usr, "empty", &ints, &n, NULL, 0)
+         || n || ints)
+      abort();
+
+   if (!config_userdata_get_float_array(&usr, "gain", &floats, &n, NULL, 0)
+         || n != 2)
+      abort();
+   if (!config_userdata_get_int_array(&usr, "steps", &ints, &n, NULL, 0)
+         || n != 2)
+      abort();
+   config_file_free(usr.conf);
+   if (floats[0] != 1.5f || floats[1] != -2.0f
+         || ints[0] != 16 || ints[1] != -3)
+      abort();
+   free(floats);
+   free(ints);
+   printf("[SUCCESS] numeric arrays respect prefix priority and own their results\n");
+}
+
+static void test_config_array_copy(void)
+{
+   config_file_t *cfg = config_file_new_alloc();
+   char buf[6];
+   char *large = (char*)malloc(65537);
+   size_t len;
+   if (!cfg || !large)
+      abort();
+   config_set_string(cfg, "key", "abcd");
+   for (len = 0; len <= sizeof(buf); len++)
+   {
+      size_t copied = len > 4 ? 4 : (len ? len - 1 : 0);
+      memset(buf, '!', sizeof(buf));
+      if (config_get_array(cfg, "key", buf, len) != (len > 4)
+            || memcmp(buf, "abcd", copied)
+            || (len && buf[copied] != '\0')
+            || buf[len ? copied + 1 : 0] != '!')
+         abort();
+   }
+   config_get_entry(cfg, "key")->value_len = 0;
+   if (!config_get_array(cfg, "key", buf, sizeof(buf)) || strcmp(buf, "abcd"))
+      abort();
+   config_set_string(cfg, "key", "");
+   if (!config_get_array(cfg, "key", buf, 1) || buf[0])
+      abort();
+
+   /* Exercise both sides of the uint16_t cache limit. */
+   memset(large, 'x', 65536);
+   for (len = 65536; len >= 65535; len--)
+   {
+      large[len] = '\0';
+      config_set_string(cfg, "key", large);
+      if (config_get_array(cfg, "key", buf, sizeof(buf)) || strcmp(buf, "xxxxx"))
+         abort();
+      if (!config_get_array(cfg, "key", large, len + 1)
+            || large[len] || large[len - 1] != 'x')
+         abort();
+   }
+   free(large);
+   config_file_free(cfg);
+}
+
+static void test_config_taken_getters(config_file_t *cfg, const char *key)
+{
+   char buf[16] = "unchanged";
+   char ch = 'x';
+   int i = 3;
+   unsigned u = 4;
+   size_t n = 5;
+   float f = 6;
+   double d = 7;
+   bool b = true;
+#if defined(__STDC_VERSION__) && __STDC_VERSION__>=199901L
+   uint64_t wide = 8;
+   if (config_get_uint64(cfg, key, &wide) || wide != 8)
+      abort();
+#endif
+   if (config_get_int(cfg, key, &i) || i != 3
+         || config_get_uint(cfg, key, &u) || u != 4
+         || config_get_hex(cfg, key, &u) || u != 4
+         || config_get_size_t(cfg, key, &n) || n != 5
+         || config_get_float(cfg, key, &f) || f != 6
+         || config_get_double(cfg, key, &d) || d != 7
+         || config_get_bool(cfg, key, &b) || !b
+         || config_get_char(cfg, key, &ch) || ch != 'x'
+         || config_get_array(cfg, key, buf, sizeof(buf))
+         || config_get_path(cfg, key, buf, sizeof(buf))
+         || strcmp(buf, "unchanged"))
+      abort();
+}
+
+static void test_config_prefixed_getters(void)
+{
+   static const char *inputs[] = {
+      "0", "00", "077", "077777777", "08", "0x", "0X", "0x1g",
+      "0xAf", "0XaBcDeF0", "0xffffffff", "0x100000000", "FFFFFFFF",
+      "aBcd", "-012", "-0x1", "+0x42", " 012", "0x1 ", "0x+1"
+   };
+   config_file_t *cfg = config_file_new_alloc();
+   unsigned i;
+   if (!cfg)
+      abort();
+   for (i = 0; i < sizeof(inputs) / sizeof(inputs[0]); i++)
+   {
+      unsigned base;
+      config_set_string(cfg, "key", inputs[i]);
+      for (base = 0; base <= 16; base += 16)
+      {
+         char *end;
+         unsigned long expected;
+         unsigned value = 42;
+         bool ok;
+         bool valid;
+         errno = 0;
+         expected = strtoul(inputs[i], &end, base);
+         valid = !errno && end != inputs[i] && !*end && expected <= UINT_MAX;
+         ok = base ? config_get_hex(cfg, "key", &value)
+                   : config_get_uint(cfg, "key", &value);
+         if (ok != valid || value != (valid ? (unsigned)expected : 42))
+            abort();
+      }
+   }
+   config_file_free(cfg);
+}
+
+static void test_config_single_digit_getters(void)
+{
+   config_file_t *cfg = config_file_new_alloc();
+   static const char inputs[] = "0123456789+-x/: ";
+   unsigned i;
+   if (!cfg)
+      abort();
+   for (i = 0; inputs[i]; i++)
+   {
+      int n = 42;
+      unsigned u = 42;
+      size_t z = 42;
+      bool valid = i < 10;
+      unsigned expected = valid ? i : 42;
+      config_set_char(cfg, "key", inputs[i]);
+      if (config_get_int(cfg, "key", &n) != valid || n != (int)expected
+            || config_get_uint(cfg, "key", &u) != valid || u != expected
+            || config_get_size_t(cfg, "key", &z) != valid || z != expected)
+         abort();
+#if defined(__STDC_VERSION__) && __STDC_VERSION__>=199901L
+      {
+         uint64_t wide = 42;
+         if (config_get_uint64(cfg, "key", &wide) != valid || wide != expected)
+            abort();
+      }
+#endif
+      if (valid)
+      {
+         config_get_entry(cfg, "key")->value_len = 0;
+         u = 42;
+         if (!config_get_uint(cfg, "key", &u) || u != i)
+            abort();
+      }
+   }
+   config_file_free(cfg);
+}
+
+static void test_config_decimal_getters(void)
+{
+   config_file_t *cfg = config_file_new_alloc();
+   size_t n;
+   unsigned u = 42;
+   int i;
+   if (!cfg)
+      abort();
+   config_set_string(cfg, "key", "1234");
+   errno = ERANGE;
+   if (!config_get_size_t(cfg, "key", &n) || n != 1234 || errno)
+      abort();
+   config_set_string(cfg, "key", "-1234");
+   if (!config_get_int(cfg, "key", &i) || i != -1234)
+      abort();
+   config_set_string(cfg, "key", "-1");
+   if (config_get_uint(cfg, "key", &u) != (ULONG_MAX == UINT_MAX)
+         || u != (ULONG_MAX == UINT_MAX ? UINT_MAX : 42))
+      abort();
+   config_set_string(cfg, "key", "012");
+   if (!config_get_uint(cfg, "key", &u) || u != 10)
+      abort();
+   config_set_string(cfg, "key", "08");
+   if (config_get_uint(cfg, "key", &u) || u != 10)
+      abort();
+   config_set_string(cfg, "key", "0x12");
+   if (!config_get_int(cfg, "key", &i) || i != 18)
+      abort();
+   config_file_free(cfg);
+}
+
 static void test_config_take_string(void)
 {
    /* config_take_string exists because core_info's historical idiom
@@ -766,6 +1118,7 @@ static void test_config_take_string(void)
    config_file_t *cfg;
    char *taken_borrowed = NULL;
    char *taken_owned    = NULL;
+   uint16_t len;
    struct config_entry_list *entry;
 
    f = fopen(tmp_path, "w");
@@ -777,24 +1130,48 @@ static void test_config_take_string(void)
    config_set_string(cfg, "owned_key", "from set");
 
    /* Borrowed: must be copied out */
-   if (     !(taken_borrowed = config_take_string(cfg, "borrowed_key"))
+   if (     !(taken_borrowed = config_take_string_cached(cfg, "borrowed_key", &len))
+         || len != sizeof("from file") - 1
          || strcmp(taken_borrowed, "from file"))
       abort();
    /* Owned: stolen; either way the entry is emptied */
-   if (     !(taken_owned = config_take_string(cfg, "owned_key"))
+   if (     !(taken_owned = config_take_string_cached(cfg, "owned_key", &len))
+         || len != sizeof("from set") - 1
          || strcmp(taken_owned, "from set"))
       abort();
    if (     !(entry = config_get_entry(cfg, "borrowed_key"))
          || entry->value)
       abort();
+   test_config_taken_getters(cfg, "borrowed_key");
+   test_config_taken_getters(cfg, "owned_key");
    /* Missing and empty: NULL, entry untouched */
-   if (config_take_string(cfg, "no_such_key"))
+   if (config_take_string_cached(cfg, "no_such_key", &len) || len)
       abort();
-   if (config_take_string(cfg, "empty_key"))
+   len = 1;
+   if (config_take_string_cached(cfg, "empty_key", &len) || len)
       abort();
    if (     !(entry = config_get_entry(cfg, "empty_key"))
          || !entry->value)
       abort();
+
+   /* Lengths beyond the cache limit must not truncate the value. */
+   {
+      char *large = (char*)malloc(65537);
+      char *taken;
+      if (!large)
+         abort();
+      memset(large, 'x', 65536);
+      large[65536] = '\0';
+      config_set_string(cfg, "large", large);
+      if (!config_get_string(cfg, "large", &taken) || strcmp(taken, large))
+         abort();
+      free(taken);
+      taken = config_take_string_cached(cfg, "large", &len);
+      if (!taken || len || strcmp(taken, large))
+         abort();
+      free(taken);
+      free(large);
+   }
 
    /* The taken strings must outlive the conf and be free()-able:
     * under this suite's sanitizers, a borrowed pointer leaking
@@ -910,7 +1287,22 @@ static struct { const char *name; const char *data; } test_io_members[] =
 {
    { "root.cfg",
      "a = \"1\"\n#include \"sub.cfg\"\nc = \"3\"\n" },
-   { "sub.cfg", "b = \"2\"\n" },
+   { "sub.cfg", "b = \"2\"\n#include \"empty.cfg\"\n#include \"nested.cfg\"\n" },
+   { "empty.cfg", "# no settings\n" },
+   { "refs.cfg",
+     "#reference \"one.cfg\"\n#include \"last.cfg\"\n#reference \"two.cfg\"\n" },
+   { "tiny.cfg", "a = 1\n#include \"last.cfg\"\nb = 2\n" },
+   { "repeated.cfg",
+     "#include \"first.cfg\"\n#include \"second.cfg\"\n"
+     "#include \"missing.cfg\"\n#include \"second.cfg\"\n" },
+   { "first.cfg", "shared = first\n" },
+   { "second.cfg", "shared = second\nshared = ignored\n" },
+   { "siblings.cfg",
+     "#include \"sub.cfg\"\n#include \"missing.cfg\"\n"
+     "#include \"blank.cfg\"\n#include \"last.cfg\"\n" },
+   { "blank.cfg", "" },
+   { "last.cfg", "last = \"yes\"\n" },
+   { "nested.cfg", "nested = \"yes\"\n" },
    { NULL, NULL }
 };
 static int test_io_reads = 0;
@@ -935,7 +1327,23 @@ static char *test_io_read_file(const char *path, int64_t *len, void *ud)
    return NULL;
 }
 
-static void test_io_free_file(char *buf, void *ud) { free(buf); }
+static int test_io_frees;
+
+static void test_io_free_file(char *buf, void *ud)
+{
+   test_io_frees++;
+   free(buf);
+}
+
+static unsigned test_include_callbacks;
+
+static void test_include_entry(char *key, char *value)
+{
+   if (strcmp(key, "shared")
+         || strcmp(value, test_include_callbacks ? "second" : "first"))
+      abort();
+   test_include_callbacks++;
+}
 
 static void test_config_file_per_config_io(void)
 {
@@ -964,6 +1372,7 @@ static void test_config_file_per_config_io(void)
 
    /* Caller-supplied io: the include resolves. */
    test_io_reads = 0;
+   test_io_frees = 0;
    buf  = strdup(test_io_members[0].data);
    if (!(conf = config_file_new_take_string_with_io(buf, 0,
          "/nowhere/pack.zip#root.cfg", &io)))
@@ -972,9 +1381,17 @@ static void test_config_file_per_config_io(void)
          || !config_get_entry(conf, "b")
          || !config_get_entry(conf, "c"))
       abort();
-   if (test_io_reads != 1)
+   /* Only the comment-only child can release its input immediately. */
+   if (test_io_reads != 3 || test_io_frees != 1
+         || !config_get_entry(conf, "nested")
+         || !config_get_entry(conf, "nested")->readonly
+         || !config_get_entry(conf, "b")->readonly
+         || config_get_entry(conf, "c")->readonly)
       abort();
    config_file_free(conf);
+
+   if (test_io_frees != test_io_reads)
+      abort();
 
    /* And a path load served entirely by the io, includes and all. */
    if (!(conf = config_file_new_with_io("root.cfg", &io)))
@@ -982,6 +1399,65 @@ static void test_config_file_per_config_io(void)
    if (!config_get_entry(conf, "b"))
       abort();
    config_file_free(conf);
+
+   /* The include and both references share a temporary path buffer. */
+   if (!(conf = config_file_new_with_io("refs.cfg", &io))
+         || !conf->references || !conf->references->next
+         || !strstr(conf->references->path, "one.cfg")
+         || !strstr(conf->references->next->path, "two.cfg")
+         || conf->references->next->next)
+      abort();
+   config_file_free(conf);
+
+   /* Three parent lines and a one-entry include fit in one block.
+    * Growing the pool afterwards must preserve the borrowed entry. */
+   if (!(conf = config_file_new_with_io("tiny.cfg", &io))
+         || !conf->entry_pool || conf->entry_pool->next
+         || conf->entry_pool->used != 4)
+      abort();
+   config_set_string(conf, "added", "after");
+   if (!config_get_entry(conf, "added") || !config_get_entry(conf, "b")
+         || !config_get_entry(conf, "last")
+         || !config_get_entry(conf, "last")->readonly
+         || strcmp(config_get_entry(conf, "last")->value, "yes"))
+      abort();
+   config_file_free(conf);
+
+   /* Nested resolution must not overwrite the path used by siblings.
+    * Empty files release their buffers immediately, missing files
+    * supply none, and the next include must still load. */
+   test_io_reads = test_io_frees = 0;
+   if (!(conf = config_file_new_with_io("siblings.cfg", &io))
+         || test_io_reads != 6 || test_io_frees != 2
+         || !config_get_entry(conf, "nested")
+         || !config_get_entry(conf, "last"))
+      abort();
+   /* A failed reload keeps the old path. A successful one replaces it
+    * without invalidating entries borrowed from the earlier file. */
+   if (config_file_load_file(conf, "missing.cfg", NULL) != 1
+         || strcmp(conf->path, "siblings.cfg")
+         || config_file_load_file(conf, "root.cfg", NULL)
+         || strcmp(conf->path, "root.cfg")
+         || !config_get_entry(conf, "last") || !config_get_entry(conf, "a"))
+      abort();
+   config_file_free(conf);
+   if (test_io_frees != test_io_reads)
+      abort();
+
+   /* Each file reports its own first occurrence to the callback.
+    * The merged map must still prefer the first included file. */
+   {
+      config_file_cb_t cb = {test_include_entry};
+      struct config_entry_list *entry;
+      test_include_callbacks = 0;
+      if (!(conf = config_file_new_with_io(NULL, &io))
+            || config_file_load_file(conf, "repeated.cfg", &cb)
+            || test_include_callbacks != 3
+            || !(entry = config_get_entry(conf, "shared"))
+            || !entry->readonly || strcmp(entry->value, "first"))
+         abort();
+      config_file_free(conf);
+   }
 
    /* A NULL io is refused rather than silently falling back. */
    if (config_file_new_with_io("root.cfg", NULL))
@@ -1092,6 +1568,81 @@ static void test_config_file_append_conf_tail_matrix(void)
    printf("[SUCCESS] append_conf keeps tail/last valid in all four shapes\n");
 }
 
+static void test_config_merge_maps(void)
+{
+   config_file_t *dst = cfg_from("shared = parent\nlocal = kept\n");
+   config_file_t *src = cfg_from("shared = donor\na = one\nb = two\n");
+   struct config_entry_list **map;
+   struct config_entry_list *entry;
+   unsigned i;
+   char key[16];
+
+   config_file_reserve(src, 64);
+   map = src->entries_map;
+   if (!config_file_append_conf(dst, src) || dst->entries_map != map
+         || !(entry = config_get_entry(dst, "shared"))
+         || strcmp(entry->value, "donor")
+         || !(entry = config_get_entry(dst, "local"))
+         || strcmp(entry->value, "kept"))
+      abort();
+   config_unset(dst, "shared");
+   if (config_get_entry(dst, "shared") || !config_get_entry(dst, "b"))
+      abort();
+   config_file_free(dst);
+
+   /* Duplicate-only appends at the growth threshold need no resize. */
+   dst = config_file_new_alloc();
+   src = config_file_new_alloc();
+   if (!dst || !src)
+      abort();
+   map = dst->entries_map;
+   for (i = 0; i < RHMAP_CAP(map) / 2; i++)
+   {
+      sprintf(key, "key_%u", i);
+      config_set_string(dst, key, "old");
+      config_set_string(src, key, "new");
+   }
+   if (!config_file_append_conf(dst, src) || dst->entries_map != map
+         || !(entry = config_get_entry(dst, "key_0"))
+         || strcmp(entry->value, "new"))
+      abort();
+   config_file_free(dst);
+
+   /* A larger donor at the growth threshold needs no new map when
+    * the destination keys are a subset. A new key must still grow it. */
+   for (i = 0; i < 2; i++)
+   {
+      unsigned j;
+      size_t cap;
+      dst = config_file_new_alloc();
+      src = config_file_new_alloc();
+      if (!dst || !src)
+         abort();
+      config_set_string(dst, "key_0", "old");
+      if (i)
+         config_set_string(dst, "local", "kept");
+      map = src->entries_map;
+      cap = RHMAP_CAP(map);
+      for (j = 0; j < cap / 2; j++)
+      {
+         sprintf(key, "key_%u", j);
+         config_set_string(src, key, "new");
+      }
+      if (!config_file_append_conf(dst, src)
+            || RHMAP_LEN(dst->entries_map) != cap / 2 + i
+            || !(entry = config_get_entry(dst, "key_0"))
+            || strcmp(entry->value, "new"))
+         abort();
+      if (!i && dst->entries_map != map)
+         abort();
+      if (i && (RHMAP_CAP(dst->entries_map) <= cap
+               || !(entry = config_get_entry(dst, "local"))
+               || strcmp(entry->value, "kept")))
+         abort();
+      config_file_free(dst);
+   }
+}
+
 /* Regression: config_get_config_path() passed conf->path straight to
  * strlcpy(), and a config built from a string has none. */
 static void test_config_get_config_path_pathless(void)
@@ -1139,6 +1690,53 @@ static void test_config_file_dump_after_take_string(void)
          "config_take_string\n");
 }
 
+static void test_config_scalar_setters(void)
+{
+   static const unsigned hex[] = { 0, 9, 10, 15, 16, 0xabc, UINT_MAX };
+   static const uint64_t numbers[] = {
+      0, 9, 10, 99, 100, ((uint64_t)1 << 32) - 1,
+      (uint64_t)1 << 32, (uint64_t)1 << 63, (uint64_t)-1
+   };
+   static const char *decimal[] = {
+      "0", "9", "10", "99", "100", "4294967295", "4294967296",
+      "9223372036854775808", "18446744073709551615"
+   };
+   config_file_t *cfg = config_file_new_alloc();
+   struct config_entry_list *entry;
+   unsigned i;
+   if (!cfg)
+      abort();
+   for (i = 0; i < sizeof(hex) / sizeof(hex[0]); i++)
+   {
+      char expected[sizeof(unsigned) * CHAR_BIT + 1];
+      size_t len = snprintf(expected, sizeof(expected), "%x", hex[i]);
+      if (config_set_hex(cfg, "hex", hex[i]) != len
+            || !(entry = config_get_entry(cfg, "hex"))
+            || entry->value_len != len || strcmp(entry->value, expected))
+         abort();
+   }
+   for (i = 0; i < sizeof(numbers) / sizeof(numbers[0]); i++)
+   {
+      size_t len = strlen(decimal[i]);
+      if (config_set_uint64(cfg, "number", numbers[i]) != len
+            || !(entry = config_get_entry(cfg, "number"))
+            || entry->value_len != len || strcmp(entry->value, decimal[i]))
+         abort();
+   }
+   for (i = 0; i <= 255; i++)
+   {
+      char expected[2];
+      expected[0] = (char)i;
+      expected[1] = '\0';
+      if (config_set_char(cfg, "byte", expected[0]) != 1
+            || !(entry = config_get_entry(cfg, "byte"))
+            || entry->value_len != strlen(expected)
+            || strcmp(entry->value, expected))
+         abort();
+   }
+   config_file_free(cfg);
+}
+
 /* config_set_string() overwriting an existing value must leave the
  * entry consistent: new bytes, matching cached length, and the
  * borrowed flag cleared so the value is freed exactly once (checked
@@ -1148,6 +1746,71 @@ static void test_config_set_string_overwrite(void)
    config_file_t *cfg              = cfg_from("k = \"borrowed\"\n");
    struct config_entry_list *entry;
    char *out                       = NULL;
+   char *owned;
+   const char *borrowed;
+
+   entry = config_get_entry(cfg, "k");
+   if (!entry || !(entry->flags & CONF_ENTRY_FLG_VAL_BORROWED))
+      abort();
+   borrowed = entry->value;
+   config_set_string(cfg, "k", "modified");
+   if ((entry->flags & CONF_ENTRY_FLG_VAL_BORROWED)
+         || strcmp(borrowed, "borrowed") || strcmp(entry->value, "modified"))
+      abort();
+
+   owned = entry->value;
+   entry->readonly = true;
+   cfg->flags &= ~CONF_FILE_FLG_MODIFIED;
+   config_set_string(cfg, "k", "modified");
+   if (!entry->readonly || (cfg->flags & CONF_FILE_FLG_MODIFIED))
+      abort();
+   /* A matching first byte still requires a full comparison. */
+   config_set_string(cfg, "k", "modifies");
+   if (entry->value != owned || strcmp(entry->value, "modifies")
+         || entry->readonly || !(cfg->flags & CONF_FILE_FLG_MODIFIED))
+      abort();
+   entry->readonly = true;
+   cfg->flags &= ~CONF_FILE_FLG_MODIFIED;
+   config_set_string(cfg, "k", "updated!");
+   if (entry->value != owned || strcmp(entry->value, "updated!")
+         || entry->value_len != 8 || entry->readonly
+         || !(cfg->flags & CONF_FILE_FLG_MODIFIED))
+      abort();
+
+   /* A shorter replacement may alias the old allocation. */
+   config_set_string(cfg, "k", entry->value + 2);
+   if (entry->value != owned || strcmp(entry->value, "dated!")
+         || entry->value_len != 6)
+      abort();
+   config_set_string(cfg, "k", entry->value + 6);
+   if (entry->value != owned || *entry->value || entry->value_len)
+      abort();
+
+   /* Grow back into the original buffer, then transfer ownership. */
+   config_set_string(cfg, "k", "restored");
+   if (entry->value != owned || strcmp(owned, "restored")
+         || entry->value_len != 8 || (entry->flags & CONF_ENTRY_SPARE_MASK))
+      abort();
+   config_set_string(cfg, "k", "abc");
+   out = config_take_string(cfg, "k");
+   if (out != owned || strcmp(out, "abc")
+         || (entry->flags & CONF_ENTRY_SPARE_MASK))
+      abort();
+   free(out);
+   out = NULL;
+
+   /* A large shrink can leave more free bytes than the count holds. */
+   config_set_string(cfg, "k", "0123456789012345678901234567890123456789");
+   owned = entry->value;
+   config_set_string(cfg, "k", "");
+   config_set_string(cfg, "k", "0123456789012345678901234567890");
+   if (entry->value != owned || entry->value_len != 31
+         || strcmp(owned, "0123456789012345678901234567890"))
+      abort();
+   config_set_string(cfg, "k", "x");
+   config_set_string(cfg, "k", "01234567890123456789012345678901");
+   if (entry->value_len != 32 || (entry->flags & CONF_ENTRY_SPARE_MASK))
+      abort();
 
    config_set_string(cfg, "k", "replacement");
    if (!(entry = config_get_entry(cfg, "k")))
@@ -1312,6 +1975,75 @@ static void test_config_set_string_on_readonly_entry(void)
  * not: it moved conf->entries and left conf->tail mid-list. */
 extern bool config_file_force_linked_sort;
 
+/* Compare uneven merge runs against the independent linked sort.
+ * Repeated keys differ in case and carry their original ordinal. */
+static void test_config_file_dump_runs(void)
+{
+   static const unsigned counts[] = { 15, 16, 17, 31, 32, 33, 63, 64, 65,
+      513, 1536, 1537, 1539, 2047, 2048, 2049, 3072, 3073 };
+   unsigned j;
+   char *text = (char*)malloc(32 * 3073);
+   if (!text)
+      abort();
+   for (j = 0; j < sizeof(counts) / sizeof(counts[0]); j++)
+   {
+      unsigned i;
+      size_t used = 0;
+      config_file_t *cfg;
+      char *array, *linked, *ordered;
+      for (i = 0; i < counts[j]; i++)
+         used += snprintf(text + used, 32, "%c%02u = \"%u\"\n",
+               (i & 1) ? 'k' : 'K', (i * 7) % 13, i);
+      cfg = cfg_from(text);
+      array = cfg_dump_to_string(cfg, true);
+      config_file_force_linked_sort = true;
+      linked = cfg_dump_to_string(cfg, true);
+      config_file_force_linked_sort = false;
+      ordered = cfg_dump_to_string(cfg, true);
+      if (strcmp(array, linked) || strcmp(array, ordered))
+         abort();
+      free(ordered);
+      free(linked);
+      free(array);
+      config_file_free(cfg);
+   }
+   free(text);
+   printf("[SUCCESS] stable config dumps across merge boundaries\n");
+}
+
+/* The second run sorts before the first. With a tied boundary
+ * the earlier spelling must still come first. Include a short right
+ * run so shifting the left run involves overlapping ranges. */
+static void test_config_file_separated_runs(void)
+{
+   static const unsigned lengths[] = { 1, 63, 64, 65, 127, 128 };
+   unsigned j, tied;
+   for (j = 0; j < sizeof(lengths) / sizeof(lengths[0]); j++)
+      for (tied = 0; tied <= 1; tied++)
+      {
+         static char text[32 * 256];
+         unsigned right = lengths[j];
+         size_t used = 0;
+         unsigned i;
+         config_file_t *cfg;
+         char *array, *linked;
+         for (i = 0; i < 128; i++)
+            used += snprintf(text + used, 32, "K%03u = left\n", right + i);
+         for (i = 0; i < right; i++)
+            used += snprintf(text + used, 32, "k%03u = right\n", i + tied);
+         cfg = cfg_from(text);
+         array = cfg_dump_to_string(cfg, true);
+         config_file_force_linked_sort = true;
+         linked = cfg_dump_to_string(cfg, true);
+         config_file_force_linked_sort = false;
+         if (strcmp(array, linked))
+            abort();
+         free(array);
+         free(linked);
+         config_file_free(cfg);
+      }
+}
+
 static void test_config_file_dump_sort_fallback(void)
 {
    static const char *text = "zeta = \"1\"\nAlpha = \"2\"\n"
@@ -1379,7 +2111,7 @@ static void test_config_tail_is_single_authority(void)
    FILE *f;
 
    f = fopen(inc_path, "w");
-   fprintf(f, "inc_a = \"1\"\ninc_b = \"2\"\n");
+   fprintf(f, "inc_a = \"1\"\ninc_b = \"2\"\nmain_a = \"shadow\"\n");
    fclose(f);
    f = fopen(main_path, "w");
    fprintf(f, "main_a = \"1\"\n#include \"cfg_tail_inc.cfg\"\nmain_b = \"2\"\n");
@@ -1407,11 +2139,14 @@ static void test_config_tail_is_single_authority(void)
    for (e = cfg->entries; e; e = e->next)
       if (e->key)
          n++;
-   /* main_a, main_b, inc_a, inc_b, donor_a, fast_a, fast_b, slow_a */
-   if (n != 8)
+   /* The included main_a remains in the list but loses in the map. */
+   e = config_get_entry(cfg, "main_a");
+   if (!e || e->readonly || strcmp(e->value, "1"))
+      abort();
+   if (n != 9)
    {
       printf("[FAILED] entries lost across the tail-writing paths "
-            "(%u != 8)\n", (unsigned)n);
+            "(%u != 9)\n", (unsigned)n);
       abort();
    }
    if (     !config_get_entry(cfg, "inc_a")
@@ -1427,6 +2162,71 @@ static void test_config_tail_is_single_authority(void)
    remove(main_path);
    printf("[SUCCESS] conf->tail stays authoritative across parse, "
          "include, append and both set paths\n");
+}
+
+static void test_config_include_storage(void)
+{
+   static const char directive[] = "#include \"cfg_missing_path.cfg\"\n";
+   static const char next[] = "later = \"overwrite the stream window\"\n";
+   char input[sizeof(directive)];
+   config_file_stream_t *stream;
+   config_file_t *cfg;
+   char *dumped;
+
+   memcpy(input, directive, sizeof(input));
+   cfg = config_file_new_from_string(input, NULL);
+   memset(input, 'x', sizeof(input));
+   if (!cfg)
+      abort();
+   dumped = cfg_dump_to_string(cfg, false);
+   if (!strstr(dumped, directive))
+      abort();
+   free(dumped);
+   config_file_free(cfg);
+
+   stream = config_file_stream_new(NULL);
+   if (!stream || !config_file_stream_push(stream, directive, sizeof(directive) - 1)
+         || !config_file_stream_push(stream, next, sizeof(next) - 1)
+         || !(cfg = config_file_stream_finish(stream)))
+      abort();
+   dumped = cfg_dump_to_string(cfg, false);
+   if (!strstr(dumped, directive) || !strstr(dumped, next))
+      abort();
+   free(dumped);
+   config_file_free(cfg);
+}
+
+static void test_config_include_batches(void)
+{
+   static const config_file_io_t io =
+   { test_io_read_file, test_io_free_file, NULL };
+   config_file_t *cfg;
+   char *dumped;
+   char *text = (char*)malloc(65536 + 64 * 41);
+   size_t len = 0;
+   unsigned i;
+   if (!text)
+      abort();
+   /* The first path exceeds the compact length cache. Its original
+    * spelling must survive even when resolution uses a shorter buffer. */
+   len = snprintf(text, 64, "#include \"");
+   memset(text + len, 'x', 65536);
+   len += 65536;
+   len += snprintf(text + len, 64, "\"\n");
+   /* Cross multiple block boundaries. The nested directives in
+    * sub.cfg must load their settings but stay out of this dump. */
+   for (i = 0; i < 39; i++)
+      len += snprintf(text + len, 64, "#include \"missing_%u.cfg\"\n", i);
+   len += snprintf(text + len, 64, "#include \"sub.cfg\"\n");
+   cfg = config_file_new_take_string_with_io(strdup(text), len, NULL, &io);
+   if (!cfg || !config_get_entry(cfg, "nested"))
+      abort();
+   dumped = cfg_dump_to_string(cfg, true);
+   if (strcmp(dumped, text))
+      abort();
+   free(dumped);
+   config_file_free(cfg);
+   free(text);
 }
 
 /* Includes are appended through conf->includes_tail rather than by
@@ -1634,6 +2434,191 @@ static void test_config_setter_entries_are_pooled(void)
          "survive replace, unset and append\n");
 }
 
+/* A save can mix borrowed strings, ordinary replacements and long
+ * values. Appending must transfer every block with its entries. */
+static void test_config_save_strings(void)
+{
+   config_file_t *cfg = cfg_from("base = 1\n");
+   config_file_t *donor = config_file_new_alloc();
+   struct config_entry_list *entry;
+   static char large[4097];
+   char key[32];
+   char *taken;
+   unsigned i;
+   unsigned borrowed = CONF_ENTRY_FLG_KEY_BORROWED | CONF_ENTRY_FLG_VAL_BORROWED;
+   static const int numbers[] = { INT_MIN, -100, -1, 0, 9, 10, INT_MAX };
+   for (i = 0; i < sizeof(numbers) / sizeof(numbers[0]); i++)
+   {
+      size_t len = snprintf(key, sizeof(key), "%d", numbers[i]);
+      if (config_set_int(cfg, "number", numbers[i]) != len
+            || strcmp(config_get_entry(cfg, "number")->value, key))
+         abort();
+   }
+   if (config_set_uint(cfg, "number", UINT_MAX)
+         != (size_t)snprintf(key, sizeof(key), "%u", UINT_MAX)
+         || strcmp(config_get_entry(cfg, "number")->value, key))
+      abort();
+   donor->flags |= CONF_FILE_FLG_POOL_STRINGS;
+   for (i = 0; i < 1000; i++)
+   {
+      snprintf(key, sizeof(key), "item_%u", i);
+      config_set_uint(donor, key, i);
+   }
+   /* Growing a populated index must retain the borrowed keys and the
+    * entries they resolve to. Smaller hints must leave it alone. */
+   entry = config_get_entry(donor, "item_123");
+   config_file_reserve(donor, 3000);
+   config_file_reserve(donor, 16);
+   if (config_get_entry(donor, "item_123") != entry)
+      abort();
+   if (!entry || (entry->flags & borrowed) != borrowed || entry->value_len != 3)
+      abort();
+   config_set_string(donor, "item_123", "new");
+   config_unset(donor, "item_124");
+   memset(large, 'x', sizeof(large) - 1);
+   config_set_string(donor, "large", large);
+   if (!config_file_append_conf(cfg, donor))
+      abort();
+   taken = config_take_string(cfg, "item_999");
+   if (!taken || config_get_entry(cfg, "item_124")
+         || strcmp(config_get_entry(cfg, "item_123")->value, "new")
+         || strcmp(config_get_entry(cfg, "large")->value, large))
+      abort();
+   config_file_free(cfg);
+   if (strcmp(taken, "999"))
+      abort();
+   free(taken);
+   printf("[SUCCESS] pooled save strings survive replace, unset, append and take\n");
+}
+
+/* Exercise adjacent quotes across output blocks, including the
+ * last byte of a value and a run followed by trailing backslashes. */
+static void test_config_dump_quote_run(void)
+{
+   size_t n = 4096;
+   char *value = (char*)malloc(n + 3);
+   config_file_t *cfg = config_file_new_alloc();
+   unsigned pass;
+   if (!value || !cfg)
+      abort();
+   memset(value, '"', n);
+   for (pass = 0; pass < 2; pass++)
+   {
+      char *text;
+      size_t i;
+      strcpy(value + n, pass ? "\\\\" : "");
+      config_set_string(cfg, "k", value);
+      text = cfg_dump_to_string(cfg, false);
+      if (strncmp(text, "k = \"", 5))
+         abort();
+      for (i = 0; i < n; i++)
+         if (text[5 + 2 * i] != '\\' || text[6 + 2 * i] != '"')
+            abort();
+      if (strcmp(text + 5 + 2 * n, pass ? "\\\\\\\\\"\n" : "\"\n"))
+         abort();
+      free(text);
+   }
+   config_file_free(cfg);
+   free(value);
+}
+
+/* A quote found partway through a short copy must restart at the
+ * value, retaining the prefix and doubling preceding backslashes. */
+static void test_config_dump_short_values(void)
+{
+   config_file_t *cfg = config_file_new_alloc();
+   char val[12];
+   size_t n, pos;
+   if (!cfg)
+      abort();
+   for (n = 6; n <= 10; n++)
+      for (pos = 0; pos <= n; pos++)
+      {
+         char *text;
+         config_file_t *parsed;
+         struct config_entry_list *entry;
+         memset(val, 'a', n);
+         if (pos < n)
+            val[pos] = '"';
+         if (pos)
+            val[pos - 1] = '\\';
+         val[n] = '\0';
+         config_set_string(cfg, "short", val);
+         text = cfg_dump_to_string(cfg, false);
+         parsed = config_file_new_take_string(text, strlen(text), NULL);
+         if (!parsed || !(entry = config_get_entry(parsed, "short"))
+               || strcmp(entry->value, val))
+            abort();
+         config_file_free(parsed);
+      }
+   config_file_free(cfg);
+}
+
+/* Exercise both sides of the short-span cutoff and an overlapping
+ * move with ordinary backslashes, escaped quotes and a final run. */
+static void test_config_escaped_suffix(void)
+{
+   /* The 10-byte line prefix and two escaped quotes leave 4082
+    * bytes between the quotes for an exact 4096-byte block. */
+   static const unsigned gaps[] = {
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 4081, 4082, 4083, 4084, 4096
+   };
+   static const char tail[] = "\\folder\\file\"#end\\\\";
+   unsigned i;
+   for (i = 0; i < sizeof(gaps) / sizeof(gaps[0]); i++)
+   {
+      size_t gap = gaps[i];
+      char *value = (char*)malloc(gap + sizeof(tail) + 2);
+      config_file_t *out = config_file_new_alloc();
+      config_file_t *in;
+      char *text;
+      struct config_entry_list *entry;
+      if (!value || !out)
+         abort();
+      value[0] = '"';
+      memset(value + 1, 'a', gap);
+      value[gap + 1] = '"';
+      memcpy(value + gap + 2, tail, sizeof(tail));
+      config_set_string(out, "suffix", value);
+      text = cfg_dump_to_string(out, false);
+      config_file_free(out);
+      in = config_file_new_take_string(text, strlen(text), NULL);
+      if (!in || !(entry = config_get_entry(in, "suffix"))
+            || strcmp(entry->value, value)
+            || entry->value_len != strlen(value))
+         abort();
+      config_file_free(in);
+      free(value);
+   }
+}
+
+static void test_config_long_escaped_prefix(void)
+{
+   static const char prefix[] = "path = \"C:\\games\\";
+   static const char suffix[] = "\\\"#name\\\"\" # trailing comment\n";
+   size_t offset = sizeof(prefix) - 1 + 4096;
+   size_t len = offset + sizeof(suffix) - 1;
+   char *text = (char*)malloc(len + 1);
+   config_file_t *cfg;
+   struct config_entry_list *entry;
+   size_t i;
+   if (!text)
+      abort();
+   memcpy(text, prefix, sizeof(prefix) - 1);
+   memset(text + sizeof(prefix) - 1, 'a', 4096);
+   memcpy(text + offset, suffix, sizeof(suffix));
+   cfg = config_file_new_take_string(text, len, NULL);
+   if (!cfg || !(entry = config_get_entry(cfg, "path"))
+         || entry->value != text + 8
+         || strncmp(entry->value, "C:\\games\\", 9)
+         || strcmp(text + offset, "\"#name\""))
+      abort();
+   for (i = sizeof(prefix) - 1; i < offset; i++)
+      if (text[i] != 'a')
+         abort();
+   config_file_free(cfg);
+}
+
 /* A value with double quotes, backslashes and '#' in it is written so
  * that reading the file back gives the same value: every string over a
  * small alphabet up to five characters, written by config_file_dump
@@ -1706,6 +2691,699 @@ static void test_config_quoted_values_round_trip(void)
    printf("[SUCCESS] %u quoted values round-trip\n", checked);
 }
 
+/* Grow past multiple window boundaries, then reuse the window
+ * for a second line after a split CRLF. */
+static void test_stream_window_growth(void)
+{
+   static const char tail[] = "\nend = 1";
+   static char text[sizeof("key = ") - 1 + 65536 + 1];
+   static const size_t chunks[] = { 511, 4096, 8192, 10000, sizeof(text) };
+   size_t i;
+   size_t prefix = sizeof("key = ") - 1;
+   memcpy(text, "key = ", prefix);
+   memset(text + prefix, 'x', 65536);
+   text[sizeof(text) - 1] = '\r';
+   for (i = 0; i < sizeof(chunks) / sizeof(chunks[0]); i++)
+   {
+      config_file_stream_t *stream = config_file_stream_new(NULL);
+      config_file_t *cfg;
+      char *value;
+      size_t pos = 0;
+      if (!stream)
+         abort();
+      while (pos < sizeof(text))
+      {
+         size_t n = sizeof(text) - pos;
+         if (n > chunks[i])
+            n = chunks[i];
+         if (!config_file_stream_push(stream, text + pos, n))
+            abort();
+         pos += n;
+      }
+      if (!config_file_stream_push(stream, tail, sizeof(tail) - 1))
+         abort();
+      cfg = config_file_stream_finish(stream);
+      if (!cfg || !config_get_entry(cfg, "end"))
+         abort();
+      value = config_take_string(cfg, "key");
+      config_file_free(cfg);
+      if (!value || strlen(value) != 65536
+            || memcmp(value, text + prefix, 65536))
+         abort();
+      free(value);
+   }
+}
+
+static void test_stream_slice_boundary(void)
+{
+   static const size_t tails[] = { 0, 1, 127, 128, 129, 4090 };
+   static char text[8192];
+   size_t i;
+   for (i = 0; i < sizeof(tails) / sizeof(tails[0]); i++)
+   {
+      size_t cut = 4096 - tails[i];
+      config_file_stream_t *stream = config_file_stream_new(NULL);
+      config_file_t *cfg;
+      char *a, *b;
+      memset(text, 'x', sizeof(text));
+      memcpy(text, "a = ", 4);
+      memcpy(text + cut - 1, "\nb = ", 5);
+      memcpy(text + sizeof(text) - 6, "\nc = 3", 6);
+      if (!stream || !config_file_stream_push(stream, text, sizeof(text)))
+         abort();
+      cfg = config_file_stream_finish(stream);
+      if (!cfg || !config_get_entry(cfg, "c")
+            || strcmp(config_get_entry(cfg, "c")->value, "3"))
+         abort();
+      a = config_take_string(cfg, "a");
+      b = config_take_string(cfg, "b");
+      config_file_free(cfg);
+      if (!a || strlen(a) != cut - 5
+            || !b || strlen(b) != sizeof(text) - cut - 10)
+         abort();
+      free(a);
+      free(b);
+   }
+}
+
+static void test_stream_window_regrowth(void)
+{
+   static char text[9000];
+   config_file_stream_t *stream = config_file_stream_new(NULL);
+   config_file_t *cfg;
+   char *a, *b;
+   memset(text, 'x', sizeof(text));
+   memcpy(text, "a = ", 4);
+   text[4499] = '\n';
+   if (!stream || !config_file_stream_push(stream, text, 4096)
+         || !config_file_stream_push(stream, text + 4096, 4500 - 4096))
+      abort();
+
+   /* Reuse the input and grow past the first completed line. */
+   text[0] = 'b';
+   text[4499] = 'y';
+   text[8999] = '\n';
+   if (!config_file_stream_push(stream, text, 8192)
+         || !config_file_stream_push(stream, text + 8192, sizeof(text) - 8192))
+      abort();
+   cfg = config_file_stream_finish(stream);
+   if (!cfg)
+      abort();
+   a = config_take_string(cfg, "a");
+   b = config_take_string(cfg, "b");
+   config_file_free(cfg);
+   if (!a || strlen(a) != 4495 || !b || strlen(b) != 8995
+         || memcmp(a, text + 4, 4495) || memcmp(b, text + 4, 8995))
+      abort();
+   free(a);
+   free(b);
+}
+
+static void test_stream_final_value(void)
+{
+   static const size_t lengths[] = { 1025, 65535, 65536, 66000 };
+   static const char prefix[] = "  last = \"";
+   static const char suffix[] = "\" # comment";
+   static char text[66000];
+   size_t i;
+   memset(text, 'x', sizeof(text));
+   for (i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++)
+   {
+      config_file_stream_t *stream = config_file_stream_new(NULL);
+      config_file_t *cfg;
+      struct config_entry_list *entry;
+      char *value;
+      if (!stream || (i == 0 && !config_file_stream_push(stream, "last = 1\n", 9))
+            || !config_file_stream_push(stream, prefix, sizeof(prefix) - 1)
+            || !config_file_stream_push(stream, text, lengths[i])
+            || !config_file_stream_push(stream, suffix, sizeof(suffix) - 1))
+         abort();
+      cfg = config_file_stream_finish(stream);
+      if (!cfg || !(entry = config_get_entry(cfg, "last")))
+         abort();
+      if (!i)
+      {
+         if (strcmp(entry->value, "1") || cfg->tail == entry
+               || strlen(cfg->tail->value) != lengths[i])
+            abort();
+         config_file_free(cfg);
+         continue;
+      }
+      value = entry->value;
+      if (config_take_string(cfg, "last") != value)
+         abort();
+      config_file_free(cfg);
+      if (!value || strlen(value) != lengths[i] || memcmp(value, text, lengths[i]))
+         abort();
+      free(value);
+   }
+}
+
+static void test_stream_split_line(void)
+{
+   static const size_t prefixes[] = { 512, 1023, 1024, 1025 };
+   static char text[4102];
+   size_t i;
+   for (i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++)
+   {
+      size_t split = prefixes[i];
+      size_t end = 1023 + i;
+      config_file_stream_t *stream = config_file_stream_new(NULL);
+      config_file_t *cfg;
+      char *a, *b;
+      memset(text, 'x', sizeof(text));
+      memcpy(text, "a = ", 4);
+      memcpy(text + end, "\nb = ", 5);
+      memcpy(text + 4096, "\nc = 3", 6);
+      if (!stream || !config_file_stream_push(stream, text, split)
+            || !config_file_stream_push(stream, text + split,
+               sizeof(text) - split))
+         abort();
+      cfg = config_file_stream_finish(stream);
+      if (!cfg || !config_get_entry(cfg, "c"))
+         abort();
+      a = config_take_string(cfg, "a");
+      b = config_take_string(cfg, "b");
+      config_file_free(cfg);
+      if (!a || strlen(a) != end - 4 || !b || strlen(b) != 4096 - end - 5)
+         abort();
+      free(a);
+      free(b);
+   }
+}
+
+static void test_stream_string_reservation(void)
+{
+   char text[64 * 32];
+   unsigned i;
+   size_t len = 0;
+   config_file_stream_t *stream = config_file_stream_new(NULL);
+   config_file_t *cfg;
+   char *taken;
+   for (i = 0; i < 64; i++)
+      len += snprintf(text + len, 32, "setting_%03u = value_%03u\n", i, i);
+   /* Complete the first line across pushes. The entire batch should
+    * fit one string block and outlive both the input and window. */
+   if (!stream || !config_file_stream_push(stream, text, 7)
+         || !config_file_stream_push(stream, text + 7, len - 7))
+      abort();
+   memset(text, 0, sizeof(text));
+   cfg = config_file_stream_finish(stream);
+   if (!cfg || !cfg->owned_bufs || cfg->owned_bufs->next
+         || RHMAP_LEN(cfg->entries_map) != 64)
+      abort();
+   taken = config_take_string(cfg, "setting_063");
+   config_file_free(cfg);
+   if (!taken || strcmp(taken, "value_063"))
+      abort();
+   free(taken);
+}
+
+static void test_stream_large_packet(void)
+{
+   static char text[32768];
+   config_file_stream_t *st = config_file_stream_new(NULL);
+   config_file_t *conf;
+   char *value;
+   size_t i;
+   memset(text, 'x', sizeof(text));
+   memcpy(text, "a = 1\nb = ", 10);
+   memcpy(text + 16383, "\nc = 3\nd = 4", 12);
+   text[16395] = '\0';
+   if (!st || !config_file_stream_push(st, text, sizeof(text)))
+      abort();
+   conf = config_file_stream_finish(st);
+   if (!conf || !(value = config_take_string(conf, "b"))
+         || strlen(value) != 16373)
+      abort();
+   for (i = 0; i < 16373; i++)
+      if (value[i] != 'x')
+         abort();
+   free(value);
+   value = config_take_string(conf, "d");
+   if (!value || strcmp(value, "4"))
+      abort();
+   free(value);
+   config_file_free(conf);
+}
+
+/* Compare the word scan with the scalar final-line path. Vary
+ * alignment and place a delimiter in every byte of the second word.
+ * Missing a delimiter would make the trailing "more" part of a key. */
+static void test_config_key_scan(void)
+{
+   static const unsigned char stops[] = { 1, 9, 13, 32, 127, 128, 255 };
+   char text[64];
+   size_t i, j;
+   for (i = 0; i < sizeof(size_t); i++)
+   {
+      size_t len = sizeof(size_t) + i;
+      char *key = text + i;
+      memset(text, ' ', i);
+      memset(key, '!', len);
+      key[len - 1] = '~';
+      for (j = 0; j < sizeof(stops); j++)
+      {
+         config_file_t *cfg;
+         key[len] = (char)stops[j];
+         strcpy(key + len + 1, "more = rejected\n");
+         cfg = cfg_from(text);
+         if (!cfg || cfg->entries)
+            abort();
+         config_file_free(cfg);
+      }
+      for (j = 0; j < 2; j++)
+      {
+         config_file_t *cfg;
+         strcpy(key + len, j ? " = accepted\n" : " = accepted");
+         cfg = cfg_from(text);
+         key[len] = '\0';
+         if (!cfg || !config_get_entry(cfg, key))
+            abort();
+         config_file_free(cfg);
+      }
+   }
+}
+
+static void test_config_value_scan(void)
+{
+   static const unsigned char stops[] = { 1, 9, 13, 32, '#', 127, 128, 255 };
+   char text[96];
+   size_t i, j;
+   /* End on and around a word boundary with and without a final
+    * newline. cfg_from duplicates exactly the supplied string. */
+   for (i = 0; i <= 3 * sizeof(size_t); i++)
+   {
+      memcpy(text, "k = ", 4);
+      memset(text + 4, 'x', i);
+      for (j = 0; j < 2; j++)
+      {
+         config_file_t *cfg;
+         struct config_entry_list *entry;
+         strcpy(text + 4 + i, j ? "\n" : "");
+         cfg = cfg_from(text);
+         entry = config_get_entry(cfg, "k");
+         if (!entry || !entry->value || strlen(entry->value) != i
+               || memcmp(entry->value, text + 4, i))
+            abort();
+         config_file_free(cfg);
+      }
+   }
+   /* Exercise each delimiter position in a mixed word, including
+    * a comment stripped to NUL before the newline boundary. */
+   for (i = 1; i < 3 * sizeof(size_t); i++)
+   {
+      char *value = text + i + 4;
+      for (j = 0; j < sizeof(stops); j++)
+      {
+         config_file_t *cfg;
+         struct config_entry_list *entry;
+         memset(text, ' ', i);
+         memcpy(text + i, "k = ", 4);
+         memset(value, '~', i);
+         value[i] = (char)stops[j];
+         strcpy(value + i + 1, "trailing text\n");
+         cfg = cfg_from(text);
+         if (!cfg || !(entry = config_get_entry(cfg, "k")) || !entry->value)
+            abort();
+         if (strlen(entry->value) != i || memcmp(entry->value, value, i))
+            abort();
+         config_file_free(cfg);
+      }
+   }
+}
+
+static void test_config_file_comment_blocks(void)
+{
+   /* Fill the initial entry block, then end with comments. */
+   char text[] =
+      "a = 1\nb = 2\nc = 3\nd = 4\ne = 5\nf = 6\ng = 7\nh = 8\n"
+      "i = 9\nj = 10\nk = 11\nl = 12\nm = 13\nn = 14\no = 15\np = 16\n"
+      "# trailing comment\r\n\r\n# no final newline";
+   char mixed[] = "\n\r\n#i\n#r\n#\n\rkey = 1\n#";
+   static const char skipped[] = "\0\r\0\0i\0\0r\0\0\0";
+   char directives[] =
+      "a = 1\n# first\n\n# second\r\n#reference \"base.cfg\"\n"
+      "# third\nb = \"in#side\" # trailing\n";
+   config_file_t *cfg = config_file_new_from_string(text, NULL);
+   if (!cfg || !cfg->entry_pool || cfg->entry_pool->next
+         || cfg->entry_pool->used != 16 || !config_get_entry(cfg, "p"))
+      abort();
+   config_file_free(cfg);
+
+   /* Preserve the in-place terminators for LF and CRLF. A lone
+    * carriage return before a key is whitespace on the same line. */
+   cfg = config_file_new_from_string(mixed, NULL);
+   if (!cfg || !config_get_entry(cfg, "key")
+         || memcmp(mixed, skipped, sizeof(skipped) - 1)
+         || mixed[sizeof(mixed) - 2] != '\0')
+      abort();
+   config_file_free(cfg);
+
+   cfg = config_file_new_from_string(directives, NULL);
+   if (!cfg || !cfg->references || strcmp(cfg->references->path, "base.cfg")
+         || !config_get_entry(cfg, "b")
+         || strcmp(config_get_entry(cfg, "b")->value, "in#side"))
+      abort();
+   config_file_free(cfg);
+}
+
+static void test_config_unbound_input(void)
+{
+   static const char text[] =
+      "a = \"nul\"\nb = \"null\"\nc = \"nul\" # comment\r\nd = \"nul\"";
+   char *buf = strdup(text);
+   config_file_t *cfg;
+   struct config_entry_list *entry;
+   char *taken;
+   if (!buf)
+      abort();
+   cfg = config_file_new_take_string(buf, sizeof(text) - 1, NULL);
+   if (!cfg || !(entry = config_get_entry(cfg, "a"))
+         || entry->value != buf + 5 || strcmp(entry->value, "nul")
+         || !(entry = config_get_entry(cfg, "b"))
+         || strcmp(entry->value, "null")
+         || !(entry = config_get_entry(cfg, "d"))
+         || strcmp(entry->value, "nul"))
+      abort();
+   taken = config_take_string(cfg, "c");
+   config_file_free(cfg);
+   if (!taken || strcmp(taken, "nul"))
+      abort();
+   free(taken);
+}
+
+static void test_config_file_pool_growth(void)
+{
+   static const char comments[] = "#ignored\r\n\r\n#random\n";
+   static const char directive[] = "# header\n#reference \"some/other.cfg\"\nk = 1\n";
+   config_file_t *cfg = config_file_new_take_string(
+         strdup(comments), sizeof(comments) - 1, NULL);
+   unsigned pass;
+   if (!cfg || cfg->entry_pool || cfg->entries)
+      abort();
+   config_file_free(cfg);
+
+   cfg = config_file_new_take_string(strdup(directive),
+         sizeof(directive) - 1, NULL);
+   if (!cfg || !cfg->references || !config_get_entry(cfg, "k"))
+      abort();
+   config_file_free(cfg);
+
+   /* A short tail should not require another full block. An
+    * understated length must never truncate the parsed input. */
+   for (pass = 0; pass < 2; pass++)
+   {
+      struct config_file_entry_pool *blk;
+      char *text = (char*)malloc(1025 * 32);
+      size_t len = 0;
+      size_t cap = 0;
+      size_t used = 0;
+      unsigned i;
+      if (!text)
+         abort();
+      for (i = 0; i < 1025; i++)
+         len += snprintf(text + len, 32, "k%04u = 1\n", i);
+      /* The only comment marker is beyond the length hint.
+       * Keep the other pass entirely free of comment markers. */
+      if (pass)
+         strcpy(text + len - 1, "#ignored");
+      cfg = config_file_new_take_string(text, pass ? 1 : len, NULL);
+      if (!cfg || !config_get_entry(cfg, "k1024")
+            || strcmp(config_get_entry(cfg, "k1024")->value, "1"))
+         abort();
+      for (blk = cfg->entry_pool; blk; blk = blk->next)
+      {
+         cap  += blk->cap;
+         used += blk->used;
+      }
+      if (used != 1025 || (!pass && cap > 1100))
+         abort();
+      config_file_free(cfg);
+   }
+}
+
+static void test_config_file_annotated_hint(void)
+{
+   static const char comments[] =
+      "# comment text\n# comment text\n# comment text\n# comment text\n";
+   unsigned pass;
+   for (pass = 0; pass < 2; pass++)
+   {
+      unsigned i;
+      size_t len = 0;
+      char *text = (char*)malloc(128 * 80);
+      config_file_t *cfg;
+      if (!text)
+         abort();
+      for (i = 0; i < 128; i++)
+      {
+         len += snprintf(text + len, 20, "k%u = 1\n", i);
+         if (!pass || i < 64)
+         {
+            memcpy(text + len, comments, sizeof(comments));
+            len += sizeof(comments) - 1;
+         }
+      }
+      cfg = config_file_new_take_string(text, len, NULL);
+      /* A regular sample should fit in one modest block. When
+       * comments stop early the pool and map must grow normally. */
+      if (!cfg || !cfg->entry_pool || RHMAP_LEN(cfg->entries_map) != 128
+            || !config_get_entry(cfg, "k127")
+            || (!pass && (cfg->entry_pool->next || cfg->entry_pool->cap > 192
+                  || RHMAP_CAP(cfg->entries_map) > 512)))
+         abort();
+      config_file_free(cfg);
+   }
+}
+
+static void test_config_file_dense_suffix(void)
+{
+   static const char comments[] =
+      "# comment text\n# comment text\n# comment text\n# comment text\n";
+   unsigned pass;
+   for (pass = 0; pass < 2; pass++)
+   {
+      unsigned i;
+      size_t len = 0;
+      char *text = (char*)malloc(1024 * 11 + 64 * sizeof(comments));
+      config_file_t *cfg;
+      if (!text)
+         abort();
+      for (i = 0; i < 1024; i++)
+      {
+         len += snprintf(text + len, 11, "k%04u = 1\n", i);
+         if (i < 64)
+         {
+            memcpy(text + len, comments, sizeof(comments));
+            len += sizeof(comments) - 1;
+         }
+      }
+      /* The second hint points beyond the allocation. Only the
+       * actual string can establish where the suffix begins. */
+      cfg = config_file_new_take_string(text, pass ? len * 2 : len, NULL);
+      if (!cfg || !cfg->entry_pool
+            || (cfg->entry_pool->next && cfg->entry_pool->next->next)
+            || RHMAP_CAP(cfg->entries_map) > 2048
+            || RHMAP_LEN(cfg->entries_map) != 1024
+            || !config_get_entry(cfg, "k1023"))
+         abort();
+      config_file_free(cfg);
+   }
+}
+
+static void test_config_file_sparse_hint(void)
+{
+   static const char header[] =
+      "a = 1\nb = 2\nc = 3\nd = 4\ne = 5\nf = 6\ng = 7\nh = 8\nlarge = ";
+   size_t prefix = sizeof(header) - 1;
+   size_t len = prefix + 65536;
+   char *text = (char*)malloc(len + 1);
+   config_file_t *cfg;
+   struct config_entry_list *entry;
+   if (!text)
+      abort();
+   memcpy(text, header, prefix);
+   memset(text + prefix, 'x', len - prefix);
+   text[len] = '\0';
+   cfg = config_file_new_take_string(text, len, NULL);
+   if (!cfg || !cfg->entry_pool || cfg->entry_pool->cap > 32
+         || !(entry = config_get_entry(cfg, "large"))
+         || entry->value != text + prefix || strlen(entry->value) != 65536)
+      abort();
+   config_file_free(cfg);
+
+   /* Even a 1 KiB buffer can be almost entirely one value. */
+   text = (char*)malloc(1025);
+   if (!text)
+      abort();
+   memcpy(text, "key = ", 6);
+   memset(text + 6, 'x', 1018);
+   text[1024] = '\0';
+   cfg = config_file_new_take_string(text, 1024, NULL);
+   if (!cfg || !cfg->entry_pool || cfg->entry_pool->cap > 16
+         || RHMAP_CAP(cfg->entries_map) > 32
+         || !(entry = config_get_entry(cfg, "key"))
+         || entry->value != text + 6 || strlen(entry->value) != 1018)
+      abort();
+   config_file_free(cfg);
+
+   cfg = config_file_new_take_string(strdup(header), len, NULL);
+   if (!cfg || !config_get_entry(cfg, "h") || cfg->entry_pool->cap > 32)
+      abort();
+   config_file_free(cfg);
+}
+
+static void test_config_string_block_tail(void)
+{
+   /* Fill the first 512 bytes exactly. The second block must also
+    * fit the terminator missing from the last line of input. */
+   char text[513 + sizeof("b =2\nc =3")];
+   config_file_t *cfg;
+   char *taken;
+   memcpy(text, "a =", 3);
+   memset(text + 3, 'x', 509);
+   memcpy(text + 512, "\nb =2\nc =3", sizeof("\nb =2\nc =3"));
+   cfg = config_file_new_from_string(text, NULL);
+   memset(text, 0, sizeof(text));
+   if (!cfg || !cfg->owned_bufs || !cfg->owned_bufs->next
+         || cfg->owned_bufs->next->next
+         || !config_get_entry(cfg, "b")
+         || strcmp(config_get_entry(cfg, "b")->value, "2"))
+      abort();
+   taken = config_take_string(cfg, "c");
+   config_file_free(cfg);
+   if (!taken || strcmp(taken, "3"))
+      abort();
+   free(taken);
+}
+
+static void test_config_copied_suffix(void)
+{
+   unsigned pass;
+   for (pass = 0; pass < 4; pass++)
+   {
+      bool repeated = (pass & 1) != 0;
+      char text[256 * 32];
+      size_t len = 0;
+      unsigned i;
+      config_file_t *cfg;
+      char *taken;
+      /* Fill the first string block with distinct keys. The rest
+       * either keeps growing the map or repeats the first key. */
+      for (i = 0; i < 256; i++)
+         len += snprintf(text + len, 32, "setting_%03u = value_%03u\n",
+               repeated && i >= 32 ? 0u : i, i);
+      if (pass >= 2)
+      {
+         config_file_stream_t *stream = config_file_stream_new(NULL);
+         if (!stream || !config_file_stream_push(stream, text, 7)
+               || !config_file_stream_push(stream, text + 7, len - 7))
+            abort();
+         cfg = config_file_stream_finish(stream);
+      }
+      else
+         cfg = config_file_new_from_string(text, NULL);
+      memset(text, 0, sizeof(text));
+      if (!cfg || RHMAP_LEN(cfg->entries_map) != (repeated ? 32 : 256)
+            || RHMAP_CAP(cfg->entries_map) > (repeated ? 64 : 512)
+            || !cfg->tail || strcmp(cfg->tail->value, "value_255"))
+         abort();
+      taken = config_take_string(cfg, repeated ? "setting_000" : "setting_255");
+      config_file_free(cfg);
+      if (!taken || strcmp(taken, repeated ? "value_000" : "value_255"))
+         abort();
+      free(taken);
+   }
+}
+
+static void test_config_string_block_capacity(void)
+{
+   enum { value_len = 1024, line_len = 4 + value_len + 1 };
+   char text[4 * line_len + 1];
+   unsigned mode;
+   for (mode = 0; mode < 2; mode++)
+   {
+      config_file_stream_t *stream = mode ? config_file_stream_new(NULL) : NULL;
+      config_file_t *cfg;
+      char *taken;
+      unsigned i;
+      if (mode && !stream)
+         abort();
+      for (i = 0; i < 4; i++)
+      {
+         char *line = text + i * line_len;
+         memcpy(line, "a = ", 4);
+         line[0] = (char)('a' + i);
+         memset(line + 4, 'a' + i, value_len);
+         line[line_len - 1] = '\n';
+         if (stream && !config_file_stream_push(stream, line, line_len))
+            abort();
+      }
+      text[sizeof(text) - 1] = '\0';
+      cfg = stream ? config_file_stream_finish(stream)
+                   : config_file_new_from_string(text, NULL);
+      memset(text, 0, sizeof(text));
+      if (!cfg || !cfg->owned_bufs || cfg->owned_bufs->next)
+         abort();
+      taken = config_take_string(cfg, "d");
+      config_file_free(cfg);
+      if (!taken || strlen(taken) != value_len)
+         abort();
+      for (i = 0; i < value_len; i++)
+         if (taken[i] != 'd')
+            abort();
+      free(taken);
+   }
+}
+
+static void test_pooled_parse(void)
+{
+   unsigned mode;
+   for (mode = 0; mode < 2; mode++)
+   {
+      char text[] = "key = first\nkey = second\nempty = \"\"\n"
+            "one = x\ntwo = yz\nthree = \"a#b\"\nfour = 1234";
+      config_file_t *parent = cfg_from("other = 1\n");
+      config_file_t *child;
+      char *taken;
+      if (mode)
+      {
+         config_file_stream_t *stream = config_file_stream_new(NULL);
+         if (!stream || !config_file_stream_push(stream, text, 12)
+               || !config_file_stream_push(stream, text + 12, sizeof(text) - 13))
+            abort();
+         child = config_file_stream_finish(stream);
+      }
+      else
+         child = config_file_new_from_string(text, NULL);
+      memset(text, 0, sizeof(text));
+      if (!child || !child->owned_bufs || child->owned_bufs->data
+            || !config_file_append_conf(parent, child))
+         abort();
+      {
+         static const char *names[] = { "one", "two", "three", "four" };
+         static const char *values[] = { "x", "yz", "a#b", "1234" };
+         unsigned i;
+         for (i = 0; i < 4; i++)
+         {
+            struct config_entry_list *entry = config_get_entry(parent, names[i]);
+            if (!entry || !entry->value || entry->value_len != i + 1
+                  || strcmp(entry->value, values[i]))
+               abort();
+         }
+      }
+      taken = config_take_string(parent, "key");
+      if (!config_get_entry(parent, "empty")
+            || *config_get_entry(parent, "empty")->value)
+         abort();
+      config_file_free(parent);
+      if (!taken || strcmp(taken, "first"))
+         abort();
+      free(taken);
+   }
+}
+
 int main(void)
 {
    test_config_file_parse_contains("foo = \"bar\"\n",   "foo", "bar");
@@ -1749,28 +3427,63 @@ int main(void)
 
    test_config_file_deinitialize_clears_fields();
    test_config_file_high_bit_bytes_smoke();
+   test_config_key_scan();
+   test_config_value_scan();
+   test_config_map_removal();
+   test_config_duplicate_at_capacity();
+   test_config_lookup_collision();
    test_config_file_hash_map_agreement();
    test_config_file_stream_matches_from_string();
    test_config_file_stream_nul_ends_stream();
    test_config_file_pathless_reference_no_crash();
+   test_config_file_stream_reference();
    test_config_file_long_reference_kept();
    test_config_file_borrowed_entry_lifecycle();
    test_config_file_take_string();
+   test_config_userdata_arrays();
+   test_config_prefixed_getters();
+   test_config_single_digit_getters();
+   test_config_decimal_getters();
+   test_config_array_copy();
    test_config_take_string();
    test_config_entry_cached_lengths();
    test_config_file_per_config_io();
    test_config_file_append_conf_tail_matrix();
+   test_config_merge_maps();
    test_config_get_config_path_pathless();
+   test_stream_window_growth();
+   test_stream_window_regrowth();
+   test_stream_final_value();
+   test_stream_slice_boundary();
+   test_stream_split_line();
+   test_stream_string_reservation();
+   test_stream_large_packet();
+   test_config_file_comment_blocks();
+   test_config_unbound_input();
+   test_config_file_pool_growth();
+   test_config_file_annotated_hint();
+   test_config_file_dense_suffix();
+   test_config_file_sparse_hint();
+   test_config_string_block_tail();
+   test_config_copied_suffix();
+   test_config_string_block_capacity();
+   test_pooled_parse();
    test_config_file_dump_after_take_string();
+   test_config_scalar_setters();
    test_config_set_string_overwrite();
    test_config_file_dump_sort_is_side_effect_free();
    test_config_set_string_on_readonly_entry();
+   test_config_file_dump_runs();
+   test_config_file_separated_runs();
    test_config_file_dump_sort_fallback();
    test_config_tail_is_single_authority();
+   test_config_include_storage();
+   test_config_include_batches();
    test_config_include_order_preserved();
    test_config_set_over_parsed_keys_round_trips();
    test_config_set_insert_is_not_quadratic();
    test_config_setter_entries_are_pooled();
+   test_config_save_strings();
 
    /* Escaped quotes inside a value; other backslashes are kept */
    test_config_file_parse_contains(
@@ -1789,5 +3502,15 @@ int main(void)
          "k = \"C:\\Games\\\" # c\n", "k", "C:\\Games\\");
    test_config_file_parse_contains(
          "k = \"\\\\server\\share\"\n", "k", "\\\\server\\share");
+   test_config_dump_quote_run();
+   test_config_dump_short_values();
+   test_config_escaped_suffix();
+   /* A hash on either side of adjacent escaped quotes stays literal.
+    * With no unescaped close, the first quote ends a legacy path. */
+   test_config_file_parse_contains("k = \"a\\\"\\\"#b\" # tail\n", "k", "a\"\"#b");
+   test_config_file_parse_contains("k = \"a#\\\"\\\"b\" # tail", "k", "a#\"\"b");
+   test_config_file_parse_contains("k = \"a\\\"\\\"#tail\n", "k", "a\\");
+   test_config_file_parse_contains("k = \"a#\\\"\\\"", "k", "a#\\");
+   test_config_long_escaped_prefix();
    test_config_quoted_values_round_trip();
 }

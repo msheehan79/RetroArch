@@ -516,7 +516,13 @@ static void flac_art_parser(void)
    CHECK(result == -1, "malformed picture lengths are rejected");
    memset(&art, 0, sizeof(art));
    CHECK(task_image_art_scan(&art, data, 3, 3) == -1, "truncated FLAC is rejected");
-   CHECK(task_image_art_path("album.FLAC") && !task_image_art_path("album.flac.png"),
+   CHECK(task_image_art_path("album.FLAC") && task_image_art_path("a.Mp3")
+         && task_image_art_path("a.M4a") && task_image_art_path("a.m4B")
+         && task_image_art_path("a.OGg") && task_image_art_path("a.ogA")
+         && task_image_art_path("a.OpUs") && !task_image_art_path("album.flac.png")
+         && !task_image_art_path("a.") && !task_image_art_path("a.m4")
+         && !task_image_art_path("a.opu") && !task_image_art_path("a.ogga")
+         && !task_image_art_path("a.mp4") && !task_image_art_path(NULL),
          "artwork suffix detection is case independent and exact");
 }
 
@@ -717,6 +723,45 @@ static void art_parser_edges(void)
    CHECK(bounded, "malformed metadata makes bounded progress");
 }
 
+#ifdef HAVE_COMPRESSION
+/* A stored PNG at an odd offset exercises a byte-aligned mapping. */
+static void check_archive_set(const uint8_t *png, size_t n)
+{
+   const char *paths[] = { "slice.zip#a.png", "slice_fixture.png",
+      "slice.zip#missing.png", "slice.zip#a.png" };
+   uint8_t local[35] = { 'P', 'K', 3, 4, 20 };
+   uint8_t central[51] = { 'P', 'K', 1, 2, 20, 0, 20 };
+   uint8_t end[22] = { 'P', 'K', 5, 6, 0, 0, 0, 0, 1, 0, 1, 0 };
+   FILE *f = fopen("slice.zip", "wb");
+   if (!f)
+   {
+      CHECK(false, "create ZIP fixture");
+      return;
+   }
+   art_put_le32(local + 14, encoding_crc32(0, png, n));
+   art_put_le32(local + 18, (uint32_t)n);
+   art_put_le32(local + 22, (uint32_t)n);
+   local[26] = 5;
+   memcpy(local + 30, "a.png", 5);
+   memcpy(central + 16, local + 14, 14);
+   memcpy(central + 46, "a.png", 5);
+   art_put_le32(end + 12, sizeof(central));
+   art_put_le32(end + 16, (uint32_t)(sizeof(local) + n));
+   fwrite(local, 1, sizeof(local), f);
+   fwrite(png, 1, n, f);
+   fwrite(central, 1, sizeof(central), f);
+   fwrite(end, 1, sizeof(end), f);
+   fclose(f);
+   set_seen = set_good = set_null = set_probe_still = 0;
+   CHECK(task_push_image_load_set(paths, NULL, 4, TASK_IMAGE_LOAD_BORROW_PATHS,
+         0, 0, set_item_cb, 90), "mixed ZIP and plain image set queued");
+   set_pump();
+   CHECK(set_seen == 4 && set_good == 3 && set_null == 1 && set_probe_still == 3,
+         "stored ZIP images and plain files decode alongside a missing member");
+   remove("slice.zip");
+}
+#endif
+
 static void music_art_formats(void)
 {
    const char *paths[] = { "slice_id3_2_0.mp3", "slice_id3_3_0.mp3", "slice_id3_4_0.mp3",
@@ -731,6 +776,9 @@ static void music_art_formats(void)
    png = (uint8_t*)malloc((size_t)n);
    if (!png) { fclose(f); CHECK(false, "fixture allocation"); return; }
    CHECK(fread(png, 1, (size_t)n, f) == (size_t)n, "read PNG fixture"); fclose(f);
+#ifdef HAVE_COMPRESSION
+   check_archive_set(png, (size_t)n);
+#endif
    for (i = 2; i <= 4; i++)
    {
       CHECK(art_write_id3(png, (size_t)n, (unsigned)i, false), "ID3 fixture");
@@ -781,8 +829,9 @@ int main(void)
       cb_done      = 0;
       cb_bad_image = 0;
       for (i = 0; i < 8; i++)
-         CHECK(task_push_image_load("slice_fixture.png",
-               false, 0, 0, image_loaded_cb, NULL),
+         CHECK(task_push_image_load_ex("slice_fixture.png",
+               i & 1 ? TASK_IMAGE_LOAD_BORROW_PATHS : 0,
+               0, 0, image_loaded_cb, NULL),
                "image load queued");
       worst = pump_and_measure(8, 2, NULL);
       printf("info: worst decode gather with 8 tasks: %ld fake usec "
@@ -803,9 +852,12 @@ int main(void)
       retro_time_t worst;
       cb_done      = 0;
       cb_bad_image = 0;
-      CHECK(task_push_image_load("slice_fixture.png",
-            false, 0, 0, image_loaded_cb, NULL),
-            "single image load queued");
+      {
+         char path[] = "slice_fixture.png";
+         CHECK(task_push_image_load(path, false, 0, 0, image_loaded_cb, NULL),
+               "single image load queued");
+         path[0] = 0;
+      }
       worst = pump_and_measure(1, 2, NULL);
       printf("info: worst decode gather with 1 task: %ld fake usec\n",
             (long)worst);
@@ -819,7 +871,8 @@ int main(void)
 
    /* ---- a set: every file to its callback, in order ---- */
    {
-      const char *paths[4] = { "slice_fixture.png", "slice_fixture.png",
+      char first[] = "slice_fixture.png";
+      const char *paths[4] = { first, "slice_fixture.png",
          "no_such_file.png", "slice_fixture.png" };
       void *uds[4] = { (void*)0, (void*)1, (void*)2, (void*)3 };
       uint64_t tag = 0;
@@ -827,6 +880,8 @@ int main(void)
       set_seen = set_good = set_null = set_probe_still = 0;
       CHECK(task_push_image_load_set(paths, uds, 4, 0, 0, 0,
             set_item_cb, 42), "image set queued");
+      first[0] = 0; /* The queued set owns its copy. */
+      paths[0] = "slice_fixture.png";
       set_pump();
       CHECK(set_seen == 4 && set_order[0] == 0 && set_order[1] == 1
             && set_order[2] == 2 && set_order[3] == 3,
@@ -835,10 +890,20 @@ int main(void)
             "a set's images decode, an unreadable file comes back empty");
       CHECK(set_probe_still == 3, "a set gives the still PNG verdict");
 
+      set_seen = set_good = set_null = set_probe_still = 0;
+      CHECK(task_push_image_load_set(paths, uds, 4,
+            TASK_IMAGE_LOAD_BORROW_PATHS, 0, 0, set_item_cb, 43),
+            "image set queued with borrowed strings");
+      paths[0] = NULL;
+      set_pump();
+      CHECK(set_seen == 4 && set_good == 3 && set_null == 1
+            && set_probe_still == 3, "borrowed strings outlive the path array");
+      paths[0] = "slice_fixture.png";
+
       /* cancelled before it runs: every file back, empty */
       set_seen = set_good = set_null = 0;
-      CHECK(task_push_image_load_set(paths, uds, 4, 0, 0, 0,
-            set_item_cb, 77), "second image set queued");
+      CHECK(task_push_image_load_set(paths, uds, 4, TASK_IMAGE_LOAD_BORROW_PATHS,
+            0, 0, set_item_cb, 77), "second image set queued");
       find.func     = set_cancel_finder;
       find.userdata = NULL;
       task_queue_find(&find);
@@ -856,6 +921,12 @@ int main(void)
    pump_and_measure(1, 0, NULL);
    CHECK(cb_done == 1 && cb_bad_image == 0, "single artwork task decodes the embedded PNG");
    CHECK(art_read < art_total / 2, "artwork load never reads the audio tail");
+   cb_done = cb_bad_image = 0;
+   CHECK(task_push_image_load_ex("slice_art.flac", TASK_IMAGE_LOAD_BORROW_PATHS,
+            0, 0, image_loaded_cb, (void*)1), "borrowed artwork load queued");
+   pump_and_measure(1, 0, NULL);
+   CHECK(cb_done == 1 && cb_bad_image == 0,
+         "artwork scanner works without trailing path storage");
    {
       const char *paths[4] = { "slice_art.flac", "slice_no_art.flac",
          "slice_art.flac", "no_such_file.flac" };

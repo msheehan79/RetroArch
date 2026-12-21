@@ -24,6 +24,7 @@ static size_t  captured_samples, device_bytes;
 static bool    device_float;
 static unsigned failures;
 
+static size_t widened_samples, narrowed_samples;
 static unsigned s16_to_float_calls, float_to_s16_calls;
 void __real_convert_s16_to_float(float *out, const int16_t *in,
       size_t samples, float gain);
@@ -32,7 +33,14 @@ void __real_convert_float_to_s16(int16_t *out, const float *in,
 void __wrap_convert_s16_to_float(float *out, const int16_t *in,
       size_t samples, float gain)
 {
-   s16_to_float_calls++;
+   /* The pause history mirror is independent of device conversion.
+    * Its samples and wraparound are checked in pause_history_case. */
+   uintptr_t offset = (uintptr_t)out - (uintptr_t)audio_driver_st.pause_hist;
+   if (offset >= sizeof(audio_driver_st.pause_hist))
+   {
+      s16_to_float_calls++;
+      widened_samples += samples;
+   }
    __real_convert_s16_to_float(out, in, samples, gain);
 }
 /* Where each narrowing read from: the frontend's float buffer, or the
@@ -44,9 +52,10 @@ void __wrap_convert_float_to_s16(int16_t *out, const float *in,
 {
    const float *own = audio_driver_st.output_samples_buf;
    float_to_s16_calls++;
+   narrowed_samples += samples;
    f2s_last_in = in;
-   /* what is narrowed from there starts at its head */
-   if (own && in == own)
+   /* Narrowing may start past the pause-muted prefix. */
+   if (own && (uintptr_t)in - (uintptr_t)own < audio_driver_st.output_samples_buf_length)
       f2s_from_own = true;
    __real_convert_float_to_s16(out, in, samples);
 }
@@ -86,6 +95,7 @@ static void test_free(void *data) { (void)data; }
 static void counters_reset(void)
 {
    captured_samples   = 0;
+   widened_samples = narrowed_samples = 0;
    s16_to_float_calls = 0;
    float_to_s16_calls = 0;
    f2s_last_in        = NULL;
@@ -192,6 +202,32 @@ static void float_device_case(void)
    else
       printf("float device: one conversion, straight to the output\n");
    audio_driver_deinit();
+}
+
+static void muted_float_device_case(bool core_float, bool fastpath, unsigned mute)
+{
+   size_t i;
+   size_t skipped = MIN(mute, FRAMES);
+   setup(true, false, false, fastpath, 1.0f);
+   audio_driver_set_core_float(core_float);
+   audio_driver_st.pause_mute_frames = mute;
+   if (core_float)
+      audio_driver_sample_batch_float(source_f, FRAMES);
+   else
+      batch(false);
+   for (i = 0; i < FRAMES * 2; i++)
+      if (captured_f[i] != (i < skipped * 2 ? 0.0f : source_f[i]))
+         break;
+   if (i != FRAMES * 2 || captured_samples != FRAMES * 2
+         || widened_samples != (core_float ? 0 : (FRAMES - skipped) * 2)
+         || audio_driver_st.pause_mute_frames != mute - skipped)
+   {
+      printf("FAIL muted float output: float input=%d fastpath=%d mute=%u widened=%u first mismatch=%u\n",
+            core_float, fastpath, mute, (unsigned)widened_samples, (unsigned)i);
+      failures++;
+   }
+   audio_driver_deinit();
+   audio_driver_set_core_float(false);
 }
 
 /* The integer front pair with a master gain, which now carries the batch
@@ -308,12 +344,15 @@ static ssize_t test_end(void *data, size_t len)
  * the bypass to change it - no mixer, no clamp, no ramp - the input is
  * narrowed where it lies, not copied into the frontend's float buffer
  * first. Inline, threaded, and into a driver's lent span; the output is
- * the source narrowed, bit for bit. With the resume ramp the copy stays:
- * the ramp needs a buffer to write. */
-static void float_core_s16_case(bool threaded, bool lend, bool fade)
+ * the source narrowed, bit for bit. A resume ramp writes to scratch
+ * and must leave the input untouched. */
+static void float_core_s16_case(bool threaded, bool lend, unsigned mute)
 {
    audio_driver_state_t *st = &audio_driver_st;
+   static audio_driver_state_t reference;
+   static float original[FRAMES * 2], finished[FRAMES * 2];
    static int16_t expect[FRAMES * 2];
+   bool fade = mute != 0;
    const char *what = fade ? "float core, s16 device, resume ramp"
          : lend ? "float core, s16 device, lent span"
          : threaded ? "float core, s16 device, threaded"
@@ -329,6 +368,12 @@ static void float_core_s16_case(bool threaded, bool lend, bool fade)
    setup(false, threaded, false, false, 1.0f);
    audio_driver_set_core_float(true);
    st->fade_in_frames = fade ? AUDIO_PAUSE_TAIL_FRAMES : 0;
+   st->pause_mute_frames = mute;
+   memcpy(original, source_f, sizeof(original));
+   memcpy(finished, original, sizeof(finished));
+   reference.fade_in_frames = st->fade_in_frames;
+   reference.pause_mute_frames = st->pause_mute_frames;
+   audio_driver_pause_track(&reference, finished, FRAMES, true);
    audio_driver_sample_batch_float(source_f, FRAMES);
    if (threaded)
       while (retro_spsc_read_avail(&st->pipe_ring))
@@ -337,16 +382,17 @@ static void float_core_s16_case(bool threaded, bool lend, bool fade)
             abort();
          audio_driver_pipeline_consume(st);
       }
-   __real_convert_float_to_s16(expect, source_f, FRAMES * 2);
-   for (i = fade ? AUDIO_PAUSE_TAIL_FRAMES * 2 : 0; i < FRAMES * 2; i++)
+   __real_convert_float_to_s16(expect, finished, FRAMES * 2);
+   for (i = 0; i < FRAMES * 2; i++)
       m += captured_i[i] != expect[i];
 
-   if (     captured_samples != FRAMES * 2 || m || !float_to_s16_calls
+   if (     captured_samples != FRAMES * 2 || m || (!!float_to_s16_calls != (mute < FRAMES))
          || !st->resampler_bypassed
          || (!fade && f2s_from_own)
          || (!fade && !threaded && f2s_last_in != source_f)
-         || (fade && !f2s_from_own)
-         || (fade && captured_i[2] == expect[2] && expect[2]))
+         || narrowed_samples != (FRAMES - MIN(mute, FRAMES)) * 2
+         || (fade && mute < FRAMES && !f2s_from_own)
+         || memcmp(original, source_f, sizeof(original)))
    {
       printf("FAIL %s: frames=%u mismatches=%u f->s16=%u bypassed=%d "
             "from_own=%d from_source=%d\n", what,
@@ -357,7 +403,7 @@ static void float_core_s16_case(bool threaded, bool lend, bool fade)
    }
    else
       printf("%s: %s\n", what, fade
-            ? "copied, for the ramp to write"
+            ? "ramped into scratch from the borrowed input"
             : "narrowed from the input where it lies");
    audio_driver_deinit();
    audio_driver_set_core_float(false);
@@ -406,6 +452,111 @@ static void staged_case(const char *what, bool rate_control, float volume,
    audio_driver_deinit();
 }
 
+static void pcm_resume_case(void)
+{
+   static audio_driver_state_t reference;
+   int16_t expected[FRAMES * 2], original[FRAMES * 2];
+   setup(false, false, false, true, 1.0f);
+   memcpy(original, source_i, sizeof(original));
+   memcpy(expected, source_i, sizeof(expected));
+   reference.fade_in_frames = audio_driver_st.fade_in_frames = 64;
+   reference.pause_mute_frames = audio_driver_st.pause_mute_frames = 17;
+   audio_driver_pause_track(&reference, expected, FRAMES, false);
+   counters_reset();
+   batch(false);
+   if (captured_samples != FRAMES * 2 || memcmp(captured_i, expected, sizeof(expected))
+         || memcmp(source_i, original, sizeof(original))
+         || s16_to_float_calls || float_to_s16_calls || !audio_driver_st.resampler_bypassed)
+   {
+      puts("FAIL: unity PCM resume output or source changed unexpectedly");
+      failures++;
+   }
+   audio_driver_deinit();
+}
+
+static void separate_pause_source_case(void)
+{
+   static audio_driver_state_t st;
+   int16_t input[32], original[32], expected[32], actual[32];
+   unsigned fade, mute, i;
+   for (i = 0; i < 32; i++)
+      original[i] = (int16_t)(i * 1703 - 24000);
+   for (fade = 0; fade <= 20; fade += 5)
+      for (mute = 0; mute <= 20; mute += 5)
+      {
+         memcpy(input, original, sizeof(input));
+         memcpy(expected, input, sizeof(input));
+         memset(actual, 0x55, sizeof(actual));
+         st.fade_in_frames = fade;
+         st.pause_mute_frames = mute;
+         audio_driver_pause_track(&st, expected, 16, false);
+         st.fade_in_frames = fade;
+         st.pause_mute_frames = mute;
+         audio_driver_pause_track_from(&st, input, actual, 16, false);
+         if (memcmp(input, original, sizeof(input))
+               || memcmp(actual, expected, sizeof(actual))
+               || st.fade_in_frames != (fade > 16 ? fade - 16 : 0)
+               || st.pause_mute_frames != (mute > 16 ? mute - 16 : 0))
+         {
+            printf("FAIL: separate PCM source fade=%u mute=%u\n", fade, mute);
+            failures++;
+         }
+      }
+}
+
+static void overlapping_fade_case(void)
+{
+   static audio_driver_state_t st;
+   int16_t input[32], expected[32];
+   unsigned i;
+   for (i = 0; i < 32; i++)
+      input[i] = (i & 1) ? -24000 : 16000;
+   memcpy(expected, input, sizeof(input));
+   st.fade_in_frames = 16;
+   audio_driver_pause_track(&st, expected, 16, false);
+   memset(expected, 0, 10 * 2 * sizeof(int16_t));
+
+   st.fade_in_frames = 16;
+   st.pause_mute_frames = 10;
+   audio_driver_pause_track(&st, input, 8, false);
+   audio_driver_pause_track(&st, input + 16, 8, false);
+   if (memcmp(input, expected, sizeof(input)) || st.fade_in_frames || st.pause_mute_frames)
+   {
+      puts("FAIL: resume ramp across fully and partly muted blocks");
+      failures++;
+   }
+}
+
+static void pause_history_case(bool is_float)
+{
+   static audio_driver_state_t st;
+   enum { frames = AUDIO_PAUSE_HIST_FRAMES + 3 };
+   static int16_t pcm[frames * 2];
+   static float fp[frames * 2];
+   unsigned i;
+   memset(&st, 0, sizeof(st));
+   st.pause_hist_pos = AUDIO_PAUSE_HIST_FRAMES - 5;
+   for (i = 0; i < frames * 2; i++)
+   {
+      pcm[i] = (int16_t)((int)i - frames);
+      fp[i] = pcm[i] / 32768.0f;
+   }
+   audio_driver_pause_track(&st, is_float ? (void*)fp : (void*)pcm, frames, is_float);
+   for (i = 0; i < AUDIO_PAUSE_HIST_FRAMES; i++)
+   {
+      unsigned pos = (AUDIO_PAUSE_HIST_FRAMES - 5 + i) % AUDIO_PAUSE_HIST_FRAMES;
+      if (memcmp(st.pause_hist + pos * 2, fp + (i + 3) * 2, 2 * sizeof(float)))
+         break;
+   }
+   if (i != AUDIO_PAUSE_HIST_FRAMES || st.pause_hist_pos != AUDIO_PAUSE_HIST_FRAMES - 5
+         || st.pause_hist_fill != AUDIO_PAUSE_HIST_FRAMES
+         || memcmp(st.last_out, fp + (frames - 1) * 2, sizeof(st.last_out)))
+   {
+      printf("FAIL: wrapped %s pause history\n", is_float ? "float" : "int16");
+      failures++;
+   }
+}
+
 int main(void)
 {
    size_t i;
@@ -423,9 +574,20 @@ int main(void)
       source_f[i] = (float)source_i[i] / 32768.0f;
    }
    identity_case(false, false);
+   pause_history_case(false);
+   pause_history_case(true);
+   pcm_resume_case();
+   separate_pause_source_case();
+   overlapping_fade_case();
    identity_case(true,  false);
    identity_case(false, true);
    float_device_case();
+   muted_float_device_case(false, false, 17);
+   muted_float_device_case(false, true, 17);
+   muted_float_device_case(true, false, 17);
+   muted_float_device_case(false, false, FRAMES + 3);
+   muted_float_device_case(false, true, FRAMES + 3);
+   muted_float_device_case(true, false, FRAMES + 3);
    staged_case("gain",         false, 0.5f, 0, true);
    integer_gain_case(0.5f);
    integer_gain_case(3.98f);
@@ -433,10 +595,14 @@ int main(void)
    synth_case(false, true,  false);
    synth_case(true,  false, true);
    synth_case(false, false, true);
-   float_core_s16_case(false, false, false);
-   float_core_s16_case(true,  false, false);
-   float_core_s16_case(false, true,  false);
-   float_core_s16_case(false, false, true);
+   float_core_s16_case(false, false, 0);
+   float_core_s16_case(true,  false, 0);
+   float_core_s16_case(false, true,  0);
+   float_core_s16_case(false, false, 17);
+   float_core_s16_case(false, true,  17);
+   float_core_s16_case(true,  false, 17);
+   float_core_s16_case(false, false, FRAMES);
+   float_core_s16_case(false, true,  FRAMES);
    staged_case("resume ramp",  false, 1.0f, 8, true);
    staged_case("rate control", true,  1.0f, 0, false);
    if (failures)

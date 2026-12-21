@@ -46,6 +46,7 @@ SOURCES := gfx_thumbnail_preview_test.c \
            $(REPO_ROOT)/gfx/gfx_media.c \
            stubs_retroarch.c music_player_stubs.c \
            $(REPO_ROOT)/libretro-common/audio/audio_mixer.c \
+           $(LIBRETRO_COMM_DIR)/audio/audio_mix.c \
            $(LIBRETRO_COMM_DIR)/audio/resampler/audio_resampler.c \
  $(LIBRETRO_COMM_DIR)/audio/resampler/audio_resampler_int16.c \
            $(LIBRETRO_COMM_DIR)/audio/resampler/drivers/sinc_resampler.c \
@@ -78,9 +79,18 @@ SOURCES := gfx_thumbnail_preview_test.c \
            $(LIBRETRO_COMM_DIR)/formats/vp8/rvp8.c \
            $(LIBRETRO_COMM_DIR)/formats/vp9/rvp9.c \
            $(LIBRETRO_COMM_DIR)/formats/webp/rwebp.c \
+           $(LIBRETRO_COMM_DIR)/formats/gif/rgif.c \
+           $(LIBRETRO_COMM_DIR)/formats/image/image_cms.c \
            $(LIBRETRO_COMM_DIR)/formats/webm/rwebm.c \
            $(LIBRETRO_COMM_DIR)/formats/webm/rwebm_video.c \
            $(LIBRETRO_COMM_DIR)/lists/string_list.c \
+           $(LIBRETRO_COMM_DIR)/lists/dir_list.c \
+           $(LIBRETRO_COMM_DIR)/file/retro_dirent.c \
+           $(LIBRETRO_COMM_DIR)/formats/image_texture_scale.c \
+           $(LIBRETRO_COMM_DIR)/gfx/scaler/pixconv.c \
+           $(LIBRETRO_COMM_DIR)/gfx/scaler/scaler.c \
+           $(LIBRETRO_COMM_DIR)/gfx/scaler/scaler_filter.c \
+           $(LIBRETRO_COMM_DIR)/gfx/scaler/scaler_int.c \
            $(LIBRETRO_COMM_DIR)/memmap/memmap.c \
            $(LIBRETRO_COMM_DIR)/memmap/memalign.c \
            $(LIBRETRO_COMM_DIR)/memory/mem_stats.c \
@@ -91,7 +101,7 @@ SOURCES := gfx_thumbnail_preview_test.c \
            $(LIBRETRO_COMM_DIR)/vfs/vfs_implementation.c
 
 CFLAGS  += -Wall -std=gnu99 -g1 -O1 \
-           -DHAVE_RMP4 -DHAVE_RWEBM -DHAVE_RAAC -DHAVE_ROPUS -DHAVE_RVORBIS -DHAVE_RFLAC -DHAVE_RH264 -DHAVE_RWEBP \
+           -DHAVE_RMP4 -DHAVE_RWEBM -DHAVE_RAAC -DHAVE_ROPUS -DHAVE_RVORBIS -DHAVE_RFLAC -DHAVE_RH264 -DHAVE_RWEBP -DHAVE_RGIF \
            -DHAVE_RVP9 -DHAVE_AUDIOMIXER \
            $(MMAP_DEF) -D_GNU_SOURCE -DMEMMAP_TEST_NO_RESERVE \
            -I. -I$(REPO_ROOT) -I$(LIBRETRO_COMM_DIR)/include
@@ -120,6 +130,7 @@ OBJS := $(call sample_objs,$(SOURCES:.c=.o))
 # walked off the committed head).
 DECODE_SOURCES := preview_audio_decode_test.c \
            $(REPO_ROOT)/libretro-common/audio/audio_mixer.c \
+           $(LIBRETRO_COMM_DIR)/audio/audio_mix.c \
            $(LIBRETRO_COMM_DIR)/audio/resampler/audio_resampler.c \
            $(LIBRETRO_COMM_DIR)/audio/resampler/audio_resampler_int16.c \
            $(LIBRETRO_COMM_DIR)/audio/resampler/drivers/sinc_resampler.c \
@@ -174,9 +185,11 @@ ANIM_WINDOW_SOURCES := preview_anim_window_test.c \
            $(LIBRETRO_COMM_DIR)/formats/image_texture.c $(LIBRETRO_COMM_DIR)/streams/image_texture_file.c \
            $(LIBRETRO_COMM_DIR)/formats/image_transfer.c \
            $(LIBRETRO_COMM_DIR)/formats/png/rpng.c \
+           $(LIBRETRO_COMM_DIR)/formats/image/image_cms.c \
            $(LIBRETRO_COMM_DIR)/formats/png/rpng_apng.c \
            $(LIBRETRO_COMM_DIR)/formats/vp8/rvp8.c \
            $(LIBRETRO_COMM_DIR)/formats/webp/rwebp.c \
+           $(LIBRETRO_COMM_DIR)/formats/gif/rgif.c \
            $(LIBRETRO_COMM_DIR)/formats/h264/rh264.c \
            $(LIBRETRO_COMM_DIR)/formats/h265/rh265.c \
            $(LIBRETRO_COMM_DIR)/formats/mp4/rmp4.c \
@@ -201,7 +214,7 @@ ANIM_WINDOW_SOURCES := preview_anim_window_test.c \
            $(LIBRETRO_COMM_DIR)/vfs/vfs_implementation.c
 
 ANIM_WINDOW_CFLAGS := -Wall -std=gnu99 -g1 -O1 \
-           -DHAVE_RPNG -DHAVE_RWEBP -DHAVE_RMP4 -DHAVE_RH264 -DHAVE_RWEBM -DRARCH_INTERNAL \
+           -DHAVE_RGIF -DHAVE_RPNG -DHAVE_RWEBP -DHAVE_RMP4 -DHAVE_RH264 -DHAVE_RWEBM -DRARCH_INTERNAL \
            $(MMAP_DEF) -D_GNU_SOURCE \
            -I$(REPO_ROOT) -I$(LIBRETRO_COMM_DIR)/include $(EXTRA_CFLAGS)
 ifneq ($(SANITIZER),)
@@ -327,8 +340,8 @@ FEED_IO_FLAGS := -DPREVIEW_COUNT_READS
 FEED_IO_LIBS := -Wl,--wrap=filestream_read -Wl,--wrap=filestream_read_at
 endif
 
-$(AUDIO_FEED_TARGET): $(AUDIO_FEED_SOURCES)
-	$(CC) -o $@ $(AUDIO_FEED_SOURCES) $(DECODE_CFLAGS_COMMON) -DHAVE_RWEBM -DHAVE_ROPUS -DHAVE_RVORBIS -DHAVE_RFLAC \
+$(AUDIO_FEED_TARGET): $(AUDIO_FEED_SOURCES) $(LIBRETRO_COMM_DIR)/formats/mp3/rmp3.c $(LIBRETRO_COMM_DIR)/formats/lpcm/rlpcm.c
+	$(CC) -o $@ $(filter %.c,$^) $(DECODE_CFLAGS_COMMON) -DHAVE_RMP3 -DHAVE_RLPCM -DHAVE_RWEBM -DHAVE_ROPUS -DHAVE_RVORBIS -DHAVE_RFLAC \
 	      -I$(REPO_ROOT) -I$(REPO_ROOT)/deps $(FEED_IO_FLAGS) $(LDFLAGS) $(FEED_IO_LIBS)
 
 $(AUDIO_FEED_THREADED_TARGET): $(AUDIO_FEED_SOURCES) $(THREADED_EXTRA)
@@ -371,6 +384,7 @@ BLIT_BANDS_SOURCES := preview_blit_bands_test.c \
 BENCH_SOURCES := preview_decode_bench.c $(filter-out preview_blit_bands_test.c,$(BLIT_BANDS_SOURCES)) \
                  $(LIBRETRO_COMM_DIR)/formats/image_transfer.c \
                  $(LIBRETRO_COMM_DIR)/formats/png/rpng.c \
+                 $(LIBRETRO_COMM_DIR)/formats/image/image_cms.c \
                  $(LIBRETRO_COMM_DIR)/formats/png/rpng_apng.c \
                  $(LIBRETRO_COMM_DIR)/encodings/encoding_deflate.c \
                  $(LIBRETRO_COMM_DIR)/encodings/encoding_crc32.c \
@@ -459,6 +473,10 @@ endif
 	./$(AUDIO_ORACLE_TARGET) fixtures/trailing_small.mp4 fixtures/trailing_large.mp4
 	./$(AUDIO_FEED_TARGET) fixtures/audio_large_packet.m4a
 	./$(AUDIO_FEED_TARGET) --prepared-only fixtures/audio_seek_gap.m4a
+	ffmpeg -v error -y -f lavfi -i sine=frequency=440:sample_rate=44100:duration=16 -ac 2 -c:a mp2 -b:a 96k -f mp4 fixtures/audio_seek_mp2.m4a
+	ffmpeg -v error -y -f lavfi -i sine=sample_rate=44100:duration=1 -ac 2 -c:a pcm_s24le fixtures/audio_in24.mov
+	./$(AUDIO_FEED_TARGET) --pcm-seek fixtures/audio_in24.mov
+	./$(AUDIO_FEED_TARGET) --mpeg-seek fixtures/audio_seek_mp2.m4a
 	./$(AUDIO_FEED_TARGET) --prepared-webm fixtures/audio_seek_opus_window.webm fixtures/audio_seek_vorbis_window.webm fixtures/audio_seek_flac_window.webm
 	./$(AUDIO_FEED_TARGET) --continuous-webm fixtures/audio_group_flac.webm
 	FRAMES=180 PACE_HZ=60 PACE_MAX_STALL_MS=500 NOAUDIO=1 ./$(TARGET) fixtures/bframes_h264.mp4 fixtures/bframes_hevc.mp4

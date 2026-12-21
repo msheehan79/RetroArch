@@ -42,6 +42,14 @@
  * decoder crafted or rewritten streams through its public interface and
  * reading off its return codes and output; none comes from its source. */
 
+/*
+ * What it implements: ATRAC3plus frame decoding for up to eight
+ * channels, tones, gain control and s16/float output.
+ *
+ * What it does not implement: encoding, extension channel blocks or the
+ * alternate tone amplitude mode rejected by the parser.
+ */
+
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -2116,6 +2124,17 @@ static bool r3p_frame(ratrac3p_t *d, const uint8_t *frame, size_t len)
 }
 
 /* ------------------------------------------------------------------ */
+
+int ratrac3p_decode_planes(ratrac3p_t *d, const uint8_t *frame, size_t len,
+      const float **planes)
+{
+   unsigned c;
+   if (!d || !planes || !r3p_frame(d, frame, len))
+      return -1;
+   for (c = 0; c < d->channels; c++)
+      planes[c] = d->pcm + c * RATRAC3P_SAMPLES;
+   return RATRAC3P_SAMPLES;
+}
 
 int ratrac3p_decode_float(ratrac3p_t *d, const uint8_t *frame, size_t len,
       float *out)

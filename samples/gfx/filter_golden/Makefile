@@ -13,7 +13,7 @@ SIMD_FILTERS := blargg_ntsc_snes dedither 2xbr pixel_art_aa 2xsai \
 C_TARGETS := $(addsuffix _c,$(addprefix golden_,$(SIMD_FILTERS)))
 TARGETS := $(addprefix golden_,$(FILTERS)) \
 	$(addprefix golden_blargg_ntsc_snes_,$(SNES_TV)) \
-	$(C_TARGETS)
+	$(C_TARGETS) handheld_pitch_test filter_loan_test
 SNES_NTSC := $(wildcard ../../../gfx/video_filters/snes_ntsc/*)
 
 CFLAGS  += -Wall -std=gnu99 -O2 -I../../../libretro-common/include \
@@ -28,6 +28,12 @@ ifneq ($(SANITIZER),)
 endif
 
 all: $(TARGETS)
+
+# Exercise padded RGB565 framebuffers in the software scalers.
+WIDE_PITCH_FILTERS := normal2x normal2x_width normal2x_height normal4x scanline2x \
+	grid2x grid3x grid4x gameboy3x gameboy4x dot_matrix_3x dot_matrix_4x \
+	upscale_1_5x upscale_1_66x_fast
+$(addprefix golden_,$(WIDE_PITCH_FILTERS)): CFLAGS += -DTEST_WIDE_PITCH
 
 golden_%: filter_golden_test.c golden_%.h ../../../gfx/video_filters/%.c
 	$(CC) $(CFLAGS) $(GOLDEN_FP_FLAGS) -DFILTER_C='"../../../gfx/video_filters/$*.c"' \
@@ -60,6 +66,16 @@ check: $(RUNS)
 
 $(RUNS): run_%: %
 	@$(RUNNER) ./$*
+
+filter_loan_test: filter_loan_test.c ../../../gfx/video_driver.h
+	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
+
+HANDHELD_SCALERS := picoscale_256x_320x240 upscale_256x_320x240 \
+	upscale_240x160_320x240 upscale_mix_240x160_320x240
+HANDHELD_SOURCES := $(addprefix ../../../gfx/video_filters/,$(addsuffix .c,$(HANDHELD_SCALERS)))
+
+handheld_pitch_test: handheld_pitch_test.c $(HANDHELD_SOURCES) ../../../gfx/video_filters/softfilter.h
+	$(CC) $(CFLAGS) -DRARCH_INTERNAL -o $@ $< $(HANDHELD_SOURCES) $(LDFLAGS)
 
 fp_contract_probe_test: fp_contract_probe_test.c
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)

@@ -23,6 +23,8 @@
 #include <retro_common_api.h>
 #include <retro_miscellaneous.h>
 
+#include <encodings/utf.h>
+#include <retro_inline.h>
 #include <lists/file_list.h>
 #include <lists/string_list.h>
 
@@ -48,6 +50,8 @@ RETRO_BEGIN_DECLS
    entry.entry_idx          = 0; \
    entry.idx                = 0; \
    entry.type               = 0; \
+   entry.dropdown_id        = MSG_UNKNOWN; \
+   entry.file_metadata      = false; \
    entry.setting_type       = 0; \
    entry.spacing            = 0; \
    entry.flags              = 0
@@ -105,12 +109,22 @@ typedef struct menu_ctx_list
 
 typedef struct menu_search_terms
 {
-   size_t size;
    /* The selection each term was entered at, restored when
     * that term is removed */
    size_t selection[MENU_SEARCH_FILTER_MAX_TERMS];
+   uint8_t size;
+   uint8_t term_bytes[MENU_SEARCH_FILTER_MAX_TERMS];
+   bool settings_scope;
    char terms[MENU_SEARCH_FILTER_MAX_TERMS][MENU_SEARCH_FILTER_MAX_LENGTH];
 } menu_search_terms_t;
+
+/* Record the byte count after clipping at a UTF-8 boundary. */
+static INLINE void menu_search_set_term(menu_search_terms_t *search,
+      size_t index, const char *term)
+{
+   search->term_bytes[index] = (uint8_t)utf8cpy(search->terms[index],
+         MENU_SEARCH_FILTER_MAX_LENGTH, term, MENU_SEARCH_FILTER_MAX_LENGTH);
+}
 
 typedef struct menu_entry
 {
@@ -121,6 +135,10 @@ typedef struct menu_entry
    enum msg_hash_enums enum_idx;
    uint8_t setting_type;
    uint8_t flags;
+   bool file_metadata;
+   uint8_t dropdown_count;
+   enum msg_hash_enums dropdown_id;
+   unsigned dropdown_value;
    char sublabel[MENU_LABEL_MAX_LENGTH];
    char path[NAME_MAX_LENGTH];
    char label[MENU_LABEL_MAX_LENGTH];
@@ -176,7 +194,13 @@ typedef struct menu_file_list_cbs
     * reads it from the top entry of the menu stack and nowhere else.
     * Freed by menu_entries_cbs_free(), which file_list_t dispatches to
     * through its actiondata_free hook. */
-   menu_search_terms_t *search;
+   /* Stack frames own search terms. File rows instead keep the compact
+    * display value of the sort key, never a pointer into a finished walk. */
+   union
+   {
+      menu_search_terms_t *search;
+      uint32_t file_value;
+   } data;
    enum msg_hash_enums enum_idx;
    /* When the generic sublabel handler is bound from the data map,
     * this carries the description enum to look up. */
@@ -184,10 +208,20 @@ typedef struct menu_file_list_cbs
    /* When the generic title handler is bound from the data map,
     * these carry the title enum and formatting variant. */
    enum msg_hash_enums title_enum;
-   uint8_t title_variant;
-   bool checked;
-   uint8_t file_extension_state; /* enum menu_file_browser_extension_state */
+   unsigned title_variant : 8;
+   unsigned checked : 1;
+   unsigned action_ok_full_path : 1;
+   unsigned file_unit : 4; /* 0 = stack/ordinary, 1 = date, 2..8 = B..EiB */
+   unsigned file_extension_state : 2; /* enum menu_file_browser_extension_state */
+   unsigned file_stem_len : 16; /* bytes in the immutable row path, 0 if uncached */
 } menu_file_list_cbs_t;
+
+/* Type in the active selection list, or zero for a missing row. */
+unsigned menu_entries_get_type(size_t index);
+
+#ifdef HAVE_LIBRETRODB
+bool menu_entries_explore_is_quick_menu(void);
+#endif
 
 size_t menu_entries_get_title(char *s, size_t len);
 
@@ -211,6 +245,19 @@ bool menu_entries_append(file_list_t *list,
       unsigned type, size_t directory_ptr, size_t entry_idx,
       rarch_setting_t *setting);
 
+/* Return the number of action rows appended (zero or one). */
+unsigned menu_entries_append_action(file_list_t *list,
+      enum msg_hash_enums value, const char *label, enum msg_hash_enums id);
+
+/* Return the number of information rows appended (zero or one). */
+unsigned menu_entries_append_info(file_list_t *list, const char *path,
+      enum msg_hash_enums id, size_t entry_idx);
+
+/* Select the new row only on success. Return zero or one added row. */
+unsigned menu_entries_append_dropdown(file_list_t *list,
+      const char *path, const char *label, enum msg_hash_enums id,
+      unsigned type, size_t directory_ptr, size_t entry_idx, bool selected);
+
 /* As menu_entries_append(), but a non-empty heap @path is handed to
  * the list rather than copied; on false it stays the caller's. */
 bool menu_entries_append_owned(file_list_t *list,
@@ -231,6 +278,10 @@ void menu_entries_cbs_free(void *actiondata);
 /* Convenience function: Appends list of current
  * search terms to specified string */
 void menu_entries_search_append_terms_string(char *s, size_t len);
+
+/* Accept the byte count from strlcpy or utf8cpy. A truncated
+ * strlcpy result leaves no room for search terms. */
+void menu_entries_search_append_terms_len(char *s, size_t len, size_t used);
 
 /* Searches current menu list for specified 'needle'
  * string. If string is found, returns true and sets
@@ -260,7 +311,23 @@ size_t menu_entries_restorable_selection(const file_list_t *list,
 void menu_entry_get(menu_entry_t *entry, size_t stack_idx,
       size_t i, void *userdata, bool use_representation);
 
-size_t menu_file_browser_stem_length(const char *path);
+/* Borrow a standard file badge and its column count. The standard
+ * parent row returns an empty badge. NULL requires the value callback. */
+const char *menu_cbs_get_file_badge(const struct item_file *item, unsigned *width);
+
+/* Resolve a live row and return its display path. This may borrow the
+ * list's string instead of filling entry->path. Consume before the next
+ * entry or list mutation. Actions and snapshots must use menu_entry_get. */
+const char *menu_entry_get_draw(menu_entry_t *entry, size_t i, file_list_t *list);
+
+void menu_entry_get_dropdown_preview(menu_entry_t *entry, size_t i, const file_list_t *list);
+
+/* Caption-only draw of a list whose paths are already display text.
+ * Borrows the live path unless PATH_ENABLED requests generated text.
+ * Consume before the next entry or list mutation, as with get_draw. */
+const char *menu_entry_get_caption(menu_entry_t *entry, size_t i, file_list_t *list);
+
+size_t menu_file_browser_stem_length(const char *path, menu_file_list_cbs_t *cbs);
 
 int menu_entry_action(
       menu_entry_t *entry, size_t i, enum menu_action action);

@@ -108,7 +108,7 @@ struct ct_anim_frame
 /* What animate() asks of the animation thread, which takes it whole. */
 struct ct_anim_req
 {
-   char *path;
+   /* The owned, NUL-terminated playback path follows the struct. */
    unsigned dims;
    uintptr_t tag;
    uint32_t bg;
@@ -168,14 +168,8 @@ struct companion_thumbs
     * delivered, oldest first. */
    struct ct_job *done_head, *done_tail;
 
-   /* The one animation, as the UI thread last asked for it. */
-   struct
-   {
-      char *path;
-      unsigned gen;           /* the animation that should be playing */
-   } anim;
-
 #ifdef HAVE_THREADS
+   unsigned anim_gen;     /* the animation the UI thread last requested */
    sthread_t *workers[4];
    unsigned nworkers;
 
@@ -193,7 +187,7 @@ struct companion_thumbs
    retro_atomic_int_t jobs_queued;   /* jobs in the lanes */
    retro_atomic_int_t inflight;      /* jobs a worker holds */
    retro_atomic_int_t done_n;        /* finished, not yet delivered */
-   retro_atomic_int_t anim_gen_now;  /* anim.gen */
+   retro_atomic_int_t anim_gen_now;  /* published anim_gen */
    retro_atomic_int_t anim_asked;    /* an animate() has ever been made */
 
    /* The request the animation thread has yet to take. */
@@ -298,6 +292,22 @@ static void *ct_slot_take(ct_slot_t *slot)
 }
 #define CT_SLOT_TAKE(p) ct_slot_take(p)
 #endif
+
+/* Cache entries, parked sessions and playback requests own their paths.
+ * Store the string directly after the record so its lifetime matches. */
+static void *ct_alloc_with_path(size_t record_size, const char *path, size_t len)
+{
+   char *record;
+   if (len >= (size_t)-1 - record_size)
+      return NULL;
+   record = (char*)malloc(record_size + len + 1);
+   if (record)
+   {
+      memcpy(record + record_size, path, len);
+      record[record_size + len] = '\0';
+   }
+   return record;
+}
 
 /* --- scaling (pure) ---------------------------------------------------- */
 
@@ -418,7 +428,7 @@ static void ct_row_bilinear(uint32_t *row, const uint32_t *ra,
    }
 }
 
-bool companion_thumbs_scale_into(uint32_t *buf, unsigned *col,
+static bool ct_scale_into(uint32_t *buf, unsigned **columns,
       const uint32_t *src, unsigned src_dims, unsigned dst_dims,
       uint32_t bg, bool src_rgba_order)
 {
@@ -430,7 +440,7 @@ bool companion_thumbs_scale_into(uint32_t *buf, unsigned *col,
    int dw      = (int)VIDEO_SCALE_W(dst_dims);
    int dh      = (int)VIDEO_SCALE_H(dst_dims);
 
-   if (!buf || !col || !src || !sw || !sh || !dw || !dh)
+   if (!buf || !src || !sw || !sh || !dw || !dh)
       return false;
 
    /* Fit: the relatively larger dimension fills the box. */
@@ -456,7 +466,15 @@ bool companion_thumbs_scale_into(uint32_t *buf, unsigned *col,
       /* Bilinear column taps (xa, xb, fx per output column), built
        * once a frame: they depend only on x, and a 64-bit divide per
        * output pixel was the bulk of the scale time. */
+      unsigned *col = *columns;
       int i;
+      if (!col)
+      {
+         col = (unsigned*)malloc((size_t)dw * 3 * sizeof(*col));
+         if (!col)
+            return false;
+         *columns = col;
+      }
       for (i = 0; i < fw; i++)
       {
          /* This column's centre in the source, in 1/256 px. */
@@ -513,7 +531,7 @@ bool companion_thumbs_scale_into(uint32_t *buf, unsigned *col,
             rb = (y0 + 1 < sh) ? ra + sw : ra;
             for (x = 0; x < ox; x++)
                row[x] = bg;
-            ct_row_bilinear(row + ox, ra, rb, col, fw, fy, opaque, bg,
+            ct_row_bilinear(row + ox, ra, rb, *columns, fw, fy, opaque, bg,
                   src_rgba_order);
             for (x = ox + fw; x < dw; x++)
                row[x] = bg;
@@ -555,6 +573,14 @@ bool companion_thumbs_scale_into(uint32_t *buf, unsigned *col,
    return true;
 }
 
+bool companion_thumbs_scale_into(uint32_t *buf, unsigned *col,
+      const uint32_t *src, unsigned src_dims, unsigned dst_dims,
+      uint32_t bg, bool src_rgba_order)
+{
+   return col && ct_scale_into(buf, &col, src, src_dims, dst_dims,
+         bg, src_rgba_order);
+}
+
 uint32_t *companion_thumbs_scale_ex(const uint32_t *src,
       unsigned src_dims, unsigned dst_dims, uint32_t bg,
       bool src_rgba_order)
@@ -562,10 +588,8 @@ uint32_t *companion_thumbs_scale_ex(const uint32_t *src,
    size_t    dw  = VIDEO_SCALE_W(dst_dims);
    uint32_t *buf = (uint32_t*)malloc(dw * VIDEO_SCALE_H(dst_dims)
          * sizeof(uint32_t));
-   unsigned *col = (unsigned*)malloc(dw * 3 * sizeof(unsigned));
-   if (     !buf || !col
-         || !companion_thumbs_scale_into(buf, col, src, src_dims,
-               dst_dims, bg, src_rgba_order))
+   unsigned *col = NULL;
+   if (!ct_scale_into(buf, &col, src, src_dims, dst_dims, bg, src_rgba_order))
    {
       free(buf);
       buf = NULL;
@@ -583,13 +607,13 @@ uint32_t *companion_thumbs_scale(const uint32_t *src,
 #ifdef HAVE_THREADS
 /* Does @path take the anim-first route - its still being the first
  * frame of a preview session that the animation then continues?  A
- * video always; a WEBP or PNG when its head says it animates (32
+ * video or GIF always; a WEBP or PNG when its head says it animates (32
  * bytes / 4 KiB read); anything else never. Only the decode threads
  * ask: poll() decodes stills alone. */
 static int ct_anim_first(const char *path)
 {
    enum image_type_enum type = image_texture_get_type(path);
-   if (type == IMAGE_TYPE_WEBM || type == IMAGE_TYPE_MP4)
+   if (type == IMAGE_TYPE_WEBM || type == IMAGE_TYPE_MP4 || type == IMAGE_TYPE_GIF)
       return 1;
    if (type == IMAGE_TYPE_WEBP || type == IMAGE_TYPE_PNG)
       return gfx_anim_preview_probe(path) == 1;
@@ -603,7 +627,6 @@ static void ct_parked_free(struct ct_parked *pk)
    if (!pk)
       return;
    gfx_anim_preview_close(pk->sess);
-   free(pk->path);
    free(pk);
 }
 #endif
@@ -762,16 +785,16 @@ static uint32_t *ct_decode_video_still(companion_thumbs_t *t,
    if (     t && job && !ct_quitting(t)
          && retro_atomic_load_acquire_int(&job->anim) > 0)
    {
-      struct ct_parked *pk = (struct ct_parked*)malloc(sizeof(*pk));
-      if (pk && (pk->path = strldup(path, strlen(path) + 1)))
+      struct ct_parked *pk = (struct ct_parked*)ct_alloc_with_path(
+            sizeof(*pk), path, strlen(path));
+      if (pk)
       {
+         pk->path = (char*)(pk + 1);
          pk->sess = sess;
          sess     = NULL;
          ct_parked_free((struct ct_parked*)
                retro_atomic_exchange_ptr(&t->parked, pk));
       }
-      else
-         free(pk);
    }
 #else
    (void)t;
@@ -820,9 +843,24 @@ static uint32_t *ct_decode(companion_thumbs_t *t, struct ct_job *job,
       req.want_10bit      = false;
       req.want_fp16       = false;
       req.want_compressed = false;
+      req.jpeg_thumbnail  = true;
       if (!image_texture_load_request_sink_ex(&img, path, &req,
                should_abort, ud, cap, &image_texture_downscale_sink))
          return NULL;
+      if (img.pixels && img.width == VIDEO_SCALE_W(dims)
+            && img.height == VIDEO_SCALE_H(dims))
+      {
+         /* At 1:1 the bilinear weights are zero. Keep the scaler's
+          * straight-alpha rounding and background blend in place. */
+         size_t i, count = (size_t)img.width * img.height;
+         bits = img.pixels;
+         img.pixels = NULL;
+         for (i = 0; i < count; i++)
+            if ((bits[i] >> 24) != 0xff)
+               bits[i] = ct_over(ct_unpremul(ct_premul(bits[i])), bg);
+         image_texture_free(&img);
+         return bits;
+      }
       image_texture_scale(&img, 0, cap);
    }
    {
@@ -888,19 +926,11 @@ static struct ct_entry *ct_insert(companion_thumbs_t *t, const char *path,
    size_t k;
    if (t->ht_count * 2 >= t->ht_size && !ct_grow(t))
       return NULL;
-   e = (struct ct_entry*)calloc(1, sizeof(*e));
+   e = (struct ct_entry*)ct_alloc_with_path(sizeof(*e), path, strlen(path));
    if (!e)
       return NULL;
-   /* strldup(s, n) copies n - 1 characters (a buffer size, strlcpy
-    * style): pass the length plus one. Declared for any -std, unlike
-    * strdup under -ansi, where the implicit int would truncate the
-    * pointer on 64-bit. */
-   e->path = strldup(path, strlen(path) + 1);
-   if (!e->path)
-   {
-      free(e);
-      return NULL;
-   }
+   memset(e, 0, sizeof(*e));
+   e->path = (char*)(e + 1);
    e->dims  = dims;
    k        = ct_hash(path, dims) & (t->ht_size - 1);
    e->chain = t->ht[k];
@@ -946,7 +976,6 @@ static void ct_lru_push_front(companion_thumbs_t *t, struct ct_entry *e)
 static void ct_entry_free(companion_thumbs_t *t, struct ct_entry *e)
 {
    ct_unlink_ht(t, e);
-   free(e->path);
    free(e->bits);
    free(e);
 }
@@ -1255,6 +1284,7 @@ struct ct_play
    companion_thumbs_t *t;
    gfx_anim_preview_t *sess;
    const char *path;
+   unsigned initialized_slots;
    uintptr_t tag;
    unsigned *col;         /* the scale's column taps, made once a clip */
    /* A clip larger than the cell, from a stream that gives its 8-bit
@@ -1302,8 +1332,7 @@ static enum video_player_present ct_play_present(void *user,
    struct ct_anim_frame *fr = (struct ct_anim_frame*)
       retro_triple_buffer_back(&pl->t->anim_tb);
 
-   if (     !pl->col
-         || (!pl->ct_downscale_src_dims && (!pl->sess->dims || !frame->pixels)))
+   if (!pl->ct_downscale_src_dims && (!pl->sess->dims || !frame->pixels))
       return VIDEO_PLAYER_PRESENT_FAILED;
    /* Scaled into the slot's own buffer: a slot keeps its buffer from
     * frame to frame and clip to clip, and gets a new one only when the
@@ -1322,12 +1351,21 @@ static enum video_player_present ct_play_present(void *user,
       ct_scale_planes_into(fr->bits, pl->dims, pl->bg, frame->planar,
             pl->ct_downscale_yuv, pl->ct_downscale_src_dims, frame->yuv,
             pl->ct_downscale_scratch);
-   else if (!companion_thumbs_scale_into(fr->bits, pl->col, frame->pixels,
+   else if (!ct_scale_into(fr->bits, &pl->col, frame->pixels,
             pl->sess->dims, pl->dims, pl->bg, !frame->native))
       return VIDEO_PLAYER_PRESENT_FAILED;
-   fr->gen  = pl->gen;
-   fr->tag  = pl->tag;
-   strlcpy(fr->path, pl->path, sizeof(fr->path));
+   /* The path, generation and tag stay fixed for this clip. Initialize
+    * each slot while the producer owns it, before publishing it. */
+   {
+      unsigned slot = 1u << (fr - pl->t->anim_frames);
+      if (!(pl->initialized_slots & slot))
+      {
+         strlcpy(fr->path, pl->path, sizeof(fr->path));
+         fr->gen = pl->gen;
+         fr->tag = pl->tag;
+         pl->initialized_slots |= slot;
+      }
+   }
    retro_triple_buffer_publish(&pl->t->anim_tb);
    return VIDEO_PLAYER_PRESENT_DONE;
 }
@@ -1343,17 +1381,22 @@ static enum video_player_present ct_play_present(void *user,
  * due - until superseded or quit. The session is published
  * (t->anim_sess) so the UI thread can start and feed the preview audio
  * through the mixer on its own ticks. */
+static void ct_anim_release_still(struct ct_job *still)
+{
+   if (still)
+   {
+      retro_atomic_fetch_add_int(&still->anim, -1);
+      ct_job_release(still);
+   }
+}
+
 static void ct_anim_req_free(struct ct_anim_req *req)
 {
-   if (!req)
-      return;
-   if (req->still)
+   if (req)
    {
-      retro_atomic_fetch_add_int(&req->still->anim, -1);
-      ct_job_release(req->still);
+      ct_anim_release_still(req->still);
+      free(req);
    }
-   free(req->path);
-   free(req);
 }
 
 /* The parked session if it is @path's; one for another file goes back
@@ -1373,7 +1416,6 @@ static gfx_anim_preview_t *ct_parked_take(companion_thumbs_t *t,
       return NULL;
    }
    sess = pk->sess;
-   free(pk->path);
    free(pk);
    return sess;
 }
@@ -1383,7 +1425,7 @@ static void ct_anim_thread(void *ud)
    companion_thumbs_t *t = (companion_thumbs_t*)ud;
    for (;;)
    {
-      char path[PATH_MAX_LENGTH];
+      const char *path;
       unsigned dims;
       uintptr_t tag;
       uint32_t bg;
@@ -1414,7 +1456,7 @@ static void ct_anim_thread(void *ud)
                retro_atomic_exchange_ptr(&t->anim_req, NULL)))
          continue;
 
-      strlcpy(path, req->path, sizeof(path));
+      path = (const char*)(req + 1);
       dims = req->dims;
       tag  = req->tag;
       bg   = req->bg;
@@ -1450,17 +1492,18 @@ static void ct_anim_thread(void *ud)
                retro_eventcount_commit_wait(&t->anim_ec, key);
          }
       }
-      ct_anim_req_free(req);
+      ct_anim_release_still(req->still);
+      req->still = NULL;
 
       /* -1: no still-decode verdict to offer; the module probes the
        * PNG head itself. NULL: a still, or not admitted. */
       if (!sess && (ct_anim_stale(t, gen)
                || !(sess = gfx_anim_preview_open(path, -1))))
-         continue;
+         goto request_done;
       if (ct_anim_stale(t, gen))
       {
          gfx_anim_preview_close(sess);
-         continue;
+         goto request_done;
       }
       /* the UI thread may start the audio */
       retro_atomic_store_release_int(&t->anim_sess_gen, (int)gen);
@@ -1469,12 +1512,12 @@ static void ct_anim_thread(void *ud)
       pl.t            = t;
       pl.sess         = sess;
       pl.path         = path;
+      pl.initialized_slots = 0;
       pl.tag          = tag;
       pl.dims         = dims;
       pl.gen          = gen;
       pl.bg           = bg;
-      pl.col          = (unsigned*)malloc((size_t)VIDEO_SCALE_W(dims)
-            * 3 * sizeof(unsigned));
+      pl.col          = NULL;
       pl.ct_downscale_yuv      = NULL;
       pl.ct_downscale_scratch  = NULL;
       pl.ct_downscale_src_dims = 0;
@@ -1553,6 +1596,8 @@ static void ct_anim_thread(void *ud)
        * closing. */
       ct_sess_retire(t);
       gfx_anim_preview_close(sess);   /* audio too */
+request_done:
+      free(req);
    }
 }
 
@@ -1584,6 +1629,7 @@ void companion_thumbs_animate(companion_thumbs_t *t, const char *path,
 #ifdef HAVE_THREADS
    struct ct_anim_req *req;
    struct ct_entry    *e;
+   size_t path_len;
 #endif
    if (     !t || string_is_empty(path)
          || !VIDEO_SCALE_W(dims) || !VIDEO_SCALE_H(dims))
@@ -1591,23 +1637,20 @@ void companion_thumbs_animate(companion_thumbs_t *t, const char *path,
 #ifdef HAVE_THREADS
    if (!t->ecs_inited)
       return;
-   if (!(req = (struct ct_anim_req*)calloc(1, sizeof(*req))))
+   path_len = strlen(path);
+   if (path_len >= PATH_MAX_LENGTH)
+      path_len = PATH_MAX_LENGTH - 1;
+   if (!(req = (struct ct_anim_req*)ct_alloc_with_path(sizeof(*req), path, path_len)))
       return;
-   if (!(req->path = strldup(path, strlen(path) + 1)))
-   {
-      free(req);
-      return;
-   }
+   req->still = NULL;
    ct_sess_audio_stop(t); /* the previous one, now */
    /* A session parked for the previous path is nobody's now. */
    ct_parked_drop(t, path);
-   free(t->anim.path);
-   t->anim.path = strldup(path, strlen(path) + 1);
-   t->anim.gen++;
+   t->anim_gen++;
    req->dims    = dims;
    req->tag     = tag;
    req->bg      = bg;
-   req->gen     = t->anim.gen;
+   req->gen     = t->anim_gen;
    /* Its still, if one is on its way: the animation waits for it. */
    if ((e = ct_find(t, path, dims)) && e->queued && e->job)
    {
@@ -1615,7 +1658,7 @@ void companion_thumbs_animate(companion_thumbs_t *t, const char *path,
       retro_atomic_fetch_add_int(&req->still->refs, 1);
       retro_atomic_fetch_add_int(&req->still->anim, 1);
    }
-   retro_atomic_store_release_int(&t->anim_gen_now, (int)t->anim.gen);
+   retro_atomic_store_release_int(&t->anim_gen_now, (int)t->anim_gen);
    retro_atomic_store_release_int(&t->anim_asked, 1);
    ct_anim_req_free((struct ct_anim_req*)
          retro_atomic_exchange_ptr(&t->anim_req, req));
@@ -1634,8 +1677,8 @@ void companion_thumbs_animate_stop(companion_thumbs_t *t)
 #ifdef HAVE_THREADS
    if (!t->ecs_inited)
       return;
-   t->anim.gen++;
-   retro_atomic_store_release_int(&t->anim_gen_now, (int)t->anim.gen);
+   t->anim_gen++;
+   retro_atomic_store_release_int(&t->anim_gen_now, (int)t->anim_gen);
    ct_anim_req_free((struct ct_anim_req*)
          retro_atomic_exchange_ptr(&t->anim_req, NULL));
    ct_parked_drop(t, NULL);
@@ -1763,14 +1806,12 @@ void companion_thumbs_free(companion_thumbs_t *t)
       retro_eventcount_free(&t->work_ec);
    }
 #endif
-   free(t->anim.path);
    for (i = 0; i < t->ht_size; i++)
    {
       struct ct_entry *e = t->ht[i];
       while (e)
       {
          struct ct_entry *next = e->chain;
-         free(e->path);
          free(e->bits);
          free(e);
          e = next;

@@ -227,7 +227,6 @@ static int font_message_width(void *data, const char *msg, size_t len,
 static const struct font_glyph *font_get_glyph(void *data, uint32_t code)
 {
    static struct font_glyph narrow, wide;
-   (void)data;
    const harness_face_t *face = (const harness_face_t*)data;
    narrow.advance_x = (int)(face->size * 0.5f);
    narrow.dims      = VIDEO_SCALE_PACK(narrow.advance_x, face->size);
@@ -1674,6 +1673,100 @@ static void rgui_redraw_lane(void)
    n = rgui_uploads(10, true);
    CHECK(n == 1, "the box coming up uploaded %u frame(s) of 10, want 1",
          n);
+
+   menu_st->legend_pointer = true;
+   n = rgui_uploads(10, true);
+   CHECK(n == 1, "hiding legends for pointer input uploaded %u frames", n);
+   menu_st->legend_pointer = false;
+   menu_st->legend_keyboard = true;
+   n = rgui_uploads(10, true);
+   CHECK(n == 1, "keyboard legends uploaded %u frames", n);
+   menu_st->legend_keyboard = false;
+   menu_st->legend_pad = 0;
+   menu_st->legend_profile = 1;
+   menu_st->legend_family = MENU_BUTTONS_PLAYSTATION;
+   n = rgui_uploads(10, true);
+   CHECK(n == 1, "controller legends uploaded %u frames", n);
+   menu_st->legend_family = MENU_BUTTONS_XBOX;
+   n = rgui_uploads(10, true);
+   CHECK(n == 1, "replacing a controller uploaded %u frames", n);
+   config_get_ptr()->bools.input_menu_swap_ok_cancel_buttons =
+         !config_get_ptr()->bools.input_menu_swap_ok_cancel_buttons;
+   n = rgui_uploads(10, true);
+   CHECK(n == 1, "swapping the two legends uploaded %u frames", n);
+
+   /* User zero is playing on physical slot one. Only those two
+    * binding rows can supply this controller's legends. */
+   menu_st->legend_pad = 1;
+   menu_st->legend_profile = 2;
+   rgui_uploads(1, true);
+   {
+      unsigned id = RETRO_DEVICE_ID_JOYPAD_A;
+      unsigned key = input_config_bind(1, id)->joykey;
+      unsigned other = input_autoconf_bind(0, id)->joykey;
+      unsigned active = input_autoconf_bind(1, id)->joykey;
+      bool unified = config_get_ptr()->bools.menu_unified_controls;
+      input_config_bind_edit(1, id)->joykey = 23;
+      input_autoconf_bind_edit(0, id)->joykey = 24;
+      n = rgui_uploads(10, true);
+      CHECK(!n, "unrelated binding rows uploaded %u frames", n);
+      input_config_bind_edit(1, id)->joykey = key;
+      input_autoconf_bind_edit(0, id)->joykey = other;
+      input_autoconf_bind_edit(1, id)->joykey = 25;
+      n = rgui_uploads(10, true);
+      CHECK(n == 1, "active profile edit uploaded %u frames", n);
+      config_get_ptr()->bools.menu_unified_controls = true;
+      menu_st->legend_keyboard = true;
+      rgui_uploads(1, true);
+      input_autoconf_bind_edit(1, id)->joykey = active;
+      n = rgui_uploads(10, true);
+      CHECK(!n, "a pad profile edit uploaded %u keyboard frames", n);
+      menu_st->legend_pad = MAX_USERS;
+      menu_st->legend_profile = MAX_USERS + 1;
+      menu_st->legend_family = MENU_BUTTONS_AUTO;
+      menu_st->legend_generation++;
+      n = rgui_uploads(10, true);
+      CHECK(!n, "unplugging a pad uploaded %u keyboard frames", n);
+      menu_st->legend_pad = 1;
+      menu_st->legend_profile = 2;
+      menu_st->legend_family = MENU_BUTTONS_XBOX;
+      menu_st->legend_generation++;
+      n = rgui_uploads(10, true);
+      CHECK(!n, "reconnecting a pad uploaded %u keyboard frames", n);
+      menu_st->legend_port = 1;
+      n = rgui_uploads(10, true);
+      CHECK(n == 1, "changing unified keyboard user uploaded %u frames", n);
+      config_get_ptr()->bools.menu_unified_controls = false;
+      rgui_uploads(1, true);
+      menu_st->legend_port = 0;
+      n = rgui_uploads(10, true);
+      CHECK(!n, "changing user uploaded %u fixed shortcut frames", n);
+      menu_st->legend_keyboard = false;
+      config_get_ptr()->bools.menu_unified_controls = unified;
+   }
+   menu_st->legend_pad = 0;
+   menu_st->legend_profile = 1;
+   rgui_uploads(1, true);
+
+   {
+      struct retro_keybind *bind = input_config_bind_edit(0, RETRO_DEVICE_ID_JOYPAD_A);
+      unsigned saved = bind->joykey;
+      struct input_bind_label names = {0};
+      bind->joykey = 27;
+      n = rgui_uploads(10, true);
+      CHECK(n == 1, "a remapped button uploaded %u frames", n);
+      /* These distinct button names have the same DJB2 value. */
+      names.joykey = strdup("Aa");
+      input_config_bind_names_take(0, RETRO_DEVICE_ID_JOYPAD_A, &names);
+      n = rgui_uploads(10, true);
+      CHECK(n == 1, "naming a button uploaded %u frames", n);
+      names.joykey = strdup("B@");
+      input_config_bind_names_take(0, RETRO_DEVICE_ID_JOYPAD_A, &names);
+      n = rgui_uploads(10, true);
+      CHECK(n == 1, "renaming a button uploaded %u frames", n);
+      input_config_bind_names_drop(0, RETRO_DEVICE_ID_JOYPAD_A);
+      input_config_bind_edit(0, RETRO_DEVICE_ID_JOYPAD_A)->joykey = saved;
+   }
 
    /* A newer box in its place, with named buttons, the first lit:
     * what the Security Warning raises. Left and Right move the light. */

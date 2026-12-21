@@ -47,6 +47,16 @@ static void render(struct menu_state *menu_st)
       menu_media_controls_frame(&((pix16_t*)menu_st->userdata)->media);
    if (config_get_ptr()->bools.audio_enable) audio_driver_menu_sample(false);
 }
+
+static bool media_current_target(struct menu_state *menu_st,
+      gfx_media_target_t *target)
+{
+   pix16_t *pix = (pix16_t*)menu_st->userdata;
+   *target = pix->media.controls.target;
+   return target->user && target->state;
+}
+
+#include "framebuffer_test.h"
 #include "pointer_test.h"
 #include "keyboard_hotkeys_test.h"
 #include "../texture_media/native_media_capture.h"
@@ -63,6 +73,48 @@ static int test_release(test_viewer_t *pix, unsigned x, unsigned y)
          MENU_INPUT_GESTURE_TAP, NULL, NULL, 0);
 }
 #include "../texture_media/external_settings_test.h"
+/* The archive fixture starts with an image, a movie and a nested image.
+ * Exercise the browser before the navigation test opens the viewer. */
+static void pix16_archive_draw(struct menu_state *menu_st)
+{
+   static bool checked;
+   pix16_t *pix = (pix16_t*)menu_st->userdata;
+   if (!checked)
+   {
+      unsigned row, i;
+      checked = true;
+      config_get_ptr()->bools.menu_pix16_screen_asked = true;
+      pix->screen_asked = true;
+      pix->screen_prompt = false;
+      pix->boot_active = false;
+      pix->flags &= ~PIX16_FLAG_BOOT_PENDING;
+      for (row = 0; row <= 2; row++)
+      {
+         menu_st->selection_ptr = row;
+         pix->flags |= PIX16_FLAG_FORCE_REDRAW;
+         render(menu_st);
+         if (row == 1)
+         {
+            CHECK("archive movie clears the image preview", !pix->preview);
+            continue;
+         }
+         for (i = 0; i < 1000; i++)
+         {
+            task_queue_check();
+            render(menu_st);
+            if (pix->preview && (pix->preview->image || pix->preview->ready))
+               break;
+            retro_sleep(1);
+         }
+         CHECK("archive image preview before opening", i < 1000 && !pix->media_active
+               && path_contains_compressed_file(pix->preview->path));
+      }
+      menu_st->selection_ptr = 0;
+      pix->flags |= PIX16_FLAG_FORCE_REDRAW;
+   }
+   render(menu_st);
+}
+
 static uint32_t pix16_archive_picture(struct menu_state *menu_st)
 {
    uint32_t hash = 0;
@@ -108,6 +160,8 @@ int main(int argc, char **argv)
    char directory[DIR_MAX_LENGTH];
    char *args[5];
    bool image, music;
+   unsigned preview_dims = 0;
+   uintptr_t still = 0;
    unsigned tick;
    setvbuf(stdout, NULL, _IONBF, 0);
    if (argc != 3) return 2;
@@ -144,11 +198,13 @@ int main(int argc, char **argv)
    if (getenv("MEDIA_TEST_PIX16_POINTER"))
    {
       pix16_pointer_test(menu_st, argv[1]);
+      if (!native_gpu)
+         pix16_test_pause_loan(pix);
       goto done;
    }
    if (getenv("MEDIA_TEST_ARCHIVE_IMAGES"))
    {
-      CHECK("ZIP image navigation", media_archive_images(menu_st, argv[1], render, pix16_archive_picture));
+      CHECK("ZIP image navigation", media_archive_images(menu_st, argv[1], pix16_archive_draw, pix16_archive_picture));
       goto done;
    }
    config_get_ptr()->uints.gfx_thumbnails = 0;
@@ -166,6 +222,17 @@ int main(int argc, char **argv)
       menu_dirwalk_cancel();
       file_list_clear(list); file_list_clear(stack);
       fill_pathname_basedir(directory, argv[1], sizeof(directory));
+      CHECK("bitmap menu defers the display font and icons",
+            !retro_atomic_load_acquire_int(&pix->media_resources_tried)
+            && !pix->media.icons[MEDIA_ICON_PLAY]);
+      if (getenv("MEDIA_TEST_BROWSER_IMAGE"))
+      {
+         CHECK("browser parent", menu_entries_append(stack, "", MENU_ENUM_LABEL_MAIN_MENU_STR,
+                  MENU_ENUM_LABEL_MAIN_MENU, FILE_TYPE_DIRECTORY, 0, 0, NULL));
+         list->browser_sortable = true;
+         config_get_ptr()->uints.menu_file_browser_view = MENU_FILE_BROWSER_VIEW_LIST;
+         config_get_ptr()->bools.menu_file_browser_list_autoplay = false;
+      }
       CHECK("browser stack", menu_entries_append(stack, directory, MENU_ENUM_LABEL_FAVORITES_STR,
                MENU_ENUM_LABEL_FAVORITES, FILE_TYPE_DIRECTORY, 0, 0, NULL));
       CHECK("media row", file_list_append(list, path_basename(argv[1]), "",
@@ -175,11 +242,58 @@ int main(int argc, char **argv)
                   music ? FILE_TYPE_MUSIC : image ? FILE_TYPE_IMAGEVIEWER : FILE_TYPE_MOVIE, 0, 0));
       menu_st->flags &= ~MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
       menu_st->selection_ptr = 0; MENU_ENTRY_INITIALIZE(entry);
+      if (getenv("MEDIA_TEST_BROWSER_IMAGE"))
+      {
+         /* Keep the synthetic browser stack across its first render,
+          * as in pix16_archive_draw(). */
+         config_get_ptr()->bools.menu_pix16_screen_asked = true;
+         pix->screen_asked = true;
+         pix->screen_prompt = false;
+         pix->boot_active = false;
+         pix->flags &= ~PIX16_FLAG_BOOT_PENDING;
+         render(menu_st);
+         CHECK("browser requested the display font",
+               retro_atomic_load_acquire_int(&pix->media_resources_tried));
+         if (native_gpu && !pix->fmt_565 && disp_get_ptr()->dispctx
+               && disp_get_ptr()->dispctx->draw)
+         {
+            uint32_t hash;
+            for (tick = 0; tick < 5000 && !(pix->preview && pix->preview->ready); tick++)
+            {
+               task_queue_check();
+               render(menu_st);
+               retro_sleep(1);
+            }
+            preview_dims = pix16_poster.dims;
+            CHECK("initial browser poster is ready", preview_dims && pix16_poster.texture);
+            if (getenv("MEDIA_TEST_CAPTURE_DIR"))
+            {
+               /* Let the menu opening transition finish before readback. */
+               retro_time_t end = cpu_features_get_time_usec() + 500000;
+               while (cpu_features_get_time_usec() < end)
+               {
+                  render(menu_st);
+                  retro_sleep(5);
+               }
+               media_native_capture(&hash, 2);
+            }
+         }
+      }
       CHECK("OK opens the viewer", pix16_menu_entry_action(pix, &entry, 0, MENU_ACTION_OK) == MENU_ACTION_NOOP && pix->media_active);
    }
    CHECK("real media reaches pix16", ready(menu_st));
+   CHECK("viewer requested the display font and icons",
+         retro_atomic_load_acquire_int(&pix->media_resources_tried)
+         && pix->media.icons[MEDIA_ICON_PLAY]);
    if (failures) goto done;
    CHECK("shared controls own the session", image || pix->media.controls.target.user == &pix->media_image);
+   if (getenv("MEDIA_TEST_WINDOW_TOGGLE"))
+   {
+      CHECK("window fullscreen toggles retain seeking and updating pixels",
+            native_gpu && media_native_window_toggle(menu_st, render,
+               media_current_target));
+      goto done;
+   }
    if (getenv("MEDIA_TEST_HW_DECODE"))
    {
       gfx_surface_t *surface = (gfx_surface_t*)pix->media_image.anim_surface;
@@ -292,9 +406,29 @@ int main(int argc, char **argv)
       CHECK("context reset restores pause", gfx_thumbnail_get_playback_state(&pix->media_image,
                menu_st->current_time_us, &state) && state.paused);
    }
+   if (native_gpu && getenv("MEDIA_TEST_BROWSER_IMAGE") && !pix->fmt_565
+         && disp_get_ptr()->dispctx && disp_get_ptr()->dispctx->draw)
+   {
+      uint32_t hash;
+      CHECK("initial preview matches viewer resolution", preview_dims == pix->media_image.dims);
+      still = pix->media_image.texture;
+      CHECK("viewer has a still texture", still != 0);
+      if (getenv("MEDIA_TEST_CAPTURE_DIR"))
+         media_native_capture(&hash, 0);
+   }
    CHECK("Back dismisses viewer", pix16_menu_entry_action(pix, &entry, menu_st->selection_ptr, MENU_ACTION_CANCEL) == MENU_ACTION_NOOP && !pix->media_active);
    CHECK("hidden media is retired", !pix->media_image.anim_player && !pix->media_image.music_player);
    render(menu_st);
+   if (still)
+   {
+      uint32_t hash;
+      CHECK("first browser frame reuses the viewer texture without autoplay",
+            pix->preview && pix->preview->ready && !pix->preview->due
+            && pix->preview->box.w && pix16_poster.texture == still
+            && !pix->media_image.texture);
+      if (getenv("MEDIA_TEST_CAPTURE_DIR"))
+         media_native_capture(&hash, 1);
+   }
 done:
    if (old_poke) { gfx_thumbnail_anim_worker_deinit(); video->poke = old_poke; }
    main_exit(NULL);

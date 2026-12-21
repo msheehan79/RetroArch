@@ -69,6 +69,26 @@ const char *input_config_bind_map_get_desc(unsigned index)
    return "";
 }
 
+/* Capture uses the selected pad's automatic binds. This fixture has
+ * no custom labels for either the user or the pad. */
+static const struct input_bind_label capture_empty_label = { NULL, NULL };
+
+const struct retro_keybind *input_config_get_bind_auto(unsigned port, unsigned id)
+{
+   unsigned pad = settings.uints.input_joypad_index[port];
+   return pad < MAX_USERS ? &input_autoconf_binds[pad][id] : NULL;
+}
+
+const struct input_bind_label *input_config_bind_names(unsigned user, unsigned id)
+{
+   return &capture_empty_label;
+}
+
+const struct input_bind_label *input_autoconf_bind_names(unsigned port, unsigned id)
+{
+   return &capture_empty_label;
+}
+
 size_t input_config_get_bind_string(void *settings_data,
       char *s, const struct retro_keybind *bind,
       const struct retro_keybind *auto_bind,
@@ -382,6 +402,9 @@ static void test_hotkey_sharer(void)
    settings.uints.input_remap_ports[1]  = 0;
 
    CHECK(bind_start(0, id));
+   /* The lower-numbered sharer wins a simultaneous press. The
+    * keyboard is checked only when the user's own slot is reached. */
+   driver_key = RETROK_x;
    pad_buttons[0] = 1 << 5;
    CHECK(bind_step());
    input_config_plays_as_hotkey(0, id, &key, &axis);
@@ -390,11 +413,21 @@ static void test_hotkey_sharer(void)
    CHECK(key == NO_BTN);
    CHECK(binds[0][id].joykey == NO_BTN);
 
+   CHECK(RETRO_KEYBIND_KEY(&binds[0][id]) != RETROK_x);
+   driver_key = 0;
    pad_buttons[0] = 0;
    CHECK(bind_start(0, id));
    pad_buttons[1] = 1 << 6;
    CHECK(bind_step());
    CHECK(binds[0][id].joykey == 6);
+   input_config_plays_as_hotkey(0, id, &key, &axis);
+   CHECK(key == 5);
+
+   pad_buttons[1] = 0;
+   CHECK(bind_start(0, id));
+   driver_key = RETROK_y;
+   CHECK(bind_step());
+   CHECK(RETRO_KEYBIND_KEY(&binds[0][id]) == RETROK_y);
    input_config_plays_as_hotkey(0, id, &key, &axis);
    CHECK(key == 5);
 }
@@ -487,6 +520,79 @@ static void test_last_button(void)
    CHECK(binds[0][RETRO_DEVICE_ID_JOYPAD_B].joykey == MENU_MAX_BUTTONS - 1);
 }
 
+static input_pad_view_t capture_view;
+static unsigned capture_reads;
+
+static void capture_poll(void)
+{
+   capture_view.axes[3] = -12345;
+}
+
+static const input_pad_view_t *capture_pad_view(unsigned pad)
+{
+   return pad ? NULL : &capture_view;
+}
+
+static int16_t capture_axis(unsigned pad, uint32_t axis)
+{
+   capture_reads++;
+   return axis == AXIS_POS(INPUT_PAD_VIEW_AXES) ? 765 : pad_axis(pad, axis);
+}
+
+static void test_pad_view(void)
+{
+   static input_device_driver_t checked;
+   int16_t axes[INPUT_PAD_VIEW_AXES + 1];
+   uint16_t hats[4] = { 1, 0, 0, 0 };
+   input_bits_t buttons = {0};
+
+   reset();
+   checked                        = joypad;
+   checked.ident                  = "udev";
+   checked.poll                   = capture_poll;
+   checked.view                   = capture_pad_view;
+   checked.axis                   = capture_axis;
+   input_driver_st.primary_joypad = &checked;
+   BIT256_SET(capture_view.buttons, 5);
+   BIT256_SET(capture_view.buttons, 6);
+   capture_view.hats = 0x8421;
+   input_driver_capture_pad(0, true, &buttons, 6, axes, ARRAY_SIZE(axes),
+         hats, ARRAY_SIZE(hats));
+   CHECK(buttons.data[0] == (1u << 5));
+   CHECK(axes[3] == -12345 && axes[INPUT_PAD_VIEW_AXES] == 765);
+   CHECK(capture_reads == 2);
+   CHECK(hats[0] == (1 | HAT_UP_MASK) && hats[1] == HAT_DOWN_MASK);
+   CHECK(hats[2] == HAT_LEFT_MASK && hats[3] == HAT_RIGHT_MASK);
+
+   /* Reusing the destination must clear every unrequested bit,
+    * including exact word boundaries, without changing the view. */
+   {
+      unsigned count, bit;
+      memset(&capture_view.buttons, 0xff, sizeof(capture_view.buttons));
+      for (count = 0; count <= 256; count++)
+      {
+         memset(&buttons, 0xa5, sizeof(buttons));
+         input_driver_capture_pad(0, false, &buttons, count, NULL, 0, NULL, 0);
+         CHECK(buttons.analogs[0] == 0xa5a5);
+         CHECK(buttons.analog_buttons[0] == 0xa5a5);
+         for (bit = 0; bit < 256; bit++)
+         {
+            CHECK(!!BIT256_GET(buttons, bit) == (bit < count));
+            CHECK(BIT256_GET(capture_view.buttons, bit));
+         }
+      }
+   }
+
+   /* The same driver can decline to lend another pad. */
+   checked.get_buttons = pad_get_buttons;
+   BIT256_SET(pad_bits, 31);
+   BIT256_SET(pad_bits, 32);
+   pad_rest[1] = -789;
+   input_driver_capture_pad(1, false, &buttons, 32, axes, 4, NULL, 0);
+   CHECK(buttons.data[0] == (1u << 31) && buttons.data[1] == 0);
+   CHECK(axes[3] == -789 && capture_reads == 10);
+}
+
 /* A driver checked to answer get_buttons() as button() is read at
  * once, and only as far as the buttons bound go; any other is read a
  * button at a time, whatever get_buttons() it has. */
@@ -536,6 +642,7 @@ int main(void)
    test_bind_all();
    test_last_button();
    test_get_buttons();
+   test_pad_view();
    if (failures)
       return 1;
    puts("PASS bind_capture_test");

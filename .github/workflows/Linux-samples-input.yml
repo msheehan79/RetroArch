@@ -639,6 +639,16 @@ jobs:
           make -C samples/frontend/android_second_surface clean check CC=x86_64-w64-mingw32-gcc EXE=.exe RUNNER=wine
           make -C samples/frontend/android_second_surface clean
 
+      - name: Build and run os_version_test (ASan + UBSan, mingw + Wine)
+        shell: bash
+        run: |
+          set -eu
+          . "$GITHUB_WORKSPACE/.github/workflows/scripts/wine-server.sh"
+          # The OS, device and CPU names for the log and the menu.
+          make -C samples/frontend/os_version clean check SANITIZER=address,undefined
+          make -C samples/frontend/os_version clean check CC=x86_64-w64-mingw32-gcc EXE=.exe RUNNER=wine
+          make -C samples/frontend/os_version clean
+
       - name: Build and run mapped_port_test and mapped_port_openxr_test (ASan + UBSan, mingw + Wine)
         shell: bash
         working-directory: samples/input/mapped_port
@@ -930,6 +940,23 @@ jobs:
              timeout 60 ./linux_not_joystick_test
           make clean
           echo "[pass] linux_not_joystick_test (ASan)"
+
+      - name: Build and run overlay_compose_test (plain, ASan + UBSan, mingw + Wine)
+        shell: bash
+        working-directory: samples/input/overlay_compose
+        run: |
+          set -eu
+          . "$GITHUB_WORKSPACE/.github/workflows/scripts/wine-server.sh"
+          # input_overlay_loaded_move_images() as it ships, over the
+          # real APNG decoder: a two-frame image is decoded straight
+          # into its stacked pair where every frame replaces the
+          # canvas, copied in where one blends, and keeps neither its
+          # stream nor its file bytes; three frames keep both.
+          python3 overlay_compose.py
+          CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+             python3 overlay_compose.py
+          CC=x86_64-w64-mingw32-gcc RUNNER=wine python3 overlay_compose.py
 
       - name: Build and run overlay_textures_test (plain, ASan + UBSan, threaded)
         shell: bash

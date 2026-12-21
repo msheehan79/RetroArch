@@ -18,11 +18,8 @@
 #include <time.h>
 #include <boolean.h>
 
-#include <string/stdstring.h>
-#include <file/file_path.h>
+#include <string.h>
 #include <retro_inline.h>
-
-#include <compat/strl.h>
 
 #include "../verbosity.h"
 
@@ -34,19 +31,6 @@
 
 #ifndef PI
 #define PI 3.14159265359f
-#endif
-
-/* Font path defines */
-#define MENU_SS_PKG_DIR "pkg"
-#define MENU_SS_FONT_FILE "osd-font.ttf"
-
-/* Determines whether current platform has
- * Unicode character support */
-/* stb_truetype is always built, so a font renderer is always present */
-#if 1
-#define MENU_SS_UNICODE_ENABLED true
-#else
-#define MENU_SS_UNICODE_ENABLED false
 #endif
 
 /* 256 on-screen particles provides a good
@@ -129,11 +113,9 @@ struct menu_ss_handle
    menu_ss_particle_t *particles;
    enum menu_screensaver_effect effect;
    bool font_enabled;
-   bool unicode_enabled;
 };
 
 /* UTF-8 Symbols */
-static const char * const menu_ss_fallback_symbol = "*";
 
 #define MENU_SS_NUM_SNOW_SYMBOLS 3
 static const char * const menu_ss_snow_symbols[] = {
@@ -226,11 +208,8 @@ menu_screensaver_t *menu_screensaver_init(void)
    /* > Fonts must be enabled for the screensaver to
     *   function. 'font_enabled' flag exists purely
     *   to prevent re-initialisation spam in the event
-    *   that font creation fails
-    * > Initialise 'Unicode enabled' state based on
-    *   compiler flags */
-   screensaver->font_enabled    = true;
-   screensaver->unicode_enabled = MENU_SS_UNICODE_ENABLED;
+    *   that font creation fails */
+   screensaver->font_enabled = true;
 
    /* Set background colour */
    memcpy(screensaver->bg_color, bg_color, sizeof(screensaver->bg_color));
@@ -367,11 +346,7 @@ static bool menu_screensaver_init_effect(menu_screensaver_t *screensaver)
                size_factor    = size_factor * size_factor;
                particle->size = 1.0f + (size_factor * 2.0f);
 
-               /* If Unicode is supported, select a random
-                * snowflake symbol */
-               particle->symbol    = menu_ss_fallback_symbol;
-               if (screensaver->unicode_enabled)
-                  particle->symbol = menu_ss_snow_symbols[(unsigned)(menu_ss_rand() % MENU_SS_NUM_SNOW_SYMBOLS)];
+               particle->symbol = menu_ss_snow_symbols[(unsigned)(menu_ss_rand() % MENU_SS_NUM_SNOW_SYMBOLS)];
             }
          }
          break;
@@ -393,11 +368,7 @@ static bool menu_screensaver_init_effect(menu_screensaver_t *screensaver)
                /* speed */
                particle->d = 1.0f + ((float)(menu_ss_rand() % 20) * initial_speed_factor);
 
-               /* If Unicode is supported, select a random
-                * star symbol */
-               particle->symbol    = menu_ss_fallback_symbol;
-               if (screensaver->unicode_enabled)
-                  particle->symbol = menu_ss_starfield_symbols[(unsigned)(menu_ss_rand() % MENU_SS_NUM_STARFIELD_SYMBOLS)];
+               particle->symbol = menu_ss_starfield_symbols[(unsigned)(menu_ss_rand() % MENU_SS_NUM_STARFIELD_SYMBOLS)];
             }
          }
          break;
@@ -420,11 +391,7 @@ static bool menu_screensaver_init_effect(menu_screensaver_t *screensaver)
                /* rotational speed */
                particle->d = (((float)((menu_ss_rand() % 50) + 1) * 0.005f) + 0.1f) * (PI / 360.0f);
 
-               /* If Unicode is supported, select a random
-                * star symbol */
-               particle->symbol    = menu_ss_fallback_symbol;
-               if (screensaver->unicode_enabled)
-                  particle->symbol = menu_ss_vortex_symbols[(unsigned)(menu_ss_rand() % MENU_SS_NUM_VORTEX_SYMBOLS)];
+               particle->symbol = menu_ss_vortex_symbols[(unsigned)(menu_ss_rand() % MENU_SS_NUM_VORTEX_SYMBOLS)];
             }
          }
          break;
@@ -441,7 +408,7 @@ static bool menu_screensaver_init_effect(menu_screensaver_t *screensaver)
 static bool menu_screensaver_update_state(
       menu_screensaver_t *screensaver, gfx_display_t *p_disp,
       enum menu_screensaver_effect effect, uint32_t particle_tint,
-      unsigned dims, const char *dir_assets)
+      unsigned dims)
 {
    bool init_effect = false;
 
@@ -492,35 +459,8 @@ static bool menu_screensaver_update_state(
        && !screensaver->font_data.font
        &&  screensaver->font_enabled)
    {
-      char font_file[PATH_MAX_LENGTH];
-/* stb_truetype is always built, so a font renderer is always present */
-#if 1
-      char pkg_path[PATH_MAX_LENGTH];
-      /* Get font file path */
-      if (dir_assets && *dir_assets)
-         fill_pathname_join_special(pkg_path, dir_assets, MENU_SS_PKG_DIR, sizeof(pkg_path));
-      else
-         strlcpy(pkg_path, MENU_SS_PKG_DIR, sizeof(pkg_path));
-
-      fill_pathname_join_special(font_file, pkg_path, MENU_SS_FONT_FILE,
-            sizeof(font_file));
-
-      /* Warn if font file is missing */
-      if (!path_is_valid(font_file))
-      {
-         RARCH_WARN("[Screensaver] Font asset missing: %s.\n", font_file);
-         screensaver->unicode_enabled = false;
-      }
-#else
-      /* On platforms without TTF support, there is
-       * no need to generate a font path (a bitmap
-       * font will be created automatically) */
-      font_file[0] = '\0';
-#endif
-
-      /* Create font */
       screensaver->font_data.font = gfx_display_font_file(p_disp,
-            font_file, screensaver->font_size,
+            FONT_DRIVER_PARTICLES, screensaver->font_size,
             video_driver_is_threaded());
 
       /* If font was created successfully, fetch metadata */
@@ -552,8 +492,7 @@ void menu_screensaver_iterate(
       menu_screensaver_t *screensaver,
       gfx_display_t *p_disp, gfx_animation_t *p_anim,
       enum menu_screensaver_effect effect, float effect_speed,
-      uint32_t particle_tint, unsigned dims,
-      const char *dir_assets)
+      uint32_t particle_tint, unsigned dims)
 {
    unsigned width = VIDEO_SCALE_W(dims);
    unsigned height = VIDEO_SCALE_H(dims);
@@ -571,7 +510,7 @@ void menu_screensaver_iterate(
    if (!menu_screensaver_update_state(
          screensaver, p_disp,
          effect, particle_tint,
-         dims, dir_assets)
+         dims)
        || (screensaver->effect == MENU_SCREENSAVER_BLANK)
        || !screensaver->particles)
       return;
@@ -632,7 +571,7 @@ void menu_screensaver_iterate(
                update_symbol = true;
             }
 
-            if (update_symbol && screensaver->unicode_enabled)
+            if (update_symbol)
                particle->symbol = menu_ss_snow_symbols[(unsigned)(menu_ss_rand() % MENU_SS_NUM_SNOW_SYMBOLS)];
          }
          break;
@@ -680,10 +619,7 @@ void menu_screensaver_iterate(
                   /* Reset size */
                   particle->size = 1.0f;
 
-                  /* If Unicode is supported, select a random
-                   * star symbol */
-                  if (screensaver->unicode_enabled)
-                     particle->symbol = menu_ss_starfield_symbols[(unsigned)(menu_ss_rand() % MENU_SS_NUM_STARFIELD_SYMBOLS)];
+                  particle->symbol = menu_ss_starfield_symbols[(unsigned)(menu_ss_rand() % MENU_SS_NUM_STARFIELD_SYMBOLS)];
                }
 
                /* Get particle location */
@@ -749,10 +685,7 @@ void menu_screensaver_iterate(
                   /* rotational speed */
                   particle->d = (((float)((menu_ss_rand() % 50) + 1) * 0.005f) + 0.1f) * (PI / 360.0f);
 
-                  /* If Unicode is supported, select a random
-                   * star symbol */
-                  if (screensaver->unicode_enabled)
-                     particle->symbol = menu_ss_vortex_symbols[(unsigned)(menu_ss_rand() % MENU_SS_NUM_VORTEX_SYMBOLS)];
+                  particle->symbol = menu_ss_vortex_symbols[(unsigned)(menu_ss_rand() % MENU_SS_NUM_VORTEX_SYMBOLS)];
                }
 
                /* Get particle location */

@@ -55,7 +55,7 @@ EOF
 
 LC=libretro-common
 INC="-I$SHIM -I. -I$LC/include -Ideps -Igfx/include"
-DEFS="-DRARCH_INTERNAL -DLIBRETRO_STRL_CHECK_OVERLAP -DHAVE_MENU -DHAVE_GLSL -DHAVE_CONFIGFILE -DHAVE_THREADS -DHAVE_COCOA -DTARGET_OS_OSX=1 -DHAVE_RPNG -DHAVE_RTGA -DHAVE_COMPANION_WIMP -DCOMPANION_TEST_NO_MAIN -DCOMPANION_CORE_TESTING"
+DEFS="-DRARCH_INTERNAL -DLIBRETRO_STRL_CHECK_OVERLAP -DHAVE_MENU -DHAVE_GLSL -DHAVE_CONFIGFILE -DHAVE_THREADS -DHAVE_COCOA -DTARGET_OS_OSX=1 -DHAVE_RPNG -DHAVE_RTGA -DHAVE_CHEATS -DHAVE_COMPANION_WIMP -DCOMPANION_TEST_NO_MAIN -DCOMPANION_CORE_TESTING"
 SAN=""
 case "${1:-}" in
    asan) SAN="-fsanitize=address -fno-omit-frame-pointer" ;;
@@ -71,15 +71,19 @@ CSRCS="ui/companion/companion_core.c \
        gfx/gfx_thumbnail_match.c \
        ui/companion/companion_thumbs.c \
        ui/companion/companion_dock.c \
+       ui/companion/companion_controls.c \
+       ui/companion/companion_cheats.c \
+       cheat_manager.c \
        gfx/gfx_anim_preview.c \
        ui/companion/test/companion_core_stubs.c \
+       ui/companion/test/companion_cheats_stubs.c \
        ui/companion/test/companion_core_test.c \
        playlist.c core_option_manager.c $LC/lists/nested_list.c $LC/file/config_file_io.c \
        $LC/formats/json/rjson.c $LC/formats/image_texture.c $LC/streams/image_texture_file.c $LC/formats/image_transfer.c \
        $LC/formats/image_texture_scale.c $LC/formats/image/image_yuv_blit.c $LC/gfx/scaler/scaler.c $LC/gfx/scaler/scaler_filter.c \
        $LC/gfx/scaler/scaler_int.c $LC/gfx/scaler/pixconv.c \
        $LC/formats/video_player.c \
-       $LC/formats/data_transfer.c $LC/streams/data_transfer_file.c $LC/formats/png/rpng.c $LC/formats/png/rpng_apng.c \
+       $LC/formats/data_transfer.c $LC/streams/data_transfer_file.c $LC/formats/png/rpng.c $LC/formats/png/rpng_apng.c $LC/formats/image/image_cms.c \
        $LC/formats/png/rpng_encode.c $LC/file/rpng_file.c $LC/formats/tga/rtga.c $LC/memmap/memmap.c $LC/memory/mem_stats.c \
        $LC/streams/file_stream.c $LC/streams/file_stream_transforms.c $LC/streams/interface_stream.c \
        $LC/streams/memory_stream.c $LC/streams/rzip_stream.c $LC/streams/trans_stream.c \

@@ -20,6 +20,15 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+/*
+ * What it implements: block YAML mappings/sequences, flow sequences and
+ * escaped scalars to a callback or owned buffer.
+ *
+ * What it does not implement: comment/layout preservation, anchors,
+ * tags or multi-document serialization.
+ */
+
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -57,6 +66,7 @@ struct ryaml_writer
    char             *buf;
    size_t            len;
    size_t            cap;
+   struct ryw_frame  frames[RYW_DEPTH_MIN];
    struct ryw_frame *stk;
    int               sp;        /* -1: nothing open */
    int               stk_cap;
@@ -67,7 +77,7 @@ struct ryaml_writer
 
 static void ryw_flush(ryaml_writer_t *w)
 {
-   if (w->io && w->len)
+   if (w->io && w->len && !w->err)
    {
       if (!w->io(w->buf, w->len, w->user))
          w->err = 1;
@@ -79,12 +89,19 @@ static void ryw_put(ryaml_writer_t *w, const char *s, size_t n)
 {
    if (w->err)
       return;
-   if (w->len + n + 1 > w->cap)
+   /* Reserve the memory writer's terminator before adding sizes. */
+   if (n > (size_t)-1 - w->len - 1)
+   {
+      w->err = 1;
+      return;
+   }
+   if (n >= w->cap - w->len)
    {
       if (w->io)
       {
          ryw_flush(w);
-         if (n + 1 > w->cap)
+         if (w->err) return;
+         if (n >= w->cap)
          {
             /* larger than the stage: straight through */
             if (!w->io(s, n, w->user))
@@ -94,10 +111,18 @@ static void ryw_put(ryaml_writer_t *w, const char *s, size_t n)
       }
       else
       {
-         size_t ncap = w->cap * 2;
+         size_t needed = w->len + n + 1;
+         size_t ncap = w->cap;
          char  *tmp;
-         while (ncap < w->len + n + 1)
+         while (ncap < needed)
+         {
+            if (ncap > (size_t)-1 / 2)
+            {
+               ncap = needed;
+               break;
+            }
             ncap *= 2;
+         }
          if (!(tmp = (char*)realloc(w->buf, ncap)))
          {
             w->err = 1;
@@ -284,14 +309,24 @@ static int ryw_push(ryaml_writer_t *w, int kind, int open, unsigned indent)
 {
    if (w->sp + 1 >= w->stk_cap)
    {
-      int               ncap = w->stk_cap * 2;
-      struct ryw_frame *tmp  = (struct ryw_frame*)realloc(w->stk,
-            (size_t)ncap * sizeof(*tmp));
+      int               ncap;
+      struct ryw_frame *tmp;
+      if (w->stk_cap > INT_MAX / 2 ||
+          (size_t)w->stk_cap > (size_t)-1 / sizeof(*tmp) / 2)
+      {
+         w->err = 1;
+         return 0;
+      }
+      ncap = w->stk_cap * 2;
+      tmp = (struct ryw_frame*)realloc(
+            w->stk == w->frames ? NULL : w->stk, (size_t)ncap * sizeof(*tmp));
       if (!tmp)
       {
          w->err = 1;
          return 0;
       }
+      if (w->stk == w->frames)
+         memcpy(tmp, w->frames, sizeof(w->frames));
       w->stk     = tmp;
       w->stk_cap = ncap;
    }
@@ -368,20 +403,24 @@ static void ryw_end(ryaml_writer_t *w, int seq)
 
 ryaml_writer_t *ryaml_writer_new(ryaml_writer_io_t io, void *user_data)
 {
-   ryaml_writer_t *w = (ryaml_writer_t*)calloc(1, sizeof(*w));
+   /* Only memory output needs to grow independently. The callback
+    * stage has a fixed size and shares the writer's lifetime. */
+   ryaml_writer_t *w = (ryaml_writer_t*)malloc(sizeof(*w) + (io ? RYW_STAGE : 0));
    if (!w)
       return NULL;
-   w->io      = io;
-   w->user    = user_data;
-   w->cap     = RYW_STAGE;
-   w->buf     = (char*)malloc(w->cap);
-   w->stk_cap = RYW_DEPTH_MIN;
-   w->stk     = (struct ryw_frame*)malloc((size_t)w->stk_cap * sizeof(*w->stk));
-   w->sp      = -1;
-   if (!w->buf || !w->stk)
+   w->io        = io;
+   w->user      = user_data;
+   w->cap       = RYW_STAGE;
+   w->len       = 0;
+   w->buf       = io ? (char*)(w + 1) : (char*)malloc(w->cap);
+   w->stk_cap   = RYW_DEPTH_MIN;
+   w->stk       = w->frames;
+   w->sp        = -1;
+   w->after_key = 0;
+   w->done      = 0;
+   w->err       = 0;
+   if (!w->buf)
    {
-      free(w->buf);
-      free(w->stk);
       free(w);
       return NULL;
    }
@@ -395,8 +434,10 @@ int ryaml_writer_free(ryaml_writer_t *w)
       return 0;
    ryw_flush(w);
    ok = !w->err && w->sp < 0 && !w->after_key;
-   free(w->buf);
-   free(w->stk);
+   if (!w->io)
+      free(w->buf);
+   if (w->stk != w->frames)
+      free(w->stk);
    free(w);
    return ok;
 }

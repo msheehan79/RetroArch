@@ -22,9 +22,12 @@
 
 #include <retro_timers.h>
 #include <features/features_cpu.h>
+#include <math.h>
 #include <retro_math.h>
 #include <file/file_path.h>
+#include <file/archive_mount.h>
 #include <lists/dir_list.h>
+#include <ctype.h>
 #include <string/stdstring.h>
 #include <compat/strcasestr.h>
 #include <encodings/utf.h>
@@ -33,6 +36,7 @@
 #include <memory/mempool.h>
 #include <retro_atomic.h>
 #include <formats/image.h>
+#include <formats/rpng.h>
 #include <lrc_hash.h>
 
 #include "menu_str.h"
@@ -54,15 +58,21 @@
 #ifdef HAVE_AUDIOMIXER
 #include "../gfx/gfx_music_player.h"
 #endif
+#ifdef HAVE_MENU_DVD
+#include "../gfx/gfx_dvd_player.h"
+#endif
 #ifdef HAVE_PYROWAVE
 #include "../record/record_pyrowave_lan.h"
 #endif
 
 #include "menu_driver.h"
+#include "menu_media_browser.h"
 #include "menu_bind_trigger.h"
 #include "menu_dirwalk.h"
 #include "menu_timedate.h"
 #include "menu_cbs.h"
+#include "menu_setting.h"
+#include "../frontend/clipboard.h"
 #include "../driver.h"
 #include "../file_path_special.h"
 #include "../list_special.h"
@@ -73,6 +83,13 @@
 #include "../tasks/task_content.h"
 #include "../tasks/task_powerstate.h"
 #include "../tasks/tasks_internal.h"
+#ifdef HAVE_AUDIOMIXER
+#include "../tasks/task_audio_mixer.h"
+#endif
+#ifdef HAVE_NETWORKING
+#include "../tasks/task_file_transfer.h"
+#include <vfs/vfs_implementation.h>
+#endif
 #include "../verbosity.h"
 
 #include "../frontend/frontend_driver.h"
@@ -88,6 +105,9 @@
 #endif
 
 #include "../gfx/gfx_animation.h"
+#if defined(HAVE_SCREENSHOTS) && defined(HAVE_GFX_WIDGETS)
+#include "../gfx/gfx_widgets.h"
+#endif
 #include "../gfx/gfx_thumbnail_results.h"
 #include "../gfx/gfx_thumbnail.h"
 #include <streams/image_texture_file.h>
@@ -95,6 +115,9 @@
 #include "../input/input_driver.h"
 #include "../input/input_osk.h"
 #include "../input/input_remapping.h"
+#ifdef HAVE_OVERLAY
+#include "../input/common/overlay_contact.h"
+#endif
 #ifdef HAVE_OPENXR
 #include "../input/common/input_openxr.h"
 #endif
@@ -119,6 +142,13 @@
 #include "../ui/drivers/cocoa/apple_platform.h"
 #include <compat/strl.h>
 #endif
+
+enum menu_entry_resolve_mode
+{
+   MENU_ENTRY_RESOLVE_COPY = 0,
+   MENU_ENTRY_RESOLVE_DRAW,
+   MENU_ENTRY_RESOLVE_CAPTION
+};
 
 typedef struct menu_input_ctx_bind
 {
@@ -399,6 +429,7 @@ static struct menu_state menu_driver_state = { 0 };
 static bool menu_pointer_outside_press;
 static char *menu_media_launch_path;
 static bool menu_media_launch_browsing;
+static bool menu_media_launch_external_image;
 static bool menu_media_launch_activate;
 static unsigned menu_media_launch_serial;
 static retro_atomic_int_t menu_media_startup = RETRO_ATOMIC_INT_INITIALIZER(0);
@@ -432,7 +463,11 @@ static menu_file_list_cbs_t *menu_cbs_alloc(void)
             (menu_file_list_cbs_t*)mempool_alloc(&menu_cbs_pool);
       /* Pool blocks retain their previous contents. */
       if (cbs)
+      {
+         cbs->file_unit = 0;
+         cbs->file_stem_len = 0;
          cbs->file_extension_state = MENU_FILE_BROWSER_EXTENSION_STATE_FULL;
+      }
       return cbs;
    }
 }
@@ -479,34 +514,49 @@ static bool menu_should_pop_stack(const char *label)
  * extension, or strlen(@path) when there is no extension.  A sole
  * leading dot in the basename (".gitignore") is part of the name.
  **/
-size_t menu_file_browser_stem_length(const char *path)
+size_t menu_file_browser_stem_length(const char *path, menu_file_list_cbs_t *cbs)
 {
-   const char *name = path_basename(path);
-   const char *ext  = path_get_extension(path);
+   const char *dot;
+   size_t len;
+   if (cbs->file_stem_len)
+      return cbs->file_stem_len;
 
-   return (*ext && ext > name + 1)
-         ? (size_t)(ext - path - 1) : strlen(path);
+   /* Only a dot immediately after a possible separator needs a
+    * basename check to distinguish hidden files from extensions. */
+   dot = path_get_extension_mutable(path);
+   if (dot && dot > path && dot[1]
+         && ((!PATH_CHAR_IS_SLASH(dot[-1]) && dot[-1] != '#')
+            || dot > path_basename(path)))
+      len = (size_t)(dot - path);
+   else
+      len = strlen(path);
+   if (len <= UINT16_MAX)
+      cbs->file_stem_len = (unsigned)len;
+   return len;
 }
 
 /* Rewrites the drawn label only; the entry path is left alone. */
 static void menu_file_browser_format_display_name(const char *path,
-      uint8_t state, char *s, size_t len)
+      menu_file_list_cbs_t *cbs, char *s, size_t len, bool borrowed)
 {
    size_t _len;
-   size_t stem_len;
-
-   if (   !path || !*path || !len
-       || state == MENU_FILE_BROWSER_EXTENSION_STATE_FULL)
+   size_t stem_len = menu_file_browser_stem_length(path, cbs);
+   /* An extensionless name is already ready to draw unless it needs
+    * a disambiguating hint. Other callers still need the owned label. */
+   if (borrowed && !path[stem_len]
+         && cbs->file_extension_state == MENU_FILE_BROWSER_EXTENSION_STATE_HIDDEN)
+   {
+      s[0] = '\0';
       return;
-
-   stem_len = menu_file_browser_stem_length(path);
+   }
    _len     = (stem_len < len) ? stem_len : len - 1;
-   strlcpy(s, path, _len + 1);
+   memcpy(s, path, _len);
+   s[_len] = '\0';
 
-   if (state != MENU_FILE_BROWSER_EXTENSION_STATE_HINT)
+   if (cbs->file_extension_state != MENU_FILE_BROWSER_EXTENSION_STATE_HINT)
       return;
 
-   _len += strlcpy(s + _len, " (", len - _len);
+   _len += strlcpy_lit(s + _len, " (", len - _len);
    if (_len >= len)
       return;
    _len += strlcpy(s + _len, path[stem_len]
@@ -515,7 +565,7 @@ static void menu_file_browser_format_display_name(const char *path,
          len - _len);
    if (_len >= len)
       return;
-   strlcpy(s + _len, ")", len - _len);
+   strlcpy_lit(s + _len, ")", len - _len);
 }
 
 size_t menu_entries_restorable_selection(const file_list_t *list,
@@ -538,11 +588,94 @@ size_t menu_entries_restorable_selection(const file_list_t *list,
    return list->size ? list->size - 1 : 0;
 }
 
-void menu_entry_get(menu_entry_t *entry, size_t stack_idx,
-      size_t i, void *userdata, bool use_representation)
+static INLINE void menu_file_browser_write_pair(char *dst, unsigned pair)
+{
+   static const char digits[] =
+         "00010203040506070809101112131415161718192021222324"
+         "25262728293031323334353637383940414243444546474849"
+         "50515253545556575859606162636465666768697071727374"
+         "75767778798081828384858687888990919293949596979899";
+   memcpy(dst, digits + pair * 2, 2);
+}
+
+/* The directory walk supplies YYYYMMDD or tenths of a binary unit.
+ * Both formats fit in ten characters plus NUL. Write directly to the
+ * entry buffer and return the exact number of display columns. */
+static unsigned menu_file_browser_write_value(char *dst,
+      const menu_file_list_cbs_t *cbs)
+{
+   unsigned v = cbs->data.file_value;
+   unsigned n = 0;
+   if (cbs->file_unit == 1)
+   {
+      /* The sort key already holds YYYYMMDD. Write each pair
+       * directly into its final position in the row value. */
+      menu_file_browser_write_pair(dst,     v / 1000000 % 100);
+      menu_file_browser_write_pair(dst + 2, v / 10000 % 100);
+      dst[4] = '-';
+      menu_file_browser_write_pair(dst + 5, v / 100 % 100);
+      dst[7] = '-';
+      menu_file_browser_write_pair(dst + 8, v % 100);
+      dst[10] = '\0';
+      return 10;
+   }
+   else
+   {
+      unsigned whole = v / 10;
+      if (whole >= 1000)
+         dst[n++] = (char)('0' + whole / 1000);
+      if (whole >= 100)
+         dst[n++] = (char)('0' + whole / 100 % 10);
+      if (whole >= 10)
+      {
+         menu_file_browser_write_pair(dst + n, whole % 100);
+         n += 2;
+      }
+      else
+         dst[n++] = (char)('0' + whole);
+      if (v % 10)
+      {
+         dst[n++] = '.';
+         dst[n++] = (char)('0' + v % 10);
+      }
+      dst[n++] = ' ';
+      if (cbs->file_unit > 2)
+      {
+         dst[n++] = "KMGTPE"[cbs->file_unit - 3];
+         dst[n++] = 'i';
+      }
+      dst[n++] = 'B';
+      dst[n] = '\0';
+      return n;
+   }
+}
+
+/* These checks only need list metadata. Avoid resolving a display
+ * path or invoking value callbacks during Explore navigation. */
+unsigned menu_entries_get_type(size_t index)
+{
+   const file_list_t *list = MENU_LIST_GET_SELECTION(menu_driver_state.entries.list, 0);
+   return list && index < list->size ? list->list[index].type : 0;
+}
+
+#ifdef HAVE_LIBRETRODB
+bool menu_entries_explore_is_quick_menu(void)
+{
+   const file_list_t *list = MENU_LIST_GET_SELECTION(menu_driver_state.entries.list, 0);
+   const char *label = list && list->size ? list->list[0].label : NULL;
+   return label && (string_is_equal(label, MENU_ENUM_LABEL_RUN_STR)
+         || string_is_equal(label, MENU_ENUM_LABEL_RESUME_CONTENT_STR)
+         || string_is_equal(label, MENU_ENUM_LABEL_STATE_SLOT_STR));
+}
+#endif
+
+static const char *menu_entry_resolve(menu_entry_t *entry, size_t stack_idx,
+      size_t i, void *userdata, bool use_representation,
+      enum menu_entry_resolve_mode mode)
 {
    bool path_enabled;
-   char newpath[NAME_MAX_LENGTH];
+   bool draw                  = mode != MENU_ENTRY_RESOLVE_COPY;
+   const char *display_path    = entry->path;
    const char *path            = NULL;
    const char *entry_label     = NULL;
    menu_file_list_cbs_t *cbs   = NULL;
@@ -551,19 +684,21 @@ void menu_entry_get(menu_entry_t *entry, size_t stack_idx,
    file_list_t *list           = (userdata) ? (file_list_t*)userdata : selection_buf;
    uint8_t entry_flags         = entry->flags;
 
-   newpath[0]                  = '\0';
-
    /* i is usually selection_ptr, which can run past a list rebuilt
     * shorter before the selection is re-clamped (cf. #18797). */
    if (!list || i >= list->size)
-      return;
+      return display_path;
 
    path_enabled               = (entry_flags & MENU_ENTRY_FLAG_PATH_ENABLED) ? true : false;
 
    path                       = list->list[i].path;
+   /* Caption-only draws consume the list's path in place. */
+   if (mode == MENU_ENTRY_RESOLVE_CAPTION && !path_enabled && path)
+      display_path = path;
    entry_label                = list->list[i].label;
    entry->type                = list->list[i].type;
    entry->entry_idx           = list->list[i].entry_idx;
+   entry->file_metadata       = false;
    entry->setting_type        = 0;
    entry->flags              &= ~MENU_ENTRY_FLAG_BASELINE_DIFFERS;
 
@@ -604,20 +739,33 @@ void menu_entry_get(menu_entry_t *entry, size_t stack_idx,
       if (menu_stack && menu_stack->size)
          label = menu_stack->list[menu_stack->size - 1].label;
 
-      if (    (entry_flags & MENU_ENTRY_FLAG_RICH_LABEL_ENABLED)
-            && cbs->action_label)
+      /* Borrow unchanged browser paths for this draw only. The value
+       * callback still supplies the badge. iOS abbreviates directories. */
+      if (draw && (list->browser_sortable || list->browser_preview)
+            && path && !cbs->setting
+            && (menu_entry_is_filename(entry->type)
+#if !TARGET_OS_IPHONE
+               || entry->type == FILE_TYPE_DIRECTORY
+#endif
+               || entry->type == FILE_TYPE_PARENT_DIRECTORY))
       {
-         cbs->action_label(list,
-               entry->type, (unsigned)i,
-               label, path,
-               entry->rich_label,
-               sizeof(entry->rich_label));
+         display_path = path;
+         path_enabled = false;
+      }
 
-         menu_file_browser_format_display_name(path,
-               cbs->file_extension_state, entry->rich_label,
-               sizeof(entry->rich_label));
+      /* Extension formatting and the represented path fallback also
+       * apply to rows without a custom label callback. */
+      if (entry_flags & MENU_ENTRY_FLAG_RICH_LABEL_ENABLED)
+      {
+         if (cbs->file_extension_state != MENU_FILE_BROWSER_EXTENSION_STATE_FULL
+               && path && *path)
+            menu_file_browser_format_display_name(path, cbs,
+                  entry->rich_label, sizeof(entry->rich_label), display_path == path);
+         else if (cbs->action_label)
+            cbs->action_label(list, entry->type, (unsigned)i,
+                  label, path, entry->rich_label, sizeof(entry->rich_label));
 
-         if (!path_enabled && !*entry->rich_label)
+         if (!path_enabled && display_path == entry->path && !*entry->rich_label)
             path_enabled = true;
       }
 
@@ -626,7 +774,23 @@ void menu_entry_get(menu_entry_t *entry, size_t stack_idx,
           && cbs->action_get_value
           && use_representation)
       {
-         cbs->action_get_value(list,
+         if (cbs->file_unit)
+         {
+            if (path_enabled && path)
+               strlcpy(entry->path, path, sizeof(entry->path));
+            if (entry_flags & MENU_ENTRY_FLAG_VALUE_ENABLED)
+            {
+               entry->file_metadata = true;
+               entry->spacing = menu_file_browser_write_value(entry->value, cbs);
+            }
+         }
+         else if (mode == MENU_ENTRY_RESOLVE_DRAW
+               && entry->type == FILE_TYPE_RPL_ENTRY && path && *path
+               && menu_cbs_plain_playlist_value(cbs, &entry->spacing, entry->value,
+                  (entry_flags & MENU_ENTRY_FLAG_VALUE_ENABLED) ? sizeof(entry->value) : 0))
+            display_path = path;
+         else
+            cbs->action_get_value(list,
                &entry->spacing, entry->type,
                (unsigned)i, label,
                entry->value,
@@ -634,29 +798,48 @@ void menu_entry_get(menu_entry_t *entry, size_t stack_idx,
                ? sizeof(entry->value)
                : 0,
                path,
-               newpath,
-               path_enabled ? sizeof(newpath) : 0);
+               entry->path,
+               path_enabled ? sizeof(entry->path) : 0);
 
-         if (*entry->value)
+         if (entry->setting_type == ST_DIR && !*entry->value
+               && (entry_flags & MENU_ENTRY_FLAG_VALUE_ENABLED)
+               && cbs->setting->value.target.string && !*cbs->setting->value.target.string
+               && menu_directory_settings_active())
+            strlcpy(entry->value, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_DIRECTORY_NONE),
+                  sizeof(entry->value));
+
+         if (entry->enum_idx == MENU_ENUM_LABEL_CHEEVOS_PASSWORD)
          {
-            if (entry->enum_idx == MENU_ENUM_LABEL_CHEEVOS_PASSWORD)
-            {
-               size_t j;
-               size_t _len = strlcpy(entry->password_value, entry->value,
-                     sizeof(entry->password_value));
-               for (j = 0; j < _len; j++)
-                  entry->password_value[j] = '*';
-            }
+            size_t j;
+            for (j = 0; j < sizeof(entry->password_value) - 1 && entry->value[j]; j++)
+               entry->password_value[j] = '*';
+            entry->password_value[j] = '\0';
          }
       }
 
-      if (     cbs->action_sublabel
-            && (entry_flags & MENU_ENTRY_FLAG_SUBLABEL_ENABLED))
-            cbs->action_sublabel(list,
-                  entry->type, (unsigned)i,
-                  label, path,
-                  entry->sublabel,
+      if (entry_flags & MENU_ENTRY_FLAG_SUBLABEL_ENABLED)
+      {
+         const char *section = list->list[i].alt;
+         size_t prefix = 0;
+         /* Search owns the alternate text on its result rows. Keep
+          * dynamic help intact and leave the actual setting label alone. */
+         if (cbs->setting && section && *section && menu_settings_search_active())
+         {
+            utf8cpy(entry->sublabel, sizeof(entry->sublabel), section,
                   sizeof(entry->sublabel));
+            prefix = strlen(entry->sublabel);
+         }
+         if (cbs->action_sublabel && prefix + 3 < sizeof(entry->sublabel))
+         {
+            size_t offset = prefix ? prefix + 3 : 0;
+            entry->sublabel[offset] = 0;
+            cbs->action_sublabel(list, entry->type, (unsigned)i,
+                  label, path, entry->sublabel + offset,
+                  sizeof(entry->sublabel) - offset);
+            if (prefix && entry->sublabel[offset])
+               memcpy(entry->sublabel + prefix, " - ", 3);
+         }
+      }
    }
 
 #ifdef HAVE_CONFIGFILE
@@ -668,7 +851,8 @@ void menu_entry_get(menu_entry_t *entry, size_t stack_idx,
       if (     settings->uints.menu_changed_setting_color
                   != MENU_CHANGED_SETTING_COLOR_OFF
             && config_baseline_compare_setting(settings,
-               cbs->setting, &differs) && differs)
+               cbs->setting, settings->ints.menu_changed_setting_source,
+               &differs) && differs)
          entry->flags |= MENU_ENTRY_FLAG_BASELINE_DIFFERS;
    }
 #endif
@@ -703,10 +887,73 @@ void menu_entry_get(menu_entry_t *entry, size_t stack_idx,
          strlcpy(entry->path,
                msg_hash_to_str(cbs->setting->enum_value_idx),
                sizeof(entry->path));
-      else
-         if (*newpath)
-            strlcpy(entry->path, newpath, sizeof(entry->path));
    }
+   return display_path;
+}
+
+void menu_entry_get(menu_entry_t *entry, size_t stack_idx,
+      size_t i, void *userdata, bool use_representation)
+{
+   menu_entry_resolve(entry, stack_idx, i, userdata, use_representation,
+         MENU_ENTRY_RESOLVE_COPY);
+}
+
+/* A 30-unit preview fits ten two-unit marks with one-unit gaps. */
+#define MENU_CHOICE_MAX 10
+static enum msg_hash_enums menu_dropdown_id(unsigned type, const char *label, size_t count);
+
+enum menu_resampler_shape
+{
+   MENU_KERNEL_BYPASS,
+   MENU_KERNEL_NEAREST,
+   MENU_KERNEL_CC,
+   MENU_KERNEL_SINC
+};
+
+static unsigned menu_resampler_shape_for(const char *name)
+{
+   if (name && string_is_equal(name, "sinc"))
+      return MENU_KERNEL_SINC;
+   if (name && string_is_equal_noncase(name, "cc"))
+      return MENU_KERNEL_CC;
+   if (name && string_is_equal(name, "nearest"))
+      return MENU_KERNEL_NEAREST;
+   return MENU_KERNEL_BYPASS;
+}
+
+void menu_entry_get_dropdown_preview(menu_entry_t *entry, size_t i, const file_list_t *list)
+{
+   entry->dropdown_id = MSG_UNKNOWN;
+   if (list && i < list->size
+         && entry->type >= MENU_SETTING_DROPDOWN_SETTING_STRING_OPTIONS_ITEM
+         && entry->type <= MENU_SETTING_DROPDOWN_SETTING_UINT_ITEM_SPECIAL)
+   {
+      entry->dropdown_id = menu_dropdown_id(entry->type, list->list[i].label, list->size);
+      entry->dropdown_count = list->size <= MENU_CHOICE_MAX ? (uint8_t)list->size : 0;
+      if (menu_setting_has_fixed_diagram_for(entry->dropdown_id, ST_STRING_OPTIONS))
+         entry->dropdown_value = menu_resampler_shape_for(list->list[i].path);
+      else
+         entry->dropdown_value = (unsigned)list->list[i].directory_ptr;
+   }
+   else if (list && i < list->size
+         && entry->type == MENU_SETTING_DROPDOWN_ITEM_INPUT_RETROPAD_BIND)
+   {
+      entry->dropdown_id = (enum msg_hash_enums)list->list[i].directory_ptr;
+      entry->dropdown_value = entry->entry_idx < ARRAY_SIZE(input_config_bind_order)
+            ? input_config_bind_order[entry->entry_idx] : (unsigned)-1;
+   }
+}
+
+const char *menu_entry_get_draw(menu_entry_t *entry, size_t i, file_list_t *list)
+{
+   const char *path = menu_entry_resolve(entry, 0, i, list, true, MENU_ENTRY_RESOLVE_DRAW);
+   menu_entry_get_dropdown_preview(entry, i, list);
+   return path;
+}
+
+const char *menu_entry_get_caption(menu_entry_t *entry, size_t i, file_list_t *list)
+{
+   return menu_entry_resolve(entry, 0, i, list, true, MENU_ENTRY_RESOLVE_CAPTION);
 }
 
 static menu_search_terms_t *menu_entries_search_get_terms_internal(void)
@@ -717,7 +964,15 @@ static menu_search_terms_t *menu_entries_search_get_terms_internal(void)
    {
       menu_file_list_cbs_t *cbs = NULL;
       if ((cbs = (menu_file_list_cbs_t*)list->list[list->size - 1].actiondata))
-         return cbs->search;
+      {
+         /* Root tabs reuse one stack entry. A Settings query must never
+          * become a playlist filter, or vice versa. */
+         if (list->size == 1 && cbs->data.search && cbs->data.search->size &&
+               cbs->data.search->settings_scope !=
+               menu_settings_search_enabled(list->list[0].label))
+            cbs->data.search->size = 0;
+         return cbs->data.search;
+      }
    }
    return NULL;
 }
@@ -734,10 +989,10 @@ static menu_search_terms_t *menu_entries_search_get_terms_alloc(void)
       menu_file_list_cbs_t *cbs = NULL;
       if ((cbs = (menu_file_list_cbs_t*)list->list[list->size - 1].actiondata))
       {
-         if (!cbs->search)
-            cbs->search = (menu_search_terms_t*)
-               calloc(1, sizeof(*cbs->search));
-         return cbs->search;
+         if (!cbs->data.search)
+            cbs->data.search = (menu_search_terms_t*)
+               calloc(1, sizeof(*cbs->data.search));
+         return cbs->data.search;
       }
    }
    return NULL;
@@ -757,9 +1012,9 @@ void menu_entries_cbs_free(void *actiondata)
    if (!cbs)
       return;
 
-   if (cbs->search)
-      free(cbs->search);
-   cbs->search = NULL;
+   if (!cbs->file_unit && cbs->data.search)
+      free(cbs->data.search);
+   cbs->data.search = NULL;
 
    mempool_free(&menu_cbs_pool, cbs);
 }
@@ -769,7 +1024,7 @@ void menu_entries_cbs_free(void *actiondata)
  * 'idx' to the matching list entry index. */
 bool menu_entries_list_search(const char *needle, size_t *idx)
 {
-   size_t i;
+   size_t i, needle_len;
    struct menu_state *menu_st  = &menu_driver_state;
    menu_list_t *menu_list      = menu_st->entries.list;
    file_list_t *list           = MENU_LIST_GET_SELECTION(menu_list, (unsigned)0);
@@ -785,6 +1040,7 @@ bool menu_entries_list_search(const char *needle, size_t *idx)
    /* Check if we are searching for a single
     * Latin alphabet character */
    char_search    = ((needle[1] == '\0') && (ISALPHA(needle[0])));
+   needle_len     = char_search ? 1 : strlen(needle);
    if (char_search)
       needle_char = TOLOWER(needle[0]);
 
@@ -840,7 +1096,8 @@ bool menu_entries_list_search(const char *needle, size_t *idx)
        * comparison */
       else
       {
-         const char *found_str = (const char *)compat_strcasestr(entry_label, needle);
+         const char *found_str = compat_strcasestr_len(entry_label,
+               needle, needle_len);
 
          /* Found a match with the first characters
           * of the label -> best possible match,
@@ -913,9 +1170,7 @@ const char *menu_display_timedate(unsigned style, unsigned separator,
    return datetime_cache[datetime_shown];
 }
 
-/* Display current (battery) power state */
-size_t menu_display_powerstate(gfx_display_ctx_powerstate_t *powerstate,
-      char *s, size_t len)
+void menu_get_powerstate(gfx_display_ctx_powerstate_t *powerstate)
 {
    static retro_time_t powerstate_last_time_us;
    int percent                    = 0;
@@ -946,11 +1201,58 @@ size_t menu_display_powerstate(gfx_display_ctx_powerstate_t *powerstate,
          powerstate->charging  = true;
       if (percent > 0)
          powerstate->percent   = (unsigned)percent;
-      return snprintf(s, len, "%u%%", powerstate->percent);
    }
+}
+
+/* Display current (battery) power state */
+size_t menu_display_powerstate(gfx_display_ctx_powerstate_t *powerstate,
+      char *s, size_t len)
+{
+   menu_get_powerstate(powerstate);
+   if (powerstate->battery_enabled)
+      return snprintf(s, len, "%u%%", powerstate->percent);
    return 0;
 }
 
+
+/* Keep the mutable filename buffer off the stack for named entries. */
+MENU_NOINLINE static size_t menu_title_from_path(char *s, size_t len,
+      const char *path)
+{
+   char filename[NAME_MAX_LENGTH];
+   strlcpy(filename, path, sizeof(filename));
+   path_remove_extension(filename);
+   return strlcpy(s, path_basename(filename), len);
+}
+
+/* Return the displayed byte count, including any partial final term. */
+static size_t menu_search_append_terms(char *s, size_t len, size_t used,
+      const menu_search_terms_t *search)
+{
+   size_t i;
+   for (i = 0; i < search->size; i++)
+   {
+      /* Stop after a term that cannot fit: carrying its full length
+       * into the next append would wrap len - used. Eight terms of
+       * MENU_SEARCH_FILTER_MAX_LENGTH do not fit a title. */
+      size_t tlen = search->term_bytes[i];
+
+      if (used + 3 >= len)
+         break;
+
+      used += strlcpy_lit(s + used, " > ", len - used);
+
+      if (used + tlen >= len)
+      {
+         used += utf8cpy(s + used, len - used, search->terms[i], len - used);
+         break;
+      }
+
+      memcpy(s + used, search->terms[i], tlen + 1);
+      used += tlen;
+   }
+   return used;
+}
 
 /* Sets title to what the name of the current menu should be. */
 size_t menu_entries_get_title(char *s, size_t len)
@@ -965,6 +1267,16 @@ size_t menu_entries_get_title(char *s, size_t len)
    menu_file_list_cbs_t *cbs  = (list && list->size)
       ? (menu_file_list_cbs_t*)list->list[list->size - 1].actiondata
       : NULL;
+   if (cbs && cbs->data.search && menu_settings_search_active())
+   {
+      size_t used;
+      if (!s || !len)
+         return 0;
+      used = strlcpy(s, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_SETTINGS_TAB), len);
+      if (used >= len)
+         return len - 1;
+      return menu_search_append_terms(s, len, used, cbs->data.search);
+   }
    if (cbs && cbs->action_get_title)
    {
       const char *label       = list->list[list->size - 1].label;
@@ -980,13 +1292,9 @@ size_t menu_entries_get_title(char *s, size_t len)
 
             if (entry)
             {
-               char entry_path[NAME_MAX_LENGTH];
-
-               strlcpy(entry_path, entry->path, sizeof(entry_path));
-               path_remove_extension(entry_path);
-               return strlcpy(s,
-                     (entry->label && *entry->label) ? entry->label : path_basename(entry_path),
-                     len);
+               if (entry->label && *entry->label)
+                  return strlcpy(s, entry->label, len);
+               return menu_title_from_path(s, len, entry->path);
             }
          }
       }
@@ -997,13 +1305,7 @@ size_t menu_entries_get_title(char *s, size_t len)
 
          if (     string_is_equal(label, MENU_ENUM_LABEL_CONTENT_SETTINGS_STR)
                && !path_is_empty(RARCH_PATH_CONTENT))
-         {
-            char content_label[NAME_MAX_LENGTH];
-
-            strlcpy(content_label, path_get(RARCH_PATH_CONTENT), sizeof(content_label));
-            path_remove_extension(content_label);
-            return strlcpy(s, path_basename(content_label), len);
-         }
+            return menu_title_from_path(s, len, path_get(RARCH_PATH_CONTENT));
 
          if (list->size)
          {
@@ -1086,6 +1388,28 @@ static float menu_input_get_dpi(
 
       dpi_cached        = true;
       last_video_dims   = video_dims;
+   }
+
+   /* Without display metrics the gesture detector otherwise treats a
+    * drag as a tap at its starting point. Use 96 DPI at 720p, scaled
+    * to the pointer coordinate space. Keep the hardware cache intact. */
+   if (dpi <= 0.0f)
+   {
+#ifdef HAVE_PIX16
+      /* Pix16 grows the framebuffer vertically in portrait. Use the
+       * short edge so the same motion still counts as a drag on rotation. */
+      if (menu->driver_ctx == &menu_ctx_pix16)
+      {
+         unsigned dims = p_disp->framebuf_dims;
+         return MIN(VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims)) * (96.0f / 720.0f);
+      }
+#endif
+      if (menu_tiles_grid_active())
+      {
+         unsigned dims = menu->driver_ctx && menu->driver_ctx->set_texture
+               ? p_disp->framebuf_dims : video_dims;
+         return VIDEO_SCALE_H(dims) * (96.0f / 720.0f);
+      }
    }
 
    /* RGUI uses a framebuffer texture, which means we
@@ -1183,6 +1507,13 @@ static void menu_list_pop_stack(const menu_ctx_driver_t *menu_driver_ctx,
 
    if (menu_list)
    {
+      bool leaving_session_picker =
+            filebrowser_get_type() == FILEBROWSER_SELECT_FILE_SESSION
+         && menu_list->size > 1
+         && string_is_equal(menu_list->list[menu_list->size - 1].label,
+               MENU_ENUM_LABEL_SESSION_ADD_ROM_STR)
+         && string_is_equal(menu_list->list[menu_list->size - 2].label,
+               MENU_ENUM_LABEL_DEFERRED_SESSION_SETUP_STR);
       if (menu_list->size != 0)
       {
          menu_ctx_list_t list_info;
@@ -1195,6 +1526,8 @@ static void menu_list_pop_stack(const menu_ctx_driver_t *menu_driver_ctx,
       }
 
       file_list_pop(menu_list, directory_ptr);
+      if (leaving_session_picker)
+         filebrowser_clear_type();
       if (  menu_driver_ctx &&
             menu_driver_ctx->list_set_selection)
          menu_driver_ctx->list_set_selection(menu_userdata,
@@ -1343,6 +1676,7 @@ static menu_list_t *menu_list_new(const menu_ctx_driver_t *menu_driver_ctx)
       list->menu_stack[i]->size           = 0;
       list->menu_stack[i]->userdata_free  = NULL;
       list->menu_stack[i]->strings        = NULL;
+      list->menu_stack[i]->browser_status  = 0;
       list->menu_stack[i]->actiondata_free = menu_entries_cbs_free;
    }
 
@@ -1363,6 +1697,7 @@ static menu_list_t *menu_list_new(const menu_ctx_driver_t *menu_driver_ctx)
       list->selection_buf[i]->size           = 0;
       list->selection_buf[i]->userdata_free  = NULL;
       list->selection_buf[i]->strings        = NULL;
+      list->selection_buf[i]->browser_status  = 0;
       list->selection_buf[i]->actiondata_free = menu_entries_cbs_free;
    }
 
@@ -1479,26 +1814,23 @@ static unsigned menu_bind_first_bit(const uint32_t *now,
    return words * 32;
 }
 
-static bool menu_input_key_bind_poll_find_hold_pad(
-      struct menu_bind_state *new_state,
-      struct retro_keybind *output,
-      unsigned p)
+static bool menu_bind_find_key_or_mouse(
+      const struct menu_bind_state_frame *n,
+      const struct menu_bind_state_frame *o,
+      struct retro_keybind *output)
 {
-   unsigned a, b, h;
-   const struct menu_bind_state_port *n =
-      &new_state->state[new_state->now][p];
-
-   b = menu_bind_first_bit(n->keys, NULL, ARRAY_SIZE(n->keys));
+   unsigned b;
+   b = menu_bind_first_bit(n->keys, o ? o->keys : NULL, ARRAY_SIZE(n->keys));
    if (b < RETROK_LAST)
    {
       RETRO_KEYBIND_SET_KEY(output, (enum retro_key)b);
-      new_state->from_keys = true;
       return true;
    }
 
    for (b = 0; b < MENU_MAX_MBUTTONS; b++)
    {
-      bool found = BIT32_GET(n->mouse_buttons, b);
+      bool found = BIT32_GET(n->mouse_buttons, b)
+            && (!o || !BIT32_GET(o->mouse_buttons, b));
 
       if (!found)
          continue;
@@ -1515,9 +1847,27 @@ static bool menu_input_key_bind_poll_find_hold_pad(
          case RETRO_DEVICE_ID_MOUSE_HORIZ_WHEELUP:
          case RETRO_DEVICE_ID_MOUSE_HORIZ_WHEELDOWN:
             RETRO_KEYBIND_SET_MBUTTON(output, b);
-            new_state->from_keys = true;
             return true;
       }
+   }
+
+   return false;
+}
+
+static bool menu_input_key_bind_poll_find_hold_pad(
+      struct menu_bind_state *new_state,
+      struct retro_keybind *output,
+      unsigned p)
+{
+   unsigned a, b, h;
+   const struct menu_bind_state_port *n =
+      &new_state->state[new_state->now].ports[p];
+
+   if (p == new_state->port && menu_bind_find_key_or_mouse(
+            &new_state->state[new_state->now], NULL, output))
+   {
+      new_state->from_keys = true;
+      return true;
    }
 
    b = menu_bind_first_bit(n->buttons.data, NULL,
@@ -1612,40 +1962,16 @@ static bool menu_input_key_bind_poll_find_trigger_pad(
 {
    unsigned a, b, h;
    const struct menu_bind_state_port *n =
-      &new_state->state[new_state->now][p];
+      &new_state->state[new_state->now].ports[p];
    const struct menu_bind_state_port *o =
-      &new_state->state[!new_state->now][p];
+      &new_state->state[!new_state->now].ports[p];
 
-   b = menu_bind_first_bit(n->keys, o->keys, ARRAY_SIZE(n->keys));
-   if (b < RETROK_LAST)
+   if (p == new_state->port && menu_bind_find_key_or_mouse(
+            &new_state->state[new_state->now],
+            &new_state->state[!new_state->now], output))
    {
-      RETRO_KEYBIND_SET_KEY(output, (enum retro_key)b);
       new_state->from_keys = true;
       return true;
-   }
-
-   for (b = 0; b < MENU_MAX_MBUTTONS; b++)
-   {
-      bool found = BIT32_GET(n->mouse_buttons, b) && !BIT32_GET(o->mouse_buttons, b);
-
-      if (!found)
-         continue;
-
-      switch (b)
-      {
-         case RETRO_DEVICE_ID_MOUSE_LEFT:
-         case RETRO_DEVICE_ID_MOUSE_RIGHT:
-         case RETRO_DEVICE_ID_MOUSE_MIDDLE:
-         case RETRO_DEVICE_ID_MOUSE_BUTTON_4:
-         case RETRO_DEVICE_ID_MOUSE_BUTTON_5:
-         case RETRO_DEVICE_ID_MOUSE_WHEELUP:
-         case RETRO_DEVICE_ID_MOUSE_WHEELDOWN:
-         case RETRO_DEVICE_ID_MOUSE_HORIZ_WHEELUP:
-         case RETRO_DEVICE_ID_MOUSE_HORIZ_WHEELDOWN:
-            RETRO_KEYBIND_SET_MBUTTON(output, b);
-            new_state->from_keys = true;
-            return true;
-      }
    }
 
    b = menu_bind_first_bit(n->buttons.data, o->buttons.data,
@@ -1782,7 +2108,7 @@ MENU_NOINLINE static void input_event_osk_iterate(void *osk_grid, enum osk_type 
 #ifndef HAVE_LANGEXTRA
    /* If HAVE_LANGEXTRA is not defined, define some ASCII-friendly pages. */
    static const char *uppercase_grid[] = {
-      "1","2","3","4","5","6","7","8","9","0","Bksp",
+      "Copy","Paste","3","4","5","6","7","8","9","0","Bksp",
       "Q","W","E","R","T","Y","U","I","O","P","Enter",
       "A","S","D","F","G","H","J","K","L","+","Lower",
       "Z","X","C","V","B","N","M"," ","_","/","Next"};
@@ -1941,6 +2267,7 @@ static void menu_input_window_fb_point(const gfx_display_t *p_disp,
 MENU_NOINLINE static void menu_input_get_mouse_hw_state(
       gfx_display_t *p_disp,
       menu_handle_t *menu,
+      bool mouse_poll_paused,
       bool menu_mouse_enable,
       bool input_overlay_enable,
       bool overlay_active,
@@ -1949,6 +2276,7 @@ MENU_NOINLINE static void menu_input_get_mouse_hw_state(
    struct menu_state *menu_st      = &menu_driver_state;
    /* where the mouse last was: one word, one compare */
    static uint32_t last_pos        = MENU_MOUSE_POS_NONE;
+   static unsigned ignored_buttons = 0;
    uint32_t now_pos                = 0;
    int x                           = 0;
    int y                           = 0;
@@ -2001,7 +2329,9 @@ MENU_NOINLINE static void menu_input_get_mouse_hw_state(
       now_pos = view->mouse_pos;
       x       = VIDEO_POS_X(now_pos);
       y       = VIDEO_POS_Y(now_pos);
-      if (now_pos != last_pos)
+      /* Rebase after a polling gap. Motion while disabled must
+       * not take focus from the current input device. */
+      if (!mouse_poll_paused && now_pos != last_pos)
          hw_state->flags |= MENU_INP_PTR_FLG_ACTIVE;
    }
 
@@ -2011,13 +2341,25 @@ MENU_NOINLINE static void menu_input_get_mouse_hw_state(
 
    last_pos                        = now_pos;
 
-   /* > X/Y position adjustment */
-   if (layout)
+   /* Keep offscreen mouse positions out of Tiles. Framebuffer mapping
+    * would otherwise clamp them onto a live corner of the grid. */
+   if (menu_has_fb && menu_tiles_grid_active() &&
+         ((unsigned)x >= VIDEO_SCALE_W(video_driver_get_output_dims()) ||
+          (unsigned)y >= VIDEO_SCALE_H(video_driver_get_output_dims())))
+      x = y = -1;
+   else if (layout)
       menu_input_views_point(p_disp, layout, menu_has_fb, &x, &y);
    else if (menu_has_fb)
    {
       struct video_viewport vp     = {0};
       video_driver_get_viewport_info(&vp);
+#if defined(RARCH_MOBILE) && defined(HAVE_PIX16)
+      if (menu->driver_ctx == &menu_ctx_pix16 && vp.full_dims)
+      {
+         vp.pos  = 0;
+         vp.dims = vp.full_dims;
+      }
+#endif
       menu_input_fb_point(p_disp, &vp, (float)x, (float)y, &x, &y);
    }
    hw_state->pos                   = VIDEO_POS_PACK(x, y);
@@ -2059,6 +2401,18 @@ MENU_NOINLINE static void menu_input_get_mouse_hw_state(
                              );
    }
 
+   /* Filter held buttons before detecting activity so neither the
+    * hold nor its release takes focus from touch. Motion and wheel
+    * activity remain independent. */
+   if (mouse_poll_paused)
+   {
+      ignored_buttons = MENU_INP_PTR_FLG_PRESS_SELECT | MENU_INP_PTR_FLG_PRESS_CANCEL;
+      last_select_pressed = false;
+      last_cancel_pressed = false;
+   }
+   ignored_buttons &= hw_state->flags;
+   hw_state->flags &= ~ignored_buttons;
+
    is_select_pressed    = ((hw_state->flags & MENU_INP_PTR_FLG_PRESS_SELECT) > 0);
    is_cancel_pressed    = ((hw_state->flags & MENU_INP_PTR_FLG_PRESS_CANCEL) > 0);
    if (is_select_pressed || (is_select_pressed != last_select_pressed))
@@ -2072,17 +2426,33 @@ MENU_NOINLINE static void menu_input_get_mouse_hw_state(
       hw_state->flags &= ~MENU_INP_PTR_FLG_ACTIVE;
 }
 
-MENU_NOINLINE static void menu_input_get_touchscreen_hw_state(
+/* Both contacts must use the same menu viewport and input scale. */
+static uint32_t menu_input_touch_point(gfx_display_t *disp,
+      const video_views_layout_t *layout, bool has_fb, unsigned window,
+      unsigned width, unsigned height, unsigned scale, uint32_t pos)
+{
+   int x = ((VIDEO_POS_X(pos) + 0x7fff) * (int)width) / 0xFFFF;
+   int y = ((VIDEO_POS_Y(pos) + 0x7fff) * (int)height) / 0xFFFF;
+   x *= scale;
+   y *= scale;
+   if (layout)
+      menu_input_views_point(disp, layout, has_fb, &x, &y);
+   else if (window && has_fb)
+      menu_input_window_fb_point(disp, width, height, &x, &y);
+   return VIDEO_POS_PACK(x, y);
+}
+
+/* Returns true when multiple contacts should cancel a Tiles press. */
+MENU_NOINLINE static bool menu_input_get_touchscreen_hw_state(
       gfx_display_t *p_disp,
       menu_handle_t *menu,
       bool overlay_active,
       bool pointer_enabled,
       unsigned input_touch_scale,
-      menu_input_pointer_hw_state_t *hw_state)
+      menu_input_pointer_hw_state_t *hw_state, uint32_t *second)
 {
    unsigned fb_width, fb_height;
-   int pointer_x                                = 0;
-   int pointer_y                                = 0;
+   uint32_t raw = 0;
    const input_pointer_view_t *view             = input_driver_pointer_view();
    bool state_inited                            = (view->flags & INPUT_PTR_VIEW_VALID) != 0;
    /* The menu's own window, which it fills: no views to map through */
@@ -2099,12 +2469,13 @@ MENU_NOINLINE static void menu_input_get_touchscreen_hw_state(
    /* With views the window's point is mapped here: the pointer
     * device's is in the core's packed frame. */
    int pointer_device                           =
-         (menu_has_fb && !layout && !window) ?
-               RETRO_DEVICE_POINTER : RARCH_DEVICE_POINTER_SCREEN;
+         (menu_has_fb && !layout && !window
+#if defined(RARCH_MOBILE) && defined(HAVE_PIX16)
+          && menu->driver_ctx != &menu_ctx_pix16
+#endif
+         ) ? RETRO_DEVICE_POINTER : RARCH_DEVICE_POINTER_SCREEN;
    static uint32_t last_pos                     = 0;
    uint32_t now_pos;
-   int x                                        = 0;
-   int y                                        = 0;
    static bool last_select_pressed              = false;
    static bool last_cancel_pressed              = false;
 
@@ -2139,7 +2510,7 @@ MENU_NOINLINE static void menu_input_get_touchscreen_hw_state(
        * re-enabled (e.g. when an overlay is dismissed) */
       last_select_pressed = false;
       last_cancel_pressed = false;
-      return;
+      return false;
    }
 
    /* TODO/FIXME - this should only be used for framebuffer-based
@@ -2166,28 +2537,10 @@ MENU_NOINLINE static void menu_input_get_touchscreen_hw_state(
       fb_height         = VIDEO_SCALE_H(dims);
    }
 
-   /* X pos */
    if (state_inited)
-      pointer_x                  = VIDEO_POS_X(
-            (pointer_device == RETRO_DEVICE_POINTER)
-            ? view->ptr_pos : view->scr_pos);
-   x            = ((pointer_x + 0x7fff) * (int)fb_width) / 0xFFFF;
-   x           *= input_touch_scale;
-
-
-   /* Y pos */
-   if (state_inited)
-      pointer_y = VIDEO_POS_Y(
-            (pointer_device == RETRO_DEVICE_POINTER)
-            ? view->ptr_pos : view->scr_pos);
-   y            = ((pointer_y + 0x7fff) * (int)fb_height) / 0xFFFF;
-   y           *= input_touch_scale;
-
-   if (layout)
-      menu_input_views_point(p_disp, layout, menu_has_fb, &x, &y);
-   else if (window && menu_has_fb)
-      menu_input_window_fb_point(p_disp, fb_width, fb_height, &x, &y);
-   hw_state->pos = VIDEO_POS_PACK(x, y);
+      raw = pointer_device == RETRO_DEVICE_POINTER ? view->ptr_pos : view->scr_pos;
+   hw_state->pos = menu_input_touch_point(p_disp, layout, menu_has_fb, window,
+         fb_width, fb_height, input_touch_scale, raw);
 
    /* Whether it moved, both axes in one compare.
     * > An annoyance - we get different starting positions
@@ -2196,7 +2549,7 @@ MENU_NOINLINE static void menu_input_get_touchscreen_hw_state(
     *   so different 'activity' checks are required to prevent
     *   false positives on first run */
    now_pos       = (pointer_device == RARCH_DEVICE_POINTER_SCREEN)
-      ? hw_state->pos : VIDEO_POS_PACK(pointer_x, pointer_y);
+      ? hw_state->pos : raw;
    if (now_pos != last_pos)
       hw_state->flags |= MENU_INP_PTR_FLG_ACTIVE;
    last_pos      = now_pos;
@@ -2236,6 +2589,39 @@ MENU_NOINLINE static void menu_input_get_touchscreen_hw_state(
          hw_state->flags |= MENU_INP_PTR_FLG_ACTIVE;
       last_cancel_pressed = cancel_pressed;
    }
+
+   /* A second finger cancels the pending Tiles tap. Count contacts
+    * on the same display as the first, before either finger lifts. */
+   if ((hw_state->flags & MENU_INP_PTR_FLG_PRESS_SELECT) && menu_tiles_grid_active())
+   {
+      uint32_t pos;
+#ifdef HAVE_VIDEO_WINDOWS
+      if (window)
+      {
+         bool down;
+         uint32_t extra;
+         if (!input_driver_window_touch(window, 1, &pos, &down) || !down)
+            return false;
+         if (input_driver_window_touch(window, 2, &extra, &down) && down)
+            return true;
+      }
+      else
+#endif
+      {
+         int count = input_driver_device_state(0, pointer_device, 0,
+               RETRO_DEVICE_ID_POINTER_COUNT);
+         if (count < 2)
+            return false;
+         if (count != 2 || !input_driver_device_state(0, pointer_device, 1,
+                  RETRO_DEVICE_ID_POINTER_PRESSED))
+            return true;
+         pos = input_driver_device_pos(0, pointer_device, 1);
+      }
+      *second = menu_input_touch_point(p_disp, layout, menu_has_fb, window,
+            fb_width, fb_height, input_touch_scale, pos);
+      return true;
+   }
+   return false;
 }
 
 #ifdef HAVE_OPENXR
@@ -2290,10 +2676,15 @@ MENU_NOINLINE static bool menu_input_get_headset_hw_state(
       /* With views the quad is the UI, one eye's when that is drawn
        * per eye; without, the whole window. */
       if (layout)
+      {
+         /* A window that shows no screen has no ui_dims */
+         unsigned ui_dims = layout->num_placements
+            ? layout->ui_dims : video_driver_get_output_dims();
          menu_input_views_fb_point(p_disp, layout,
-               u * (float)VIDEO_SCALE_W(layout->ui_dims),
-               v * (float)VIDEO_SCALE_H(layout->ui_dims),
+               u * (float)VIDEO_SCALE_W(ui_dims),
+               v * (float)VIDEO_SCALE_H(ui_dims),
                &x, &y);
+      }
       else
       {
          struct video_viewport vp = {0};
@@ -2673,45 +3064,54 @@ int menu_enum_index_find(menu_label_index_t *ix,
    return -1;
 }
 
+enum menu_cbs_cache_state
+{
+   MENU_CBS_CACHE_EMPTY,
+   MENU_CBS_CACHE_PENDING,
+   MENU_CBS_CACHE_READY
+};
+
 /* The last row bound, for the next one appended to the same list.
  * The binders read neither a row's path nor its index, so a row of
  * the same type, entry, setting and label as the row before it, under
  * the same menu, is bound the way that one was: a folder's rows are
- * nearly all alike. Main thread, as every bind is. */
+ * nearly all alike; a playlist's rows are bound with no label (see
+ * menu_cbs_init), so they are all alike. Main thread, as every bind
+ * is. */
 static struct
 {
    const file_list_t *list;
    const menu_ctx_driver_t *driver;
-   const rarch_setting_t *setting;
    menu_file_list_cbs_t bound;
    size_t idx;
    unsigned type;
-   enum msg_hash_enums enum_idx;
    char menu_lbl[64];
-   bool valid;
+   uint8_t menu_lbl_len;
+   uint8_t parent;
+   uint8_t state;
 } menu_cbs_last;
 
 static bool menu_cbs_reuse(const menu_ctx_driver_t *menu_driver_ctx,
       const file_list_t *list, menu_file_list_cbs_t *cbs,
-      const char *label, unsigned type, size_t idx, const char *menu_lbl)
+      const char *label, unsigned type, size_t idx)
 {
    const menu_file_list_cbs_t *b = &menu_cbs_last.bound;
-   if (     !menu_cbs_last.valid
-         || menu_cbs_last.list     != list
+   if (     menu_cbs_last.list     != list
          || menu_cbs_last.idx + 1  != idx
          || menu_cbs_last.driver   != menu_driver_ctx
          || menu_cbs_last.type     != type
-         || menu_cbs_last.enum_idx != cbs->enum_idx
-         || menu_cbs_last.setting  != cbs->setting
-         || !list->list[idx - 1].label
-         || strcmp(list->list[idx - 1].label, label)
-         || strcmp(menu_cbs_last.menu_lbl, menu_lbl))
+         || b->enum_idx            != cbs->enum_idx
+         || b->setting             != cbs->setting
+         || (   cbs->enum_idx != MENU_ENUM_LABEL_PLAYLIST_ENTRY
+             && (   !list->list[idx - 1].label
+                 || strcmp(list->list[idx - 1].label, label))))
       return false;
    cbs->action_iterate       = b->action_iterate;
    cbs->action_deferred_push = b->action_deferred_push;
    cbs->action_select        = b->action_select;
    cbs->action_get_title     = b->action_get_title;
    cbs->action_ok            = b->action_ok;
+   cbs->action_ok_full_path  = b->action_ok_full_path;
    cbs->action_cancel        = b->action_cancel;
    cbs->action_scan          = b->action_scan;
    cbs->action_start         = b->action_start;
@@ -2732,19 +3132,36 @@ static bool menu_cbs_reuse(const menu_ctx_driver_t *menu_driver_ctx,
 
 static void menu_cbs_remember(const menu_ctx_driver_t *menu_driver_ctx,
       const file_list_t *list, const menu_file_list_cbs_t *cbs,
-      unsigned type, size_t idx, const char *menu_lbl, size_t menu_lbl_len)
+      unsigned type, size_t idx)
 {
-   menu_cbs_last.valid = menu_lbl_len < sizeof(menu_cbs_last.menu_lbl);
-   if (!menu_cbs_last.valid)
+   /* A nested bind may already have consumed the pending snapshot. */
+   if (menu_cbs_last.state != MENU_CBS_CACHE_PENDING)
       return;
-   memcpy(menu_cbs_last.menu_lbl, menu_lbl, menu_lbl_len + 1);
+   menu_cbs_last.state    = MENU_CBS_CACHE_READY;
    menu_cbs_last.list     = list;
    menu_cbs_last.driver   = menu_driver_ctx;
-   menu_cbs_last.setting  = cbs->setting;
    menu_cbs_last.bound    = *cbs;
    menu_cbs_last.idx      = idx;
    menu_cbs_last.type     = type;
-   menu_cbs_last.enum_idx = cbs->enum_idx;
+}
+
+static enum menu_cbs_parent menu_cbs_parent_type(const char *label, size_t len)
+{
+#define PARENT_IS(str) (len == STRLEN_CONST(str) && !memcmp(label, str, len))
+   if (PARENT_IS(MENU_ENUM_LABEL_PLAYLISTS_TAB_STR))
+      return MENU_CBS_PARENT_PLAYLISTS;
+   if (PARENT_IS(MENU_ENUM_LABEL_MAIN_MENU_STR))
+      return MENU_CBS_PARENT_MAIN;
+   if (PARENT_IS(MENU_ENUM_LABEL_HORIZONTAL_MENU_STR)
+         || string_ends_with_size(label, "_tab", len, STRLEN_CONST("_tab")))
+      return MENU_CBS_PARENT_TAB;
+   if (PARENT_IS(MENU_ENUM_LABEL_DEFERRED_CORE_INFORMATION_LIST_STR)
+         || PARENT_IS(MENU_ENUM_LABEL_DEFERRED_CORE_OPTION_OVERRIDE_LIST_STR)
+         || PARENT_IS(MENU_ENUM_LABEL_DEFERRED_REMAP_FILE_MANAGER_LIST_STR)
+         || PARENT_IS(MENU_ENUM_LABEL_CORE_INPUT_REMAPPING_OPTIONS_STR))
+      return MENU_CBS_PARENT_CORE;
+#undef PARENT_IS
+   return MENU_CBS_PARENT_OTHER;
 }
 
 static void menu_cbs_init(
@@ -2754,10 +3171,12 @@ static void menu_cbs_init(
       menu_file_list_cbs_t *cbs,
       const char *path,
       const char *label,
-      size_t lbl_len,
       unsigned type, size_t idx)
 {
    size_t menu_lbl_len;
+   enum menu_cbs_parent parent;
+   enum menu_cbs_navigation nav;
+   bool same_parent;
    const char *menu_lbl           = NULL;
    file_list_t *menu_list         = MENU_LIST_GET(menu_st->entries.list, 0);
 #ifdef DEBUG_LOG
@@ -2770,14 +3189,64 @@ static void menu_cbs_init(
    if (menu_list && menu_list->size)
       menu_lbl = menu_list->list[menu_list->size - 1].label;
 
+   /* Different settings can still share the same parent. Compare the
+    * saved text, since a menu may reuse its label buffer. */
+   same_parent = label && menu_lbl
+         && menu_cbs_last.state == MENU_CBS_CACHE_READY
+         && !strcmp(menu_cbs_last.menu_lbl, menu_lbl);
+   if (same_parent && menu_cbs_reuse(menu_driver_ctx, list, cbs, label, type, idx))
+      return;
+
+   /* A cache hit already filled every action. Clear recycled pool
+    * entries only on a miss, including rows without a menu label. */
+   cbs->action_iterate             = NULL;
+   cbs->action_deferred_push       = NULL;
+   cbs->action_select              = NULL;
+   cbs->action_get_title           = NULL;
+   cbs->action_ok                  = NULL;
+   cbs->action_cancel              = NULL;
+   cbs->action_scan                = NULL;
+   cbs->action_start               = NULL;
+   cbs->action_drag                = NULL;
+   cbs->action_drop                = NULL;
+   cbs->action_info                = NULL;
+   cbs->action_left                = NULL;
+   cbs->action_right               = NULL;
+   cbs->action_label               = NULL;
+   cbs->action_sublabel            = NULL;
+   cbs->action_get_value           = NULL;
+
    if (!label || !menu_lbl)
       return;
 
-   if (menu_cbs_reuse(menu_driver_ctx, list, cbs, label, type, idx,
-            menu_lbl))
-      return;
+   /* Keep the parent snapshot across rows, but do not expose the old
+    * actions while binding a new row. */
+   menu_cbs_last.state = MENU_CBS_CACHE_PENDING;
+   if (same_parent)
+   {
+      menu_lbl_len = menu_cbs_last.menu_lbl_len;
+      parent       = (enum menu_cbs_parent)menu_cbs_last.parent;
+   }
+   else
+   {
+      menu_lbl_len = strlen(menu_lbl);
+      parent       = menu_cbs_parent_type(menu_lbl, menu_lbl_len);
+      if (menu_lbl_len < sizeof(menu_cbs_last.menu_lbl))
+      {
+         memcpy(menu_cbs_last.menu_lbl, menu_lbl, menu_lbl_len + 1);
+         menu_cbs_last.menu_lbl_len = (uint8_t)menu_lbl_len;
+         menu_cbs_last.parent       = (uint8_t)parent;
+      }
+      else
+         menu_cbs_last.state = MENU_CBS_CACHE_EMPTY;
+   }
 
-   menu_lbl_len = strlen(menu_lbl);
+   /* A playlist row's label is its content path, never a menu label:
+    * the binders are given none, so a path that happens to spell a
+    * menu label ("history", say) binds no handler of that label, and
+    * every row of a playlist binds alike. */
+   if (cbs->enum_idx == MENU_ENUM_LABEL_PLAYLIST_ENTRY)
+      label = "";
 
 #ifdef DEBUG_LOG
    if (cbs && cbs->enum_idx != MSG_UNKNOWN)
@@ -2786,11 +3255,11 @@ static void menu_cbs_init(
 
    /* It will try to find a corresponding callback function inside
     * menu_cbs_ok.c, then map this callback to the entry. */
-   menu_cbs_init_bind_ok(cbs, path, label, lbl_len, type, idx, menu_lbl, menu_lbl_len);
+   menu_cbs_init_bind_ok(cbs, path, label, type, idx, menu_lbl, menu_lbl_len);
 
    /* It will try to find a corresponding callback function inside
     * menu_cbs_cancel.c, then map this callback to the entry. */
-   menu_cbs_init_bind_cancel(cbs, path, label, lbl_len, type, idx, menu_lbl, menu_lbl_len);
+   menu_cbs_init_bind_cancel(cbs, path, label, type, idx, menu_lbl, menu_lbl_len);
 
    /* It will try to find a corresponding callback function inside
     * menu_cbs_scan.c, then map this callback to the entry. */
@@ -2816,13 +3285,25 @@ static void menu_cbs_init(
     * menu_cbs_info.c, then map this callback to the entry. */
    menu_cbs_init_bind_info(cbs, path, label, type, idx);
 
-   /* It will try to find a corresponding callback function inside
-    * menu_cbs_left.c, then map this callback to the entry. */
-   menu_cbs_init_bind_left(cbs, path, label, lbl_len, type, idx, menu_lbl, menu_lbl_len);
-
-   /* It will try to find a corresponding callback function inside
-    * menu_cbs_right.c, then map this callback to the entry. */
-   menu_cbs_init_bind_right(cbs, path, label, lbl_len, type, idx, menu_lbl, menu_lbl_len);
+   /* Resolve common overrides once. Main menu groups use different
+    * actions for left and right, before playlist or label matching. */
+   if (type == MENU_SETTING_NO_ITEM && (parent == MENU_CBS_PARENT_TAB
+            || parent == MENU_CBS_PARENT_PLAYLISTS || parent == MENU_CBS_PARENT_MAIN))
+      nav = MENU_CBS_NAV_MAIN;
+   else if (cbs->setting && (cbs->setting->free_flags & SD_FREE_FLAG_MAIN_MENU_GROUP))
+      nav = MENU_CBS_NAV_GROUP;
+   else if (parent == MENU_CBS_PARENT_PLAYLISTS)
+      nav = MENU_CBS_NAV_MAIN;
+   else if (parent == MENU_CBS_PARENT_CORE
+         || string_starts_with_size(label, MENU_ENUM_LABEL_RDB_ENTRY_STR,
+               STRLEN_CONST(MENU_ENUM_LABEL_RDB_ENTRY_STR))
+         || string_starts_with_size(label, MENU_ENUM_LABEL_CONTENT_INFO_STR,
+               STRLEN_CONST(MENU_ENUM_LABEL_CONTENT_INFO_STR)))
+      nav = MENU_CBS_NAV_SCROLL;
+   else
+      nav = MENU_CBS_NAV_DEFAULT;
+   menu_cbs_init_bind_left(cbs, type, parent, nav);
+   menu_cbs_init_bind_right(cbs, type, parent, nav);
 
    /* It will try to find a corresponding callback function inside
     * menu_cbs_deferred_push.c, then map this callback to the entry. */
@@ -2830,7 +3311,7 @@ static void menu_cbs_init(
 
    /* It will try to find a corresponding callback function inside
     * menu_cbs_get_string_representation.c, then map this callback to the entry. */
-   menu_cbs_init_bind_get_string_representation(cbs, path, label, lbl_len, type, idx);
+   menu_cbs_init_bind_get_string_representation(cbs, path, label, type, idx);
 
    /* It will try to find a corresponding callback function inside
     * menu_cbs_title.c, then map this callback to the entry. */
@@ -2842,13 +3323,12 @@ static void menu_cbs_init(
 
    /* It will try to find a corresponding callback function inside
     * menu_cbs_sublabel.c, then map this callback to the entry. */
-   menu_cbs_init_bind_sublabel(cbs, path, label, lbl_len, type, idx);
+   menu_cbs_init_bind_sublabel(cbs, path, label, type, idx);
 
    if (menu_driver_ctx && menu_driver_ctx->bind_init)
       menu_driver_ctx->bind_init(cbs, path, label, type, idx);
 
-   menu_cbs_remember(menu_driver_ctx, list, cbs, type, idx, menu_lbl,
-         menu_lbl_len);
+   menu_cbs_remember(menu_driver_ctx, list, cbs, type, idx);
 }
 
 #if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
@@ -3024,19 +3504,21 @@ void menu_driver_get_last_shader_pass_path(
          directory, file_name);
 }
 
-static void menu_shader_manager_refresh(void)
+bool menu_shader_manager_refresh(void)
 {
    const char *label = NULL;
    menu_entries_get_last_stack(NULL, &label, NULL, NULL, NULL);
    /* External preset changes do not change a browser's entries or media. */
-   if (label && (
+   if (!(label && (
             string_is_equal(label, MENU_ENUM_LABEL_SHADER_OPTIONS_STR)
          || string_is_equal(label, MENU_ENUM_LABEL_VIDEO_SHADER_PARAMETERS_STR)
          || string_is_equal(label, MENU_ENUM_LABEL_VIDEO_SHADER_PRESET_PARAMETERS_STR)
          || string_is_equal(label, MENU_ENUM_LABEL_DEFERRED_DROPDOWN_BOX_LIST_VIDEO_SHADER_PARAMETER_STR)
          || string_is_equal(label, MENU_ENUM_LABEL_DEFERRED_DROPDOWN_BOX_LIST_VIDEO_SHADER_PRESET_PARAMETER_STR)
-         || string_is_equal(label, MENU_ENUM_LABEL_DEFERRED_DROPDOWN_BOX_LIST_VIDEO_SHADER_NUM_PASSES_STR)))
-      menu_driver_state.flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
+         || string_is_equal(label, MENU_ENUM_LABEL_DEFERRED_DROPDOWN_BOX_LIST_VIDEO_SHADER_NUM_PASSES_STR))))
+      return false;
+   menu_driver_state.flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
+   return true;
 }
 
 static int menu_shader_manager_clear_num_passes_internal(
@@ -3753,12 +4235,5132 @@ bool menu_driver_disk_index_selectable(void)
    return false;
 }
 
+bool menu_has_settings_groups(const file_list_t *stack, unsigned root_type)
+{
+   return stack && stack->size && stack->list[0].type == root_type
+       && menu_settings_groups_at_root(stack, 0);
+}
+
+#if defined(HAVE_SMBCLIENT) || defined(HAVE_NFSCLIENT)
+static bool menu_share_settings_groups(const char *label)
+{
+#ifdef HAVE_SMBCLIENT
+   if (string_is_equal(label, MENU_ENUM_LABEL_DEFERRED_SMB_CLIENT_SETTINGS_LIST_STR))
+      return config_get_ptr()->bools.smb_client_enable;
+#endif
+#ifdef HAVE_NFSCLIENT
+   if (string_is_equal(label, MENU_ENUM_LABEL_DEFERRED_NFS_CLIENT_SETTINGS_LIST_STR))
+      return true;
+#endif
+   return false;
+}
+#endif
+
+/* RGUI keeps Main Menu below Settings on its stack. */
+bool menu_settings_groups_at_root(const file_list_t *stack, size_t root)
+{
+   const char *page;
+   if (!stack || root >= stack->size)
+      return false;
+   if (stack->size == root + 1)
+      return true;
+   if (stack->size > root + 4 || !(page = stack->list[root + 1].label))
+      return false;
+   if (stack->size == root + 4)
+   {
+      const char *child = stack->list[root + 2].label;
+      const char *view  = stack->list[root + 3].label;
+      if (!child || !view)
+         return false;
+#if defined(HAVE_CLOUDSYNC) && (defined(HAVE_SMBCLIENT) || defined(HAVE_NFSCLIENT))
+      if (string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_SAVING_SETTINGS_LIST_STR)
+            && string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_CLOUD_SYNC_SETTINGS_LIST_STR))
+         return menu_share_settings_groups(view);
+#endif
+      if (string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_PLAYLIST_SETTINGS_LIST_STR))
+         return string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_PLAYLIST_MANAGER_LIST_STR)
+             && string_is_equal(view, MENU_ENUM_LABEL_DEFERRED_PLAYLIST_MANAGER_SETTINGS_STR);
+      if (!string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_USER_INTERFACE_SETTINGS_LIST_STR))
+         return false;
+      if (string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_ONSCREEN_NOTIFICATIONS_SETTINGS_LIST_STR))
+         return string_is_equal(view, MENU_ENUM_LABEL_DEFERRED_ONSCREEN_NOTIFICATIONS_VIEWS_SETTINGS_LIST_STR);
+#ifdef HAVE_OVERLAY
+      if (string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_ONSCREEN_OVERLAY_SETTINGS_LIST_STR))
+         return string_is_equal(view, MENU_ENUM_LABEL_DEFERRED_OVERLAY_LIGHTGUN_SETTINGS_LIST_STR)
+             || string_is_equal(view, MENU_ENUM_LABEL_DEFERRED_OVERLAY_MOUSE_SETTINGS_LIST_STR)
+             || string_is_equal(view, MENU_ENUM_LABEL_DEFERRED_OSK_OVERLAY_SETTINGS_LIST_STR);
+#endif
+      return string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_MENU_VIEWS_SETTINGS_LIST_STR)
+          && (string_is_equal(view, MENU_ENUM_LABEL_DEFERRED_QUICK_MENU_VIEWS_SETTINGS_LIST_STR)
+              || string_is_equal(view, MENU_ENUM_LABEL_DEFERRED_SETTINGS_VIEWS_SETTINGS_LIST_STR));
+   }
+   if (stack->size == root + 3)
+   {
+      const char *child = stack->list[root + 2].label;
+      if (!child)
+         return false;
+#ifdef HAVE_CHEEVOS
+      if (string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_RETRO_ACHIEVEMENTS_SETTINGS_LIST_STR))
+         return string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_CHEEVOS_APPEARANCE_SETTINGS_LIST_STR)
+             || string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_CHEEVOS_VISIBILITY_SETTINGS_LIST_STR);
+#endif
+#ifdef HAVE_ONLINE_UPDATER
+      if (string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_CORE_SETTINGS_LIST_STR))
+         return string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_UPDATER_SETTINGS_LIST_STR);
+#endif
+      if (string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_FRAME_THROTTLE_SETTINGS_LIST_STR))
+      {
+#ifdef HAVE_REWIND
+         if (string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_REWIND_SETTINGS_LIST_STR))
+            return config_get_ptr()->bools.rewind_enable;
+#endif
+         return string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_FRAME_TIME_COUNTER_SETTINGS_LIST_STR);
+      }
+      if (string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_USER_INTERFACE_SETTINGS_LIST_STR))
+         return string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_MENU_SETTINGS_LIST_STR)
+             || string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_INPUT_MENU_SETTINGS_LIST_STR)
+#ifdef HAVE_OVERLAY
+             || (string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_ONSCREEN_OVERLAY_SETTINGS_LIST_STR)
+                 && config_get_ptr()->bools.input_overlay_enable)
+#endif
+             || string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_ONSCREEN_NOTIFICATIONS_SETTINGS_LIST_STR)
+             || string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_MENU_VIEWS_SETTINGS_LIST_STR);
+#ifdef HAVE_TRANSLATE
+      if (string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_ACCESSIBILITY_SETTINGS_LIST_STR))
+         return string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_AI_SERVICE_SETTINGS_LIST_STR)
+             && config_get_ptr()->bools.ai_service_enable;
+#endif
+#if defined(HAVE_SMBCLIENT) || defined(HAVE_NFSCLIENT)
+      if (string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_NETWORK_SETTINGS_LIST_STR))
+         return menu_share_settings_groups(child);
+#endif
+#ifdef HAVE_CLOUDSYNC
+      if (string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_SAVING_SETTINGS_LIST_STR))
+         return string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_CLOUD_SYNC_SETTINGS_LIST_STR);
+#endif
+      if (string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_INPUT_SETTINGS_LIST_STR))
+         return string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_INPUT_SENSOR_SETTINGS_LIST_STR)
+             || string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_INPUT_TURBO_FIRE_SETTINGS_LIST_STR)
+             || string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_INPUT_MENU_SETTINGS_LIST_STR);
+      if (string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_AUDIO_SETTINGS_LIST_STR))
+         return string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_AUDIO_OUTPUT_SETTINGS_LIST_STR)
+#ifdef HAVE_MICROPHONE
+             || string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_MICROPHONE_SETTINGS_LIST_STR)
+#endif
+#ifdef HAVE_AUDIOMIXER
+             || string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_MENU_SOUNDS_LIST_STR)
+#endif
+#ifdef HAVE_THREADS
+             || string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_AUDIO_THREADING_SETTINGS_LIST_STR)
+#endif
+             || string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_MIDI_SETTINGS_LIST_STR)
+             || string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_AUDIO_SYNCHRONIZATION_SETTINGS_LIST_STR);
+      return string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_VIDEO_SETTINGS_LIST_STR)
+          && (string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_VIDEO_OUTPUT_SETTINGS_LIST_STR)
+#if defined(HAVE_THREADS) && !defined(__PSL1GHT__) && !defined(__PS3__)
+              || string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_VIDEO_THREADING_SETTINGS_LIST_STR)
+#endif
+              || string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_VIDEO_HDR_SETTINGS_LIST_STR)
+              || string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_VIDEO_GAME_SCREENS_SETTINGS_LIST_STR)
+              || string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_CRT_SWITCHRES_SETTINGS_LIST_STR)
+              || string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_VIDEO_WINDOWED_MODE_SETTINGS_LIST_STR)
+              || string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_VIDEO_FULLSCREEN_MODE_SETTINGS_LIST_STR)
+              || string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_VIDEO_SCALING_SETTINGS_LIST_STR)
+              || string_is_equal(child, MENU_ENUM_LABEL_DEFERRED_VIDEO_SYNCHRONIZATION_SETTINGS_LIST_STR));
+   }
+
+   return string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_AUDIO_SETTINGS_LIST_STR)
+       || string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_VIDEO_SETTINGS_LIST_STR)
+       || string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_INPUT_SETTINGS_LIST_STR)
+       || string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_LATENCY_SETTINGS_LIST_STR)
+       || string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_FRAME_THROTTLE_SETTINGS_LIST_STR)
+       || string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_DRIVER_SETTINGS_LIST_STR)
+       || string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_PLAYLIST_SETTINGS_LIST_STR)
+       || string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_CORE_SETTINGS_LIST_STR)
+       || string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_CONFIGURATION_SETTINGS_LIST_STR)
+       || string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_SAVING_SETTINGS_LIST_STR)
+       || string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_RECORDING_SETTINGS_LIST_STR)
+       || string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_NETWORK_SETTINGS_LIST_STR)
+#ifdef HAVE_CHEEVOS
+       || (string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_RETRO_ACHIEVEMENTS_SETTINGS_LIST_STR)
+           && config_get_ptr()->bools.cheevos_enable)
+#endif
+       || (string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_ACCESSIBILITY_SETTINGS_LIST_STR)
+           && config_get_ptr()->bools.accessibility_enable)
+       || string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_USER_SETTINGS_LIST_STR)
+       || string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_CAMERA_SETTINGS_LIST_STR)
+#if defined(_WIN32) && !defined(_XBOX) && !defined(__WINRT__)
+       || string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_POWER_MANAGEMENT_SETTINGS_LIST_STR)
+#endif
+       || string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_DIRECTORY_SETTINGS_LIST_STR)
+       || string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_LOGGING_SETTINGS_LIST_STR)
+       || string_is_equal(page, MENU_ENUM_LABEL_DEFERRED_USER_INTERFACE_SETTINGS_LIST_STR);
+}
+
+/* Group adjacent Settings categories by identity so hiding a category
+ * never moves an unrelated row into its group. */
+unsigned menu_settings_group(const file_list_t *list, size_t i)
+{
+   const menu_file_list_cbs_t *cbs =
+         (const menu_file_list_cbs_t*)list->list[i].actiondata;
+   switch (cbs ? cbs->enum_idx : MSG_UNKNOWN)
+   {
+      case MENU_ENUM_LABEL_USER_INTERFACE_SETTINGS:
+      case MENU_ENUM_LABEL_VIDEO_SETTINGS:
+      case MENU_ENUM_LABEL_AUDIO_SETTINGS:
+      case MENU_ENUM_LABEL_SETTINGS_SHOW_USER_INTERFACE:
+      case MENU_ENUM_LABEL_SETTINGS_SHOW_ONSCREEN_DISPLAY:
+      case MENU_ENUM_LABEL_SETTINGS_SHOW_FILE_BROWSER:
+      case MENU_ENUM_LABEL_SETTINGS_SHOW_VIDEO:
+      case MENU_ENUM_LABEL_SETTINGS_SHOW_AUDIO:
+         return 1;
+      case MENU_ENUM_LABEL_INPUT_SETTINGS:
+      case MENU_ENUM_LABEL_LATENCY_SETTINGS:
+      case MENU_ENUM_LABEL_FRAME_THROTTLE_SETTINGS:
+      case MENU_ENUM_LABEL_DRIVER_SETTINGS:
+      case MENU_ENUM_LABEL_SETTINGS_SHOW_INPUT:
+      case MENU_ENUM_LABEL_SETTINGS_SHOW_LATENCY:
+      case MENU_ENUM_LABEL_SETTINGS_SHOW_FRAME_THROTTLE:
+      case MENU_ENUM_LABEL_SETTINGS_SHOW_DRIVERS:
+         return 2;
+      case MENU_ENUM_LABEL_PLAYLIST_SETTINGS:
+      case MENU_ENUM_LABEL_CORE_SETTINGS:
+      case MENU_ENUM_LABEL_SAVING_SETTINGS:
+      case MENU_ENUM_LABEL_SETTINGS_SHOW_PLAYLISTS:
+      case MENU_ENUM_LABEL_SETTINGS_SHOW_CORE:
+      case MENU_ENUM_LABEL_SETTINGS_SHOW_SAVING:
+         return 3;
+      case MENU_ENUM_LABEL_RECORDING_SETTINGS:
+      case MENU_ENUM_LABEL_CAMERA_SETTINGS:
+      case MENU_ENUM_LABEL_SETTINGS_SHOW_RECORDING:
+      case MENU_ENUM_LABEL_SETTINGS_SHOW_CAMERA:
+         return 4;
+      case MENU_ENUM_LABEL_CONFIGURATION_SETTINGS:
+      case MENU_ENUM_LABEL_ACCESSIBILITY_SETTINGS:
+      case MENU_ENUM_LABEL_POWER_MANAGEMENT_SETTINGS:
+      case MENU_ENUM_LABEL_SETTINGS_SHOW_CONFIGURATION:
+      case MENU_ENUM_LABEL_SETTINGS_SHOW_ACCESSIBILITY:
+#ifdef HAVE_TRANSLATE
+      case MENU_ENUM_LABEL_SETTINGS_SHOW_AI_SERVICE:
+#endif
+      case MENU_ENUM_LABEL_SETTINGS_SHOW_POWER_MANAGEMENT:
+         return 5;
+      case MENU_ENUM_LABEL_BLUETOOTH_SETTINGS:
+      case MENU_ENUM_LABEL_WIFI_SETTINGS:
+      case MENU_ENUM_LABEL_NETWORK_SETTINGS:
+      case MENU_ENUM_LABEL_SETTINGS_SHOW_BLUETOOTH:
+#ifdef HAVE_NETWORKING
+      case MENU_ENUM_LABEL_SETTINGS_SHOW_NETWORK:
+#endif
+         return 6;
+#ifdef HAVE_CHEEVOS
+      case MENU_ENUM_LABEL_RETRO_ACHIEVEMENTS_SETTINGS:
+      case MENU_ENUM_LABEL_SETTINGS_SHOW_ACHIEVEMENTS:
+#endif
+      case MENU_ENUM_LABEL_USER_SETTINGS:
+      case MENU_ENUM_LABEL_SETTINGS_SHOW_USER:
+         return 286;
+      case MENU_ENUM_LABEL_DIRECTORY_SETTINGS:
+      case MENU_ENUM_LABEL_SETTINGS_SHOW_DIRECTORY:
+      case MENU_ENUM_LABEL_LOGGING_SETTINGS:
+      case MENU_ENUM_LABEL_SETTINGS_SHOW_LOGGING:
+         return 287;
+
+      /* Audio */
+      case MENU_ENUM_LABEL_AUDIO_OUTPUT_SETTINGS:
+      case MENU_ENUM_LABEL_AUDIO_THREADING_SETTINGS:
+#ifdef HAVE_MICROPHONE
+      case MENU_ENUM_LABEL_MICROPHONE_SETTINGS:
+#endif
+      case MENU_ENUM_LABEL_AUDIO_SYNCHRONIZATION_SETTINGS:
+         return 8;
+      case MENU_ENUM_LABEL_MIDI_SETTINGS:
+      case MENU_ENUM_LABEL_AUDIO_MIXER_SETTINGS:
+      case MENU_ENUM_LABEL_MENU_SOUNDS:
+         return 9;
+      case MENU_ENUM_LABEL_AUDIO_VOLUME:
+      case MENU_ENUM_LABEL_AUDIO_MIXER_VOLUME:
+      case MENU_ENUM_LABEL_AUDIO_MUTE:
+      case MENU_ENUM_LABEL_AUDIO_MIXER_MUTE:
+      case MENU_ENUM_LABEL_AUDIO_RESPECT_SILENT_MODE:
+      case MENU_ENUM_LABEL_SYSTEM_BGM_ENABLE:
+         return 10;
+      case MENU_ENUM_LABEL_FASTFORWARD_RATIO:
+      case MENU_ENUM_LABEL_FASTFORWARD_FRAMESKIP:
+      case MENU_ENUM_LABEL_AUDIO_REWIND_MUTE:
+      case MENU_ENUM_LABEL_AUDIO_FASTFORWARD_MUTE:
+      case MENU_ENUM_LABEL_AUDIO_FASTFORWARD_SPEEDUP:
+      case MENU_ENUM_LABEL_AUDIO_FASTFORWARD_CALLBACK:
+         return 11;
+
+      /* Video */
+      case MENU_ENUM_LABEL_VIDEO_OUTPUT_SETTINGS:
+      case MENU_ENUM_LABEL_VIDEO_THREADING_SETTINGS:
+      case MENU_ENUM_LABEL_VIDEO_SCALING_SETTINGS:
+      case MENU_ENUM_LABEL_VIDEO_SYNCHRONIZATION_SETTINGS:
+         return 12;
+      case MENU_ENUM_LABEL_VIDEO_FULLSCREEN_MODE_SETTINGS:
+      case MENU_ENUM_LABEL_VIDEO_WINDOWED_MODE_SETTINGS:
+      case MENU_ENUM_LABEL_VIDEO_HDR_SETTINGS:
+      case MENU_ENUM_LABEL_VIDEO_GAME_SCREENS_SETTINGS:
+      case MENU_ENUM_LABEL_VIDEO_HEADSET_SETTINGS:
+      case MENU_ENUM_LABEL_VIDEO_STEREO_SETTINGS:
+      case MENU_ENUM_LABEL_CRT_SWITCHRES_SETTINGS:
+         return 13;
+
+      /* User Interface */
+      case MENU_ENUM_LABEL_MENU_SETTINGS:
+      case MENU_ENUM_LABEL_MENU_VIEWS_SETTINGS:
+      case MENU_ENUM_LABEL_INPUT_TURBO_FIRE_SETTINGS:
+      case MENU_ENUM_LABEL_INPUT_HOTKEY_BINDS:
+      case MENU_ENUM_LABEL_INPUT_MENU_SETTINGS:
+         return 14;
+      case MENU_ENUM_LABEL_ONSCREEN_NOTIFICATIONS_SETTINGS:
+#ifdef HAVE_OVERLAY
+      case MENU_ENUM_LABEL_ONSCREEN_OVERLAY_SETTINGS:
+#endif
+      case MENU_ENUM_LABEL_MENU_FILE_BROWSER_SETTINGS:
+         return 15;
+      case MENU_ENUM_LABEL_PAUSE_LIBRETRO:
+      case MENU_ENUM_LABEL_PAUSE_NONACTIVE:
+      case MENU_ENUM_LABEL_PAUSE_ON_DISCONNECT:
+      case MENU_ENUM_LABEL_INPUT_ASSIGN_PORTS_ON_BUTTON_PRESS:
+      case MENU_ENUM_LABEL_INPUT_ASSIGN_PORTS_KEYBOARD:
+      case MENU_ENUM_LABEL_MENU_SAVESTATE_RESUME:
+      case MENU_ENUM_LABEL_MENU_AUTO_INSERT_DISK:
+      case MENU_ENUM_LABEL_MENU_INSERT_DISK_RESUME:
+      case MENU_ENUM_LABEL_QUIT_ON_CLOSE_CONTENT:
+         return 16;
+      case MENU_ENUM_LABEL_MENU_REMEMBER_SELECTION:
+      case MENU_ENUM_LABEL_MENU_STARTUP_PAGE:
+      case MENU_ENUM_LABEL_CONFIRM_QUIT:
+      case MENU_ENUM_LABEL_CONFIRM_CLOSE:
+      case MENU_ENUM_LABEL_CONFIRM_RESET:
+      case MENU_ENUM_LABEL_NAVIGATION_WRAPAROUND:
+         return 17;
+      case MENU_ENUM_LABEL_SHOW_ADVANCED_SETTINGS:
+      case MENU_ENUM_LABEL_MENU_ENABLE_KIOSK_MODE:
+      case MENU_ENUM_LABEL_MENU_KIOSK_MODE_PASSWORD:
+         return 18;
+      case MENU_ENUM_LABEL_MENU_SCREENSAVER_TIMEOUT:
+      case MENU_ENUM_LABEL_MENU_SCREENSAVER_ANIMATION:
+      case MENU_ENUM_LABEL_MENU_SCREENSAVER_ANIMATION_SPEED:
+         return 19;
+
+      /* Video > Synchronization and Latency */
+      case MENU_ENUM_LABEL_VIDEO_VSYNC:
+      case MENU_ENUM_LABEL_VIDEO_SWAP_INTERVAL:
+         return 20;
+      case MENU_ENUM_LABEL_VIDEO_SHADER_SUBFRAMES:
+      case MENU_ENUM_LABEL_VIDEO_SCAN_SUBFRAMES:
+         return 114;
+      case MENU_ENUM_LABEL_VIDEO_BLACK_FRAME_INSERTION:
+      case MENU_ENUM_LABEL_VIDEO_BFI_DARK_FRAMES:
+         return 115;
+      case MENU_ENUM_LABEL_VIDEO_ADAPTIVE_VSYNC:
+      case MENU_ENUM_LABEL_VIDEO_HARD_SYNC:
+      case MENU_ENUM_LABEL_VIDEO_HARD_SYNC_FRAMES:
+         return 116;
+      case MENU_ENUM_LABEL_VIDEO_D3D9EX_PRESENT:
+      case MENU_ENUM_LABEL_VIDEO_WAITABLE_SWAPCHAINS:
+      case MENU_ENUM_LABEL_VIDEO_SKIP_DUPE_FRAMES:
+      case MENU_ENUM_LABEL_VIDEO_MAX_FRAME_LATENCY:
+      case MENU_ENUM_LABEL_VIDEO_MAX_SWAPCHAIN_IMAGES:
+         return 117;
+      case MENU_ENUM_LABEL_VIDEO_SCANLINE_SYNC:
+      case MENU_ENUM_LABEL_VIDEO_SCANLINE_SYNC_OFFSET:
+         return 118;
+      case MENU_ENUM_LABEL_VIDEO_FRAME_DELAY_AUTO:
+      case MENU_ENUM_LABEL_VIDEO_FRAME_DELAY:
+         return 21;
+      case MENU_ENUM_LABEL_RUNAHEAD_MODE:
+      case MENU_ENUM_LABEL_RUN_AHEAD_FRAMES:
+      case MENU_ENUM_LABEL_PREEMPT_FRAMES:
+      case MENU_ENUM_LABEL_RUN_AHEAD_HIDE_WARNINGS:
+      case MENU_ENUM_LABEL_RUN_AHEAD_UNSUPPORTED:
+         return 22;
+      case MENU_ENUM_LABEL_AUDIO_LATENCY:
+      case MENU_ENUM_LABEL_AUDIO_LATENCY_FLOOR:
+#ifdef HAVE_MICROPHONE
+      case MENU_ENUM_LABEL_MICROPHONE_INPUT_RATE:
+      case MENU_ENUM_LABEL_MICROPHONE_LATENCY:
+#endif
+         return 23;
+
+      /* Frame Throttle shares the playback audio controls in group 11. */
+#ifdef HAVE_REWIND
+      case MENU_ENUM_LABEL_REWIND_SETTINGS:
+#endif
+      case MENU_ENUM_LABEL_FRAME_TIME_COUNTER_SETTINGS:
+         return 24;
+      case MENU_ENUM_LABEL_SLOWMOTION_RATIO:
+         return 25;
+      case MENU_ENUM_LABEL_VIDEO_DRIVER_PACING:
+      case MENU_ENUM_LABEL_VRR_RUNLOOP_ENABLE:
+      case MENU_ENUM_LABEL_MENU_FRAME_RATE:
+         return 26;
+
+      /* Drivers */
+      case MENU_ENUM_LABEL_MENU_DRIVER:
+      case MENU_ENUM_LABEL_VIDEO_DRIVER:
+      case MENU_ENUM_LABEL_VIDEO_GPU_INDEX:
+      case MENU_ENUM_LABEL_VIDEO_MONITOR_INDEX:
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+      case MENU_ENUM_LABEL_VIDEO_VULKAN_DRIVER_PATH:
+#endif
+         return 27;
+      case MENU_ENUM_LABEL_AUDIO_ENABLE:
+      case MENU_ENUM_LABEL_AUDIO_DRIVER:
+      case MENU_ENUM_LABEL_AUDIO_DEVICE:
+      case MENU_ENUM_LABEL_AUDIO_OUTPUT_RATE:
+#ifdef HAVE_MICROPHONE
+      case MENU_ENUM_LABEL_MICROPHONE_ENABLE:
+      case MENU_ENUM_LABEL_MICROPHONE_DRIVER:
+      case MENU_ENUM_LABEL_MICROPHONE_DEVICE:
+#endif
+         return 28;
+      case MENU_ENUM_LABEL_INPUT_DRIVER:
+      case MENU_ENUM_LABEL_JOYPAD_DRIVER:
+         return 29;
+      case MENU_ENUM_LABEL_RECORD_DRIVER:
+      case MENU_ENUM_LABEL_MIDI_DRIVER:
+         return 30;
+      case MENU_ENUM_LABEL_UI_COMPANION_DRIVER:
+         return 31;
+      case MENU_ENUM_LABEL_BLUETOOTH_DRIVER:
+      case MENU_ENUM_LABEL_WIFI_DRIVER:
+         return 32;
+      case MENU_ENUM_LABEL_CAMERA_DEVICE:
+      case MENU_ENUM_LABEL_CAMERA_DRIVER:
+      case MENU_ENUM_LABEL_LOCATION_DRIVER:
+         return 33;
+
+      /* Logging */
+      case MENU_ENUM_LABEL_LOG_VERBOSITY:
+      case MENU_ENUM_LABEL_FRONTEND_LOG_LEVEL:
+      case MENU_ENUM_LABEL_LIBRETRO_LOG_LEVEL:
+         return 34;
+      case MENU_ENUM_LABEL_LOG_TO_FILE:
+      case MENU_ENUM_LABEL_LOG_TO_FILE_TIMESTAMP:
+         return 35;
+      case MENU_ENUM_LABEL_PERFCNT_ENABLE:
+         return 36;
+
+      /* Saving */
+      case MENU_ENUM_LABEL_SORT_SAVEFILES_ENABLE:
+      case MENU_ENUM_LABEL_SORT_SAVEFILES_BY_CONTENT_ENABLE:
+      case MENU_ENUM_LABEL_SAVEFILES_IN_CONTENT_DIR_ENABLE:
+         return 37;
+#ifdef HAVE_COMPRESSION
+      case MENU_ENUM_LABEL_SAVE_FILE_COMPRESSION:
+#endif
+      case MENU_ENUM_LABEL_AUTOSAVE_INTERVAL:
+      case MENU_ENUM_LABEL_BLOCK_SRAM_OVERWRITE:
+         return 38;
+      case MENU_ENUM_LABEL_SORT_SAVESTATES_ENABLE:
+      case MENU_ENUM_LABEL_SORT_SAVESTATES_BY_CONTENT_ENABLE:
+      case MENU_ENUM_LABEL_SAVESTATES_IN_CONTENT_DIR_ENABLE:
+         return 39;
+      case MENU_ENUM_LABEL_SAVESTATE_AUTO_SAVE:
+      case MENU_ENUM_LABEL_SAVESTATE_AUTO_LOAD:
+         return 40;
+      case MENU_ENUM_LABEL_SAVESTATE_SLOT_SIZE:
+      case MENU_ENUM_LABEL_SAVESTATE_THUMBNAIL_ENABLE:
+#ifdef HAVE_COMPRESSION
+      case MENU_ENUM_LABEL_SAVESTATE_FILE_COMPRESSION:
+#endif
+         return 41;
+      case MENU_ENUM_LABEL_SAVESTATE_AUTOMATIC_INTERVAL:
+      case MENU_ENUM_LABEL_SAVESTATE_AUTO_INDEX:
+      case MENU_ENUM_LABEL_SAVESTATE_MAX_KEEP:
+         return 42;
+      case MENU_ENUM_LABEL_REPLAY_AUTO_INDEX:
+      case MENU_ENUM_LABEL_REPLAY_MAX_KEEP:
+      case MENU_ENUM_LABEL_REPLAY_CHECKPOINT_INTERVAL:
+      case MENU_ENUM_LABEL_REPLAY_CHECKPOINT_DESERIALIZE:
+         return 43;
+      case MENU_ENUM_LABEL_SORT_SCREENSHOTS_BY_CONTENT_ENABLE:
+      case MENU_ENUM_LABEL_SCREENSHOTS_IN_CONTENT_DIR_ENABLE:
+      case MENU_ENUM_LABEL_VIDEO_GPU_SCREENSHOT:
+         return 44;
+      case MENU_ENUM_LABEL_CONTENT_RUNTIME_LOG:
+      case MENU_ENUM_LABEL_CONTENT_RUNTIME_LOG_AGGREGATE:
+         return 45;
+#if defined(HAVE_COMPRESSION) && defined(HAVE_RZSTD)
+      case MENU_ENUM_LABEL_SAVE_COMPRESSION_CODEC:
+         return 46;
+#endif
+
+      /* Playlists (runtime log settings are shared with Saving). */
+#ifdef HAVE_NETWORKING
+      case MENU_ENUM_LABEL_NETWORK_ON_DEMAND_THUMBNAILS:
+#endif
+      case MENU_ENUM_LABEL_PLAYLIST_USE_FILENAME:
+      case MENU_ENUM_LABEL_PLAYLIST_ALLOW_NON_PNG:
+      case MENU_ENUM_LABEL_PLAYLIST_THUMBNAIL_OTHER_REGIONS:
+         return 47;
+      case MENU_ENUM_LABEL_MENU_SINGLECLICK_PLAYLISTS:
+      case MENU_ENUM_LABEL_MENU_ALLOW_TABS_BACK:
+         return 48;
+      case MENU_ENUM_LABEL_HISTORY_LIST_ENABLE:
+      case MENU_ENUM_LABEL_CONTENT_HISTORY_SIZE:
+      case MENU_ENUM_LABEL_CONTENT_FAVORITES_SIZE:
+         return 49;
+      case MENU_ENUM_LABEL_OZONE_TRUNCATE_PLAYLIST_NAME:
+      case MENU_ENUM_LABEL_OZONE_SORT_AFTER_TRUNCATE_PLAYLIST_NAME:
+      case MENU_ENUM_LABEL_PLAYLIST_SORT_ALPHABETICAL:
+         return 50;
+      case MENU_ENUM_LABEL_PLAYLIST_PORTABLE_PATHS:
+      case MENU_ENUM_LABEL_PLAYLIST_ENTRY_RENAME:
+      case MENU_ENUM_LABEL_PLAYLIST_ENTRY_REMOVE:
+         return 51;
+      case MENU_ENUM_LABEL_PLAYLIST_SHOW_INLINE_CORE_NAME:
+      case MENU_ENUM_LABEL_PLAYLIST_SHOW_HISTORY_ICONS:
+      case MENU_ENUM_LABEL_PLAYLIST_SHOW_ENTRY_IDX:
+         return 52;
+      case MENU_ENUM_LABEL_PLAYLIST_SHOW_SUBLABELS:
+      case MENU_ENUM_LABEL_PLAYLIST_SUBLABEL_RUNTIME_TYPE:
+      case MENU_ENUM_LABEL_PLAYLIST_SUBLABEL_LAST_PLAYED_STYLE:
+         return 53;
+      case MENU_ENUM_LABEL_PLAYLIST_FUZZY_ARCHIVE_MATCH:
+      case MENU_ENUM_LABEL_SCAN_WITHOUT_CORE_MATCH:
+      case MENU_ENUM_LABEL_SCAN_SERIAL_AND_CRC:
+         return 54;
+      case MENU_ENUM_LABEL_PLAYLIST_USE_OLD_FORMAT:
+      case MENU_ENUM_LABEL_PLAYLIST_COMPRESSION:
+         return 55;
+
+      /* Core */
+      case MENU_ENUM_LABEL_CORE_MANAGER_LIST:
+#ifdef HAVE_CORE_SIGNATURES
+      case MENU_ENUM_LABEL_CORE_SIGNATURE_CHECK:
+#endif
+#ifdef HAVE_ONLINE_UPDATER
+      case MENU_ENUM_LABEL_UPDATER_SETTINGS:
+#endif
+         return 56;
+      case MENU_ENUM_LABEL_CORE_FIRMWARE_NOTIFICATION_ENABLE:
+      case MENU_ENUM_LABEL_CORE_INFO_CACHE_ENABLE:
+      case MENU_ENUM_LABEL_CORE_INFO_SAVESTATE_BYPASS:
+         return 57;
+      case MENU_ENUM_LABEL_SYSTEMFILES_IN_CONTENT_DIR_ENABLE:
+      case MENU_ENUM_LABEL_CORE_OPTION_CATEGORY_ENABLE:
+         return 58;
+      case MENU_ENUM_LABEL_DRIVER_SWITCH_ENABLE:
+      case MENU_ENUM_LABEL_VIDEO_ALLOW_ROTATE:
+      case MENU_ENUM_LABEL_VIDEO_SHARED_CONTEXT:
+         return 59;
+      case MENU_ENUM_LABEL_DUMMY_ON_CORE_SHUTDOWN:
+#ifndef HAVE_DYNAMIC
+      case MENU_ENUM_LABEL_ALWAYS_RELOAD_CORE_ON_RUN_CONTENT:
+#endif
+         return 60;
+
+      /* Configuration */
+      case MENU_ENUM_LABEL_CONFIG_SAVE_ON_EXIT:
+      case MENU_ENUM_LABEL_REMAP_SAVE_ON_EXIT:
+         return 61;
+      case MENU_ENUM_LABEL_GAME_SPECIFIC_OPTIONS:
+      case MENU_ENUM_LABEL_AUTO_OVERRIDES_ENABLE:
+      case MENU_ENUM_LABEL_AUTO_REMAPS_ENABLE:
+      case MENU_ENUM_LABEL_INITIAL_DISK_CHANGE_ENABLE:
+         return 62;
+      case MENU_ENUM_LABEL_CONFIG_SAVE_MINIMAL:
+      case MENU_ENUM_LABEL_GLOBAL_CORE_OPTIONS:
+         return 63;
+
+      /* Recording */
+      case MENU_ENUM_LABEL_VIDEO_RECORD_QUALITY:
+      case MENU_ENUM_LABEL_RECORD_CONFIG:
+      case MENU_ENUM_LABEL_VIDEO_RECORD_THREADS:
+         return 64;
+      case MENU_ENUM_LABEL_VIDEO_POST_FILTER_RECORD:
+      case MENU_ENUM_LABEL_VIDEO_GPU_RECORD:
+      case MENU_ENUM_LABEL_VIDEO_RECORD_GAME_ONLY:
+         return 65;
+      case MENU_ENUM_LABEL_VIDEO_RECORD_ALLOW_FRAME_DROP:
+      case MENU_ENUM_LABEL_VIDEO_RECORD_HW_ENCODER:
+      case MENU_ENUM_LABEL_VIDEO_RECORD_FIFO_FRAMES:
+         return 66;
+      case MENU_ENUM_LABEL_STREAMING_MODE:
+      case MENU_ENUM_LABEL_VIDEO_STREAM_QUALITY:
+      case MENU_ENUM_LABEL_STREAM_CONFIG:
+         return 67;
+      case MENU_ENUM_LABEL_STREAMING_TITLE:
+      case MENU_ENUM_LABEL_STREAMING_URL:
+      case MENU_ENUM_LABEL_UDP_STREAM_PORT:
+         return 68;
+#ifdef HAVE_PYROWAVE
+      case MENU_ENUM_LABEL_PYROWAVE_DISCOVERY_ENABLE:
+      case MENU_ENUM_LABEL_PYROWAVE_FULL_OUTPUT:
+      case MENU_ENUM_LABEL_PYROWAVE_DEVICE_NAME:
+      case MENU_ENUM_LABEL_PYROWAVE_SHADER_DIRECTORY:
+         return 69;
+      case MENU_ENUM_LABEL_PYROWAVE_ACCEPT:
+      case MENU_ENUM_LABEL_PYROWAVE_DECLINE:
+      case MENU_ENUM_LABEL_PYROWAVE_STOP:
+      case MENU_ENUM_LABEL_PYROWAVE_SEND:
+         return 70;
+#endif
+
+      /* Network */
+      case MENU_ENUM_LABEL_NETPLAY_PUBLIC_ANNOUNCE:
+      case MENU_ENUM_LABEL_NETPLAY_USE_MITM_SERVER:
+      case MENU_ENUM_LABEL_NETPLAY_MITM_SERVER:
+      case MENU_ENUM_LABEL_NETPLAY_CUSTOM_MITM_SERVER:
+         return 71;
+      case MENU_ENUM_LABEL_NETPLAY_IP_ADDRESS:
+      case MENU_ENUM_LABEL_NETPLAY_TCP_UDP_PORT:
+      case MENU_ENUM_LABEL_NETPLAY_MAX_CONNECTIONS:
+      case MENU_ENUM_LABEL_NETPLAY_MAX_PING:
+         return 72;
+      case MENU_ENUM_LABEL_NETPLAY_PASSWORD:
+      case MENU_ENUM_LABEL_NETPLAY_SPECTATE_PASSWORD:
+      case MENU_ENUM_LABEL_NETPLAY_START_AS_SPECTATOR:
+         return 73;
+      case MENU_ENUM_LABEL_NETPLAY_FADE_CHAT:
+      case MENU_ENUM_LABEL_NETPLAY_CHAT_COLOR_NAME:
+      case MENU_ENUM_LABEL_NETPLAY_CHAT_COLOR_MSG:
+         return 74;
+      case MENU_ENUM_LABEL_NETPLAY_ALLOW_PAUSING:
+      case MENU_ENUM_LABEL_NETPLAY_ANALOG_JOYPADS:
+         return 75;
+      case MENU_ENUM_LABEL_NETPLAY_LOCKSTEP:
+      case MENU_ENUM_LABEL_NETPLAY_ALLOW_SLAVES:
+      case MENU_ENUM_LABEL_NETPLAY_REQUIRE_SLAVES:
+         return 76;
+      case MENU_ENUM_LABEL_NETPLAY_CHECK_FRAMES:
+      case MENU_ENUM_LABEL_NETPLAY_INPUT_LATENCY_FRAMES_MIN:
+      case MENU_ENUM_LABEL_NETPLAY_INPUT_LATENCY_FRAMES_RANGE:
+         return 77;
+      case MENU_ENUM_LABEL_NETPLAY_NAT_TRAVERSAL:
+         return 78;
+      case MENU_ENUM_LABEL_NETPLAY_SHARE_DIGITAL:
+      case MENU_ENUM_LABEL_NETPLAY_SHARE_ANALOG:
+      case MENU_ENUM_LABEL_NETPLAY_REQUEST_DEVICES:
+         return 79;
+      case MENU_ENUM_LABEL_NETWORK_CMD_ENABLE:
+      case MENU_ENUM_LABEL_NETWORK_CMD_PORT:
+         return 80;
+#ifdef HAVE_MCP
+      case MENU_ENUM_LABEL_MCP_SERVER_ENABLE:
+      case MENU_ENUM_LABEL_MCP_SERVER_PORT:
+      case MENU_ENUM_LABEL_MCP_SERVER_TOKEN:
+         return 81;
+#endif
+      case MENU_ENUM_LABEL_NETWORK_REMOTE_ENABLE:
+      case MENU_ENUM_LABEL_NETWORK_REMOTE_PORT:
+#ifdef HAVE_NETWORKGAMEPAD
+      case MENU_ENUM_LABEL_NETWORK_REMOTE_FIRST_SENDER:
+#endif
+      case MENU_ENUM_LABEL_NETWORK_REMOTE_USERS:
+         return 82;
+      case MENU_ENUM_LABEL_STDIN_CMD_ENABLE:
+         return 83;
+
+#ifdef HAVE_CHEEVOS
+      /* Achievements */
+      case MENU_ENUM_LABEL_CHEEVOS_ENABLE:
+      case MENU_ENUM_LABEL_CHEEVOS_USERNAME:
+      case MENU_ENUM_LABEL_CHEEVOS_PASSWORD:
+         return 84;
+      case MENU_ENUM_LABEL_CHEEVOS_APPEARANCE_SETTINGS:
+      case MENU_ENUM_LABEL_CHEEVOS_VISIBILITY_SETTINGS:
+         return 85;
+      case MENU_ENUM_LABEL_CHEEVOS_HARDCORE_MODE_ENABLE:
+      case MENU_ENUM_LABEL_CHEEVOS_LEADERBOARDS_ENABLE:
+         return 86;
+      case MENU_ENUM_LABEL_CHEEVOS_RICHPRESENCE_ENABLE:
+      case MENU_ENUM_LABEL_CHEEVOS_BADGES_ENABLE:
+         return 87;
+      case MENU_ENUM_LABEL_CHEEVOS_TEST_UNOFFICIAL:
+         return 88;
+#ifdef HAVE_AUDIOMIXER
+      case MENU_ENUM_LABEL_CHEEVOS_UNLOCK_SOUND_ENABLE:
+#endif
+#ifdef HAVE_SCREENSHOTS
+      case MENU_ENUM_LABEL_CHEEVOS_AUTO_SCREENSHOT:
+#endif
+#if defined(HAVE_AUDIOMIXER) || defined(HAVE_SCREENSHOTS)
+         return 89;
+#endif
+#endif
+
+      /* Accessibility */
+      case MENU_ENUM_LABEL_ACCESSIBILITY_ENABLED:
+      case MENU_ENUM_LABEL_ACCESSIBILITY_NARRATOR_SPEECH_SPEED:
+         return 90;
+
+      /* User */
+      case MENU_ENUM_LABEL_PRIVACY_SETTINGS:
+      case MENU_ENUM_LABEL_ACCOUNTS_LIST:
+#if defined(HAVE_KEYCHAIN) && defined(HAVE_CRYPTO) && defined(HAVE_CONFIGFILE)
+      case MENU_ENUM_LABEL_KEYCHAIN_PASSPHRASE:
+#endif
+         return 91;
+
+      /* Directory */
+      case MENU_ENUM_LABEL_RGUI_BROWSER_DIRECTORY:
+      case MENU_ENUM_LABEL_CACHE_DIRECTORY:
+      case MENU_ENUM_LABEL_SYSTEM_DIRECTORY:
+         return 92;
+      case MENU_ENUM_LABEL_SAVEFILE_DIRECTORY:
+      case MENU_ENUM_LABEL_SAVESTATE_DIRECTORY:
+         return 93;
+      case MENU_ENUM_LABEL_LIBRETRO_DIR_PATH:
+      case MENU_ENUM_LABEL_LIBRETRO_INFO_PATH:
+      case MENU_ENUM_LABEL_RGUI_CONFIG_DIRECTORY:
+         return 94;
+      case MENU_ENUM_LABEL_CORE_ASSETS_DIRECTORY:
+      case MENU_ENUM_LABEL_ASSETS_DIRECTORY:
+      case MENU_ENUM_LABEL_THUMBNAILS_DIRECTORY:
+      case MENU_ENUM_LABEL_DYNAMIC_WALLPAPERS_DIRECTORY:
+         return 95;
+#ifdef HAVE_CHEATS
+      case MENU_ENUM_LABEL_CHEAT_DATABASE_PATH:
+      case MENU_ENUM_LABEL_CHEAT_USER_PATH:
+#endif
+      case MENU_ENUM_LABEL_CONTENT_DATABASE_DIRECTORY:
+         return 96;
+#ifdef HAVE_VIDEO_FILTER
+      case MENU_ENUM_LABEL_VIDEO_FILTER_DIR:
+#endif
+#ifdef HAVE_DSP_FILTER
+      case MENU_ENUM_LABEL_AUDIO_FILTER_DIR:
+#endif
+      case MENU_ENUM_LABEL_VIDEO_SHADER_DIR:
+         return 97;
+      case MENU_ENUM_LABEL_RECORDING_OUTPUT_DIRECTORY:
+      case MENU_ENUM_LABEL_RECORDING_CONFIG_DIRECTORY:
+         return 98;
+      case MENU_ENUM_LABEL_OVERLAY_DIRECTORY:
+      case MENU_ENUM_LABEL_OSK_OVERLAY_DIRECTORY:
+         return 99;
+      case MENU_ENUM_LABEL_JOYPAD_AUTOCONFIG_DIR:
+      case MENU_ENUM_LABEL_INPUT_REMAPPING_DIRECTORY:
+         return 100;
+      case MENU_ENUM_LABEL_PLAYLIST_DIRECTORY:
+      case MENU_ENUM_LABEL_CONTENT_FAVORITES_DIRECTORY:
+      case MENU_ENUM_LABEL_CONTENT_HISTORY_DIRECTORY:
+      case MENU_ENUM_LABEL_CONTENT_IMAGE_HISTORY_DIRECTORY:
+      case MENU_ENUM_LABEL_CONTENT_MUSIC_HISTORY_DIRECTORY:
+      case MENU_ENUM_LABEL_CONTENT_VIDEO_HISTORY_DIRECTORY:
+         return 101;
+      case MENU_ENUM_LABEL_RUNTIME_LOG_DIRECTORY:
+      case MENU_ENUM_LABEL_LOG_DIR:
+         return 102;
+
+      /* Camera */
+      case MENU_ENUM_LABEL_CAMERA_ALLOW:
+      case MENU_ENUM_LABEL_CAMERA_PREVIEW:
+         return 103;
+#ifdef HAVE_GFX_WIDGETS
+      case MENU_ENUM_LABEL_CAMERA_PIP:
+      case MENU_ENUM_LABEL_CAMERA_PIP_CORNER:
+      case MENU_ENUM_LABEL_CAMERA_PIP_SIZE:
+         return 104;
+#endif
+
+#if defined(_WIN32) && !defined(_XBOX) && !defined(__WINRT__)
+      case MENU_ENUM_LABEL_WIN32_POWER_PLAN:
+      case MENU_ENUM_LABEL_WIN32_POWER_PLAN_IDLE_DISABLE:
+         return 105;
+#endif
+
+      /* Video > Scaling */
+      case MENU_ENUM_LABEL_VIDEO_SCALE_INTEGER:
+      case MENU_ENUM_LABEL_VIDEO_SCALE_INTEGER_AXIS:
+      case MENU_ENUM_LABEL_VIDEO_SCALE_INTEGER_SCALING:
+         return 106;
+      case MENU_ENUM_LABEL_VIDEO_ASPECT_RATIO_INDEX:
+      case MENU_ENUM_LABEL_VIDEO_ASPECT_RATIO:
+      case MENU_ENUM_LABEL_VIDEO_VIEWPORT_CUSTOM_X:
+      case MENU_ENUM_LABEL_VIDEO_VIEWPORT_CUSTOM_Y:
+      case MENU_ENUM_LABEL_VIDEO_VIEWPORT_CUSTOM_WIDTH:
+      case MENU_ENUM_LABEL_VIDEO_VIEWPORT_CUSTOM_HEIGHT:
+         return 107;
+#ifdef HAVE_COCOATOUCH
+      case MENU_ENUM_LABEL_VIDEO_IOS_MARGIN_LEFT:
+      case MENU_ENUM_LABEL_VIDEO_IOS_MARGIN_RIGHT:
+      case MENU_ENUM_LABEL_VIDEO_IOS_MARGIN_TOP:
+      case MENU_ENUM_LABEL_VIDEO_IOS_MARGIN_BOTTOM:
+         return 108;
+#endif
+      case MENU_ENUM_LABEL_VIDEO_VIEWPORT_BIAS_X:
+      case MENU_ENUM_LABEL_VIDEO_VIEWPORT_BIAS_Y:
+#ifdef RARCH_MOBILE
+      case MENU_ENUM_LABEL_VIDEO_VIEWPORT_BIAS_PORTRAIT_X:
+      case MENU_ENUM_LABEL_VIDEO_VIEWPORT_BIAS_PORTRAIT_Y:
+#endif
+         return 109;
+#ifdef HAVE_TEMPORAL_UPSCALER
+      case MENU_ENUM_LABEL_VIDEO_TEMPORAL_UPSCALER:
+      case MENU_ENUM_LABEL_VIDEO_TEMPORAL_UPSCALER_QUALITY:
+      case MENU_ENUM_LABEL_VIDEO_TEMPORAL_UPSCALER_PRESET:
+      case MENU_ENUM_LABEL_VIDEO_TEMPORAL_UPSCALER_SHARPNESS:
+      case MENU_ENUM_LABEL_VIDEO_DLSS_NR_SETTINGS:
+         return 110;
+      case MENU_ENUM_LABEL_VIDEO_DLSS_DIRECTORY:
+      case MENU_ENUM_LABEL_VIDEO_FSR_DIRECTORY:
+      case MENU_ENUM_LABEL_VIDEO_XESS_DIRECTORY:
+         return 111;
+#endif
+      case MENU_ENUM_LABEL_VIDEO_VI_WIDTH:
+      case MENU_ENUM_LABEL_VIDEO_VFILTER:
+      case MENU_ENUM_LABEL_VIDEO_SMOOTH:
+         return 112;
+      case MENU_ENUM_LABEL_VIDEO_CROP_OVERSCAN:
+      case MENU_ENUM_LABEL_VIDEO_OVERSCAN_CORRECTION_TOP:
+      case MENU_ENUM_LABEL_VIDEO_OVERSCAN_CORRECTION_BOTTOM:
+         return 113;
+
+      /* Video > Output */
+      case MENU_ENUM_LABEL_VIDEO_SWAPCHAIN_BIT_DEPTH:
+      case MENU_ENUM_LABEL_VIDEO_HW_DECODE:
+#if defined(_WIN32) && !defined(__WINRT__)
+      case MENU_ENUM_LABEL_VIDEO_DXGI_PRESENT:
+#endif
+         return 119;
+#ifdef WIIU
+      case MENU_ENUM_LABEL_VIDEO_WIIU_PREFER_DRC:
+#endif
+      case MENU_ENUM_LABEL_VIDEO_ROTATION:
+      case MENU_ENUM_LABEL_SCREEN_ORIENTATION:
+      case MENU_ENUM_LABEL_SCREEN_RESOLUTION:
+         return 120;
+#ifdef HAVE_WINDOW_OFFSET
+      case MENU_ENUM_LABEL_VIDEO_WINDOW_OFFSET_X:
+      case MENU_ENUM_LABEL_VIDEO_WINDOW_OFFSET_Y:
+         return 121;
+#endif
+      case MENU_ENUM_LABEL_PAL60_ENABLE:
+      case MENU_ENUM_LABEL_VIDEO_GAMMA:
+      case MENU_ENUM_LABEL_VIDEO_SOFT_FILTER:
+      case MENU_ENUM_LABEL_VIDEO_FILTER_FLICKER:
+         return 122;
+#if defined(DINGUX) && defined(DINGUX_BETA)
+      case MENU_ENUM_LABEL_VIDEO_DINGUX_REFRESH_RATE:
+#endif
+      case MENU_ENUM_LABEL_VIDEO_REFRESH_RATE:
+      case MENU_ENUM_LABEL_VIDEO_REFRESH_RATE_POLLED:
+      case MENU_ENUM_LABEL_VIDEO_REFRESH_RATE_AUTO:
+      case MENU_ENUM_LABEL_VIDEO_FRAME_TIME_SAMPLE_FROM_DISPLAY:
+         return 123;
+      case MENU_ENUM_LABEL_VIDEO_AUTOSWITCH_REFRESH_RATE:
+      case MENU_ENUM_LABEL_VIDEO_AUTOSWITCH_PAL_THRESHOLD:
+         return 124;
+
+      /* Video > Windowed Mode */
+      case MENU_ENUM_LABEL_VIDEO_WINDOW_SAVE_POSITION:
+      case MENU_ENUM_LABEL_VIDEO_WINDOW_CUSTOM_SIZE_ENABLE:
+      case MENU_ENUM_LABEL_VIDEO_WINDOW_FIT_DISPLAY:
+      case MENU_ENUM_LABEL_VIDEO_WINDOW_FIT_ASPECT_RATIO_INDEX:
+      case MENU_ENUM_LABEL_VIDEO_WINDOW_FIT_MARGIN:
+         return 125;
+      case MENU_ENUM_LABEL_VIDEO_SCALE:
+      case MENU_ENUM_LABEL_VIDEO_WINDOW_WIDTH:
+      case MENU_ENUM_LABEL_VIDEO_WINDOW_HEIGHT:
+      case MENU_ENUM_LABEL_VIDEO_WINDOW_AUTO_WIDTH_MAX:
+      case MENU_ENUM_LABEL_VIDEO_WINDOW_AUTO_HEIGHT_MAX:
+         return 126;
+      case MENU_ENUM_LABEL_VIDEO_WINDOW_OPACITY:
+      case MENU_ENUM_LABEL_VIDEO_WINDOWED_VRR_WORKAROUND:
+      case MENU_ENUM_LABEL_VIDEO_WINDOW_SHOW_DECORATIONS:
+      case MENU_ENUM_LABEL_UI_MENUBAR_ENABLE:
+         return 127;
+
+      /* Video > Fullscreen Mode */
+      case MENU_ENUM_LABEL_VIDEO_FULLSCREEN:
+      case MENU_ENUM_LABEL_VIDEO_WINDOWED_FULLSCREEN:
+      case MENU_ENUM_LABEL_VIDEO_FSE_NEGOTIATION:
+         return 128;
+      case MENU_ENUM_LABEL_VIDEO_FULLSCREEN_X:
+      case MENU_ENUM_LABEL_VIDEO_FULLSCREEN_Y:
+#ifdef __WINRT__
+      case MENU_ENUM_LABEL_VIDEO_FORCE_RESOLUTION:
+#endif
+         return 129;
+
+      /* Audio > Output */
+      case MENU_ENUM_LABEL_AUDIO_RESAMPLER_DRIVER:
+      case MENU_ENUM_LABEL_AUDIO_RESAMPLER_QUALITY:
+      case MENU_ENUM_LABEL_AUDIO_RESAMPLER_HQ_OVERSAMPLING:
+         return 130;
+      case MENU_ENUM_LABEL_AUDIO_FASTPATH_S16:
+      case MENU_ENUM_LABEL_AUDIO_FORMAT_NEGOTIATION:
+         return 131;
+      case MENU_ENUM_LABEL_AUDIO_OUTPUT_LAYOUT:
+      case MENU_ENUM_LABEL_AUDIO_HEADPHONE_VIRTUAL_SURROUND:
+         return 132;
+#ifdef HAVE_WASAPI
+      case MENU_ENUM_LABEL_AUDIO_WASAPI_EXCLUSIVE_MODE:
+      case MENU_ENUM_LABEL_AUDIO_WASAPI_SH_BUFFER_LENGTH:
+         return 133;
+#endif
+#ifdef HAVE_ASIO
+      case MENU_ENUM_LABEL_AUDIO_ASIO_OUTPUT_CHANNEL:
+      case MENU_ENUM_LABEL_AUDIO_ASIO_CONTROL_PANEL:
+         return 134;
+#endif
+
+      /* Audio > Synchronization */
+      case MENU_ENUM_LABEL_AUDIO_SYNC:
+      case MENU_ENUM_LABEL_AUDIO_MAX_TIMING_SKEW:
+      case MENU_ENUM_LABEL_AUDIO_RATE_CONTROL_DELTA:
+      case MENU_ENUM_LABEL_AUDIO_SINK_RATE_ESTIMATION:
+         return 135;
+#ifdef HAVE_THREADS
+      case MENU_ENUM_LABEL_AUDIO_TIME_STRETCH:
+      case MENU_ENUM_LABEL_AUDIO_TIME_STRETCH_LOWPASS:
+         return 136;
+#endif
+
+#ifdef HAVE_MICROPHONE
+      /* Audio > Microphone */
+      case MENU_ENUM_LABEL_MICROPHONE_RESAMPLER_DRIVER:
+      case MENU_ENUM_LABEL_MICROPHONE_RESAMPLER_QUALITY:
+         return 137;
+#ifdef HAVE_WASAPI
+      case MENU_ENUM_LABEL_MICROPHONE_WASAPI_EXCLUSIVE_MODE:
+      case MENU_ENUM_LABEL_MICROPHONE_WASAPI_FLOAT_FORMAT:
+      case MENU_ENUM_LABEL_MICROPHONE_WASAPI_SH_BUFFER_LENGTH:
+         return 138;
+#endif
+#endif
+
+#ifdef HAVE_AUDIOMIXER
+      /* Audio > Menu Sounds */
+      case MENU_ENUM_LABEL_AUDIO_ENABLE_MENU:
+         return 139;
+      case MENU_ENUM_LABEL_MENU_SOUND_OK:
+      case MENU_ENUM_LABEL_MENU_SOUND_CANCEL:
+      case MENU_ENUM_LABEL_MENU_SOUND_NOTICE:
+         return 140;
+      case MENU_ENUM_LABEL_MENU_SOUND_BGM:
+         return 141;
+      case MENU_ENUM_LABEL_MENU_SOUND_SCROLL:
+         return 142;
+#endif
+
+      /* User Interface > Appearance */
+      case MENU_ENUM_LABEL_MENU_SCALE_FACTOR:
+      case MENU_ENUM_LABEL_OZONE_PADDING_FACTOR:
+      case MENU_ENUM_LABEL_MENU_FRAMEBUFFER_OPACITY:
+      case MENU_ENUM_LABEL_MENU_HDR_BRIGHTNESS_NITS:
+#ifndef RARCH_MOBILE
+      case MENU_ENUM_LABEL_MENU_PIX16_WIDESCREEN:
+#endif
+         return 143;
+      case MENU_ENUM_LABEL_XMB_RIBBON_ENABLE:
+      case MENU_ENUM_LABEL_XMB_RIBBON_OPACITY:
+      case MENU_ENUM_LABEL_XMB_RIBBON_BLOOM_ENABLE:
+      case MENU_ENUM_LABEL_XMB_RIBBON_PARTICLES_ENABLE:
+         return 144;
+      case MENU_ENUM_LABEL_XMB_THEME:
+      case MENU_ENUM_LABEL_XMB_MENU_COLOR_THEME:
+      case MENU_ENUM_LABEL_XMB_ALPHA_FACTOR:
+      case MENU_ENUM_LABEL_OZONE_MENU_COLOR_THEME:
+      case MENU_ENUM_LABEL_MATERIALUI_MENU_COLOR_THEME:
+      case MENU_ENUM_LABEL_MATERIALUI_CUTIE_HIGHLIGHT:
+      case MENU_ENUM_LABEL_RGUI_MENU_COLOR_THEME:
+      case MENU_ENUM_LABEL_RGUI_MENU_THEME_PRESET:
+      case MENU_ENUM_LABEL_MENU_USE_PREFERRED_SYSTEM_COLOR_THEME:
+         return 145;
+      case MENU_ENUM_LABEL_MENU_PIX16_BOOT_SCREEN:
+      case MENU_ENUM_LABEL_MENU_PIX16_START_SCREEN:
+         return 146;
+      case MENU_ENUM_LABEL_MENU_PIX16_BUTTON_STYLE:
+      case MENU_ENUM_LABEL_MENU_PIX16_TRANSITION:
+         return 147;
+      case MENU_ENUM_LABEL_MENU_PIX16_BACKGROUND:
+      case MENU_ENUM_LABEL_MENU_PIX16_PALETTE:
+         return 148;
+      case MENU_ENUM_LABEL_MENU_PIX16_REDUCED_MOTION:
+         return 149;
+      case MENU_ENUM_LABEL_MENU_WALLPAPER:
+      case MENU_ENUM_LABEL_DYNAMIC_WALLPAPER:
+      case MENU_ENUM_LABEL_MENU_WALLPAPER_OPACITY:
+         return 150;
+      case MENU_ENUM_LABEL_MENU_RGUI_PARTICLE_EFFECT:
+      case MENU_ENUM_LABEL_MENU_RGUI_PARTICLE_EFFECT_SPEED:
+      case MENU_ENUM_LABEL_MENU_RGUI_PARTICLE_EFFECT_SCREENSAVER:
+         return 151;
+      case MENU_ENUM_LABEL_MENU_RGUI_BACKGROUND_FILLER_THICKNESS_ENABLE:
+      case MENU_ENUM_LABEL_MENU_RGUI_BORDER_FILLER_ENABLE:
+      case MENU_ENUM_LABEL_MENU_RGUI_BORDER_FILLER_THICKNESS_ENABLE:
+         return 152;
+      case MENU_ENUM_LABEL_MENU_RGUI_FULL_WIDTH_LAYOUT:
+      case MENU_ENUM_LABEL_MENU_RGUI_TRANSPARENCY:
+      case MENU_ENUM_LABEL_MENU_LINEAR_FILTER:
+      case MENU_ENUM_LABEL_MENU_RGUI_INTERNAL_UPSCALE_LEVEL:
+      case MENU_ENUM_LABEL_MENU_RGUI_ASPECT_RATIO:
+      case MENU_ENUM_LABEL_MENU_RGUI_ASPECT_RATIO_LOCK:
+         return 153;
+      case MENU_ENUM_LABEL_MENU_XMB_VERTICAL_FADE_FACTOR:
+      case MENU_ENUM_LABEL_MENU_XMB_SHOW_HORIZONTAL_LIST:
+      case MENU_ENUM_LABEL_MENU_XMB_SHOW_TITLE_HEADER:
+      case MENU_ENUM_LABEL_MENU_XMB_TITLE_MARGIN:
+      case MENU_ENUM_LABEL_MENU_XMB_TITLE_MARGIN_HORIZONTAL_OFFSET:
+         return 154;
+      case MENU_ENUM_LABEL_XMB_CONTROLS_AUTO:
+      case MENU_ENUM_LABEL_XMB_CONTROLS:
+      case MENU_ENUM_LABEL_XMB_LAYOUT:
+         return 155;
+      case MENU_ENUM_LABEL_MENU_RGUI_SHADOWS:
+      case MENU_ENUM_LABEL_XMB_SHADOWS_ENABLE:
+      case MENU_ENUM_LABEL_XMB_PLASTIC_EFFECT_ENABLE:
+      case MENU_ENUM_LABEL_MENU_BACKDROP_BLUR:
+      case MENU_ENUM_LABEL_MENU_TEXTURE_MIPMAPPING:
+         return 156;
+      case MENU_ENUM_LABEL_MATERIALUI_ICONS_ENABLE:
+      case MENU_ENUM_LABEL_MATERIALUI_PLAYLIST_ICONS_ENABLE:
+      case MENU_ENUM_LABEL_XMB_TITLE_ICONS:
+      case MENU_ENUM_LABEL_XMB_ENTRY_ICONS:
+      case MENU_ENUM_LABEL_XMB_SWITCH_ICONS:
+      case MENU_ENUM_LABEL_XMB_CURRENT_MENU_ICON:
+      case MENU_ENUM_LABEL_MENU_RGUI_SWITCH_ICONS:
+      case MENU_ENUM_LABEL_MATERIALUI_SWITCH_ICONS:
+      case MENU_ENUM_LABEL_OZONE_CUSTOM_ICONS:
+      case MENU_ENUM_LABEL_MATERIALUI_CUSTOM_ICONS:
+         return 157;
+      case MENU_ENUM_LABEL_OZONE_HEADER_ICON:
+      case MENU_ENUM_LABEL_OZONE_HEADER_SEPARATOR:
+         return 158;
+      case MENU_ENUM_LABEL_OZONE_SHOW_SIDEBAR:
+      case MENU_ENUM_LABEL_OZONE_COLLAPSE_SIDEBAR:
+      case MENU_ENUM_LABEL_OZONE_PLAYLIST_COVER_LIST:
+         return 159;
+      case MENU_ENUM_LABEL_OZONE_REDUCE_MOTION:
+      case MENU_ENUM_LABEL_MATERIALUI_MENU_TRANSITION_ANIMATION:
+      case MENU_ENUM_LABEL_MENU_HORIZONTAL_ANIMATION:
+      case MENU_ENUM_LABEL_MENU_XMB_ANIMATION_HORIZONTAL_HIGHLIGHT:
+      case MENU_ENUM_LABEL_MENU_XMB_ANIMATION_OPENING_MAIN_MENU:
+      case MENU_ENUM_LABEL_MENU_XMB_ANIMATION_MOVE_UP_DOWN:
+         return 160;
+      case MENU_ENUM_LABEL_MATERIALUI_LANDSCAPE_LAYOUT_OPTIMIZATION:
+      case MENU_ENUM_LABEL_MATERIALUI_SHOW_NAV_BAR:
+      case MENU_ENUM_LABEL_MATERIALUI_AUTO_ROTATE_NAV_BAR:
+         return 161;
+      case MENU_ENUM_LABEL_MATERIALUI_MENU_THUMBNAIL_VIEW_PORTRAIT:
+      case MENU_ENUM_LABEL_MATERIALUI_MENU_THUMBNAIL_VIEW_LANDSCAPE:
+      case MENU_ENUM_LABEL_MATERIALUI_DUAL_THUMBNAIL_LIST_VIEW_ENABLE:
+      case MENU_ENUM_LABEL_MATERIALUI_THUMBNAIL_BACKGROUND_ENABLE:
+         return 162;
+      case MENU_ENUM_LABEL_MENU_RGUI_INLINE_THUMBNAILS:
+      case MENU_ENUM_LABEL_THUMBNAILS:
+      case MENU_ENUM_LABEL_LEFT_THUMBNAILS:
+      case MENU_ENUM_LABEL_ICON_THUMBNAILS:
+      case MENU_ENUM_LABEL_XMB_VERTICAL_THUMBNAILS:
+         return 163;
+      case MENU_ENUM_LABEL_MENU_XMB_THUMBNAIL_SCALE_FACTOR:
+      case MENU_ENUM_LABEL_OZONE_THUMBNAIL_SCALE_FACTOR:
+      case MENU_ENUM_LABEL_MENU_THUMBNAIL_UPSCALE_THRESHOLD:
+         return 164;
+      case MENU_ENUM_LABEL_MENU_RGUI_SWAP_THUMBNAILS:
+      case MENU_ENUM_LABEL_MENU_RGUI_THUMBNAIL_DOWNSCALER:
+      case MENU_ENUM_LABEL_MENU_RGUI_THUMBNAIL_DITHER:
+      case MENU_ENUM_LABEL_MENU_RGUI_THUMBNAIL_DELAY:
+      case MENU_ENUM_LABEL_MENU_THUMBNAIL_BACKGROUND_ENABLE:
+         return 165;
+      case MENU_ENUM_LABEL_MENU_THUMBNAIL_PREVIEW_AUDIO:
+      case MENU_ENUM_LABEL_MENU_THUMBNAIL_PREVIEW_THREADS:
+         return 166;
+      case MENU_ENUM_LABEL_XMB_FONT:
+      case MENU_ENUM_LABEL_OZONE_FONT:
+      case MENU_ENUM_LABEL_OZONE_FONT_SCALE:
+      case MENU_ENUM_LABEL_OZONE_FONT_SCALE_FACTOR_GLOBAL:
+      case MENU_ENUM_LABEL_OZONE_FONT_SCALE_FACTOR_TITLE:
+      case MENU_ENUM_LABEL_OZONE_FONT_SCALE_FACTOR_SIDEBAR:
+      case MENU_ENUM_LABEL_OZONE_FONT_SCALE_FACTOR_LABEL:
+      case MENU_ENUM_LABEL_OZONE_FONT_SCALE_FACTOR_SUBLABEL:
+      case MENU_ENUM_LABEL_OZONE_FONT_SCALE_FACTOR_TIME:
+      case MENU_ENUM_LABEL_OZONE_FONT_SCALE_FACTOR_FOOTER:
+         return 167;
+      case MENU_ENUM_LABEL_MENU_FONT_COLOR_RED:
+      case MENU_ENUM_LABEL_MENU_FONT_COLOR_GREEN:
+      case MENU_ENUM_LABEL_MENU_FONT_COLOR_BLUE:
+         return 168;
+      case MENU_ENUM_LABEL_MENU_CHANGED_SETTING_SOURCE:
+      case MENU_ENUM_LABEL_MENU_CHANGED_SETTING_COLOR:
+         return 169;
+      case MENU_ENUM_LABEL_MENU_TICKER_TYPE:
+      case MENU_ENUM_LABEL_MENU_TICKER_SPEED:
+      case MENU_ENUM_LABEL_MENU_TICKER_SMOOTH:
+      case MENU_ENUM_LABEL_MENU_SHOW_FULL_PATHS:
+      case MENU_ENUM_LABEL_OZONE_SCROLL_CONTENT_METADATA:
+      case MENU_ENUM_LABEL_MENU_RGUI_EXTENDED_ASCII:
+         return 170;
+      case MENU_ENUM_LABEL_TIMEDATE_MODE:
+      case MENU_ENUM_LABEL_TIMEDATE_12HOUR:
+      case MENU_ENUM_LABEL_TIMEDATE_STYLE:
+      case MENU_ENUM_LABEL_TIMEDATE_DATE_SEPARATOR:
+         return 171;
+
+      /* User Interface > Menu Item Visibility */
+      case MENU_ENUM_LABEL_QUICK_MENU_VIEWS_SETTINGS:
+      case MENU_ENUM_LABEL_SETTINGS_VIEWS_SETTINGS:
+         return 172;
+      case MENU_ENUM_LABEL_MENU_SHOW_LOAD_CORE:
+      case MENU_ENUM_LABEL_MENU_SHOW_LOAD_CONTENT:
+      case MENU_ENUM_LABEL_MENU_SHOW_LOAD_DISC:
+      case MENU_ENUM_LABEL_MENU_SHOW_DUMP_DISC:
+#if defined(HAVE_CDROM) && defined(HAVE_LAKKA)
+      case MENU_ENUM_LABEL_MENU_SHOW_EJECT_DISC:
+#endif
+         return 173;
+      case MENU_ENUM_LABEL_CONTENT_SHOW_PLAYLISTS:
+      case MENU_ENUM_LABEL_CONTENT_SHOW_PLAYLIST_TABS:
+      case MENU_ENUM_LABEL_CONTENT_SHOW_HISTORY:
+      case MENU_ENUM_LABEL_CONTENT_SHOW_FAVORITES:
+      case MENU_ENUM_LABEL_CONTENT_SHOW_FAVORITES_FIRST:
+         return 174;
+      case MENU_ENUM_LABEL_CONTENT_SHOW_IMAGES:
+      case MENU_ENUM_LABEL_CONTENT_SHOW_MUSIC:
+      case MENU_ENUM_LABEL_CONTENT_SHOW_VIDEO:
+         return 175;
+      case MENU_ENUM_LABEL_CONTENT_SHOW_NETPLAY:
+      case MENU_ENUM_LABEL_CONTENT_SHOW_ADD_ENTRY:
+#ifdef HAVE_DYNAMIC
+      case MENU_ENUM_LABEL_CONTENT_SHOW_CONTENTLESS_CORES:
+#endif
+      case MENU_ENUM_LABEL_CONTENT_SHOW_EXPLORE:
+         return 176;
+      case MENU_ENUM_LABEL_CONTENT_SHOW_SETTINGS:
+      case MENU_ENUM_LABEL_CONTENT_SHOW_SETTINGS_PASSWORD:
+         return 177;
+#ifdef HAVE_ONLINE_UPDATER
+      case MENU_ENUM_LABEL_MENU_SHOW_ONLINE_UPDATER:
+      case MENU_ENUM_LABEL_MENU_SHOW_CORE_UPDATER:
+#endif
+#ifdef HAVE_MIST
+      case MENU_ENUM_LABEL_MENU_SHOW_CORE_MANAGER_STEAM:
+#endif
+      case MENU_ENUM_LABEL_MENU_SHOW_INFORMATION:
+      case MENU_ENUM_LABEL_MENU_SHOW_CONFIGURATIONS:
+      case MENU_ENUM_LABEL_SHOW_WIMP:
+         return 178;
+#if !TARGET_OS_IPHONE
+      case MENU_ENUM_LABEL_MENU_SHOW_QUIT_RETROARCH:
+      case MENU_ENUM_LABEL_MENU_SHOW_RESTART_RETROARCH:
+#endif
+      case MENU_ENUM_LABEL_MENU_SHOW_REBOOT:
+      case MENU_ENUM_LABEL_MENU_SHOW_SHUTDOWN:
+         return 179;
+      case MENU_ENUM_LABEL_TIMEDATE_ENABLE:
+      case MENU_ENUM_LABEL_BATTERY_LEVEL_ENABLE:
+      case MENU_ENUM_LABEL_CORE_ENABLE:
+         return 180;
+      case MENU_ENUM_LABEL_MENU_SHOW_SUBLABELS:
+      case MENU_ENUM_LABEL_MENU_SHOW_SUBLABELS_CURRENT_SELECTION_ONLY:
+         return 181;
+      case MENU_ENUM_LABEL_MENU_SHOW_CONFIRM:
+      case MENU_ENUM_LABEL_RGUI_SHOW_START_SCREEN:
+         return 182;
+
+      /* Menu Item Visibility > Quick Menu */
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_RESUME_CONTENT:
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_RESTART_CONTENT:
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_CLOSE_CONTENT:
+         return 183;
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_SAVESTATE_SUBMENU:
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_SAVE_LOAD_STATE:
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_UNDO_SAVE_LOAD_STATE:
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_REPLAY:
+         return 184;
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_OPTIONS:
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_CORE_OPTIONS_FLUSH:
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_CONTROLS:
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_GAME_SCREENS:
+         return 185;
+#ifdef HAVE_SCREENSHOTS
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_TAKE_SCREENSHOT:
+#endif
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_START_RECORDING:
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_START_STREAMING:
+         return 186;
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_ADD_TO_FAVORITES:
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_ADD_TO_PLAYLIST:
+         return 187;
+      case MENU_ENUM_LABEL_CONTENT_SHOW_OVERLAYS:
+      case MENU_ENUM_LABEL_CONTENT_SHOW_LATENCY:
+#ifdef HAVE_REWIND
+      case MENU_ENUM_LABEL_CONTENT_SHOW_REWIND:
+#endif
+         return 188;
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_SAVE_CORE_OVERRIDES:
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_SAVE_CONTENT_DIR_OVERRIDES:
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_SAVE_GAME_OVERRIDES:
+         return 189;
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_CHEATS:
+#ifdef HAVE_GAME_AI
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_GAME_AI:
+#endif
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_SHADERS:
+         return 190;
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_SET_CORE_ASSOCIATION:
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_RESET_CORE_ASSOCIATION:
+         return 191;
+#ifdef HAVE_NETWORKING
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_DOWNLOAD_THUMBNAILS:
+#endif
+      case MENU_ENUM_LABEL_QUICK_MENU_SHOW_INFORMATION:
+         return 192;
+
+      /* On-Screen Notifications */
+      case MENU_ENUM_LABEL_ONSCREEN_NOTIFICATIONS_VIEWS_SETTINGS:
+      case MENU_ENUM_LABEL_VIDEO_FONT_ENABLE:
+         return 193;
+      case MENU_ENUM_LABEL_MENU_WIDGETS_ENABLE:
+      case MENU_ENUM_LABEL_MENU_WIDGET_SCALE_AUTO:
+      case MENU_ENUM_LABEL_MENU_WIDGET_SCALE_FACTOR:
+#if !(defined(RARCH_CONSOLE) || defined(RARCH_MOBILE))
+      case MENU_ENUM_LABEL_MENU_WIDGET_SCALE_FACTOR_WINDOWED:
+#endif
+         return 194;
+      case MENU_ENUM_LABEL_VIDEO_FONT_PATH:
+      case MENU_ENUM_LABEL_VIDEO_FONT_SIZE:
+         return 195;
+      case MENU_ENUM_LABEL_VIDEO_MESSAGE_POS_X:
+      case MENU_ENUM_LABEL_VIDEO_MESSAGE_POS_Y:
+         return 196;
+      case MENU_ENUM_LABEL_VALUE_PICKER_NOTIFICATION:
+      case MENU_ENUM_LABEL_VIDEO_MESSAGE_COLOR_RED:
+      case MENU_ENUM_LABEL_VIDEO_MESSAGE_COLOR_GREEN:
+      case MENU_ENUM_LABEL_VIDEO_MESSAGE_COLOR_BLUE:
+         return 197;
+      case MENU_ENUM_LABEL_VIDEO_MESSAGE_BGCOLOR_ENABLE:
+      case MENU_ENUM_LABEL_VALUE_PICKER_BACKGROUND:
+      case MENU_ENUM_LABEL_VIDEO_MESSAGE_BGCOLOR_RED:
+      case MENU_ENUM_LABEL_VIDEO_MESSAGE_BGCOLOR_GREEN:
+      case MENU_ENUM_LABEL_VIDEO_MESSAGE_BGCOLOR_BLUE:
+      case MENU_ENUM_LABEL_VIDEO_MESSAGE_BGCOLOR_OPACITY:
+         return 198;
+
+      /* Notification Visibility */
+      case MENU_ENUM_LABEL_FPS_SHOW:
+      case MENU_ENUM_LABEL_FPS_UPDATE_INTERVAL:
+      case MENU_ENUM_LABEL_FRAMECOUNT_SHOW:
+         return 199;
+      case MENU_ENUM_LABEL_MEMORY_SHOW:
+      case MENU_ENUM_LABEL_MEMORY_UPDATE_INTERVAL:
+         return 200;
+      case MENU_ENUM_LABEL_TIME_SHOW:
+      case MENU_ENUM_LABEL_STATISTICS_SHOW:
+      case MENU_ENUM_LABEL_STATISTICS_HIDE_IN_MENU:
+         return 201;
+      case MENU_ENUM_LABEL_MENU_SHOW_LOAD_CONTENT_ANIMATION:
+      case MENU_ENUM_LABEL_NOTIFICATION_SHOW_WHEN_MENU_IS_ALIVE:
+         return 202;
+      case MENU_ENUM_LABEL_NOTIFICATION_SHOW_AUTOCONFIG:
+      case MENU_ENUM_LABEL_NOTIFICATION_SHOW_AUTOCONFIG_FAILS:
+         return 203;
+#ifdef HAVE_CHEATS
+      case MENU_ENUM_LABEL_NOTIFICATION_SHOW_CHEATS_APPLIED:
+#endif
+#ifdef HAVE_PATCH
+      case MENU_ENUM_LABEL_NOTIFICATION_SHOW_PATCH_APPLIED:
+#endif
+#ifdef HAVE_CORE_SIGNING_TEST_KEY
+      case MENU_ENUM_LABEL_NOTIFICATION_SHOW_CORE_SIGNING_TEST_KEY:
+#endif
+      case MENU_ENUM_LABEL_NOTIFICATION_SHOW_REMAP_LOAD:
+      case MENU_ENUM_LABEL_NOTIFICATION_SHOW_CONFIG_OVERRIDE_LOAD:
+         return 204;
+      case MENU_ENUM_LABEL_NOTIFICATION_SHOW_SET_INITIAL_DISK:
+      case MENU_ENUM_LABEL_NOTIFICATION_SHOW_DISK_CONTROL:
+         return 205;
+      case MENU_ENUM_LABEL_NOTIFICATION_SHOW_SAVE_STATE:
+      case MENU_ENUM_LABEL_NOTIFICATION_SHOW_FAST_FORWARD:
+      case MENU_ENUM_LABEL_NOTIFICATION_SHOW_REFRESH_RATE:
+         return 206;
+#ifdef HAVE_SCREENSHOTS
+      case MENU_ENUM_LABEL_NOTIFICATION_SHOW_SCREENSHOT:
+#ifdef HAVE_GFX_WIDGETS
+      case MENU_ENUM_LABEL_NOTIFICATION_SHOW_SCREENSHOT_DURATION:
+      case MENU_ENUM_LABEL_NOTIFICATION_SHOW_SCREENSHOT_FLASH:
+#endif
+         return 208;
+#endif
+#if defined(HAVE_NETWORKING) && defined(HAVE_GFX_WIDGETS)
+      case MENU_ENUM_LABEL_NETPLAY_PING_SHOW:
+#endif
+#ifdef HAVE_NETWORKING
+      case MENU_ENUM_LABEL_NOTIFICATION_SHOW_NETPLAY_EXTRA:
+         return 207;
+#endif
+
+#ifdef HAVE_OVERLAY
+      /* User Interface > On-Screen Overlay */
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_ENABLE:
+      case MENU_ENUM_LABEL_OVERLAY_AUTOLOAD_PREFERRED:
+      case MENU_ENUM_LABEL_OVERLAY_PRESET:
+      case MENU_ENUM_LABEL_OVERLAY_OPACITY:
+         return 209;
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_BEHIND_MENU:
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_TOUCH_SCREEN:
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_HIDE_IN_MENU:
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_HIDE_WHEN_GAMEPAD_CONNECTED:
+         return 210;
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_SHOW_INPUTS:
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_SHOW_INPUTS_PORT:
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_SHOW_MOUSE_CURSOR:
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_ALLOW_ANIMATED_IMAGES:
+         return 211;
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_DPAD_DIAGONAL_SENSITIVITY:
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_ABXY_DIAGONAL_SENSITIVITY:
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_DPAD_METHOD:
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_ABXY_METHOD:
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_CONTACT_SCALE:
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_ANALOG_RECENTER_ZONE:
+         return 212;
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_AUTO_ROTATE:
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_AUTO_SCALE:
+         return 213;
+      case MENU_ENUM_LABEL_OVERLAY_SCALE_LANDSCAPE:
+      case MENU_ENUM_LABEL_OVERLAY_ASPECT_ADJUST_LANDSCAPE:
+      case MENU_ENUM_LABEL_OVERLAY_X_SEPARATION_LANDSCAPE:
+      case MENU_ENUM_LABEL_OVERLAY_Y_SEPARATION_LANDSCAPE:
+      case MENU_ENUM_LABEL_OVERLAY_X_OFFSET_LANDSCAPE:
+      case MENU_ENUM_LABEL_OVERLAY_Y_OFFSET_LANDSCAPE:
+         return 214;
+      case MENU_ENUM_LABEL_OVERLAY_SCALE_PORTRAIT:
+      case MENU_ENUM_LABEL_OVERLAY_ASPECT_ADJUST_PORTRAIT:
+      case MENU_ENUM_LABEL_OVERLAY_X_SEPARATION_PORTRAIT:
+      case MENU_ENUM_LABEL_OVERLAY_Y_SEPARATION_PORTRAIT:
+      case MENU_ENUM_LABEL_OVERLAY_X_OFFSET_PORTRAIT:
+      case MENU_ENUM_LABEL_OVERLAY_Y_OFFSET_PORTRAIT:
+         return 215;
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_POINTER_ENABLE:
+      case MENU_ENUM_LABEL_OVERLAY_LIGHTGUN_SETTINGS:
+      case MENU_ENUM_LABEL_OVERLAY_MOUSE_SETTINGS:
+         return 216;
+      case MENU_ENUM_LABEL_OSK_OVERLAY_SETTINGS:
+         return 217;
+
+      /* Overlay Lightgun */
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_LIGHTGUN_PORT:
+         return 218;
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_LIGHTGUN_TRIGGER_ON_TOUCH:
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_LIGHTGUN_TRIGGER_DELAY:
+         return 219;
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_LIGHTGUN_TWO_TOUCH_INPUT:
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_LIGHTGUN_THREE_TOUCH_INPUT:
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_LIGHTGUN_FOUR_TOUCH_INPUT:
+         return 220;
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_LIGHTGUN_ALLOW_OFFSCREEN:
+         return 221;
+
+      /* Overlay Mouse */
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_MOUSE_SPEED:
+         return 222;
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_MOUSE_HOLD_TO_DRAG:
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_MOUSE_HOLD_MSEC:
+         return 223;
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_MOUSE_DTAP_TO_DRAG:
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_MOUSE_DTAP_MSEC:
+         return 224;
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_MOUSE_SWIPE_THRESHOLD:
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_MOUSE_ALT_TWO_TOUCH_INPUT:
+         return 225;
+
+      /* Keyboard Overlay */
+      case MENU_ENUM_LABEL_OSK_OVERLAY_PRESET:
+         return 226;
+      case MENU_ENUM_LABEL_INPUT_OSK_OVERLAY_AUTO_SCALE:
+      case MENU_ENUM_LABEL_OSK_OVERLAY_OPACITY:
+         return 227;
+#endif
+
+#ifdef HAVE_CHEEVOS
+      /* Achievements > Appearance */
+      case MENU_ENUM_LABEL_CHEEVOS_APPEARANCE_ANCHOR:
+         return 228;
+      case MENU_ENUM_LABEL_CHEEVOS_APPEARANCE_PADDING_AUTO:
+      case MENU_ENUM_LABEL_CHEEVOS_APPEARANCE_PADDING_H:
+      case MENU_ENUM_LABEL_CHEEVOS_APPEARANCE_PADDING_V:
+         return 229;
+
+      /* Achievements > Visibility */
+      case MENU_ENUM_LABEL_CHEEVOS_VISIBILITY_SUMMARY:
+      case MENU_ENUM_LABEL_CHEEVOS_VISIBILITY_UNLOCK:
+      case MENU_ENUM_LABEL_CHEEVOS_VISIBILITY_MASTERY:
+         return 230;
+      case MENU_ENUM_LABEL_CHEEVOS_CHALLENGE_INDICATORS:
+      case MENU_ENUM_LABEL_CHEEVOS_VISIBILITY_PROGRESS_TRACKER:
+         return 231;
+      case MENU_ENUM_LABEL_CHEEVOS_VISIBILITY_LBOARD_START:
+      case MENU_ENUM_LABEL_CHEEVOS_VISIBILITY_LBOARD_SUBMIT:
+      case MENU_ENUM_LABEL_CHEEVOS_VISIBILITY_LBOARD_CANCEL:
+      case MENU_ENUM_LABEL_CHEEVOS_VISIBILITY_LBOARD_TRACKERS:
+         return 232;
+      case MENU_ENUM_LABEL_CHEEVOS_VISIBILITY_ACCOUNT:
+      case MENU_ENUM_LABEL_CHEEVOS_VERBOSE_ENABLE:
+         return 233;
+#endif
+
+      /* Frame Throttle > Rewind and Frame Time Counter */
+#ifdef HAVE_REWIND
+      case MENU_ENUM_LABEL_REWIND_ENABLE:
+      case MENU_ENUM_LABEL_REWIND_GRANULARITY:
+         return 234;
+      case MENU_ENUM_LABEL_REWIND_BUFFER_SIZE:
+      case MENU_ENUM_LABEL_REWIND_BUFFER_SIZE_STEP:
+         return 235;
+#endif
+      case MENU_ENUM_LABEL_VIDEO_FRAME_TIME_SAMPLE_GATED:
+      case MENU_ENUM_LABEL_FRAME_TIME_COUNTER_AUTO_RESET:
+         return 236;
+      case MENU_ENUM_LABEL_MIDI_OUTPUT:
+      case MENU_ENUM_LABEL_MIDI_INPUT:
+         return 240;
+#ifdef HAVE_THREADS
+      case MENU_ENUM_LABEL_AUDIO_THREADED_PIPELINE:
+      case MENU_ENUM_LABEL_AUDIO_PIPELINE_FILL_CAP:
+         return 241;
+      case MENU_ENUM_LABEL_AUDIO_THREAD_PRIORITY:
+#ifdef HAVE_WASAPI
+      case MENU_ENUM_LABEL_AUDIO_WASAPI_MMCSS:
+#endif
+         return 242;
+#endif
+#ifdef HAVE_ONLINE_UPDATER
+      case MENU_ENUM_LABEL_CORE_UPDATER_BUILDBOT_URL:
+      case MENU_ENUM_LABEL_BUILDBOT_ASSETS_URL:
+         return 237;
+      case MENU_ENUM_LABEL_CORE_UPDATER_AUTO_EXTRACT_ARCHIVE:
+#ifdef HAVE_ASSET_MOUNTS
+      case MENU_ENUM_LABEL_KEEP_ASSETS_IN_ZIP:
+#endif
+         return 238;
+      case MENU_ENUM_LABEL_CORE_UPDATER_AUTO_BACKUP:
+      case MENU_ENUM_LABEL_CORE_UPDATER_AUTO_BACKUP_HISTORY_SIZE:
+      case MENU_ENUM_LABEL_CORE_UPDATER_AUTO_BACKUP_COMPRESS:
+         return 239;
+#endif
+#ifdef HAVE_TRANSLATE
+      case MENU_ENUM_LABEL_AI_SERVICE_ENABLE:
+      case MENU_ENUM_LABEL_AI_SERVICE_MODE:
+         return 243;
+      case MENU_ENUM_LABEL_AI_SERVICE_URL:
+      case MENU_ENUM_LABEL_AI_SERVICE_BACKEND:
+         return 244;
+      case MENU_ENUM_LABEL_AI_SERVICE_SOURCE_LANG:
+      case MENU_ENUM_LABEL_AI_SERVICE_TARGET_LANG:
+         return 245;
+#endif
+#ifdef HAVE_SMBCLIENT
+      case MENU_ENUM_LABEL_SMB_CLIENT_SERVER:
+      case MENU_ENUM_LABEL_SMB_CLIENT_SHARE:
+      case MENU_ENUM_LABEL_SMB_CLIENT_SUBDIR:
+         return 246;
+      case MENU_ENUM_LABEL_SMB_CLIENT_USERNAME:
+      case MENU_ENUM_LABEL_SMB_CLIENT_PASSWORD:
+      case MENU_ENUM_LABEL_SMB_CLIENT_WORKGROUP:
+      case MENU_ENUM_LABEL_SMB_CLIENT_AUTH_MODE:
+         return 247;
+      case MENU_ENUM_LABEL_SMB_CLIENT_NUM_CONTEXTS:
+      case MENU_ENUM_LABEL_SMB_CLIENT_TIMEOUT:
+      case MENU_ENUM_LABEL_SMB_CLIENT_READAHEAD:
+         return 248;
+#endif
+#ifdef HAVE_NFSCLIENT
+      case MENU_ENUM_LABEL_NFS_CLIENT_SERVER:
+      case MENU_ENUM_LABEL_NFS_CLIENT_EXPORT:
+      case MENU_ENUM_LABEL_NFS_CLIENT_SUBDIR:
+         return 249;
+      case MENU_ENUM_LABEL_NFS_CLIENT_TIMEOUT:
+      case MENU_ENUM_LABEL_NFS_CLIENT_NUM_CONTEXTS:
+         return 250;
+      case MENU_ENUM_LABEL_NFS_CLIENT_PORT:
+      case MENU_ENUM_LABEL_NFS_CLIENT_MOUNT_PORT:
+      case MENU_ENUM_LABEL_NFS_CLIENT_VERSION:
+         return 251;
+#endif
+#ifdef HAVE_CLOUDSYNC
+      case MENU_ENUM_LABEL_CLOUD_SYNC_ENABLE:
+      case MENU_ENUM_LABEL_CLOUD_SYNC_SYNC_MODE:
+      case MENU_ENUM_LABEL_CLOUD_SYNC_DESTRUCTIVE:
+         return 252;
+      case MENU_ENUM_LABEL_CLOUD_SYNC_SYNC_SAVE_FILES:
+      case MENU_ENUM_LABEL_CLOUD_SYNC_SYNC_SAVE_STATES:
+      case MENU_ENUM_LABEL_CLOUD_SYNC_SYNC_CONFIGS:
+      case MENU_ENUM_LABEL_CLOUD_SYNC_SYNC_THUMBS:
+      case MENU_ENUM_LABEL_CLOUD_SYNC_SYNC_SYSTEM:
+         return 253;
+      case MENU_ENUM_LABEL_CLOUD_SYNC_DRIVER:
+      case MENU_ENUM_LABEL_CLOUD_SYNC_URL:
+      case MENU_ENUM_LABEL_CLOUD_SYNC_USERNAME:
+      case MENU_ENUM_LABEL_CLOUD_SYNC_PASSWORD:
+#ifdef HAVE_S3
+      case MENU_ENUM_LABEL_CLOUD_SYNC_S3_URL:
+      case MENU_ENUM_LABEL_CLOUD_SYNC_ACCESS_KEY_ID:
+      case MENU_ENUM_LABEL_CLOUD_SYNC_SECRET_ACCESS_KEY:
+#endif
+#ifdef HAVE_SMBCLIENT
+      case MENU_ENUM_LABEL_SMB_CLIENT_SETTINGS:
+#endif
+#ifdef HAVE_NFSCLIENT
+      case MENU_ENUM_LABEL_NFS_CLIENT_SETTINGS:
+      case MENU_ENUM_LABEL_CLOUD_SYNC_NFS_SUBDIR:
+#endif
+         return 254;
+#endif
+      case MENU_ENUM_LABEL_PLAYLIST_MANAGER_LABEL_DISPLAY_MODE:
+      case MENU_ENUM_LABEL_PLAYLIST_MANAGER_RIGHT_THUMBNAIL_MODE:
+      case MENU_ENUM_LABEL_PLAYLIST_MANAGER_LEFT_THUMBNAIL_MODE:
+      case MENU_ENUM_LABEL_PLAYLIST_MANAGER_SORT_MODE:
+         return 255;
+      case MENU_ENUM_LABEL_PLAYLIST_MANAGER_DEFAULT_CORE:
+      case MENU_ENUM_LABEL_PLAYLIST_MANAGER_RESET_CORES:
+         return 256;
+      case MENU_ENUM_LABEL_PLAYLIST_MANAGER_REFRESH_PLAYLIST:
+      case MENU_ENUM_LABEL_PLAYLIST_MANAGER_CLEAN_PLAYLIST:
+         return 257;
+
+      /* Turbo Fire and Menu Controls */
+      case MENU_ENUM_LABEL_INPUT_TURBO_ENABLE:
+      case MENU_ENUM_LABEL_INPUT_TURBO_MODE:
+         return 258;
+      case MENU_ENUM_LABEL_INPUT_TURBO_BIND:
+      case MENU_ENUM_LABEL_INPUT_TURBO_BUTTON:
+      case MENU_ENUM_LABEL_INPUT_TURBO_ALLOW_DPAD:
+         return 259;
+      case MENU_ENUM_LABEL_INPUT_TURBO_PERIOD:
+      case MENU_ENUM_LABEL_INPUT_TURBO_DUTY_CYCLE:
+         return 260;
+      case MENU_ENUM_LABEL_MOUSE_ENABLE:
+      case MENU_ENUM_LABEL_POINTER_ENABLE:
+         return 261;
+      case MENU_ENUM_LABEL_MENU_INPUT_SWAP_OK_CANCEL:
+      case MENU_ENUM_LABEL_MENU_INPUT_SWAP_SCROLL:
+         return 262;
+      case MENU_ENUM_LABEL_INPUT_UNIFIED_MENU_CONTROLS:
+      case MENU_ENUM_LABEL_INPUT_ALL_USERS_CONTROL_MENU:
+         return 263;
+      case MENU_ENUM_LABEL_MENU_SCROLL_QUICK:
+      case MENU_ENUM_LABEL_MENU_SCROLL_FAST:
+      case MENU_ENUM_LABEL_MENU_SCROLL_DELAY:
+         return 264;
+      case MENU_ENUM_LABEL_INPUT_DISABLE_INFO_BUTTON:
+      case MENU_ENUM_LABEL_INPUT_DISABLE_SEARCH_BUTTON:
+         return 265;
+      case MENU_ENUM_LABEL_INPUT_DISABLE_LEFT_ANALOG_IN_MENU:
+      case MENU_ENUM_LABEL_INPUT_DISABLE_RIGHT_ANALOG_IN_MENU:
+         return 266;
+
+      /* Input */
+      case MENU_ENUM_LABEL_INPUT_RETROPAD_BINDS:
+      case MENU_ENUM_LABEL_INPUT_CONTROLLERS:
+         return 267;
+      case MENU_ENUM_LABEL_INPUT_SENSOR_SETTINGS:
+      case MENU_ENUM_LABEL_INPUT_HAPTIC_FEEDBACK_SETTINGS:
+         return 268;
+      case MENU_ENUM_LABEL_INPUT_AUTO_MOUSE_GRAB:
+      case MENU_ENUM_LABEL_INPUT_AUTO_GAME_FOCUS:
+         return 269;
+      case MENU_ENUM_LABEL_INPUT_AUTODETECT_ENABLE:
+      case MENU_ENUM_LABEL_INPUT_REMAP_BINDS_ENABLE:
+      case MENU_ENUM_LABEL_INPUT_REMAP_SORT_BY_CONTROLLER_ENABLE:
+         return 270;
+      case MENU_ENUM_LABEL_INPUT_ROTATION:
+      case MENU_ENUM_LABEL_INPUT_SOCD_HORIZONTAL:
+      case MENU_ENUM_LABEL_INPUT_SOCD_VERTICAL:
+         return 271;
+      case MENU_ENUM_LABEL_INPUT_ICADE_ENABLE:
+      case MENU_ENUM_LABEL_INPUT_SMALL_KEYBOARD_ENABLE:
+      case MENU_ENUM_LABEL_INPUT_KEYBOARD_GAMEPAD_MAPPING_TYPE:
+         return 272;
+      case MENU_ENUM_LABEL_INPUT_DESCRIPTOR_LABEL_SHOW:
+      case MENU_ENUM_LABEL_INPUT_DESCRIPTOR_HIDE_UNBOUND:
+         return 273;
+      case MENU_ENUM_LABEL_INPUT_BUTTON_AXIS_THRESHOLD:
+      case MENU_ENUM_LABEL_INPUT_TRIGGER_FULL_RANGE:
+         return 274;
+      case MENU_ENUM_LABEL_INPUT_ANALOG_DEADZONE:
+      case MENU_ENUM_LABEL_INPUT_ANALOG_TRIGGER_DEADZONE:
+      case MENU_ENUM_LABEL_INPUT_ANALOG_OUTER_DEADZONE:
+      case MENU_ENUM_LABEL_INPUT_ANALOG_ANTI_DEADZONE:
+         return 275;
+      case MENU_ENUM_LABEL_INPUT_ANALOG_RESPONSE_CURVE:
+      case MENU_ENUM_LABEL_INPUT_ANALOG_SENSITIVITY:
+         return 276;
+      case MENU_ENUM_LABEL_INPUT_TOUCH_ENABLE:
+      case MENU_ENUM_LABEL_INPUT_PREFER_FRONT_TOUCH:
+      case MENU_ENUM_LABEL_INPUT_TOUCH_SCALE:
+         return 277;
+#ifdef UDEV_TOUCH_SUPPORT
+      case MENU_ENUM_LABEL_INPUT_TOUCH_VMOUSE_POINTER:
+      case MENU_ENUM_LABEL_INPUT_TOUCH_VMOUSE_MOUSE:
+      case MENU_ENUM_LABEL_INPUT_TOUCH_VMOUSE_TOUCHPAD:
+      case MENU_ENUM_LABEL_INPUT_TOUCH_VMOUSE_TRACKBALL:
+      case MENU_ENUM_LABEL_INPUT_TOUCH_VMOUSE_GESTURE:
+         return 278;
+#endif
+      case MENU_ENUM_LABEL_INPUT_BIND_TIMEOUT:
+      case MENU_ENUM_LABEL_INPUT_BIND_HOLD:
+         return 279;
+#if defined(_WIN32) && defined(HAVE_WINRAWINPUT)
+      case MENU_ENUM_LABEL_INPUT_WINRAW_XINPUT_ENABLE:
+      case MENU_ENUM_LABEL_INPUT_WINRAW_PLAYER_LIGHTS:
+         return 280;
+#endif
+#ifdef ANDROID
+      case MENU_ENUM_LABEL_INPUT_STYLUS_ENABLE:
+      case MENU_ENUM_LABEL_INPUT_STYLUS_REQUIRE_CONTACT_FOR_CLICK:
+      case MENU_ENUM_LABEL_INPUT_STYLUS_HOVER_MOVES_POINTER:
+      case MENU_ENUM_LABEL_INPUT_STYLUS_HIDE_OVERLAY:
+      case MENU_ENUM_LABEL_INPUT_STYLUS_PRESSURE_SENSITIVITY:
+         return 281;
+#endif
+      case MENU_ENUM_LABEL_INPUT_JOYPAD_BACKGROUND:
+#if defined(_WIN32) && defined(HAVE_WINRAWINPUT)
+      case MENU_ENUM_LABEL_INPUT_KEYBOARD_BACKGROUND:
+#endif
+         return 282;
+#ifdef ANDROID
+      case MENU_ENUM_LABEL_INPUT_SELECT_PHYSICAL_KEYBOARD:
+      case MENU_ENUM_LABEL_INPUT_ANDROID_SYSTEM_KEYBOARD:
+         return 283;
+#endif
+      case MENU_ENUM_LABEL_INPUT_SENSORS_ENABLE:
+#ifndef HAVE_COCOATOUCH
+      case MENU_ENUM_LABEL_INPUT_SENSOR_ORIENTATION:
+#endif
+         return 284;
+      case MENU_ENUM_LABEL_INPUT_SENSOR_ACCELEROMETER_SENSITIVITY:
+      case MENU_ENUM_LABEL_INPUT_SENSOR_GYROSCOPE_SENSITIVITY:
+         return 285;
+
+#if defined(HAVE_THREADS) && !defined(__PSL1GHT__) && !defined(__PS3__)
+      /* Video > Threading. Keep dependent options with their switches. */
+      case MENU_ENUM_LABEL_VIDEO_THREADED:
+         return 286;
+      case MENU_ENUM_LABEL_VIDEO_THREADED_DISPLAY_PACING:
+      case MENU_ENUM_LABEL_VIDEO_THREADED_PACING_VBLANK:
+         return 287;
+      case MENU_ENUM_LABEL_VIDEO_THREADED_PRESENT_REPEAT:
+      case MENU_ENUM_LABEL_VIDEO_PRESENT_TIMING_FROM_DISPLAY:
+         return 288;
+#ifdef HAVE_VIDEO_FILTER
+      case MENU_ENUM_LABEL_VIDEO_FILTER_THREADS:
+         return 289;
+#endif
+#endif
+
+      /* Game Screens: leave the indexed display rows together. */
+      case MENU_ENUM_LABEL_VIDEO_SCREEN_LAYOUT:
+         return 290;
+      case MENU_ENUM_LABEL_VIDEO_SPLIT_SCREENS:
+      case MENU_ENUM_LABEL_VIDEO_SPLIT_GAP:
+         return 291;
+#ifdef HAVE_VIDEO_WINDOWS
+      case MENU_ENUM_LABEL_VIDEO_WINDOWS_ENABLE:
+         return 292;
+#ifdef VIDEO_WINDOWS_PLACED
+      case MENU_ENUM_LABEL_VIDEO_MENU_FOLLOWS:
+      case MENU_ENUM_LABEL_VIDEO_MENU_DISPLAY:
+      case MENU_ENUM_LABEL_VIDEO_NOTIFICATIONS_WINDOW:
+#else
+      case MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOWS_RESTORE:
+#endif
+         return 293;
+#endif
+
+      /* HDR output, luminance and image processing. */
+      case MENU_ENUM_LABEL_VIDEO_HDR_ENABLE:
+         return 294;
+      case MENU_ENUM_LABEL_VIDEO_HDR_PAPER_WHITE_NITS:
+      case MENU_ENUM_LABEL_VIDEO_HDR_MAX_NITS:
+      case MENU_ENUM_LABEL_VIDEO_HDR_USE_DISPLAY_PEAK:
+#ifdef HAVE_WAYLAND
+      case MENU_ENUM_LABEL_VIDEO_HDR_SEND_LUMINANCE:
+#endif
+         return 295;
+      case MENU_ENUM_LABEL_VIDEO_HDR_EXPAND_GAMUT:
+      case MENU_ENUM_LABEL_VIDEO_HDR_SCANLINES:
+      case MENU_ENUM_LABEL_VIDEO_HDR_SUBPIXEL_LAYOUT:
+         return 296;
+
+      /* CRT SwitchRes: separate mode selection, geometry and EDID. */
+      case MENU_ENUM_LABEL_CRT_SWITCH_RESOLUTION:
+      case MENU_ENUM_LABEL_CRT_SWITCH_HIRES_MENU:
+      case MENU_ENUM_LABEL_CRT_SWITCH_RESOLUTION_USE_CUSTOM_REFRESH_RATE:
+      case MENU_ENUM_LABEL_CRT_SWITCH_RESOLUTION_SUPER:
+         return 297;
+      case MENU_ENUM_LABEL_CRT_SWITCH_PORCH_ADJUST:
+      case MENU_ENUM_LABEL_CRT_SWITCH_X_AXIS_CENTERING:
+      case MENU_ENUM_LABEL_CRT_SWITCH_VERTICAL_ADJUST:
+         return 298;
+#ifdef HAVE_MODELINE
+      case MENU_ENUM_LABEL_CRT_SWITCH_WRITE_EDID:
+         return 299;
+#endif
+      default:
+         return 7;
+   }
+}
+
+/* Only replace the generic More marker on settings pages. Other actions
+ * (including those that open a file picker) keep their own presentation. */
+bool menu_entry_is_settings_link(const menu_entry_t *entry)
+{
+   const char *label;
+   if (entry->setting_type != ST_ACTION || entry->enum_idx == MSG_UNKNOWN
+         || (entry->flags & MENU_ENTRY_FLAG_CHECKED)
+         || !string_is_equal(entry->value, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_MORE)))
+      return false;
+   switch (entry->enum_idx)
+   {
+      case MENU_ENUM_LABEL_MENU_SOUNDS:
+      case MENU_ENUM_LABEL_INPUT_RETROPAD_BINDS:
+      case MENU_ENUM_LABEL_INPUT_CONTROLLERS:
+      case MENU_ENUM_LABEL_INPUT_HOTKEY_BINDS:
+         return true;
+      default:
+         break;
+   }
+   label = msg_hash_to_str(entry->enum_idx);
+   return label && string_ends_with_size(label, "_settings",
+         strlen(label), STRLEN_CONST("_settings"));
+}
+
+/* Record only visible tracks. A drag retains its starting geometry even
+ * if moving focus causes the list to animate underneath the pointer. */
+struct picker_track
+{
+   int x, y, width, radius;
+   int marker, thumb;
+   unsigned stream_type;
+};
+
+static struct
+{
+   struct picker_track rows[3];
+   struct picker_track slider;
+   enum msg_hash_enums slider_id;
+   enum msg_hash_enums drag_id;
+   bool slider_visible;
+   bool sliding;
+   bool percent;
+   bool released;
+   struct picker_track drag;
+   int grab_x;
+   float overlay_start;
+   bool on_thumb;
+   unsigned row;
+   unsigned visible;
+   enum menu_pointer_type device;
+} picker_tracks;
+
+void menu_picker_tracks_clear(void)
+{
+   picker_tracks.visible = 0;
+   picker_tracks.slider_visible = false;
+}
+
+void menu_picker_track(const menu_entry_t *entry, int x, int y,
+      int width, int radius, int marker, int thumb)
+{
+   unsigned i = entry->enum_idx - MENU_ENUM_LABEL_VALUE_PICKER_RED;
+   struct picker_track *track;
+   if (i >= 3 || width < 2)
+      return;
+   track = &picker_tracks.rows[i];
+   track->x = x;
+   track->y = y;
+   track->width = width;
+   track->radius = radius;
+   track->marker = marker;
+   track->thumb = thumb;
+   picker_tracks.visible |= 1u << i;
+}
+
+
+/* A single menu owns the draft. The grid borrows it only until OK/Back. */
+#define GRID_COLS 12
+#define GRID_ROWS 7
+static struct
+{
+   unsigned *draft;
+   uint32_t pointer_pos;
+   char hex[2][8];
+   unsigned cell;
+   bool pressed;
+   bool closing;
+} color_grid;
+
+/* Drivers hit-test rows separately from action dispatch. Keep the
+ * release that dismisses the grid out of that frame of list input. */
+bool menu_grid_captures_pointer(void)
+{
+   return color_grid.draft || color_grid.closing
+       || picker_tracks.sliding || picker_tracks.released;
+}
+
+static bool settings_redraw;
+
+/* The picker has a fixed palette. Keep the same ARGB values for
+ * drawing, nearest-colour selection and the hexadecimal readout.
+ * Rows mix the twelve hues with 3/4, 1/2 and 1/4 white, then show
+ * full, 2/3 and 1/3 intensity, followed by the grey ramp. */
+static uint32_t grid_color(unsigned cell)
+{
+   static const uint32_t palette[GRID_COLS * GRID_ROWS] = {
+      0xffffc0c0u, 0xffffe0c0u, 0xffffffc0u, 0xffe0ffc0u, 0xffc0ffc0u, 0xffc0ffe0u,
+      0xffc0ffffu, 0xffc0e0ffu, 0xffc0c0ffu, 0xffe0c0ffu, 0xffffc0ffu, 0xffffc0e0u,
+      0xffff8080u, 0xffffc080u, 0xffffff80u, 0xffc0ff80u, 0xff80ff80u, 0xff80ffc0u,
+      0xff80ffffu, 0xff80c0ffu, 0xff8080ffu, 0xffc080ffu, 0xffff80ffu, 0xffff80c0u,
+      0xffff4040u, 0xffffa040u, 0xffffff40u, 0xffa0ff40u, 0xff40ff40u, 0xff40ffa0u,
+      0xff40ffffu, 0xff40a0ffu, 0xff4040ffu, 0xffa040ffu, 0xffff40ffu, 0xffff40a0u,
+      0xffff0000u, 0xffff8000u, 0xffffff00u, 0xff80ff00u, 0xff00ff00u, 0xff00ff80u,
+      0xff00ffffu, 0xff0080ffu, 0xff0000ffu, 0xff8000ffu, 0xffff00ffu, 0xffff0080u,
+      0xffaa0000u, 0xffaa5500u, 0xffaaaa00u, 0xff55aa00u, 0xff00aa00u, 0xff00aa55u,
+      0xff00aaaau, 0xff0055aau, 0xff0000aau, 0xff5500aau, 0xffaa00aau, 0xffaa0055u,
+      0xff550000u, 0xff552a00u, 0xff555500u, 0xff2a5500u, 0xff005500u, 0xff00552au,
+      0xff005555u, 0xff002a55u, 0xff000055u, 0xff2a0055u, 0xff550055u, 0xff55002au,
+      0xff000000u, 0xff171717u, 0xff2e2e2eu, 0xff454545u, 0xff5c5c5cu, 0xff737373u,
+      0xff8b8b8bu, 0xffa2a2a2u, 0xffb9b9b9u, 0xffd0d0d0u, 0xffe7e7e7u, 0xffffffffu
+   };
+   return palette[cell];
+}
+
+bool menu_grid_open(unsigned *draft)
+{
+   unsigned i, best = ~0u;
+   const char *driver = menu_driver_ident();
+   if (!string_is_equal(driver, "glui") && !string_is_equal(driver, "ozone")
+         && !string_is_equal(driver, "xmb") && !string_is_equal(driver, "pix16")
+         && !string_is_equal(driver, "rgui"))
+      return false;
+   for (i = 0; i < GRID_COLS * GRID_ROWS; i++)
+   {
+      unsigned shift, distance = 0;
+      uint32_t rgb = grid_color(i);
+      for (shift = 0; shift < 24; shift += 8)
+      {
+         int d = (int)((rgb >> shift) & 255) - (int)((*draft >> shift) & 255);
+         distance += d * d;
+      }
+      if (distance < best)
+      {
+         best = distance;
+         color_grid.cell = i;
+         if (!distance)
+            break;
+      }
+   }
+   snprintf(color_grid.hex[0], sizeof(color_grid.hex[0]), "#%06X", *draft & 0xffffff);
+   snprintf(color_grid.hex[1], sizeof(color_grid.hex[1]), "#%06X",
+         (unsigned)(grid_color(color_grid.cell) & 0xffffff));
+   color_grid.draft = draft;
+   color_grid.pointer_pos = menu_state_get_ptr()->input_pointer_hw_state.pos;
+   color_grid.pressed = false;
+   settings_redraw = true;
+   return true;
+}
+
+bool menu_picker_active(void)
+{
+   struct menu_state *menu = &menu_driver_state;
+   file_list_t *stack;
+   if (!(menu->flags & MENU_ST_FLAG_ALIVE) || !menu->entries.list)
+      return false;
+   stack = MENU_LIST_GET(menu->entries.list, 0);
+   return stack && stack->size &&
+         string_is_equal(stack->list[stack->size - 1].label, "color_picker");
+}
+
+/* Dispatch the same actions as the visible picker rows. Platforms
+ * without clipboard support omit those rows altogether. */
+bool menu_picker_clipboard_shortcut(bool paste)
+{
+   struct menu_state *menu = &menu_driver_state;
+   enum msg_hash_enums target = paste ? MENU_ENUM_LABEL_VALUE_PICKER_PASTE
+                                     : MENU_ENUM_LABEL_VALUE_PICKER_COPY;
+   file_list_t *list;
+   size_t i;
+   if (!menu_picker_active() || color_grid.draft || picker_tracks.row ||
+         menu_input_dialog_get_display_kb())
+      return false;
+   list = MENU_LIST_GET_SELECTION(menu->entries.list, 0);
+   for (i = 0; list && i < list->size; i++)
+   {
+      struct item_file *item = &list->list[i];
+      menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)item->actiondata;
+      if (cbs && cbs->enum_idx == target && cbs->action_ok)
+      {
+         cbs->action_ok(item->path, item->label, item->type, i, item->entry_idx);
+         settings_redraw = true;
+         return true;
+      }
+   }
+   return false;
+}
+
+bool menu_settings_take_redraw(void)
+{
+   bool dirty = settings_redraw;
+   settings_redraw = false;
+   return dirty;
+}
+
+static int grid_layout(unsigned dims, int *x, int *y)
+{
+   int w = VIDEO_SCALE_W(dims);
+   int h = VIDEO_SCALE_H(dims);
+   int step = MIN(w / (GRID_COLS + 2), h / (GRID_ROWS + 5));
+   *x = (w - GRID_COLS * step) / 2;
+   *y = (h - (GRID_ROWS - 1) * step) / 2;
+   return step;
+}
+
+static void grid_input(struct menu_state *menu_st, enum menu_action action,
+      unsigned dims)
+{
+   menu_input_pointer_hw_state_t *hw = &menu_st->input_pointer_hw_state;
+   unsigned cell = color_grid.cell;
+   bool enabled = menu_st->input_state.pointer.type != MENU_POINTER_DISABLED;
+   bool pressed = enabled && (hw->flags & MENU_INP_PTR_FLG_PRESS_SELECT);
+   bool hover = menu_st->input_state.pointer.type == MENU_POINTER_MOUSE
+         && hw->pos != color_grid.pointer_pos && action == MENU_ACTION_NOOP;
+   color_grid.pointer_pos = hw->pos;
+   if (enabled && (pressed || color_grid.pressed || hover))
+   {
+      int x, y;
+      int step = grid_layout(dims, &x, &y);
+      int dx = (int)VIDEO_POS_X(hw->pos) - x;
+      int dy = (int)VIDEO_POS_Y(hw->pos) - y;
+      if (dx >= 0 && dy >= 0 && dx < GRID_COLS * step && dy < GRID_ROWS * step)
+      {
+         cell = dy / step * GRID_COLS + dx / step;
+         if (!pressed && color_grid.pressed)
+            action = MENU_ACTION_OK;
+      }
+      else if (!pressed && color_grid.pressed)
+         action = MENU_ACTION_CANCEL;
+   }
+   color_grid.pressed = pressed;
+   if (enabled && (hw->flags & MENU_INP_PTR_FLG_PRESS_CANCEL))
+   {
+      menu_st->input_state.cancel_inhibit = true;
+      action = MENU_ACTION_CANCEL;
+   }
+   switch (action)
+   {
+      case MENU_ACTION_LEFT:
+         if (cell % GRID_COLS)
+            cell--;
+         break;
+      case MENU_ACTION_RIGHT:
+         if (cell % GRID_COLS != GRID_COLS - 1)
+            cell++;
+         break;
+      case MENU_ACTION_UP:
+         if (cell >= GRID_COLS)
+            cell -= GRID_COLS;
+         break;
+      case MENU_ACTION_DOWN:
+         if (cell < GRID_COLS * (GRID_ROWS - 1))
+            cell += GRID_COLS;
+         break;
+      case MENU_ACTION_OK:
+         *color_grid.draft = grid_color(cell) & 0xffffff;
+         /* fall through */
+      case MENU_ACTION_CANCEL:
+         color_grid.closing = true;
+         color_grid.draft = NULL;
+         break;
+      default:
+         break;
+   }
+   if (cell != color_grid.cell || !color_grid.draft)
+      settings_redraw = true;
+   if (cell != color_grid.cell && color_grid.draft)
+      snprintf(color_grid.hex[1], sizeof(color_grid.hex[1]), "#%06X",
+            (unsigned)(grid_color(cell) & 0xffffff));
+   color_grid.cell = cell;
+}
+
+void menu_grid_draw(void *ctx, unsigned dims, enum menu_grid_style style,
+      menu_grid_rect_t rect, menu_grid_label_t label)
+{
+   static const uint32_t surface[] = {0xff282533, 0xff282828, 0xe818304e, 0xff162570, 0xff111111};
+   static const uint32_t accent[] = {0xffddc6ff, 0xff28f4de, 0xffffffff, 0xffffda58, 0xffffffff};
+   int x, y, step, pad, gap, width, height, top;
+   unsigned i;
+   if (!color_grid.draft)
+      return;
+   step = grid_layout(dims, &x, &y);
+   if (step < 6)
+      return;
+   pad = step / 2;
+   gap = style == MENU_GRID_XMB ? 1 : MAX(1, step / 12);
+   width = GRID_COLS * step;
+   height = (GRID_ROWS + 1) * step + 2 * pad;
+   top = y - step - pad;
+   if (style <= MENU_GRID_XMB)
+      rect(ctx, dims, 0, 0, VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims), 0x88000000);
+   if (style == MENU_GRID_RGUI)
+      rect(ctx, dims, x-pad-2, top-2, width+2*pad+4, height+4, 0xffffffff);
+   if (style == MENU_GRID_PIX16)
+      rect(ctx, dims, x-pad-2, top-2, width+2*pad+4, height+4, 0);
+   else if (style == MENU_GRID_MATERIAL)
+   {
+      rect(ctx, dims, x-pad, top+gap, width+2*pad, height, 0x66000000);
+      rect(ctx, dims, x-pad+gap, top, width+2*pad-2*gap, height, surface[style]);
+      rect(ctx, dims, x-pad, top+gap, width+2*pad, height-2*gap, surface[style]);
+   }
+   else
+      rect(ctx, dims, x-pad, top, width+2*pad, height, surface[style]);
+
+   /* Original and proposed colors remain side by side while browsing. */
+   for (i = 0; i < 2; i++)
+   {
+      uint32_t rgb = i ? grid_color(color_grid.cell) : 0xff000000u | *color_grid.draft;
+      unsigned light = 299 * ((rgb >> 16) & 255) + 587 * ((rgb >> 8) & 255)
+            + 114 * (rgb & 255);
+      int left = x + (int)i * width / 2;
+      int bar = step - 3 * gap;
+      rect(ctx, dims, left + gap, y - step, width / 2 - 2 * gap, bar, rgb);
+      label(ctx, dims, left + width / 4, y - step + bar / 2, bar, color_grid.hex[i],
+            light >= 135000 ? 0xff000000u : 0xffffffffu);
+   }
+   for (i = 0; i < GRID_COLS * GRID_ROWS; i++)
+   {
+      int left = x + (i % GRID_COLS) * step;
+      int row = y + (i / GRID_COLS) * step;
+      int inset = gap;
+      if (i == color_grid.cell)
+      {
+         int rim = MAX(1, step / 10);
+         rect(ctx, dims, left, row, step, step, accent[style]);
+         rect(ctx, dims, left+rim, row+rim, step-2*rim, step-2*rim, 0xff000000);
+         inset = 2 * rim;
+      }
+      rect(ctx, dims, left+inset, row+inset, step-2*inset, step-2*inset, grid_color(i));
+   }
+}
+
+struct grid_gpu_ctx
+{
+   font_data_t *font;
+   gfx_display_t *disp;
+   void *userdata;
+};
+
+static void grid_gpu_rect(void *ctx, unsigned dims, int x, int y,
+      unsigned w, unsigned h, uint32_t argb)
+{
+   struct grid_gpu_ctx *gpu = (struct grid_gpu_ctx*)ctx;
+   float rgba[16];
+   unsigned i;
+   for (i = 0; i < 16; i += 4)
+   {
+      rgba[i]   = ((argb >> 16) & 255) / 255.0f;
+      rgba[i+1] = ((argb >> 8) & 255) / 255.0f;
+      rgba[i+2] = (argb & 255) / 255.0f;
+      rgba[i+3] = (argb >> 24) / 255.0f;
+   }
+   gfx_display_draw_quad(gpu->disp, gpu->userdata, dims, x, y,
+         VIDEO_SCALE_PACK(w, h), dims, rgba, NULL);
+}
+
+static void grid_gpu_label(void *ctx, unsigned dims, int x, int y, int height,
+      const char *hex, uint32_t argb)
+{
+   font_data_t *font = ((struct grid_gpu_ctx*)ctx)->font;
+   float scale;
+   if (!font || font->metrics.height <= 0)
+      return;
+   scale = MIN(1.0f, height * 0.88f / font->metrics.height);
+   gfx_display_draw_text_len(font, hex, 7, x,
+         y + (font->metrics.ascender - font->metrics.descender) * scale * 0.5f,
+         dims, (argb << 8) | 255, TEXT_ALIGN_CENTER, scale, false, 0, false);
+}
+
+void menu_grid_gpu(gfx_display_t *disp, void *userdata, unsigned dims,
+      enum menu_grid_style style, font_data_t *font)
+{
+   struct grid_gpu_ctx ctx;
+   if (!color_grid.draft)
+      return;
+   ctx.disp = disp;
+   ctx.userdata = userdata;
+   ctx.font = font;
+   if (font)
+      font_driver_bind_block(font, NULL);
+   menu_grid_draw(&ctx, dims, style, grid_gpu_rect, grid_gpu_label);
+}
+
+/* Read contiguous numeric choices directly. String options can have
+ * custom storage, so match their borrowed display value instead. */
+unsigned menu_setting_choice_count(const menu_entry_t *entry, unsigned *index)
+{
+   const rarch_setting_t *s;
+   const char *p;
+   unsigned count = 0, match = 0;
+   if (!menu_setting_is_choice(entry) || !*entry->value)
+      return 0;
+   s = menu_setting_find_enum(entry->enum_idx);
+   if (entry->setting_type == ST_UINT)
+   {
+      unsigned value;
+      if (!s || s->type != ST_UINT || !s->value.target.unsigned_integer
+            || !(s->flags & SD_FLAG_HAS_RANGE) || s->step != 1
+            || !(s->min >= 0 && s->max > s->min && s->max <= 6)
+            || s->max - s->min > 5)
+         return 0;
+      value = setting_uint_get(s);
+      if (value < (unsigned)s->min || value > (unsigned)s->max)
+         return 0;
+      *index = value - (unsigned)s->min;
+      return (unsigned)(s->max - s->min) + 1;
+   }
+   if (!s || s->type != ST_STRING_OPTIONS || !(p = s->aux.values))
+      return 0;
+   for (;;)
+   {
+      size_t len = strcspn(p, "|");
+      if (!len || ++count > MENU_CHOICE_MAX)
+         return 0;
+      if (!strncmp(p, entry->value, len) && !entry->value[len])
+      {
+         if (match)
+            return 0;
+         match = count;
+      }
+      if (!p[len])
+         break;
+      p += len + 1;
+   }
+   if (!match || count < 2)
+      return 0;
+   *index = match - 1;
+   return count;
+}
+
+/* Only continuous settings belong here. Numeric device identifiers and
+ * modes can have bounds too, but do not describe a scale. */
+static bool menu_setting_is_range_for(enum msg_hash_enums id, unsigned type)
+{
+#ifdef HAVE_REWIND
+   if (type == ST_SIZE)
+      return id == MENU_ENUM_LABEL_REWIND_BUFFER_SIZE;
+#endif
+   if (type == ST_INT)
+      return id == MENU_ENUM_LABEL_MENU_XMB_TITLE_MARGIN
+          || id == MENU_ENUM_LABEL_MENU_XMB_TITLE_MARGIN_HORIZONTAL_OFFSET;
+   if (type != ST_FLOAT && type != ST_UINT)
+      return false;
+   switch (id)
+   {
+#ifdef HAVE_REWIND
+      case MENU_ENUM_LABEL_REWIND_BUFFER_SIZE_STEP:
+#endif
+#ifdef HAVE_OVERLAY
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_MOUSE_HOLD_MSEC:
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_MOUSE_DTAP_MSEC:
+#endif
+      case MENU_ENUM_LABEL_VIDEO_WINDOW_FIT_MARGIN:
+      case MENU_ENUM_LABEL_MIDI_VOLUME:
+      case MENU_ENUM_LABEL_VIDEO_WINDOW_OPACITY:
+      case MENU_ENUM_LABEL_XMB_ALPHA_FACTOR:
+      case MENU_ENUM_LABEL_XMB_RIBBON_OPACITY:
+      case MENU_ENUM_LABEL_MENU_XMB_THUMBNAIL_SCALE_FACTOR:
+      case MENU_ENUM_LABEL_MENU_THUMBNAIL_UPSCALE_THRESHOLD:
+      case MENU_ENUM_LABEL_MENU_RGUI_THUMBNAIL_DELAY:
+      case MENU_ENUM_LABEL_MENU_SCREENSAVER_TIMEOUT:
+      case MENU_ENUM_LABEL_AUDIO_LATENCY:
+      case MENU_ENUM_LABEL_AUDIO_LATENCY_FLOOR:
+      case MENU_ENUM_LABEL_AUDIO_OUTPUT_RATE:
+#ifdef HAVE_MICROPHONE
+      case MENU_ENUM_LABEL_MICROPHONE_INPUT_RATE:
+      case MENU_ENUM_LABEL_MICROPHONE_LATENCY:
+#endif
+         return type == ST_UINT;
+      case MENU_ENUM_LABEL_AUDIO_VOLUME:
+      case MENU_ENUM_LABEL_AUDIO_MIXER_VOLUME:
+      case MENU_ENUM_LABEL_AUDIO_RATE_CONTROL_DELTA:
+      case MENU_ENUM_LABEL_AUDIO_MAX_TIMING_SKEW:
+      case MENU_ENUM_LABEL_INPUT_ANALOG_RESPONSE_CURVE:
+      case MENU_ENUM_LABEL_INPUT_ANALOG_ANTI_DEADZONE:
+      case MENU_ENUM_LABEL_INPUT_BUTTON_AXIS_THRESHOLD:
+      case MENU_ENUM_LABEL_INPUT_ANALOG_DEADZONE:
+      case MENU_ENUM_LABEL_INPUT_ANALOG_TRIGGER_DEADZONE:
+      case MENU_ENUM_LABEL_INPUT_ANALOG_OUTER_DEADZONE:
+      case MENU_ENUM_LABEL_INPUT_ANALOG_SENSITIVITY:
+      case MENU_ENUM_LABEL_MENU_SCALE_FACTOR:
+      case MENU_ENUM_LABEL_MENU_TICKER_SPEED:
+      case MENU_ENUM_LABEL_MENU_SCREENSAVER_ANIMATION_SPEED:
+      case MENU_ENUM_LABEL_MENU_RGUI_PARTICLE_EFFECT_SPEED:
+      case MENU_ENUM_LABEL_OZONE_THUMBNAIL_SCALE_FACTOR:
+      case MENU_ENUM_LABEL_MENU_WALLPAPER_OPACITY:
+      case MENU_ENUM_LABEL_MENU_FRAMEBUFFER_OPACITY:
+      case MENU_ENUM_LABEL_VIDEO_MESSAGE_BGCOLOR_OPACITY:
+#ifdef HAVE_OVERLAY
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_MOUSE_SPEED:
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_MOUSE_SWIPE_THRESHOLD:
+      case MENU_ENUM_LABEL_OVERLAY_OPACITY:
+      case MENU_ENUM_LABEL_OSK_OVERLAY_OPACITY:
+#endif
+         return type == ST_FLOAT;
+      default:
+         return false;
+   }
+}
+
+static INLINE bool menu_setting_is_range(const menu_entry_t *entry)
+{
+   return menu_setting_is_range_for(entry->enum_idx, entry->setting_type);
+}
+
+static INLINE float menu_response_sample(unsigned i, float curve, float anti)
+{
+   float x;
+   if (!i)
+      return anti;
+   if (i == MENU_RESPONSE_SAMPLES - 1)
+      return 1.0f;
+   x = (float)i / (MENU_RESPONSE_SAMPLES - 1);
+   return anti + (1.0f - anti) * (curve == 1.0f ? x : powf(x, curve));
+}
+
+/* Sample the usable part of stick travel, from just outside the
+ * deadzone to full tilt. Match input_stick_axis_shaped before sensitivity.
+ * Borrowed until the next sample request on the menu thread. */
+const float *menu_setting_response_samples(void)
+{
+   static float samples[MENU_RESPONSE_SAMPLES];
+   static float last_curve, last_anti;
+   const settings_t *settings = config_get_ptr();
+   float curve = settings->floats.input_analog_response_curve;
+   float anti  = settings->floats.input_analog_anti_deadzone;
+   if (!(curve >= 0.5f && curve <= 3.0f))
+      curve = 1.0f;
+   if (!(anti >= 0.0f && anti <= 0.9f))
+      anti = 0.0f;
+   if (curve != last_curve || anti != last_anti)
+   {
+      unsigned i;
+      for (i = 0; i < MENU_RESPONSE_SAMPLES; i++)
+         samples[i] = menu_response_sample(i, curve, anti);
+      last_curve = curve;
+      last_anti  = anti;
+   }
+   return samples;
+}
+
+/* Show one turbo cycle. Keep the two phases visible even when the
+ * period is too long to draw a separate block for every frame. */
+static void menu_turbo_draw(unsigned period, unsigned held, void *ctx,
+      unsigned dims, int x, int y,
+      unsigned unit, uint32_t color, menu_grid_rect_t rect)
+{
+   unsigned width  = 30 * unit;
+   int left        = x - (int)width / 2;
+   int top         = y - (int)(3 * unit);
+   int low         = y + (int)unit;
+   if (period < 2 || period > 100)
+      return;
+   if (!held)
+      held = period / 2;
+   if (period <= 10)
+   {
+      unsigned i;
+      for (i = 0; i < period; i++)
+      {
+         unsigned start = i * width / period;
+         unsigned end   = (i + 1) * width / period;
+         rect(ctx, dims, left + (int)start, i < held ? top : low,
+               end - start - unit, (i < held ? 3 : 2) * unit, color);
+      }
+   }
+   else if (held >= period)
+      rect(ctx, dims, left, top, width, 3 * unit, color);
+   else
+   {
+      unsigned edge = MAX(1u, MIN(width - 1, (held * width + period / 2) / period));
+      unsigned stroke = MIN(unit, edge);
+      rect(ctx, dims, left, top, edge, 3 * unit, color);
+      rect(ctx, dims, left + (int)(edge - stroke), y, stroke, 3 * unit, color);
+      rect(ctx, dims, left + (int)edge, low, width - edge, 2 * unit, color);
+   }
+}
+
+static void menu_diagram_arrow(void *ctx, unsigned dims, int x, int y,
+      int u, uint32_t color, menu_grid_rect_t rect)
+{
+   unsigned i;
+   rect(ctx, dims, x - 2 * u, y, 5 * u, u, color);
+   for (i = 0; i < 2; i++)
+   {
+      int dy = (2 - (int)i) * u;
+      rect(ctx, dims, x + (int)i * u, y - dy, u, u, color);
+      rect(ctx, dims, x + (int)i * u, y + dy, u, u, color);
+   }
+}
+
+static void menu_diagram_frame(void *ctx, unsigned dims, int x, int y,
+      int w, int h, int u, uint32_t color, menu_grid_rect_t rect)
+{
+   rect(ctx, dims, x, y, w, u, color);
+   rect(ctx, dims, x, y + h - u, w, u, color);
+   rect(ctx, dims, x, y + u, u, h - 2 * u, color);
+   rect(ctx, dims, x + w - u, y + u, u, h - 2 * u, color);
+}
+
+/* The inset marks the original top edge. Show the added quarter turns,
+ * independent of any rotation already requested by the core. */
+static void menu_rotation_frame(void *ctx, unsigned dims, int x, int y,
+      int u, unsigned turns, uint32_t color, menu_grid_rect_t rect)
+{
+   int w = (turns & 1) ? 2 * u : 3 * u;
+   int h = (turns & 1) ? 3 * u : 2 * u;
+   menu_diagram_frame(ctx, dims, x - w, y - h, 2 * w + u, 2 * h + u, u, color, rect);
+   if (turns & 1)
+      rect(ctx, dims, x + (turns == 1 ? -u : u), y - u, u, 3 * u, color);
+   else
+      rect(ctx, dims, x - u, y + (turns == 0 ? -u : u), 3 * u, u, color);
+}
+
+static void menu_aspect_frame(void *ctx, unsigned dims, int x, int y, int u,
+      float ratio, int max_width, uint32_t color, menu_grid_rect_t rect)
+{
+   int w, h = 7 * u;
+   if (!(ratio > 0.0f))
+      return;
+   /* Limit the frame to the space left beside the axis marker.
+    * Keep a one-pixel opening even at extreme custom ratios. */
+   if (ratio > max_width / 7.0f)
+   {
+      w = max_width * u;
+      h = MAX(2 * u + 1, (int)(w / ratio + 0.5f));
+   }
+   else
+      w = MAX(2 * u + 1, (int)(h * ratio + 0.5f));
+   menu_diagram_frame(ctx, dims, x - w / 2, y - h / 2, w, h, u, color, rect);
+}
+
+/* Position within one display refresh, saturating at its right edge. */
+static int menu_delay_offset(float fraction, int width)
+{
+   if (!(fraction > 0.0f))
+      return 0;
+   if (fraction >= 1.0f)
+      return width;
+   return MAX(1, (int)(fraction * width + 0.5f));
+}
+
+static void menu_diagram_infinity(void *ctx, unsigned dims, int x, int y,
+      int u, uint32_t color, menu_grid_rect_t rect)
+{
+   unsigned i;
+   /* Uncapped. Draw the loops without relying on a font glyph. */
+   for (i = 0; i < 2; i++)
+   {
+      int side = i ? u : -u;
+      int edge = x + 7 * side;
+      int start = x + (i ? 3 : -6) * u;
+      rect(ctx, dims, start, y - 3 * u, 4 * u, u, color);
+      rect(ctx, dims, start, y + 3 * u, 4 * u, u, color);
+      rect(ctx, dims, edge, y - 2 * u, u, 5 * u, color);
+      rect(ctx, dims, x + 2 * side, y - 2 * u, u, u, color);
+      rect(ctx, dims, x + 2 * side, y + 2 * u, u, u, color);
+      rect(ctx, dims, x + side, y - u, u, u, color);
+      rect(ctx, dims, x + side, y + u, u, u, color);
+   }
+   rect(ctx, dims, x, y, u, u, color);
+}
+
+static int menu_offset_axis(void *ctx, unsigned dims, int x, int y, int u,
+      bool vertical, float offset, uint32_t color, uint32_t idle, menu_grid_rect_t rect)
+{
+   int span = (vertical ? 3 : 12) * u;
+   int delta;
+
+   /* Reserve the center tick for exactly zero on coarse displays. */
+   delta = (int)(offset * span + (offset < 0 ? -0.5f : 0.5f));
+   if (!delta && offset != 0.0f)
+      delta = offset < 0 ? -1 : 1;
+   if (vertical)
+   {
+      rect(ctx, dims, x, y - span, u, 2 * span + u, idle);
+      rect(ctx, dims, x - 2 * u, y, 5 * u, u, idle);
+      rect(ctx, dims, x - 4 * u, y + delta, 9 * u, u, color);
+   }
+   else
+   {
+      rect(ctx, dims, x - span, y, 2 * span + u, u, idle);
+      rect(ctx, dims, x, y - u, u, 3 * u, idle);
+      rect(ctx, dims, x + delta, y - 3 * u, u, 7 * u, color);
+   }
+   return delta;
+}
+
+static void menu_slot_grid(void *ctx, unsigned dims, int x, int y, int u,
+      unsigned count, unsigned start, unsigned end,
+      uint32_t color, uint32_t idle, menu_grid_rect_t rect)
+{
+   unsigned i;
+   /* Two rows of eight, grouped in fours. Size also distinguishes
+    * active positions on single-colour bitmap menus. */
+   for (i = 0; i < count; i++)
+   {
+      int col = (int)(i % 8);
+      int px = x + (3 * col - 12 + (col >= 4 ? 2 : 0)) * u;
+      int py = y + (i < 8 ? -3 : 1) * u;
+      if (i >= start && i < end)
+         rect(ctx, dims, px, py, 2 * u, 3 * u, color);
+      else
+         rect(ctx, dims, px, py + u, u, u, idle);
+   }
+}
+
+static INLINE bool menu_overlay_frame(enum msg_hash_enums id)
+{
+#ifdef HAVE_OVERLAY
+   return id == MENU_ENUM_LABEL_OVERLAY_SCALE_LANDSCAPE
+         || id == MENU_ENUM_LABEL_OVERLAY_SCALE_PORTRAIT
+         || id == MENU_ENUM_LABEL_OVERLAY_ASPECT_ADJUST_LANDSCAPE
+         || id == MENU_ENUM_LABEL_OVERLAY_ASPECT_ADJUST_PORTRAIT;
+#else
+   (void)id;
+   return false;
+#endif
+}
+
+#ifdef HAVE_REWIND
+/* Preserve single-frame control at low speeds, then double up to the
+ * maximum. Keyboard and controller adjustment retain the full range. */
+static const uint16_t menu_rewind_steps[] = {
+   1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+   32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768
+};
+#endif
+
+static void menu_frame_track(const menu_entry_t *entry, void *ctx, unsigned dims,
+      int x, int y, int view_x, int view_y, int u, uint32_t color, uint32_t idle,
+      menu_grid_rect_t rect, float frame_fraction)
+{
+   int span = 28 * u;
+   int handle = (int)(span * frame_fraction + 0.5f);
+   int left = x - 15 * u;
+   menu_input_meter_track(entry, left - view_x, y - view_y,
+         span + 2 * u, 7 * u, handle, 2 * u);
+   rect(ctx, dims, left, y + 5 * u, span + 2 * u, u, idle);
+   rect(ctx, dims, left + handle, y + 5 * u, 2 * u, 2 * u, color);
+}
+
+/* Only a live settings row supplies an entry for pointer tracking.
+ * Both paths pass the value to draw without writing to the target. */
+static void menu_diagram_draw(const menu_entry_t *entry,
+      const rarch_setting_t *s, unsigned value, float scalar,
+      void *ctx, unsigned dims, int x, int y,
+      int view_x, int view_y,
+      unsigned unit, uint32_t color, uint32_t idle, menu_grid_rect_t rect)
+{
+   const settings_t *settings = config_get_ptr();
+   enum msg_hash_enums id = s->enum_idx;
+   unsigned first = 0, held, result;
+   unsigned pad, i;
+   int u = (int)unit;
+   if (id == MENU_ENUM_LABEL_VIDEO_VIEWPORT_CUSTOM_X
+         || id == MENU_ENUM_LABEL_VIDEO_VIEWPORT_CUSTOM_Y)
+   {
+      bool vertical = id == MENU_ENUM_LABEL_VIDEO_VIEWPORT_CUSTOM_Y;
+      unsigned size = settings->video_vp_custom.dims;
+      int pixels = (int)scalar;
+      unsigned extent = vertical ? VIDEO_SCALE_H(size) : VIDEO_SCALE_W(size);
+      /* Each half of the ruler represents one viewport dimension. */
+      if (extent)
+      {
+         float offset = (float)pixels / extent;
+         menu_offset_axis(ctx, dims, x, y, u, vertical,
+               MAX(-1.0f, MIN(offset, 1.0f)), color, idle, rect);
+      }
+      return;
+   }
+#ifdef HAVE_OVERLAY
+   if (id == MENU_ENUM_LABEL_INPUT_OVERLAY_SHOW_INPUTS)
+   {
+      /* An empty screen, a touch point, or a physical pad. */
+      if (value >= OVERLAY_SHOW_INPUT_LAST)
+         return;
+      menu_diagram_frame(ctx, dims, x - 8 * u, y - 3 * u,
+            17 * u, 7 * u, u, color, rect);
+      if (value == OVERLAY_SHOW_INPUT_TOUCHED)
+         rect(ctx, dims, x + 2 * u, y - u, 3 * u, 3 * u, color);
+      else if (value == OVERLAY_SHOW_INPUT_PHYSICAL)
+      {
+         rect(ctx, dims, x - 6 * u, y, 5 * u, u, color);
+         rect(ctx, dims, x - 4 * u, y - 2 * u, u, 5 * u, color);
+         rect(ctx, dims, x + 2 * u, y, 2 * u, 2 * u, color);
+         rect(ctx, dims, x + 5 * u, y - 2 * u, 2 * u, 2 * u, color);
+      }
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_INPUT_OVERLAY_LIGHTGUN_PORT
+         || id == MENU_ENUM_LABEL_INPUT_OVERLAY_SHOW_INPUTS_PORT)
+   {
+      bool any = s->type == ST_INT && scalar < 0;
+      unsigned port = s->type == ST_INT ? (unsigned)(int)scalar : value;
+      if (!any && port >= MAX_USERS)
+         return;
+
+      menu_slot_grid(ctx, dims, x, y, u, MAX_USERS, any ? 0 : port,
+            any ? MAX_USERS : port + 1, color, idle, rect);
+      return;
+   }
+
+   if (id == MENU_ENUM_LABEL_INPUT_OVERLAY_LIGHTGUN_TRIGGER_DELAY)
+   {
+      unsigned delay = value;
+      int left = x - 14 * u;
+      int span = 28 * u;
+      int mark;
+      if (delay > OVERLAY_LIGHTGUN_TRIG_MAX_DELAY)
+         return;
+
+      /* Mark five-frame intervals and keep frame zero visible. */
+      mark = left + (int)delay * span / OVERLAY_LIGHTGUN_TRIG_MAX_DELAY;
+      if (entry)
+         menu_input_meter_track(entry, left - view_x, y - view_y,
+               span + u, 7 * u, mark - left, u);
+      rect(ctx, dims, left, y, span + u, u, idle);
+      for (i = 0; i <= OVERLAY_LIGHTGUN_TRIG_MAX_DELAY; i += 5)
+         rect(ctx, dims, left + (int)i * span / OVERLAY_LIGHTGUN_TRIG_MAX_DELAY,
+               y - 2 * u, u, 2 * u, idle);
+      rect(ctx, dims, left, y, mark - left + u, 2 * u, color);
+      rect(ctx, dims, mark, y - 3 * u, u, 7 * u, color);
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_INPUT_OVERLAY_LIGHTGUN_TWO_TOUCH_INPUT
+         || id == MENU_ENUM_LABEL_INPUT_OVERLAY_LIGHTGUN_THREE_TOUCH_INPUT
+         || id == MENU_ENUM_LABEL_INPUT_OVERLAY_LIGHTGUN_FOUR_TOUCH_INPUT)
+   {
+      unsigned action = value;
+      unsigned touches = id == MENU_ENUM_LABEL_INPUT_OVERLAY_LIGHTGUN_TWO_TOUCH_INPUT
+            ? 2 : id == MENU_ENUM_LABEL_INPUT_OVERLAY_LIGHTGUN_THREE_TOUCH_INPUT ? 3 : 4;
+      x -= ((int)touches - 1) * 3 * u + 2 * u;
+      for (i = 0; i < touches; i++, x += 6 * u)
+      {
+         if (action == OVERLAY_LIGHTGUN_ACTION_NONE)
+            menu_diagram_frame(ctx, dims, x, y - 2 * u, 5 * u, 5 * u, u, idle, rect);
+         else
+            rect(ctx, dims, x, y - 2 * u, 5 * u, 5 * u, color);
+      }
+      return;
+   }
+
+   if (menu_overlay_frame(id))
+   {
+      bool portrait = id == MENU_ENUM_LABEL_OVERLAY_SCALE_PORTRAIT
+                   || id == MENU_ENUM_LABEL_OVERLAY_ASPECT_ADJUST_PORTRAIT;
+      bool aspect = id == MENU_ENUM_LABEL_OVERLAY_ASPECT_ADJUST_LANDSCAPE
+                 || id == MENU_ENUM_LABEL_OVERLAY_ASPECT_ADJUST_PORTRAIT;
+      int w = portrait ? 3 * u : 6 * u;
+      int h = portrait ? 5 * u : 3 * u;
+      float factor = scalar;
+      if (!(factor >= (aspect ? -2.0f : 0.0f) && factor <= 2.0f))
+         return;
+
+      /* Grab either frame. Keep the hit area stable even at zero scale. */
+      if (entry)
+      {
+         bool vertical = portrait && aspect;
+         int axis = vertical ? y - view_y : x - view_x;
+         int cross = vertical ? x - view_x : y - view_y;
+         int reach = (vertical ? 4 : 14) * u;
+         menu_input_meter_track(entry, axis - reach, cross,
+               2 * reach, (vertical ? 14 : 6) * u, 0, 2 * reach);
+      }
+      menu_diagram_frame(ctx, dims, x - 7 * u - w / 2, y - h / 2,
+            w, h, u, idle, rect);
+      x += 6 * u;
+      if (aspect)
+         factor = factor < 0 ? 1.0f / (1.0f - factor) : 1.0f + factor * 0.5f;
+      if (portrait && factor > 1.0f)
+         factor = 1.0f + (factor - 1.0f) * 0.4f;
+      if (!aspect || !portrait)
+         w = (int)(w * factor + 0.5f);
+      if (!aspect || portrait)
+         h = (int)(h * factor + 0.5f);
+      if (w > 2 * u && h > 2 * u)
+         menu_diagram_frame(ctx, dims, x - w / 2, y - h / 2, w, h, u, color, rect);
+      else if (w && h)
+         rect(ctx, dims, x - w / 2, y - h / 2, w, h, color);
+      return;
+   }
+
+   if (menu_setting_is_overlay_separation(id))
+   {
+      bool vertical = id == MENU_ENUM_LABEL_OVERLAY_Y_SEPARATION_LANDSCAPE
+                   || id == MENU_ENUM_LABEL_OVERLAY_Y_SEPARATION_PORTRAIT;
+      int span = vertical ? u : 6 * u;
+      int gap;
+      float separation = scalar;
+      if (!(separation >= -2.0f && separation <= 2.0f))
+         return;
+
+      /* Move both halves symmetrically. Keep a pixel of travel on
+       * either side of neutral even in a seven-pixel bitmap row. */
+      gap = (int)(separation * 0.5f * span + (separation < 0 ? -0.5f : 0.5f));
+      if (!gap && separation != 0.0f)
+         gap = separation < 0 ? -1 : 1;
+      gap += span + u;
+      if (entry)
+      {
+         int axis = vertical ? y - view_y : x - view_x;
+         int cross = vertical ? x - view_x : y - view_y;
+         int reach = (vertical ? 3 : 14) * u;
+         menu_input_meter_track(entry, axis - reach, cross + u / 2,
+               2 * reach + u, MAX(6, 6 * u), 0, 2 * reach + u);
+      }
+      if (vertical)
+      {
+         rect(ctx, dims, x - u, y, 3 * u, u, idle);
+         rect(ctx, dims, x - 5 * u, y - gap, 11 * u, u, color);
+         rect(ctx, dims, x - 5 * u, y + gap, 11 * u, u, color);
+      }
+      else
+      {
+         rect(ctx, dims, x, y - u, u, 3 * u, idle);
+         rect(ctx, dims, x - gap - u, y - 3 * u, 2 * u, 7 * u, color);
+         rect(ctx, dims, x + gap, y - 3 * u, 2 * u, 7 * u, color);
+      }
+      return;
+   }
+
+   if (menu_setting_is_overlay_position(id))
+   {
+      bool vertical = id == MENU_ENUM_LABEL_OVERLAY_Y_OFFSET_LANDSCAPE
+                   || id == MENU_ENUM_LABEL_OVERLAY_Y_OFFSET_PORTRAIT;
+      /* Overlay Y increases upwards, opposite to screen coordinates. */
+      float offset = vertical ? -scalar : scalar;
+      int delta;
+      if (!(offset >= -1.0f && offset <= 1.0f))
+         return;
+
+      delta = menu_offset_axis(ctx, dims, x, y, u, vertical, offset, color, idle, rect);
+      if (entry)
+      {
+         int span = (vertical ? 3 : 12) * u;
+         int axis = vertical ? y - view_y : x - view_x;
+         int cross = vertical ? x - view_x : y - view_y;
+         menu_input_meter_track(entry, axis - span, cross + u / 2,
+               2 * span + u, MAX(6, 5 * u), span + delta, u);
+      }
+      return;
+   }
+
+   if (id == MENU_ENUM_LABEL_INPUT_OVERLAY_DPAD_METHOD
+         || id == MENU_ENUM_LABEL_INPUT_OVERLAY_ABXY_METHOD)
+   {
+      /* A centre near Up, with a contact patch extending to Right.
+       * The dot and outline identify which measurements are used. */
+      bool area = value != OVERLAY_CONTACT_METHOD_VECTOR;
+      bool face = id == MENU_ENUM_LABEL_INPUT_OVERLAY_ABXY_METHOD;
+      int cx = x + 9 * u;
+      if (value >= OVERLAY_CONTACT_METHOD_LAST)
+         return;
+      if (area)
+         menu_diagram_frame(ctx, dims, x - 14 * u, y - 3 * u,
+               11 * u, 7 * u, u, color, rect);
+      if (value != OVERLAY_CONTACT_METHOD_AREA)
+         rect(ctx, dims, x - 10 * u, y - u, 3 * u, 3 * u, color);
+      menu_diagram_arrow(ctx, dims, x, y, u, color, rect);
+      for (i = 0; i < 4; i++)
+      {
+         bool active = i == 0 || (i == 1 && area);
+         int thick = active ? 2 : 1;
+         int wide = face ? thick : 3;
+         int dx = i == 1 ? 4 - thick : i == 3 ? -3 : -wide / 2;
+         int dy = i == 2 ? 4 - thick : i == 0 ? -3 : -wide / 2;
+         rect(ctx, dims, cx + dx * u, y + dy * u,
+               (i & 1 ? thick : wide) * u, (i & 1 ? wide : thick) * u,
+               active ? color : idle);
+      }
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_INPUT_OVERLAY_CONTACT_SCALE)
+   {
+      /* Show the scaled footprint about the same touch centre. */
+      int radius;
+      if (value < 50 || value > 300)
+         return;
+      radius = (int)((value * 5 * unit + 50) / 100);
+      menu_diagram_frame(ctx, dims, x - radius, y - 3 * u,
+            2 * radius, 7 * u, u, color, rect);
+      rect(ctx, dims, x - u, y - u, 2 * u, 3 * u, color);
+      if (entry)
+         menu_frame_track(entry, ctx, dims, x, y, view_x, view_y, u, color, idle, rect,
+               (value - s->min) / (s->max - s->min));
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_INPUT_OVERLAY_DPAD_DIAGONAL_SENSITIVITY
+         || id == MENU_ENUM_LABEL_INPUT_OVERLAY_ABXY_DIAGONAL_SENSITIVITY
+         || id == MENU_ENUM_LABEL_INPUT_OVERLAY_ANALOG_RECENTER_ZONE)
+   {
+      bool analog = id == MENU_ENUM_LABEL_INPUT_OVERLAY_ANALOG_RECENTER_ZONE;
+      unsigned percent = value, divisor;
+      int span = 15 * u;
+      int radius, handle;
+      if (percent > 100)
+         return;
+
+      /* A diameter through the stick, or a 90-degree sweep between
+       * cardinals. The diagonal occupies p / (100 + p) of the sweep,
+       * matching input_overlay_get_eightway_slope_limits(). */
+      divisor = analog ? 100 : 100 + percent;
+      radius = (span * percent + divisor / 2) / divisor;
+      if (percent && !radius)
+         radius = 1;
+      if (analog && percent < 100 && radius == span)
+         radius--;
+      if (radius < span)
+      {
+         rect(ctx, dims, x - span, y - u, span - radius, 2 * u, idle);
+         rect(ctx, dims, x + radius, y - u, span - radius, 2 * u, idle);
+      }
+      if (radius)
+         rect(ctx, dims, x - radius, y - 2 * u, 2 * radius, 5 * u, color);
+
+      /* The zone grows in both directions. Give the percentage its
+       * own linear handle so either end of the range is reachable. */
+      if (!entry)
+         return;
+      handle = (28 * u * percent + 50) / 100;
+      menu_input_meter_track(entry, x - span - view_x, y - view_y,
+            2 * span, 7 * u, handle, 2 * u);
+      rect(ctx, dims, x - span, y + 5 * u, 2 * span, u, idle);
+      rect(ctx, dims, x - span + handle, y + 4 * u, 2 * u, 3 * u, color);
+      return;
+   }
+#endif
+#ifdef HAVE_REWIND
+   if (id == MENU_ENUM_LABEL_REWIND_GRANULARITY || id == MENU_ENUM_LABEL_REWIND_ENABLE)
+   {
+      /* Read from the current frame at right into the past. Tall
+       * ticks are snapshots, short ticks are intervening frames. */
+      bool toggle = id == MENU_ENUM_LABEL_REWIND_ENABLE;
+      unsigned interval = toggle ? MAX(1u, settings->uints.rewind_granularity) : MAX(1u, value);
+      for (i = 0; i < 15; i++)
+      {
+         bool saved = (!toggle || value) && i % interval == 0;
+         rect(ctx, dims, x + (14 - 2 * (int)i) * u, saved ? y - 3 * u : y + u,
+               u, saved ? 6 * u : 2 * u, saved ? color : idle);
+      }
+      if (entry && !toggle)
+      {
+         unsigned stop = 0;
+         while (stop + 1 < ARRAY_SIZE(menu_rewind_steps)
+               && interval > (unsigned)(menu_rewind_steps[stop]
+                     + menu_rewind_steps[stop + 1]) / 2)
+            stop++;
+         menu_frame_track(entry, ctx, dims, x, y, view_x, view_y, u, color, idle, rect,
+               (float)stop / (ARRAY_SIZE(menu_rewind_steps) - 1));
+      }
+      return;
+   }
+#endif
+#ifdef HAVE_RUNAHEAD
+   if (menu_setting_is_runahead_count(id))
+   {
+      /* Outline the current frame. Run-ahead advances past it, while
+       * preemptive frames replay the preceding input history. */
+      bool replay = id == MENU_ENUM_LABEL_PREEMPT_FRAMES;
+      unsigned count = value;
+      int step, left;
+      if (!count || count > 12)
+         return;
+      step = count <= 6 ? 4 * u : 2 * u;
+      left = x - (5 * u + (int)count * step) / 2;
+      menu_diagram_frame(ctx, dims, replay ? left + (int)count * step : left,
+            y - 3 * u, 5 * u, 7 * u, u, color, rect);
+      if (!replay)
+         left += 6 * u;
+      for (i = 0; i < count; i++, left += step)
+         rect(ctx, dims, left, y - 2 * u, step - u, 5 * u, color);
+
+      if (entry && s->max > s->min)
+         menu_frame_track(entry, ctx, dims, x, y, view_x, view_y, u, color, idle, rect,
+               (count - s->min) / (s->max - s->min));
+      return;
+   }
+#endif
+   if (s->type == ST_STRING_OPTIONS)
+   {
+      /* Schematic symmetric kernels, independent of quality and ratio. */
+      int base = y + 2 * u;
+      rect(ctx, dims, x - 15 * u, base, 31 * u, u, idle);
+      if (value == MENU_KERNEL_BYPASS)
+         return;
+      if (value == MENU_KERNEL_NEAREST)
+      {
+         rect(ctx, dims, x - 4 * u, base - 5 * u, 9 * u, 5 * u, color);
+         return;
+      }
+      for (i = 0; i < 9; i++)
+      {
+         static const int8_t sinc[] = {6, 5, 3, 1, -1, -1, 0, 1, 1};
+         static const int8_t cc[]   = {6, 6, 5, 4, 3, 2, 1, 0, 0};
+         int h = value == MENU_KERNEL_SINC ? sinc[i] : cc[i];
+         int top = h > 0 ? base - h * u : base + u;
+         if (!h)
+            continue;
+         rect(ctx, dims, x + (int)i * u, top, u, abs(h) * u, color);
+         if (i)
+            rect(ctx, dims, x - (int)i * u, top, u, abs(h) * u, color);
+      }
+      return;
+   }
+#if defined(HAVE_SCREENSHOTS) && defined(HAVE_GFX_WIDGETS)
+   if (id == MENU_ENUM_LABEL_NOTIFICATION_SHOW_SCREENSHOT_DURATION)
+   {
+      /* Widget hold times: 5 s, 2 s, 500 ms and a minimum visible tick. */
+      int width = value == NOTIFICATION_SHOW_SCREENSHOT_DURATION_NORMAL ? 30
+                : value == NOTIFICATION_SHOW_SCREENSHOT_DURATION_FAST ? 12
+                : value == NOTIFICATION_SHOW_SCREENSHOT_DURATION_VERY_FAST ? 3 : 1;
+      rect(ctx, dims, x - 15 * u, y, 30 * u, u, idle);
+      rect(ctx, dims, x - 15 * u, y - 2 * u, width * u, 5 * u, color);
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_NOTIFICATION_SHOW_SCREENSHOT_FLASH)
+   {
+      /* Static pulse. Fast halves both the rise and the fade time. */
+      int step = value == NOTIFICATION_SHOW_SCREENSHOT_FLASH_FAST ? 2 : 4;
+      int left = x - 15 * u;
+      rect(ctx, dims, left, y + 3 * u, 30 * u, u, idle);
+      if (value != NOTIFICATION_SHOW_SCREENSHOT_FLASH_OFF)
+         for (i = 0; i < 7; i++)
+            rect(ctx, dims, left + (int)i * step * u, y + ((int)i - 4) * u,
+                  step * u, (7 - i) * u, color);
+      return;
+   }
+#endif
+   if (id == MENU_ENUM_LABEL_VIDEO_MESSAGE_POS_X
+         || id == MENU_ENUM_LABEL_VIDEO_MESSAGE_POS_Y)
+   {
+      bool vertical = id == MENU_ENUM_LABEL_VIDEO_MESSAGE_POS_Y;
+      float px = vertical ? settings->floats.video_msg_pos_x : scalar;
+      float py = vertical ? scalar : settings->floats.video_msg_pos_y;
+      int dx, dy;
+      if (!(px >= 0 && px <= 1 && py >= 0 && py <= 1))
+         return;
+      /* The OSD origin is bottom left. Keep the entire marker inside
+       * the screen even at the extremes of either axis. */
+      dx = (int)(20 * u * px + 0.5f);
+      dy = (int)(10 * u * (1.0f - py) + 0.5f);
+      rect(ctx, dims, x - 13 * u, y - 7 * u, 26 * u, u, idle);
+      rect(ctx, dims, x - 13 * u, y + 6 * u, 26 * u, u, idle);
+      rect(ctx, dims, x - 13 * u, y - 6 * u, u, 12 * u, idle);
+      rect(ctx, dims, x + 12 * u, y - 6 * u, u, 12 * u, idle);
+      rect(ctx, dims, x - 12 * u + dx, y - 6 * u + dy, 4 * u, 2 * u, color);
+      if (entry && vertical)
+         menu_input_meter_track(entry, y - 6 * u - view_y, x - view_x,
+               12 * u, 13 * u, dy, 2 * u);
+      else if (entry)
+         menu_input_meter_track(entry, x - 12 * u - view_x, y - view_y,
+               24 * u, 7 * u, dx, 4 * u);
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_VIDEO_MESSAGE_BGCOLOR_OPACITY)
+   {
+      /* Blend once per shade, including for opaque bitmap backends. */
+      unsigned opacity, shade;
+      uint32_t dark, light;
+      if (!(scalar >= 0 && scalar <= 1))
+         return;
+      opacity = (unsigned)(scalar * 255 + 0.5f);
+      shade   = 255 - opacity;
+      /* Bitmap callbacks accept opaque ARGB alongside native 16-bit ink. */
+      dark    = rect == grid_gpu_rect ? color & 0xff000000 : 0xff000000;
+      dark   |= (((settings->uints.video_msg_bgcolor_red & 255) * opacity + 64 * shade + 127) / 255) << 16;
+      dark   |= (((settings->uints.video_msg_bgcolor_green & 255) * opacity + 64 * shade + 127) / 255) << 8;
+      dark   |= ((settings->uints.video_msg_bgcolor_blue & 255) * opacity + 64 * shade + 127) / 255;
+      light   = dark + ((160 * shade + 127) / 255) * 0x010101;
+      if (light == dark)
+         rect(ctx, dims, x - 14 * u, y - 4 * u, 28 * u, 8 * u, dark);
+      else
+      {
+         for (i = 0; i < 7; i++)
+         {
+            int left = x + ((int)i * 4 - 14) * u;
+            rect(ctx, dims, left, y - 4 * u, 4 * u, 4 * u, i & 1 ? light : dark);
+            rect(ctx, dims, left, y, 4 * u, 4 * u, i & 1 ? dark : light);
+         }
+      }
+      if (entry)
+         menu_frame_track(entry, ctx, dims, x, y, view_x, view_y, u, color, idle, rect, scalar);
+      return;
+   }
+#ifdef HAVE_GFX_WIDGETS
+   if (id == MENU_ENUM_LABEL_MENU_WIDGET_SCALE_FACTOR
+#if !defined(RARCH_CONSOLE) && !defined(RARCH_MOBILE)
+         || id == MENU_ENUM_LABEL_MENU_WIDGET_SCALE_FACTOR_WINDOWED
+#endif
+      )
+   {
+      /* Scale a notification icon and two text lines together. Keep the
+       * smallest sample legible and anchor it to the same lower edge. */
+      int h, left, top, stroke;
+      if (!(scalar >= 0.2f && scalar <= 5.01f))
+         return;
+      h      = 4 * u + (int)(scalar * 1.2f * u + 0.5f);
+      left   = x - 15 * u;
+      top    = y + 5 * u - h;
+      stroke = (h + 1) / 4;
+      rect(ctx, dims, left, top, h, h, color);
+      rect(ctx, dims, left + h + u, top + stroke, 2 * h - u, stroke, color);
+      rect(ctx, dims, left + h + u, top + h - stroke, h, stroke, idle);
+      return;
+   }
+#endif
+   if (id == MENU_ENUM_LABEL_VIDEO_FONT_SIZE)
+   {
+      /* Draw type samples without loading fonts at each candidate size.
+       * Changing the actual setting can reinitialise the video driver. */
+      int height, stroke, top;
+      if (!(scalar >= s->min && scalar <= s->max && s->max > s->min))
+         return;
+      height = 5 * u + (int)(6 * u * (scalar - s->min) / (s->max - s->min) + 0.5f);
+      stroke = (height + 2) / 5;
+      top    = y + 5 * u - height;
+      rect(ctx, dims, x - 9 * u - height / 2, top, height, stroke, color);
+      rect(ctx, dims, x - 9 * u - stroke / 2, top + stroke, stroke, height - stroke, color);
+      rect(ctx, dims, x, top, 15 * u, stroke, idle);
+      rect(ctx, dims, x, top + height - stroke, 10 * u, stroke, idle);
+      return;
+   }
+   if (menu_setting_is_interval(id))
+   {
+      /* Separate the first few frames or seconds, then widen the gap
+       * once per doubling. Only frame intervals have a slider range. */
+      unsigned gap = 2 + MIN(value, 4u);
+      if (entry && s->max > s->min && value >= s->min && value <= s->max)
+         menu_frame_track(entry, ctx, dims, x, y, view_x, view_y, u, color, idle, rect,
+               (value - s->min) / (s->max - s->min));
+      rect(ctx, dims, x - 15 * u, y, 31 * u, u, idle);
+      if (!value)
+         return;
+      while (value >= 8 && gap < 14)
+      {
+         gap++;
+         value >>= 1;
+      }
+      for (i = 0; i <= 28; i += gap)
+         rect(ctx, dims, x + ((int)i - 15) * u, y - 3 * u, 2 * u, 7 * u, color);
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_MIDI_VOLUME)
+   {
+      unsigned level = MIN(value, 100u);
+      for (i = 0; i < 10; i++)
+      {
+         int height = (int)(i + 1) * u;
+         int left = x + ((int)i * 3 - 15) * u;
+         int bottom = y + 4 * u;
+         int fill = (height * (int)MIN(level, 10u) + 9) / 10;
+         if (fill < height)
+            rect(ctx, dims, left, bottom - height, 2 * u, height - fill, idle);
+         if (fill)
+            rect(ctx, dims, left, bottom - fill, 2 * u, fill, color);
+         level -= MIN(level, 10u);
+      }
+      if (entry)
+         menu_frame_track(entry, ctx, dims, x, y, view_x, view_y, u, color, idle, rect,
+               MIN(value, 100u) / 100.0f);
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_AUDIO_OUTPUT_RATE
+#ifdef HAVE_MICROPHONE
+         || id == MENU_ENUM_LABEL_MICROPHONE_INPUT_RATE
+#endif
+      )
+   {
+      /* Sample instants in 1/12000 second. At 192 kHz each tick
+       * still has one unit of clear space before the next. */
+      int left = x - 15 * u;
+      rect(ctx, dims, left, y, 31 * u, u, idle);
+      for (i = 0; i < 16 && i * 12000 < value; i++)
+      {
+         int offset = (int)((i * 384000 + value / 2) / value);
+         if (offset > 30)
+            break;
+         rect(ctx, dims, left + offset * u, y - 2 * u, u, 5 * u, color);
+      }
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_AUDIO_LATENCY_FLOOR)
+   {
+      /* One tick per millisecond, with a taller stop at the floor. */
+      for (i = 1; i <= 16; i++)
+      {
+         int h = i == value ? 3 : i < value ? 1 : 0;
+         rect(ctx, dims, x + (2 * (int)i - 17) * u, y - h * u,
+               u, (2 * h + 1) * u, i <= value ? color : idle);
+      }
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_AUDIO_LATENCY
+#ifdef HAVE_MICROPHONE
+         || id == MENU_ENUM_LABEL_MICROPHONE_LATENCY
+#endif
+      )
+   {
+      /* Configured delay above the resulting driver request. Give
+       * the first 16 ms half the width, then mark 64 and 512 ms. */
+      unsigned request = menu_setting_latency_request(id, value);
+      int left = x - 15 * u;
+      for (i = 0; i < 2; i++)
+      {
+         unsigned ms = i ? request : value;
+         int top = y + (i ? 1 : -3) * u;
+         float units = ms <= 16 ? ms * (15.0f / 16.0f)
+               : ms <= 64 ? 15.0f + (ms - 16) / 6.0f
+               : 23.0f + (MIN(ms, 512u) - 64) / 64.0f;
+         int w = (int)(units * u + 0.5f);
+         if (w)
+            rect(ctx, dims, left, top, w, 3 * u, color);
+         if (w < 30 * u)
+            rect(ctx, dims, left + w, top + u, 30 * u - w, u, idle);
+      }
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_AUDIO_RESAMPLER_QUALITY
+#ifdef HAVE_MICROPHONE
+         || id == MENU_ENUM_LABEL_MICROPHONE_RESAMPLER_QUALITY
+#endif
+      )
+   {
+      /* Each pair of samples represents one requested quality level.
+       * Keep an unranked baseline for the resampler's own choice. */
+      static const uint8_t peaks[] = {1, 2, 1, 3, 2, 3, 1, 2, 3, 1};
+      if (value > RESAMPLER_QUALITY_HIGHEST)
+         return;
+      for (i = 0; i < ARRAY_SIZE(peaks); i++)
+      {
+         bool active = i < 2 * value;
+         int h = active ? peaks[i] * u : 0;
+         rect(ctx, dims, x + ((int)i * 3 - 15) * u, y - h,
+               2 * u, 2 * h + u,
+               active || value == RESAMPLER_QUALITY_DONTCARE ? color : idle);
+      }
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_AUDIO_FORMAT_NEGOTIATION)
+   {
+      /* Requested sample width in bits, followed by one tile per byte.
+       * Draw horizontal runs so bitmap menus need no extra font. */
+      static const uint8_t bits[][5] = {
+         {0x27, 0x64, 0x27, 0x25, 0x77}, /* 16 */
+         {0x77, 0x11, 0x77, 0x14, 0x77}  /* 32 */
+      };
+      unsigned fp = value == AUDIO_FORMAT_NEGOTIATION_FLOAT;
+      if (!fp && value != AUDIO_FORMAT_NEGOTIATION_INT16)
+         return;
+      for (i = 0; i < 5; i++)
+      {
+         unsigned row = bits[fp][i];
+         int col = 0;
+         while (col < 7)
+         {
+            int start = col;
+            while (col < 7 && (row & (0x40 >> col)))
+               col++;
+            if (col > start)
+               rect(ctx, dims, x + (start - 14) * u, y + ((int)i - 2) * u,
+                     (col - start) * u, u, color);
+            col++;
+         }
+      }
+      for (i = 0; i < (fp ? 4u : 2u); i++)
+         rect(ctx, dims, x + ((int)i * 5 - 4) * u, y - 2 * u, 4 * u, 5 * u, color);
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_AUDIO_OUTPUT_LAYOUT)
+   {
+      /* Top view of the requested layout. Keep the non-directional
+       * LFE channel separate from the positioned speaker pairs. */
+      uint32_t layout = audio_driver_layout_of_setting(value);
+      int cx = (layout & AUDIO_SPEAKER_LOW_FREQUENCY) ? x - 4 * u : x;
+      for (i = 0; i < 2; i++)
+      {
+         int col = cx + (i ? 5 : -7) * u;
+         rect(ctx, dims, col, y - 3 * u, 3 * u, 2 * u, color);
+         if (layout & AUDIO_SPEAKER_BACK_LEFT)
+            rect(ctx, dims, col, y + 2 * u, 3 * u, 2 * u, color);
+         if (layout & AUDIO_SPEAKER_SIDE_LEFT)
+            rect(ctx, dims, cx + (i ? 9 : -11) * u, y - u, 2 * u, 3 * u, color);
+      }
+      if (layout & AUDIO_SPEAKER_FRONT_CENTER)
+         rect(ctx, dims, cx - u, y - 3 * u, 3 * u, 2 * u, color);
+      if (layout & AUDIO_SPEAKER_LOW_FREQUENCY)
+         menu_diagram_frame(ctx, dims, x + 9 * u, y - 2 * u, 5 * u, 5 * u, u, color, rect);
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_SAVESTATE_SLOT_SIZE
+         || id == MENU_ENUM_LABEL_SAVESTATE_MAX_KEEP
+         || id == MENU_ENUM_LABEL_REPLAY_MAX_KEEP)
+   {
+      unsigned count = value;
+      if (!count)
+         menu_diagram_infinity(ctx, dims, x, y, u, color, rect);
+      else
+      {
+         /* Leave room for an ellipsis when the whole set cannot fit. */
+         unsigned visible = count > 10 ? 8 : count;
+         int left = x - (count > 10 ? 15 : (int)visible * 3 / 2) * u;
+         for (i = 0; i < visible; i++, left += 3 * u)
+            rect(ctx, dims, left, y - 2 * u, 2 * u, 5 * u, color);
+         if (count > visible)
+            for (i = 0; i < 3; i++, left += 2 * u)
+               rect(ctx, dims, left, y + 2 * u, u, u, color);
+      }
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_MENU_FRAME_RATE)
+   {
+      /* Identify the selected timing source even without a loaded core. */
+      if (value == MENU_FRAME_RATE_CONTENT)
+      {
+         int dy;
+         menu_diagram_frame(ctx, dims, x - 5 * u, y - 3 * u, 11 * u, 7 * u, u, color, rect);
+         for (dy = -2; dy <= 2; dy += 2)
+         {
+            rect(ctx, dims, x - 7 * u, y + dy * u, u, u, color);
+            rect(ctx, dims, x + 7 * u, y + dy * u, u, u, color);
+         }
+         rect(ctx, dims, x - u, y - u, 2 * u, 3 * u, color);
+         rect(ctx, dims, x + u, y, u, u, color);
+      }
+      else
+      {
+         menu_diagram_frame(ctx, dims, x - 5 * u, y - 3 * u, 11 * u, 5 * u, u, color, rect);
+         rect(ctx, dims, x - u, y + 2 * u, 3 * u, u, color);
+         rect(ctx, dims, x - 3 * u, y + 3 * u, 7 * u, u, color);
+      }
+      return;
+   }
+#ifdef HAVE_VIDEO_FILTER
+   if (id == MENU_ENUM_LABEL_VIDEO_FILTER_THREADS)
+   {
+      unsigned threads = value;
+      /* Automatic selects workers per filter, not a fixed count. */
+      if (!threads)
+      {
+         menu_diagram_frame(ctx, dims, x - 7 * u, y - 3 * u, 15 * u, 7 * u, u, idle, rect);
+         for (i = 0; i < 3; i++)
+            rect(ctx, dims, x + ((int)i - 1) * 4 * u, y, u, u, color);
+      }
+      else
+         menu_slot_grid(ctx, dims, x, y, u, 16, 0, threads, color, idle, rect);
+      return;
+   }
+#endif
+   if (id == MENU_ENUM_LABEL_VIDEO_MAX_FRAME_LATENCY || id == MENU_ENUM_LABEL_VIDEO_WAITABLE_SWAPCHAINS)
+   {
+      int latency = (int)scalar;
+      unsigned frames;
+      if (id == MENU_ENUM_LABEL_VIDEO_WAITABLE_SWAPCHAINS)
+      {
+         if (!value)
+         {
+            rect(ctx, dims, x - 3 * u, y, 7 * u, u, idle);
+            return;
+         }
+         latency = settings->ints.video_max_frame_latency;
+      }
+      /* Show the requested queue depth. For -1 and 0, the extra bar
+       * places the requested vblank wait before or after Present. */
+      frames = (unsigned)MAX(1, MIN(4, latency));
+      for (i = 0; i < frames; i++)
+         menu_diagram_frame(ctx, dims, x + ((int)(2 * i + 1) - (int)frames) * 4 * u - 3 * u,
+               y - 2 * u, 6 * u, 5 * u, u, color, rect);
+      if (latency <= 0)
+         rect(ctx, dims, x + (latency < 0 ? -6 : 5) * u, y - 3 * u, u, 7 * u, color);
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_VIDEO_HARD_SYNC_FRAMES || id == MENU_ENUM_LABEL_VIDEO_HARD_SYNC)
+   {
+      unsigned lead = value;
+      if (id == MENU_ENUM_LABEL_VIDEO_HARD_SYNC)
+      {
+         if (!value)
+         {
+            /* No hard-sync limit is requested. */
+            rect(ctx, dims, x - 3 * u, y, 7 * u, u, idle);
+            return;
+         }
+         lead = settings->uints.video_hard_sync_frames;
+      }
+      lead = MIN(lead, 3u);
+      /* Align the first CPU and GPU frames, then extend the CPU row. */
+      for (i = 0; i <= lead; i++)
+         rect(ctx, dims, x + (7 * (int)i - 13) * u, y - 3 * u, 5 * u, 3 * u, color);
+      rect(ctx, dims, x - 13 * u, y + u, 5 * u, 3 * u, color);
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_FASTFORWARD_FRAMESKIP || id == MENU_ENUM_LABEL_VIDEO_SKIP_DUPE_FRAMES)
+   {
+      /* One example of an omitted presentation, independent of cadence. */
+      for (i = 0; i < 4; i++)
+      {
+         int left = x + ((int)i * 8 - 15) * u;
+         if (value && i == 2)
+            rect(ctx, dims, left + u, y, 4 * u, u, idle);
+         else
+         {
+            menu_diagram_frame(ctx, dims, left, y - 2 * u,
+                  6 * u, 5 * u, u, color, rect);
+            /* The core repeats the second frame. Matching marks show
+             * the repeated content even on a single-colour display. */
+            if (id == MENU_ENUM_LABEL_VIDEO_SKIP_DUPE_FRAMES)
+               rect(ctx, dims, left + (i ? (i == 3 ? 4 : 2) : 1) * u,
+                     y, u, u, color);
+         }
+      }
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_VIDEO_FRAME_DELAY || id == MENU_ENUM_LABEL_VIDEO_FRAME_DELAY_AUTO)
+   {
+      unsigned delay = id == MENU_ENUM_LABEL_VIDEO_FRAME_DELAY ? value : settings->uints.video_frame_delay;
+      bool automatic = id == MENU_ENUM_LABEL_VIDEO_FRAME_DELAY_AUTO ? value != 0 : settings->bools.video_frame_delay_auto;
+      float rate = settings->floats.video_refresh_rate;
+      int left = x - 15 * u;
+      int width = 28 * u;
+      int target;
+      if (!(rate > 0.0f))
+         return;
+      /* Values below 20 are milliseconds. Auto starts at 3/4 of a
+       * refresh when no explicit target is set. */
+      target = menu_delay_offset(delay >= 20 ? delay / 100.0f
+            : (!delay && automatic ? 0.75f : delay * rate / 1000.0f), width);
+      if (entry && id == MENU_ENUM_LABEL_VIDEO_FRAME_DELAY)
+         menu_slider_track(entry, left - view_x, y - view_y, width + 2 * u,
+               7 * u, (float)target / width);
+      rect(ctx, dims, left, y - u, width + 2 * u, u, idle);
+      rect(ctx, dims, left + target, y - 3 * u, 2 * u, 4 * u, color);
+      if (automatic && entry)
+      {
+         int effective = menu_delay_offset(
+               video_state_get_ptr()->frame_delay_effective * rate / 1000.0f, width);
+         rect(ctx, dims, left + effective, y + 2 * u, 2 * u, 2 * u, color);
+      }
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_VIDEO_MAX_SWAPCHAIN_IMAGES)
+   {
+      unsigned images = value;
+      if (!images || images > 4)
+         return;
+      /* Show the requested image count, independent of the number
+       * the presentation backend can actually provide. */
+      x -= ((int)images * 7 - 2) * u / 2;
+      for (i = 0; i < images; i++, x += 7 * u)
+         menu_diagram_frame(ctx, dims, x, y - 2 * u, 6 * u, 5 * u, u, color, rect);
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_VIDEO_SHADER_SUBFRAMES)
+   {
+      unsigned passes = value;
+      int left = x - 15 * u;
+      int width = (passes == 16 ? 31 : 30) * u;
+      if (!passes || passes > 16)
+         return;
+
+      /* One source frame above its equal time slices. Distribute
+       * rounding across the row so the last slice ends at the edge. */
+      rect(ctx, dims, left, y - 3 * u, width, u, idle);
+      if (passes == 1)
+         menu_diagram_frame(ctx, dims, left, y - u, width, 5 * u, u, color, rect);
+      else
+      {
+         int step = width + u;
+         for (i = 0; i < passes; i++)
+         {
+            int start = (int)i * step / (int)passes;
+            int end = (int)(i + 1) * step / (int)passes;
+            rect(ctx, dims, left + start, y - u, end - start - u, 5 * u, color);
+         }
+      }
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_VIDEO_SWAP_INTERVAL
+         || id == MENU_ENUM_LABEL_VIDEO_BLACK_FRAME_INSERTION
+         || id == MENU_ENUM_LABEL_VIDEO_BFI_DARK_FRAMES)
+   {
+      bool swap = id == MENU_ENUM_LABEL_VIDEO_SWAP_INTERVAL;
+      unsigned period = swap ? value
+                             : (id == MENU_ENUM_LABEL_VIDEO_BLACK_FRAME_INSERTION
+                                   ? value : settings->uints.video_black_frame_insertion) + 1;
+      unsigned count;
+      int step;
+      /* Auto has no fixed cadence. BFI starts with the original frame,
+       * then any lit duplicates, then the clamped number of dark frames. */
+      if (!period || period > 16)
+         return;
+      held = swap ? 1 : period - MIN(period - 1,
+            id == MENU_ENUM_LABEL_VIDEO_BFI_DARK_FRAMES
+               ? value : settings->uints.video_bfi_dark_frames);
+      /* Show whole cycles. Use wider marks for common short periods. */
+      count = (period <= 8 ? 8 : 16) / period * period;
+      step  = period <= 8 ? 4 * u : 2 * u;
+      x -= ((int)count * step - u) / 2;
+      for (i = 0; i < count; i++, x += step)
+      {
+         bool lit = i % period < held;
+         rect(ctx, dims, x, lit ? y - 3 * u : y + u, step - u,
+               lit ? 6 * u : 2 * u, color);
+      }
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_AUDIO_RATE_CONTROL_DELTA
+         || id == MENU_ENUM_LABEL_AUDIO_MAX_TIMING_SKEW)
+   {
+      /* Both tolerances extend either side of the nominal rate.
+       * Keep zero distinct even at the smallest bitmap scale. */
+      int reach;
+      if (!(scalar >= 0.0f && scalar <= s->max && s->max > 0.0f))
+         return;
+
+      rect(ctx, dims, x - 14 * u, y, 29 * u, u, idle);
+      if (scalar > 0.0f)
+      {
+         reach = 2 * u + (int)(12 * u * scalar / s->max + 0.5f);
+         rect(ctx, dims, x - reach, y, 2 * reach + u, u, color);
+         rect(ctx, dims, x - reach, y - 2 * u, u, 5 * u, color);
+         rect(ctx, dims, x + reach, y - 2 * u, u, 5 * u, color);
+      }
+      rect(ctx, dims, x, y - 3 * u, u, 7 * u, color);
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_FASTFORWARD_RATIO
+         || id == MENU_ENUM_LABEL_SLOWMOTION_RATIO)
+   {
+      bool slow = id == MENU_ENUM_LABEL_SLOWMOTION_RATIO;
+      float ratio = scalar;
+      int normal = 30 * u, speed = normal;
+      if (!(ratio >= 0.0f))
+         return;
+      if (entry && ratio >= s->min && ratio <= s->max)
+      {
+         /* Reserve 20 of 28 units for 0-10x, leaving eight for
+          * higher caps. Zero retains the unlimited setting. */
+         float fraction = slow ? (ratio - s->min) / (s->max - s->min)
+               : ratio <= 10.0f ? ratio * 2.0f / 28.0f
+               : (20.0f + 8.0f * (ratio - 10.0f) / (s->max - 10.0f)) / 28.0f;
+         menu_frame_track(entry, ctx, dims, x, y, view_x, view_y, u, color, idle, rect,
+               fraction);
+      }
+      if (!slow && ratio < 0.1f)
+      {
+         menu_diagram_infinity(ctx, dims, x, y, u, color, rect);
+         return;
+      }
+      /* Normal speed above, configured speed below. Scale both by
+       * the faster rate so sub-unity fast-forward caps work too. */
+      if (slow && ratio > 1.0f)
+         speed = MAX(1, (int)(normal / ratio + 0.5f));
+      else if (!slow && ratio > 1.0f)
+         normal = MAX(1, (int)(speed / ratio + 0.5f));
+      else if (!slow)
+         speed = MAX(1, (int)(normal * ratio + 0.5f));
+      rect(ctx, dims, x - 15 * u, y - 3 * u, normal, 2 * u, idle);
+      rect(ctx, dims, x - 15 * u, y + u, speed, 3 * u, color);
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_VIDEO_ASPECT_RATIO)
+   {
+      float ratio = scalar;
+      /* Negative values use the aspect calculated from core geometry. */
+      if (ratio < 0.0f)
+         ratio = aspectratio_lut[ASPECT_RATIO_CONFIG].value;
+      menu_aspect_frame(ctx, dims, x, y, u, ratio, 30, color, rect);
+      return;
+   }
+   if (s->type == ST_FLOAT)
+   {
+      bool vertical = id == MENU_ENUM_LABEL_VIDEO_VIEWPORT_BIAS_Y;
+      float bias = scalar;
+#ifdef RARCH_MOBILE
+      vertical = vertical || id == MENU_ENUM_LABEL_VIDEO_VIEWPORT_BIAS_PORTRAIT_Y;
+#endif
+      if (!(bias >= 0.0f && bias <= 1.0f))
+         return;
+      /* Show the spare space on the selected axis only. */
+      menu_diagram_frame(ctx, dims, x - 8 * u, y - 3 * u, 17 * u, 7 * u, u, idle, rect);
+      if (vertical)
+         rect(ctx, dims, x - 6 * u, y - u + (int)(bias * 2 * u + 0.5f),
+               13 * u, u, color);
+      else
+         rect(ctx, dims, x - 6 * u + (int)(bias * 6 * u + 0.5f), y - u,
+               7 * u, 3 * u, color);
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_VIDEO_WINDOW_FIT_MARGIN)
+   {
+      /* Schematic display and usable area. Keep a gap around any
+       * nonzero margin, even at the bitmap drivers' smallest scale. */
+      float fraction = MIN((float)value, s->max) / s->max;
+      int inset = value ? MAX(u, (int)(3 * u * fraction + 0.5f)) : 0;
+      menu_diagram_frame(ctx, dims, x - 12 * u, y - 4 * u,
+            24 * u, 9 * u, u, idle, rect);
+      rect(ctx, dims, x - 11 * u + inset, y - 3 * u + inset,
+            22 * u - 2 * inset, 7 * u - 2 * inset, color);
+      if (entry)
+         menu_frame_track(entry, ctx, dims, x, y, view_x, view_y,
+               u, color, idle, rect, fraction);
+      return;
+   }
+#ifdef GEKKO
+   if (id == MENU_ENUM_LABEL_VIDEO_VFILTER)
+   {
+      /* Bar height is the GX copy filter weight at each vertical tap. */
+      static const uint8_t weights[2][7] = {
+         { 0, 0, 21, 22, 21, 0, 0 },
+         { 8, 8, 10, 12, 10, 8, 8 }
+      };
+      for (i = 0; i < 7; i++)
+      {
+         int height = (weights[value != 0][i] * 7 * u + 11) / 22;
+         if (height)
+            rect(ctx, dims, x + ((int)i * 4 - 13) * u, y + 4 * u - height,
+                  3 * u, height, color);
+      }
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_VIDEO_VI_WIDTH)
+   {
+      unsigned width = MAX(640u, MIN(value, 720u));
+      int half = (int)((width * 15 * u + 360) / 720);
+      /* Show horizontal coverage independently of the system X offset. */
+      rect(ctx, dims, x - 15 * u, y - 3 * u, 30 * u, u, idle);
+      rect(ctx, dims, x - half, y - u, 2 * half, 4 * u, color);
+      if (entry)
+         menu_frame_track(entry, ctx, dims, x, y, view_x, view_y, u,
+               color, idle, rect, (width - 640) / 80.0f);
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_VIDEO_OVERSCAN_CORRECTION_TOP
+         || id == MENU_ENUM_LABEL_VIDEO_OVERSCAN_CORRECTION_BOTTOM)
+   {
+      bool top = id == MENU_ENUM_LABEL_VIDEO_OVERSCAN_CORRECTION_TOP;
+      unsigned upper = top ? value : settings->uints.video_overscan_correction_top;
+      unsigned lower = top ? settings->uints.video_overscan_correction_bottom : value;
+      /* Keep both corrected edges visible at bitmap resolution. */
+      int dy = (MIN(upper, 24u) * 3 * u + 23) / 24;
+      int dh = (MIN(lower, 24u) * 3 * u + 23) / 24;
+      menu_diagram_frame(ctx, dims, x - 11 * u, y - 4 * u,
+            22 * u, 9 * u, u, idle, rect);
+      rect(ctx, dims, x - 10 * u, y - 3 * u + dy,
+            20 * u, 7 * u - dy - dh, color);
+      if (entry)
+         menu_frame_track(entry, ctx, dims, x, y, view_x, view_y, u,
+               color, idle, rect, MIN(value, 24u) / 24.0f);
+      return;
+   }
+#endif
+   if (id == MENU_ENUM_LABEL_VIDEO_GPU_SCREENSHOT)
+   {
+      /* Mark the preferred capture stage: core frame or rendered viewport.
+       * Actual readback depends on the core and video driver. */
+      int selected_x = value ? x + 5 * u : x - 14 * u;
+      menu_diagram_frame(ctx, dims, x - 14 * u, y - 3 * u,
+            9 * u, 6 * u, u, value ? idle : color, rect);
+      menu_diagram_arrow(ctx, dims, x, y, u, idle, rect);
+      menu_diagram_frame(ctx, dims, x + 5 * u, y - 3 * u,
+            9 * u, 6 * u, u, value ? color : idle, rect);
+      rect(ctx, dims, selected_x, y + 4 * u, 9 * u, u, color);
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_VIDEO_CROP_OVERSCAN)
+   {
+      /* The core chooses the actual crop. Outline the overscan area
+       * around the same central picture when the full image is requested. */
+      if (!value)
+         menu_diagram_frame(ctx, dims, x - 10 * u, y - 4 * u,
+               21 * u, 9 * u, u, idle, rect);
+      rect(ctx, dims, x - 8 * u, y - 2 * u, 17 * u, 5 * u, color);
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_VIDEO_MONITOR_INDEX)
+   {
+      /* Slots represent selectable indices, independent of connected
+       * outputs. Auto leaves every slot unselected. */
+      menu_slot_grid(ctx, dims, x, y, u, 15, value ? value - 1 : 0,
+            value, color, idle, rect);
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_VIDEO_FSE_NEGOTIATION)
+   {
+      /* A broken line denotes permission; a solid line denotes an
+       * explicit acquisition request. Neither reports the driver result. */
+      if (value >= VIDEO_FSE_LAST)
+         return;
+      if (value == VIDEO_FSE_FORCED)
+         rect(ctx, dims, x - 13 * u, y, 11 * u, u, color);
+      else
+         for (i = 0; i < 3; i++)
+            rect(ctx, dims, x + ((int)i * 4 - 13) * u, y, 2 * u, u, color);
+      menu_diagram_arrow(ctx, dims, x, y, u, color, rect);
+      menu_diagram_frame(ctx, dims, x + 5 * u, y - 3 * u,
+            10 * u, 7 * u, u, color, rect);
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_VIDEO_WINDOWED_FULLSCREEN)
+   {
+      /* A fullscreen window uses the desktop mode. Draw the desktop
+       * behind it as an exploded view so both layers remain visible. */
+      int left = x - 8 * u;
+      if (value)
+      {
+         left += 2 * u;
+         rect(ctx, dims, left - 4 * u, y - 4 * u, 16 * u, u, idle);
+         rect(ctx, dims, left - 4 * u, y - 3 * u, u, 6 * u, idle);
+      }
+      menu_diagram_frame(ctx, dims, left, y - 2 * u, 16 * u, 7 * u, u, color, rect);
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_VIDEO_FULLSCREEN)
+   {
+      /* The outline is the display. Show the requested window mode
+       * independently of content aspect and viewport scaling. */
+      int w = value ? 18 * u : 10 * u;
+      int h = value ? 7 * u : 3 * u;
+      menu_diagram_frame(ctx, dims, x - 10 * u, y - 4 * u,
+            20 * u, 9 * u, u, idle, rect);
+      rect(ctx, dims, x - w / 2, y + u / 2 - h / 2, w, h, color);
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_VIDEO_WINDOW_SHOW_DECORATIONS)
+   {
+      /* Keep the same content rectangle inside the optional window chrome. */
+      if (value)
+      {
+         menu_diagram_frame(ctx, dims, x - 10 * u, y - 4 * u, 20 * u, 8 * u,
+               u, color, rect);
+         rect(ctx, dims, x - 9 * u, y - 3 * u, 18 * u, u, color);
+      }
+      rect(ctx, dims, x - 8 * u, y - u, 16 * u, 3 * u, idle);
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_VIDEO_SMOOTH)
+   {
+      /* Sample across a dark and a bright texel. Height represents
+       * brightness so the transition also reads in one colour. */
+      for (i = 0; i < 7; i++)
+      {
+         int height = value ? (int)i + 1 : (i < 3 ? 1 : 7);
+         rect(ctx, dims, x + ((int)i * 4 - 13) * u, y + (4 - height) * u,
+               3 * u, height * u, color);
+      }
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_VIDEO_SCALE_INTEGER_AXIS)
+   {
+      unsigned axis = value;
+      /* Full steps span six units. Insert a midpoint for half steps. */
+      if (axis != VIDEO_SCALE_INTEGER_AXIS_Y)
+      {
+         int step = (axis == VIDEO_SCALE_INTEGER_AXIS_XHALF
+                  || axis == VIDEO_SCALE_INTEGER_AXIS_Y_XHALF
+                  || axis == VIDEO_SCALE_INTEGER_AXIS_YHALF_XHALF) ? 3 : 6;
+         int col;
+         for (col = -6; col <= 6; col += step)
+            rect(ctx, dims, x + col * u, y - 3 * u, u, 7 * u, color);
+      }
+      if (axis != VIDEO_SCALE_INTEGER_AXIS_X && axis != VIDEO_SCALE_INTEGER_AXIS_XHALF)
+      {
+         rect(ctx, dims, x - 6 * u, y - 3 * u, 13 * u, u, color);
+         rect(ctx, dims, x - 6 * u, y + 3 * u, 13 * u, u, color);
+         if (axis == VIDEO_SCALE_INTEGER_AXIS_YHALF_XHALF)
+            rect(ctx, dims, x - 6 * u, y, 13 * u, u, color);
+      }
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_VIDEO_SCALE_INTEGER_SCALING || id == MENU_ENUM_LABEL_VIDEO_SCALE_INTEGER)
+   {
+      unsigned mode = value;
+      bool smart;
+      if (id == MENU_ENUM_LABEL_VIDEO_SCALE_INTEGER)
+      {
+         if (!value)
+         {
+            rect(ctx, dims, x - 3 * u, y, 7 * u, u, idle);
+            return;
+         }
+         mode = settings->uints.video_scale_integer_scaling;
+      }
+      smart = mode == VIDEO_SCALE_INTEGER_SCALING_SMART;
+      /* Smart may fit or crop. Show both outcomes side by side. */
+      for (i = 0; i < (smart ? 2u : 1u); i++)
+      {
+         bool crop = smart ? i != 0 : mode == VIDEO_SCALE_INTEGER_SCALING_OVERSCALE;
+         int cx = smart ? x + (i ? 7 : -7) * u : x;
+         int half = crop ? 6 * u : 2 * u;
+         menu_diagram_frame(ctx, dims, cx - 4 * u, y - 3 * u, 9 * u, 7 * u, u, idle, rect);
+         rect(ctx, dims, cx - half, y - u, 2 * half + u, 3 * u, color);
+      }
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_VIDEO_SCALE
+         || id == MENU_ENUM_LABEL_VIDEO_WINDOW_CUSTOM_SIZE_ENABLE
+         || id == MENU_ENUM_LABEL_VIDEO_WINDOW_SAVE_POSITION)
+   {
+      if (id != MENU_ENUM_LABEL_VIDEO_SCALE)
+      {
+         unsigned size = settings->uints.window_position_dims;
+         if (settings->bools.video_window_fit_display)
+            return;
+         if (value && VIDEO_SCALE_W(size) && VIDEO_SCALE_H(size))
+         {
+            menu_aspect_frame(ctx, dims, x, y, u,
+                  (float)VIDEO_SCALE_W(size) / VIDEO_SCALE_H(size), 30, color, rect);
+            return;
+         }
+         value = settings->uints.video_scale;
+      }
+      /* One block per whole multiple, including the first at 1x. */
+      for (i = 0; i < 10; i++)
+      {
+         bool lit = i < value;
+         rect(ctx, dims, x + (3 * (int)i - 14) * u, lit ? y - 2 * u : y + 2 * u,
+               2 * u, lit ? 5 * u : u, lit ? color : idle);
+      }
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_VIDEO_ASPECT_RATIO_INDEX
+         || id == MENU_ENUM_LABEL_VIDEO_WINDOW_FIT_ASPECT_RATIO_INDEX
+         || id == MENU_ENUM_LABEL_VIDEO_WINDOW_FIT_DISPLAY)
+   {
+      bool window = id != MENU_ENUM_LABEL_VIDEO_ASPECT_RATIO_INDEX;
+      unsigned idx = value;
+      float ratio;
+      if (id == MENU_ENUM_LABEL_VIDEO_WINDOW_FIT_DISPLAY)
+      {
+         if (!value)
+         {
+            rect(ctx, dims, x - 3 * u, y, 7 * u, u, idle);
+            return;
+         }
+         idx = settings->uints.video_window_fit_aspect_ratio_idx;
+      }
+      if (idx >= ASPECT_RATIO_END)
+         return;
+      /* Full fills the available area regardless of the content aspect. */
+      if (window && idx == ASPECT_RATIO_FULL)
+      {
+         rect(ctx, dims, x - 6 * u, y - 3 * u, 13 * u, 7 * u, color);
+         return;
+      }
+      ratio = (!entry || window || idx < ASPECT_RATIO_CONFIG)
+            ? aspectratio_lut[idx].value : video_driver_get_aspect_ratio();
+      if (!entry && idx == ASPECT_RATIO_FULL)
+      {
+         unsigned output = VIDEO_DRIVER_OUTPUT_DIMS(video_state_get_ptr());
+         if (VIDEO_SCALE_W(output) && VIDEO_SCALE_H(output))
+            ratio = (float)VIDEO_SCALE_W(output) / VIDEO_SCALE_H(output);
+      }
+      if (idx == ASPECT_RATIO_CUSTOM)
+      {
+         unsigned vp = settings->video_vp_custom.dims;
+         if (VIDEO_SCALE_W(vp) && VIDEO_SCALE_H(vp))
+            ratio = (float)VIDEO_SCALE_W(vp) / VIDEO_SCALE_H(vp);
+         else if (window || !entry)
+            ratio = aspectratio_lut[ASPECT_RATIO_CORE].value;
+      }
+      menu_aspect_frame(ctx, dims, x, y, u, ratio, 30, color, rect);
+      return;
+   }
+   switch (id)
+   {
+      case MENU_ENUM_LABEL_VIDEO_VIEWPORT_CUSTOM_WIDTH:
+      case MENU_ENUM_LABEL_VIDEO_VIEWPORT_CUSTOM_HEIGHT:
+      case MENU_ENUM_LABEL_VIDEO_WINDOW_WIDTH:
+      case MENU_ENUM_LABEL_VIDEO_WINDOW_HEIGHT:
+      case MENU_ENUM_LABEL_VIDEO_WINDOW_AUTO_WIDTH_MAX:
+      case MENU_ENUM_LABEL_VIDEO_WINDOW_AUTO_HEIGHT_MAX:
+      case MENU_ENUM_LABEL_VIDEO_FULLSCREEN_X:
+      case MENU_ENUM_LABEL_VIDEO_FULLSCREEN_Y:
+      {
+         unsigned size = settings->uints.window_position_dims;
+         bool horizontal = id == MENU_ENUM_LABEL_VIDEO_WINDOW_WIDTH
+               || id == MENU_ENUM_LABEL_VIDEO_VIEWPORT_CUSTOM_WIDTH
+               || id == MENU_ENUM_LABEL_VIDEO_WINDOW_AUTO_WIDTH_MAX
+               || id == MENU_ENUM_LABEL_VIDEO_FULLSCREEN_X;
+         if (id == MENU_ENUM_LABEL_VIDEO_VIEWPORT_CUSTOM_WIDTH
+               || id == MENU_ENUM_LABEL_VIDEO_VIEWPORT_CUSTOM_HEIGHT)
+            size = settings->video_vp_custom.dims;
+         else if (id == MENU_ENUM_LABEL_VIDEO_WINDOW_AUTO_WIDTH_MAX
+               || id == MENU_ENUM_LABEL_VIDEO_WINDOW_AUTO_HEIGHT_MAX)
+            size = settings->uints.window_auto_dims_max;
+         else if (id == MENU_ENUM_LABEL_VIDEO_FULLSCREEN_X
+               || id == MENU_ENUM_LABEL_VIDEO_FULLSCREEN_Y)
+            size = VIDEO_SCALE_PACK(settings->uints.video_fullscreen_x,
+                  settings->uints.video_fullscreen_y);
+
+         if (!entry)
+            size = horizontal ? VIDEO_SCALE_PACK(value, VIDEO_SCALE_H(size))
+                              : VIDEO_SCALE_PACK(VIDEO_SCALE_W(size), value);
+         /* Separate the ruler from the frame even on monochrome menus.
+          * An automatic dimension has no fixed aspect. */
+         if (horizontal)
+            rect(ctx, dims, x - 14 * u, y, 7 * u, u, color);
+         else
+            rect(ctx, dims, x - 11 * u, y - 3 * u, u, 7 * u, color);
+         if (VIDEO_SCALE_W(size) && VIDEO_SCALE_H(size))
+            menu_aspect_frame(ctx, dims, x + 5 * u, y, u,
+                  (float)VIDEO_SCALE_W(size) / VIDEO_SCALE_H(size), 20, color, rect);
+         return;
+      }
+      default:
+         break;
+   }
+   if (id == MENU_ENUM_LABEL_SCREEN_ORIENTATION)
+   {
+      /* Mark the display's original top edge. Screen orientation takes
+       * clockwise quarter turns; menu_rotation_frame counts the other way. */
+      if (value < ORIENTATION_END)
+         menu_rotation_frame(ctx, dims, x, y, u, (4 - value) & 3, color, rect);
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_VIDEO_ROTATION || id == MENU_ENUM_LABEL_VIDEO_ALLOW_ROTATE)
+   {
+      unsigned base = 0;
+      unsigned turns = value;
+      if (id == MENU_ENUM_LABEL_VIDEO_ALLOW_ROTATE)
+      {
+         base = settings->uints.video_rotation & 3;
+         turns = base + (value ? retroarch_get_core_requested_rotation() : 0);
+      }
+      menu_rotation_frame(ctx, dims, x - 8 * u, y, u, base, color, rect);
+      menu_diagram_arrow(ctx, dims, x, y, u, color, rect);
+      menu_rotation_frame(ctx, dims, x + 8 * u, y, u,
+            turns & 3, color, rect);
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_MENU_THUMBNAIL_PREVIEW_THREADS)
+   {
+      int left = x - 15 * u;
+      if (value < 1 || value > 8)
+         return;
+      /* Each bar represents one configured worker. The eight centres
+       * coincide with the eight steps of the pointer track. */
+      if (entry)
+         menu_input_meter_track(entry, left - view_x, y - view_y,
+               31 * u, 7 * u, (value - 1) * 4 * u, 3 * u);
+      for (i = 0; i < 8; i++)
+         rect(ctx, dims, left + (int)i * 4 * u, y - (i < value ? 3 : 1) * u,
+               3 * u, (i < value ? 7 : 3) * u, i < value ? color : idle);
+      return;
+   }
+#ifdef HAVE_XMB
+   if (id == MENU_ENUM_LABEL_XMB_CONTROLS)
+   {
+      /* Show the configured placement even when the active input
+       * temporarily overrides it via Auto-Switch Controls. */
+      menu_diagram_frame(ctx, dims, x - 8 * u, y - 3 * u,
+            17 * u, 7 * u, u, idle, rect);
+      if (value == 1)
+      {
+         for (i = 0; i < 3; i++)
+            rect(ctx, dims, x + (5 * (int)i - 6) * u, y + u, 4 * u, 2 * u, color);
+      }
+      else
+      {
+         rect(ctx, dims, x + 2 * u, y - 2 * u, u, 5 * u, color);
+         for (i = 0; i < 3; i++)
+            rect(ctx, dims, x + 4 * u, y + (2 * (int)i - 2) * u, 4 * u, u, color);
+      }
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_XMB_LAYOUT)
+   {
+      /* Auto adapts to the display, so show both silhouettes. */
+      if (value == 0 || value == 1)
+      {
+         int cx = value ? x : x - 7 * u;
+         menu_diagram_frame(ctx, dims, cx - 5 * u, y - 3 * u,
+               11 * u, 6 * u, u, color, rect);
+         rect(ctx, dims, cx - 2 * u, y + 3 * u, 5 * u, u, color);
+      }
+      if (value == 0 || value == 2)
+      {
+         int cx = value ? x : x + 7 * u;
+         menu_diagram_frame(ctx, dims, cx - 6 * u, y - 2 * u,
+               13 * u, 5 * u, u, color, rect);
+         rect(ctx, dims, cx - 4 * u, y, u, u, color);
+         rect(ctx, dims, cx + 4 * u, y, u, u, color);
+      }
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_XMB_CURRENT_MENU_ICON)
+   {
+      int title = value == XMB_CURRENT_MENU_ICON_TITLE ? 4 : 8;
+      rect(ctx, dims, x - title * u, y - 2 * u, 7 * u, u, idle);
+      rect(ctx, dims, x, y + 2 * u, 9 * u, u, idle);
+      if (value == XMB_CURRENT_MENU_ICON_TITLE)
+         rect(ctx, dims, x - 8 * u, y - 3 * u, 3 * u, 3 * u, color);
+      else if (value == XMB_CURRENT_MENU_ICON_NORMAL)
+         rect(ctx, dims, x - 5 * u, y + u, 3 * u, 3 * u, color);
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_XMB_RIBBON_ENABLE)
+   {
+      switch (value)
+      {
+         case XMB_SHADER_PIPELINE_SIMPLE_RIBBON:
+         case XMB_SHADER_PIPELINE_RIBBON:
+         {
+            static const int8_t wave[] = {0, -1, -2, -2, -1, 0, 1, 2, 2, 1, 0};
+            for (i = 0; i < ARRAY_SIZE(wave); i++)
+            {
+               int left = x + (2 * (int)i - 10) * u;
+               if (value == XMB_SHADER_PIPELINE_RIBBON)
+                  rect(ctx, dims, left, y - wave[i] * u, 2 * u, u, idle);
+               rect(ctx, dims, left, y + wave[i] * u, 2 * u, u, color);
+            }
+            return;
+         }
+         case XMB_SHADER_PIPELINE_BOKEH:
+            for (i = 0; i < 3; i++)
+            {
+               int cx = x + ((int)i - 1) * 7 * u;
+               int cy = y + (i == 1 ? -1 : 1) * u;
+               uint32_t tint = i == 1 ? color : idle;
+               rect(ctx, dims, cx - u, cy - 2 * u, 3 * u, 5 * u, tint);
+               rect(ctx, dims, cx - 2 * u, cy - u, u, 3 * u, tint);
+               rect(ctx, dims, cx + 2 * u, cy - u, u, 3 * u, tint);
+            }
+            return;
+         case XMB_SHADER_PIPELINE_SIMPLE_SNOW:
+         case XMB_SHADER_PIPELINE_SNOW:
+            /* Reuse the two particle densities without running a shader. */
+            id = MENU_ENUM_LABEL_MENU_RGUI_PARTICLE_EFFECT;
+            value = value == XMB_SHADER_PIPELINE_SIMPLE_SNOW
+                  ? RGUI_PARTICLE_EFFECT_SNOW : RGUI_PARTICLE_EFFECT_SNOW_ALT;
+            break;
+         case XMB_SHADER_PIPELINE_SNOWFLAKE:
+         case XMB_SHADER_PIPELINE_WALLPAPER:
+            id = MENU_ENUM_LABEL_MENU_SCREENSAVER_ANIMATION;
+            value = value == XMB_SHADER_PIPELINE_SNOWFLAKE
+                  ? MENU_SCREENSAVER_SNOW : MENU_SCREENSAVER_BLANK;
+            break;
+         default:
+            return;
+      }
+   }
+#endif
+#ifdef HAVE_OZONE
+   if (id == MENU_ENUM_LABEL_OZONE_FONT_SCALE)
+   {
+      /* Compare three text sizes on a common baseline. */
+      for (i = 0; i < 3; i++)
+      {
+         int height = value == OZONE_FONT_SCALE_SEPARATE ? 7 - 2 * (int)i
+               : value == OZONE_FONT_SCALE_GLOBAL ? 7 : 5;
+         int cx = x + ((int)i - 1) * 7 * u;
+         int top = y + (4 - height) * u;
+         int half = height == 3 ? 1 : 2;
+         uint32_t tint = value == OZONE_FONT_SCALE_NONE ? idle : color;
+         rect(ctx, dims, cx - half * u, top, (2 * half + 1) * u, u, tint);
+         rect(ctx, dims, cx, top + u, u, (height - 1) * u, tint);
+      }
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_OZONE_HEADER_SEPARATOR)
+   {
+      int half = value == OZONE_HEADER_SEPARATOR_NORMAL ? 6 : 9;
+      rect(ctx, dims, x - 9 * u, y, 5 * u, u, idle);
+      rect(ctx, dims, x + 7 * u, y, 3 * u, u, idle);
+      if (value != OZONE_HEADER_SEPARATOR_NONE)
+      {
+         rect(ctx, dims, x - half * u, y - 2 * u, (2 * half + 1) * u, u, color);
+         rect(ctx, dims, x - half * u, y + 2 * u, (2 * half + 1) * u, u, color);
+      }
+      return;
+   }
+#endif
+   if (id == MENU_ENUM_LABEL_MENU_RGUI_PARTICLE_EFFECT)
+   {
+      if (value == RGUI_PARTICLE_EFFECT_RAIN)
+      {
+         for (i = 0; i < 5; i++)
+            rect(ctx, dims, x + ((int)i - 2) * 4 * u,
+                  y + ((i & 1) ? -3 : -1) * u, u, 5 * u, color);
+         return;
+      }
+      if (value == RGUI_PARTICLE_EFFECT_SNOW || value == RGUI_PARTICLE_EFFECT_SNOW_ALT)
+      {
+         /* Alternate snow mixes one-, two- and three-pixel flakes. */
+         for (i = 0; i < 7; i++)
+         {
+            int side = value == RGUI_PARTICLE_EFFECT_SNOW ? u : (1 + (int)i % 3) * u;
+            rect(ctx, dims, x + ((int)i - 3) * 3 * u,
+                  y + ((i & 1) ? -3 : 1) * u, side, side, color);
+         }
+         return;
+      }
+      if (value == RGUI_PARTICLE_EFFECT_VORTEX)
+         value = MENU_SCREENSAVER_VORTEX;
+      else if (value == RGUI_PARTICLE_EFFECT_STARFIELD)
+         value = MENU_SCREENSAVER_STARFIELD;
+      else
+         value = MENU_SCREENSAVER_BLANK;
+   }
+   if (id == MENU_ENUM_LABEL_MENU_SCREENSAVER_ANIMATION
+         || id == MENU_ENUM_LABEL_MENU_RGUI_PARTICLE_EFFECT)
+   {
+      switch (value)
+      {
+         case MENU_SCREENSAVER_BLANK:
+            menu_diagram_frame(ctx, dims, x - 6 * u, y - 3 * u,
+                  13 * u, 7 * u, u, idle, rect);
+            break;
+         case MENU_SCREENSAVER_SNOW:
+            rect(ctx, dims, x - 3 * u, y, 7 * u, u, color);
+            rect(ctx, dims, x, y - 3 * u, u, 7 * u, color);
+            for (i = 0; i < 4; i++)
+            {
+               int dx = (i & 1) ? u : -u;
+               int dy = (i & 2) ? u : -u;
+               rect(ctx, dims, x + dx, y + dy, u, u, color);
+               rect(ctx, dims, x + 2 * dx, y + 2 * dy, u, u, color);
+               rect(ctx, dims, x + 8 * dx, y + 2 * dy, u, u, idle);
+            }
+            break;
+         case MENU_SCREENSAVER_STARFIELD:
+            rect(ctx, dims, x, y, u, u, color);
+            for (i = 0; i < 2; i++)
+            {
+               int d = i ? u : -u;
+               rect(ctx, dims, x + 5 * d - u, y - 2 * u, 3 * u, u, color);
+               rect(ctx, dims, x + 9 * d - 2 * u, y + 2 * u, 5 * u, u, color);
+               rect(ctx, dims, x + 12 * d - u, y - u, 3 * u, u, idle);
+            }
+            break;
+         case MENU_SCREENSAVER_VORTEX:
+            rect(ctx, dims, x - 5 * u, y - 3 * u, 11 * u, u, color);
+            rect(ctx, dims, x + 5 * u, y - 2 * u, u, 6 * u, color);
+            rect(ctx, dims, x - 3 * u, y + 3 * u, 8 * u, u, color);
+            rect(ctx, dims, x - 3 * u, y - u, u, 4 * u, color);
+            rect(ctx, dims, x - 2 * u, y - u, 5 * u, u, color);
+            rect(ctx, dims, x + 2 * u, y, u, 2 * u, color);
+            rect(ctx, dims, x, y + u, 2 * u, u, color);
+            break;
+      }
+      return;
+   }
+#ifdef HAVE_MATERIALUI
+   if (id == MENU_ENUM_LABEL_MATERIALUI_LANDSCAPE_LAYOUT_OPTIMIZATION)
+   {
+      /* Top row is a plain list, bottom row includes artwork. */
+      int list = value == MATERIALUI_LANDSCAPE_LAYOUT_OPTIMIZATION_DISABLED ? 9 : 5;
+      int art = value == MATERIALUI_LANDSCAPE_LAYOUT_OPTIMIZATION_ALWAYS ? 5 : 9;
+      rect(ctx, dims, x - list * u, y - 3 * u, (2 * list + 1) * u, u, color);
+      rect(ctx, dims, x - list * u, y - u, (2 * list - 2) * u, u, color);
+      rect(ctx, dims, x - art * u, y + u, 3 * u, 3 * u, color);
+      rect(ctx, dims, x - (art - 4) * u, y + 2 * u, (2 * art - 3) * u, u, color);
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_MATERIALUI_MENU_TRANSITION_ANIMATION)
+   {
+      switch (value)
+      {
+         case MATERIALUI_TRANSITION_ANIM_AUTO:
+            menu_diagram_arrow(ctx, dims, x - 3 * u, y, u, idle, rect);
+            menu_diagram_arrow(ctx, dims, x + 3 * u, y, u, color, rect);
+            break;
+         case MATERIALUI_TRANSITION_ANIM_FADE:
+            for (i = 0; i < 3; i++)
+               rect(ctx, dims, x + (4 * (int)i - 5) * u, y - 2 * u,
+                     (i + 1) * u, 5 * u, i ? color : idle);
+            break;
+         case MATERIALUI_TRANSITION_ANIM_SLIDE:
+            menu_diagram_frame(ctx, dims, x - 6 * u, y - 3 * u,
+                  6 * u, 7 * u, u, color, rect);
+            menu_diagram_arrow(ctx, dims, x + 4 * u, y, u, color, rect);
+            break;
+         case MATERIALUI_TRANSITION_ANIM_NONE:
+            rect(ctx, dims, x - 3 * u, y, 7 * u, u, idle);
+            break;
+      }
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_MATERIALUI_MENU_THUMBNAIL_VIEW_PORTRAIT
+         || id == MENU_ENUM_LABEL_MATERIALUI_MENU_THUMBNAIL_VIEW_LANDSCAPE)
+   {
+      bool portrait = id == MENU_ENUM_LABEL_MATERIALUI_MENU_THUMBNAIL_VIEW_PORTRAIT;
+      int left = x - 6 * u;
+      if (portrait && value == MATERIALUI_THUMBNAIL_VIEW_PORTRAIT_DUAL_ICON)
+      {
+         rect(ctx, dims, left, y - 3 * u, 6 * u, 5 * u, color);
+         rect(ctx, dims, x + u, y - 3 * u, 6 * u, 5 * u, color);
+         rect(ctx, dims, x - 4 * u, y + 3 * u, 9 * u, u, color);
+      }
+      else if (!portrait && value == MATERIALUI_THUMBNAIL_VIEW_LANDSCAPE_DESKTOP)
+      {
+         for (i = 0; i < 2; i++)
+            rect(ctx, dims, left, y + (4 * (int)i - 3) * u, 5 * u, 3 * u, color);
+         for (i = 0; i < 4; i++)
+            rect(ctx, dims, x + u, y + (2 * (int)i - 3) * u, 6 * u, u, color);
+      }
+      else if (value == 0)
+      {
+         for (i = 0; i < 3; i++)
+            rect(ctx, dims, left, y + (2 * (int)i - 2) * u, 13 * u, u, color);
+      }
+      else if (value <= MATERIALUI_THUMBNAIL_VIEW_LANDSCAPE_LIST_LARGE)
+      {
+         /* Both orientations start with the same small and medium lists. */
+         int size = (2 * (int)value + 1) * u;
+         rect(ctx, dims, left, y - (int)value * u, size, size, color);
+         rect(ctx, dims, left + size + 2 * u, y - u, 11 * u - size, u, color);
+         rect(ctx, dims, left + size + 2 * u, y + u, 9 * u - size, u, color);
+      }
+      return;
+   }
+#endif
+#ifdef HAVE_XMB
+   if (id == MENU_ENUM_LABEL_MENU_XMB_ANIMATION_HORIZONTAL_HIGHLIGHT
+         || id == MENU_ENUM_LABEL_MENU_XMB_ANIMATION_OPENING_MAIN_MENU
+         || id == MENU_ENUM_LABEL_MENU_XMB_ANIMATION_MOVE_UP_DOWN)
+   {
+      /* Samples on a 13 x 7 grid. The three selectors order their
+       * curves differently. Join steep steps in the same column. */
+      static const uint8_t quad[]   = {0,1,2,3,3,4,5,5,5,6,6,6,6};
+      static const uint8_t circ[]   = {0,2,3,4,4,5,5,5,6,6,6,6,6};
+      static const uint8_t expo[]   = {0,3,4,5,5,6,6,6,6,6,6,6,6};
+      static const uint8_t sine[]   = {0,0,0,0,1,1,2,2,3,4,4,5,6};
+      static const uint8_t bounce[] = {0,0,1,3,5,6,5,4,5,6,5,6,6};
+      const uint8_t *curve = quad;
+      if (value && id == MENU_ENUM_LABEL_MENU_XMB_ANIMATION_MOVE_UP_DOWN)
+      {
+         if (value == 2)
+         {
+            rect(ctx, dims, x - 3 * u, y, 7 * u, u, idle);
+            return;
+         }
+         curve = expo;
+      }
+      else if (value && id == MENU_ENUM_LABEL_MENU_XMB_ANIMATION_HORIZONTAL_HIGHLIGHT)
+         curve = value == 1 ? sine : bounce;
+      else if (value)
+         curve = value == 1 ? circ : value == 2 ? expo : bounce;
+      for (i = 0; i < 13; i++)
+      {
+         int prev = i ? curve[i - 1] : 0;
+         int rise = curve[i] - prev;
+         rect(ctx, dims, x + ((int)i - 6) * u, y + (3 - curve[i]) * u,
+               u, rise > 1 ? rise * u : u, color);
+      }
+      return;
+   }
+#endif
+   if (id == MENU_ENUM_LABEL_THUMBNAILS
+         || id == MENU_ENUM_LABEL_LEFT_THUMBNAILS
+         || id == MENU_ENUM_LABEL_ICON_THUMBNAILS)
+   {
+      /* Global thumbnail choices omit the per-playlist Default entry. */
+      switch (value + PLAYLIST_THUMBNAIL_MODE_OFF)
+      {
+         case PLAYLIST_THUMBNAIL_MODE_OFF:
+            rect(ctx, dims, x - 3 * u, y, 7 * u, u, idle);
+            break;
+         case PLAYLIST_THUMBNAIL_MODE_SCREENSHOTS:
+            menu_diagram_frame(ctx, dims, x - 6 * u, y - 3 * u,
+                  13 * u, 7 * u, u, color, rect);
+            rect(ctx, dims, x - 4 * u, y - u, u, u, color);
+            rect(ctx, dims, x - u, y + u, 5 * u, u, color);
+            rect(ctx, dims, x, y, 3 * u, u, color);
+            rect(ctx, dims, x + u, y - u, u, u, color);
+            break;
+         case PLAYLIST_THUMBNAIL_MODE_TITLE_SCREENS:
+            menu_diagram_frame(ctx, dims, x - 6 * u, y - 3 * u,
+                  13 * u, 7 * u, u, color, rect);
+            rect(ctx, dims, x - 3 * u, y - u, 7 * u, u, color);
+            rect(ctx, dims, x - u, y + u, 3 * u, u, color);
+            break;
+         case PLAYLIST_THUMBNAIL_MODE_BOXARTS:
+            menu_diagram_frame(ctx, dims, x - 2 * u, y - 3 * u,
+                  5 * u, 7 * u, u, color, rect);
+            rect(ctx, dims, x - u, y - u, 3 * u, u, color);
+            break;
+         case PLAYLIST_THUMBNAIL_MODE_LOGOS:
+            /* Pixel star */
+            rect(ctx, dims, x - 4 * u, y - u, 9 * u, u, color);
+            rect(ctx, dims, x, y - 3 * u, u, 2 * u, color);
+            rect(ctx, dims, x - 2 * u, y, 5 * u, 2 * u, color);
+            rect(ctx, dims, x - 2 * u, y + 2 * u, u, u, color);
+            rect(ctx, dims, x + 2 * u, y + 2 * u, u, u, color);
+            break;
+      }
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_MENU_TICKER_TYPE)
+   {
+      /* Text always travels left. Bounce also travels back to the right. */
+      rect(ctx, dims, x - 9 * u, y, 19 * u, u, color);
+      for (i = 1; i <= 3; i++)
+      {
+         int d = (int)i * u;
+         rect(ctx, dims, x - 9 * u + d, y - d, u, u, color);
+         rect(ctx, dims, x - 9 * u + d, y + d, u, u, color);
+         if (value == TICKER_TYPE_BOUNCE)
+         {
+            rect(ctx, dims, x + 9 * u - d, y - d, u, u, color);
+            rect(ctx, dims, x + 9 * u - d, y + d, u, u, color);
+         }
+      }
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_MENU_SCROLL_DELAY)
+   {
+      /* A single press, the adjustable pause and a fixed repeat cadence. */
+      unsigned delay = MIN(value, 999u);
+      int left = x - 15 * u;
+      int repeat = left + 4 * u + (int)((delay * 18 * unit + 500) / 1000);
+      rect(ctx, dims, left, y - 3 * u, 2 * u, 7 * u, color);
+      rect(ctx, dims, left + 2 * u, y, repeat - left - 2 * u, u, idle);
+      for (i = 0; i < 3; i++)
+         rect(ctx, dims, repeat + (int)i * 3 * u, y - 2 * u, u, 5 * u, color);
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_INPUT_POLL_TYPE_BEHAVIOR)
+   {
+      /* A pulse between frame boundaries shows the polling order.
+       * Positions are schematic, not measured input latency. */
+      int left = x - 15 * u;
+      int pulse;
+      if (value > POLL_TYPE_LATE)
+         return;
+      pulse = x + ((int)value - POLL_TYPE_NORMAL) * 9 * u;
+      rect(ctx, dims, left, y - 3 * u, u, 7 * u, idle);
+      rect(ctx, dims, x + 14 * u, y - 3 * u, u, 7 * u, idle);
+      rect(ctx, dims, left + u, y + 2 * u, pulse - 2 * u - left - u, u, color);
+      rect(ctx, dims, pulse - 2 * u, y - 3 * u, u, 6 * u, color);
+      rect(ctx, dims, pulse - u, y - 3 * u, 2 * u, u, color);
+      rect(ctx, dims, pulse + u, y - 3 * u, u, 6 * u, color);
+      rect(ctx, dims, pulse + 2 * u, y + 2 * u, x + 12 * u - pulse, u, color);
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_INPUT_HOTKEY_BLOCK_DELAY
+         || id == MENU_ENUM_LABEL_INPUT_HOTKEY_TAP_DELAY)
+   {
+      /* A linear millisecond ruler has a tick every 100 ms. Give
+       * the first ten frames half the frame ruler for fine control. */
+      bool frames = id == MENU_ENUM_LABEL_INPUT_HOTKEY_BLOCK_DELAY;
+      int left = x - 15 * u;
+      int span = 28 * u;
+      float fraction;
+      int mark;
+      if (value > s->max)
+         return;
+      fraction = frames ? (value <= 10 ? value / 20.0f
+            : 0.5f + 0.5f * (value - 10) / (s->max - 10.0f)) : value / s->max;
+      mark = (int)(span * fraction + 0.5f);
+      if (entry)
+         menu_input_meter_track(entry, left - view_x, y - view_y,
+               span + 2 * u, 7 * u, mark, 2 * u);
+      rect(ctx, dims, left, y, span + 2 * u, u, idle);
+      for (i = 0; i <= 10; i++)
+      {
+         int tick = ((int)i * span + (frames ? 10 : 5)) / (frames ? 20 : 10);
+         int h = i % 5 ? u : 3 * u;
+         rect(ctx, dims, left + tick, y - h, u, h, idle);
+      }
+      if (mark)
+         rect(ctx, dims, left, y, mark, 2 * u, color);
+      rect(ctx, dims, left + mark, y - 3 * u, 2 * u, 7 * u, color);
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_INPUT_TOUCH_SCALE)
+   {
+      /* Equal hit cells for both axes of the scale. Underline the
+       * selected square even on single-colour bitmap menus. */
+      int left = x - 14 * u;
+      if (value < 1 || value > 4)
+         return;
+      if (entry)
+         menu_input_meter_track(entry, left - view_x, y - view_y,
+               28 * u, 6 * u, (value - 1) * 7 * u, 7 * u);
+      for (i = 1; i <= 4; i++, left += 7 * u)
+      {
+         int size = (int)(i + 1) * u;
+         rect(ctx, dims, left + (7 * u - size) / 2, y + 2 * u - size,
+               size, size, i == value ? color : idle);
+         if (i == value)
+            rect(ctx, dims, left + u, y + 3 * u, 5 * u, u, color);
+      }
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_INPUT_BIND_HOLD
+         || id == MENU_ENUM_LABEL_INPUT_BIND_TIMEOUT)
+   {
+      /* Five one-second blocks for a hold, six five-second blocks
+       * for the timeout. A partial block shows the remaining seconds. */
+      bool hold = id == MENU_ENUM_LABEL_INPUT_BIND_HOLD;
+      unsigned seconds = value;
+      unsigned count = hold ? 5 : 6;
+      unsigned step = 30 * unit / count;
+      unsigned span = hold ? 1 : 5;
+      if (entry)
+         menu_slider_track(entry, x - 15 * u - view_x, y - view_y,
+               30 * u, 6 * u, (float)seconds / (count * span));
+      for (i = 0; i < count; i++)
+      {
+         int left = x - 15 * u + (int)(i * step);
+         unsigned fill = seconds > i * span ? MIN(seconds - i * span, span) : 0;
+         if (fill < span)
+            rect(ctx, dims, left, y + 2 * u, step - unit, unit, idle);
+         if (fill)
+            rect(ctx, dims, left, y - 3 * u, (fill * (step - unit) + span / 2) / span,
+                  6 * unit, color);
+      }
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_INPUT_RUMBLE_GAIN)
+   {
+      /* Ten centered bars. A half-height bar represents the 5% step
+       * between whole bars. Keep empty positions visible in one color. */
+      unsigned gain = value;
+      if (entry)
+         menu_slider_track(entry, x - 15 * u - view_x, y - view_y,
+               30 * u, 6 * u, gain / 100.0f);
+      for (i = 0; i < 10; i++)
+      {
+         int radius = gain >= (i + 1) * 10 ? 3 : gain > i * 10 ? 1 : 0;
+         rect(ctx, dims, x + ((int)i * 3 - 15) * u, y - radius * u,
+               2 * u, (2 * radius + 1) * u, radius ? color : idle);
+      }
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_INPUT_TURBO_BIND
+         || id == MENU_ENUM_LABEL_INPUT_TURBO_BUTTON)
+   {
+      /* RetroPad IDs run B, Y, Select, Start, directions, A, X.
+       * Enlarge the active position for single-colour bitmap menus. */
+      static const int8_t pos[][2] = {
+         {10, 2}, {7, 0}, {-3, 0}, {3, 0}, {-10, -2},
+         {-10, 2}, {-13, 0}, {-7, 0}, {13, 0}, {10, -2}
+      };
+      int button = id == MENU_ENUM_LABEL_INPUT_TURBO_BIND ? (int)scalar : (int)value;
+      if (button < 0)
+         return;
+      if (button < 10)
+      {
+         for (i = 0; i < ARRAY_SIZE(pos); i++)
+         {
+            bool active = (int)i == button;
+            int w = i == RETRO_DEVICE_ID_JOYPAD_SELECT
+                  || i == RETRO_DEVICE_ID_JOYPAD_START ? u : 0;
+            int r = active ? u : w ? 0 : u / 2;
+            rect(ctx, dims, x + pos[i][0] * u - r - w,
+                  y + pos[i][1] * u - r, 2 * (r + w) + u,
+                  2 * r + u, active ? color : idle);
+         }
+      }
+      else if (button <= RETRO_DEVICE_ID_JOYPAD_R2)
+      {
+         for (i = 0; i < 4; i++)
+         {
+            bool active = button == (int)i + RETRO_DEVICE_ID_JOYPAD_L;
+            rect(ctx, dims, x + (i & 1 ? 4 : -14) * u,
+                  y + (i < 2 ? 1 : -3) * u, 10 * u,
+                  (active ? 3 : 1) * u, active ? color : idle);
+         }
+      }
+      else if (button < RARCH_ANALOG_BIND_LIST_END)
+      {
+         bool right = button == RETRO_DEVICE_ID_JOYPAD_R3
+                   || button >= RARCH_ANALOG_RIGHT_X_PLUS;
+         int dx = 0, dy = 0;
+         if (button >= RARCH_ANALOG_LEFT_X_PLUS)
+         {
+            static const int8_t axis[][2] = {{1,0}, {-1,0}, {0,1}, {0,-1}};
+            unsigned dir = (button - RARCH_ANALOG_LEFT_X_PLUS) & 3;
+            dx = axis[dir][0];
+            dy = axis[dir][1];
+         }
+         for (i = 0; i < 2; i++)
+         {
+            int cx = x + (i ? 7 : -7) * u;
+            bool active = right == (i != 0);
+            menu_diagram_frame(ctx, dims, cx - 3 * u, y - 3 * u,
+                  7 * u, 7 * u, u, active ? color : idle, rect);
+            if (active)
+               rect(ctx, dims, cx + (dx - 1) * u, y + (dy - 1) * u,
+                     3 * u, 3 * u, color);
+         }
+      }
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_INPUT_TURBO_MODE)
+   {
+      /* Classic combines the turbo bind with a target button. Pair
+       * the button count with a latched switch or a held press. */
+      bool classic = value == INPUT_TURBO_MODE_CLASSIC
+                  || value == INPUT_TURBO_MODE_CLASSIC_TOGGLE;
+      bool toggle = value == INPUT_TURBO_MODE_CLASSIC_TOGGLE
+                 || value == INPUT_TURBO_MODE_SINGLEBUTTON;
+      int key = x - (classic ? 14 : 10) * u;
+      if (value >= INPUT_TURBO_MODE_LAST)
+         return;
+      menu_diagram_frame(ctx, dims, key, y - 2 * u, 6 * u, 6 * u, u, color, rect);
+      if (classic)
+         menu_diagram_frame(ctx, dims, key + 8 * u, y - 2 * u,
+               6 * u, 6 * u, u, color, rect);
+      if (toggle)
+      {
+         menu_diagram_frame(ctx, dims, x + 3 * u, y - 3 * u,
+               12 * u, 7 * u, u, color, rect);
+         rect(ctx, dims, x + 9 * u, y - u, 4 * u, 3 * u, color);
+      }
+      else
+      {
+         rect(ctx, dims, x + 8 * u, y - 3 * u, u, 5 * u, color);
+         for (i = 1; i <= 2; i++)
+         {
+            int dx = (int)i * u;
+            rect(ctx, dims, x + 8 * u - dx, y + u - dx, u, u, color);
+            rect(ctx, dims, x + 8 * u + dx, y + u - dx, u, u, color);
+         }
+         rect(ctx, dims, x + 4 * u, y + 3 * u, 9 * u, u, color);
+      }
+      return;
+   }
+   if (id == MENU_ENUM_LABEL_INPUT_TURBO_PERIOD
+         || id == MENU_ENUM_LABEL_INPUT_TURBO_DUTY_CYCLE)
+   {
+      /* Give short cycles half the travel. Zero duty follows half
+       * the current period and remains a separate stop. */
+      if (entry && value >= s->min && value <= s->max)
+      {
+         float fraction = value <= 10 ? (value - s->min) / (10.0f - s->min)
+               : 1.0f + (value - 10.0f) / (s->max - 10.0f);
+         menu_frame_track(entry, ctx, dims, x, y, view_x, view_y, u, color, idle, rect,
+               fraction * 0.5f);
+      }
+      menu_turbo_draw(id == MENU_ENUM_LABEL_INPUT_TURBO_PERIOD
+            ? value : settings->uints.input_turbo_period,
+            id == MENU_ENUM_LABEL_INPUT_TURBO_DUTY_CYCLE
+            ? value : settings->uints.input_turbo_duty_cycle,
+            ctx, dims, x, y, unit, color, rect);
+      return;
+   }
+   /* Each mask uses clockwise bits starting at Up. Priority modes show
+    * one direction held before the other arrives. A simultaneous press
+    * would instead give neutral for both (see input_socd_axis). */
+   if (id == MENU_ENUM_LABEL_INPUT_ROTATION)
+   {
+      unsigned turns = value;
+      if (turns == INPUT_ROTATION_AUTO)
+         turns = settings->uints.video_rotation;
+      held   = 1u << 3;
+      result = 1u << ((3 + turns) & 3);
+   }
+   else
+   {
+      bool vertical = id == MENU_ENUM_LABEL_INPUT_SOCD_VERTICAL;
+      unsigned mode = value;
+      unsigned earlier = vertical ? 1u << 2 : 1u << 3;
+      unsigned later   = vertical ? 1u : 1u << 1;
+      held = earlier | later;
+      switch (mode)
+      {
+         case INPUT_SOCD_NEUTRAL:
+            result = 0;
+            break;
+         case INPUT_SOCD_FIRST:
+         case INPUT_SOCD_LAST:
+            first = earlier;
+            result = mode == INPUT_SOCD_FIRST ? earlier : later;
+            break;
+         case INPUT_SOCD_UP:
+            result = 1u;
+            break;
+         default:
+            result = held;
+            break;
+      }
+   }
+
+   for (pad = first ? 0 : 1; pad < 3; pad++)
+   {
+      unsigned mask = pad == 0 ? first : pad == 1 ? held : result;
+      int cx = first ? x + ((int)pad - 1) * 11 * u
+                     : x + (pad == 1 ? -8 : 8) * u;
+      for (i = 0; i < 4; i++)
+      {
+         bool active = (mask & (1u << i)) != 0;
+         /* Use shorter idle arms on single-color bitmap displays. */
+         int size = !active && idle == color ? 1 : 2;
+         int dx = i == 1 ? 4 - size : i == 3 ? -3 : -1;
+         int dy = i == 2 ? 4 - size : i == 0 ? -3 : -1;
+         rect(ctx, dims, cx + dx * u, y + dy * u,
+               (i & 1 ? size : 3) * u, (i & 1 ? 3 : size) * u,
+               active ? color : idle);
+      }
+      if (first && pad < 2)
+      {
+         rect(ctx, dims, cx + 5 * u, y - u, u, u, color);
+         rect(ctx, dims, cx + 6 * u, y, u, u, color);
+         rect(ctx, dims, cx + 5 * u, y + u, u, u, color);
+      }
+   }
+   if (first)
+      return;
+   menu_diagram_arrow(ctx, dims, x, y, u, color, rect);
+}
+
+void menu_fixed_diagram_draw(const menu_entry_t *entry, void *ctx, unsigned dims, int x, int y,
+      int view_x, int view_y,
+      unsigned unit, uint32_t color, uint32_t idle, menu_grid_rect_t rect)
+{
+   const rarch_setting_t *s = menu_setting_find_enum(entry->enum_idx);
+   unsigned value = 0;
+   float scalar = 0;
+   if (!s || s->type != entry->setting_type)
+      return;
+   if (s->type == ST_STRING_OPTIONS)
+      value = menu_resampler_shape_for(s->value.target.string);
+   else if (s->type == ST_BOOL && s->value.target.boolean)
+      value = *s->value.target.boolean;
+   else if (s->type == ST_UINT && s->value.target.unsigned_integer)
+      value = setting_uint_get(s);
+   else if (s->type == ST_INT && s->value.target.integer)
+      scalar = (float)setting_int_get(s);
+   else if (s->type == ST_FLOAT && s->value.target.fraction)
+      scalar = *s->value.target.fraction;
+   else
+      return;
+   menu_diagram_draw(entry, s, value, scalar, ctx, dims, x, y, view_x, view_y,
+         unit, color, idle, rect);
+}
+
+/* Borrow a width sample so the meter stays put when the value
+ * gains digits or shows the effective latency requested by a core. */
+const char *menu_setting_meter_sample(enum msg_hash_enums id)
+{
+   switch (id)
+   {
+      case MENU_ENUM_LABEL_INPUT_TURBO_DUTY_CYCLE:
+         return msg_hash_to_str(MENU_ENUM_LABEL_VALUE_TURBO_DUTY_CYCLE_HALF);
+      case MENU_ENUM_LABEL_INPUT_TURBO_PERIOD:
+         return "100";
+      case MENU_ENUM_LABEL_VIDEO_WINDOW_FIT_MARGIN:
+         return "512";
+#ifdef HAVE_XMB
+      case MENU_ENUM_LABEL_MENU_XMB_TITLE_MARGIN:
+      case MENU_ENUM_LABEL_MENU_XMB_TITLE_MARGIN_HORIZONTAL_OFFSET:
+         return "-12";
+#endif
+#ifdef HAVE_OVERLAY
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_MOUSE_HOLD_MSEC:
+         return "1000";
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_MOUSE_DTAP_MSEC:
+         return "500";
+#endif
+      case MENU_ENUM_LABEL_MENU_THUMBNAIL_UPSCALE_THRESHOLD:
+         return "1024";
+      case MENU_ENUM_LABEL_AUDIO_OUTPUT_RATE:
+#ifdef HAVE_MICROPHONE
+      case MENU_ENUM_LABEL_MICROPHONE_INPUT_RATE:
+#endif
+         return "192000";
+      case MENU_ENUM_LABEL_AUDIO_LATENCY:
+#ifdef HAVE_MICROPHONE
+      case MENU_ENUM_LABEL_MICROPHONE_LATENCY:
+#endif
+      {
+         unsigned minimum = menu_setting_latency_request(id, 0);
+         if (!minimum)
+            return "512";
+         /* The longest pair is the last value below the minimum. */
+         if (minimum <= 10)
+            return minimum == 10 ? "9 -> 10" : "7 -> 8";
+         if (minimum <= 100)
+            return minimum == 100 ? "99 -> 100" : "15 -> 16";
+         return "511 -> 512";
+      }
+      case MENU_ENUM_LABEL_AUDIO_LATENCY_FLOOR:
+         return "16";
+      case MENU_ENUM_LABEL_MIDI_VOLUME:
+      case MENU_ENUM_LABEL_VIDEO_WINDOW_OPACITY:
+         return "100%";
+      default:
+         return NULL;
+   }
+}
+
+bool menu_setting_has_diagram(const menu_entry_t *entry)
+{
+   unsigned index;
+   /* Reserve label space only when the current value maps to a mark. */
+   return menu_setting_has_fixed_diagram(entry) || menu_setting_is_range(entry)
+         || menu_setting_choice_count(entry, &index)
+         || menu_setting_is_stream_gain(entry);
+}
+
+bool menu_setting_has_scale(const menu_entry_t *entry)
+{
+   /* Only inline layout needs the exact count before drawing. */
+   return menu_setting_is_choice(entry) || menu_setting_has_diagram(entry)
+         || (entry->enum_idx >= MENU_ENUM_LABEL_VALUE_PICKER_NOTIFICATION
+            && entry->enum_idx <= MENU_ENUM_LABEL_VALUE_PICKER_BLUE);
+}
+
+/* Zero projects above the track and the handle below it. At zero
+ * they coincide, even on a bitmap track with an odd travel span. */
+void menu_sensitivity_draw(const menu_input_travel_t *travel, void *ctx,
+      unsigned dims, int x, int y, unsigned width, unsigned thumb, int unit,
+      uint32_t color, menu_grid_rect_t rect)
+{
+   unsigned center = (width - thumb) / 2;
+   rect(ctx, dims, x + (int)center, y - 3 * unit, thumb, 2 * unit, color);
+   rect(ctx, dims, x + (int)travel->start, y - unit,
+         travel->end - travel->start, 3 * unit, color);
+   rect(ctx, dims, x + (int)travel->marker, y + 2 * unit, thumb, 2 * unit, color);
+}
+
+/* The vertical edge stays on the slider thumb, including at both ends. */
+void menu_axis_threshold_draw(void *ctx, unsigned dims, int x, int y,
+      unsigned width, unsigned marker, unsigned thumb, int unit,
+      uint32_t color, menu_grid_rect_t rect)
+{
+   unsigned right = marker + thumb;
+   if (marker)
+      rect(ctx, dims, x, y + 2 * unit, marker, unit, color);
+   rect(ctx, dims, x + (int)marker, y - 3 * unit, thumb, 7 * unit, color);
+   if (right < width)
+      rect(ctx, dims, x + (int)right, y - 2 * unit, width - right, unit, color);
+}
+
+/* The active interval is half-open. Deadzones use physical travel,
+ * while signed sensitivity extends in either direction from zero. */
+static bool menu_input_travel_for(enum msg_hash_enums id, const menu_entry_t *entry,
+      float value, float fraction, unsigned width,
+      unsigned marker_width, menu_input_travel_t *travel)
+{
+   float start, end = 1.0f;
+   const settings_t *settings;
+   if (width <= marker_width)
+      return false;
+   switch (id)
+   {
+      case MENU_ENUM_LABEL_MENU_XMB_TITLE_MARGIN:
+      case MENU_ENUM_LABEL_MENU_XMB_TITLE_MARGIN_HORIZONTAL_OFFSET:
+      case MENU_ENUM_LABEL_INPUT_ANALOG_SENSITIVITY:
+         {
+            unsigned half = (width - marker_width) / 2;
+            unsigned length;
+            float distance;
+            if (entry)
+               fraction = menu_setting_meter_fraction(entry);
+            if (!(fraction >= 0.0f && fraction <= 1.0f))
+               return false;
+            /* Reserve the zero tick before splitting the track so that
+             * neither direction loses its first step under the marker. */
+            distance = fabsf(fraction - 0.5f);
+            length = (unsigned)(distance * 2 * half + 0.5f);
+            if (!length && distance >= 0.005f && half)
+               length = 1;
+            travel->marker = fraction == 1.0f ? width - marker_width
+                  : (fraction < 0.5f ? half - length : half + length);
+            travel->start  = MIN(half, travel->marker);
+            travel->end    = MAX(half, travel->marker) + marker_width;
+            return true;
+         }
+      case MENU_ENUM_LABEL_INPUT_ANALOG_DEADZONE:
+      case MENU_ENUM_LABEL_INPUT_ANALOG_OUTER_DEADZONE:
+         settings = config_get_ptr();
+         start = !entry && id == MENU_ENUM_LABEL_INPUT_ANALOG_DEADZONE
+               ? value : settings->floats.input_analog_deadzone;
+         end = 1.0f - (!entry && id == MENU_ENUM_LABEL_INPUT_ANALOG_OUTER_DEADZONE
+               ? value : settings->floats.input_analog_outer_deadzone);
+         break;
+      case MENU_ENUM_LABEL_INPUT_ANALOG_TRIGGER_DEADZONE:
+         start = entry ? config_get_ptr()->floats.input_analog_trigger_deadzone : value;
+         break;
+      case MENU_ENUM_LABEL_INPUT_BUTTON_AXIS_THRESHOLD:
+         start = entry ? config_get_ptr()->floats.input_axis_threshold : value;
+         break;
+      default:
+         return false;
+   }
+   if (!(start >= 0 && start <= 1 && end >= 0 && end <= 1))
+      return false;
+   travel->start = (unsigned)(start * width + 0.5f);
+   travel->end   = (unsigned)(end * width + 0.5f);
+   travel->marker = (unsigned)((width - marker_width) *
+         (id == MENU_ENUM_LABEL_INPUT_ANALOG_OUTER_DEADZONE
+          ? end : start) + 0.5f);
+   return true;
+}
+
+bool menu_setting_input_travel(const menu_entry_t *entry, unsigned width,
+      unsigned marker_width, menu_input_travel_t *travel)
+{
+   return (entry->setting_type == ST_FLOAT || entry->setting_type == ST_INT)
+         && menu_input_travel_for(entry->enum_idx, entry, 0, 0, width, marker_width, travel);
+}
+
+/* Reserve the last quarter of the track for gain above unity. */
+static float menu_gain_fraction(float value, float low, float high)
+{
+   return value <= 0 ? 0.75f * ((value - low) / -low)
+                     : 0.75f + 0.25f * (value / high);
+}
+
+/* Generic dropdowns borrow the parent setting's numeric label. Keep
+ * the action identity intact, including for checked and filtered rows. */
+static enum msg_hash_enums menu_dropdown_id(unsigned type, const char *label, size_t count)
+{
+   enum msg_hash_enums id;
+   unsigned setting_type;
+   switch (type)
+   {
+      case MENU_SETTING_DROPDOWN_SETTING_UINT_ITEM:
+      case MENU_SETTING_DROPDOWN_SETTING_UINT_ITEM_SPECIAL:
+         setting_type = ST_UINT;
+         break;
+      case MENU_SETTING_DROPDOWN_SETTING_FLOAT_ITEM:
+      case MENU_SETTING_DROPDOWN_SETTING_FLOAT_ITEM_SPECIAL:
+         setting_type = ST_FLOAT;
+         break;
+      case MENU_SETTING_DROPDOWN_SETTING_INT_ITEM:
+      case MENU_SETTING_DROPDOWN_SETTING_INT_ITEM_SPECIAL:
+         setting_type = ST_INT;
+         break;
+      case MENU_SETTING_DROPDOWN_SETTING_STRING_OPTIONS_ITEM:
+      case MENU_SETTING_DROPDOWN_SETTING_STRING_OPTIONS_ITEM_SPECIAL:
+         setting_type = ST_STRING_OPTIONS;
+         break;
+      default:
+         return MSG_UNKNOWN;
+   }
+   if (!label || *label < '0' || *label > '9')
+      return MSG_UNKNOWN;
+   id = (enum msg_hash_enums)strtoul(label, NULL, 10);
+   if (id == MENU_ENUM_LABEL_MATERIALUI_MENU_COLOR_THEME
+         || id == MENU_ENUM_LABEL_OZONE_MENU_COLOR_THEME
+         || id == MENU_ENUM_LABEL_OZONE_HEADER_ICON
+         || id == MENU_ENUM_LABEL_RGUI_MENU_COLOR_THEME
+         || id == MENU_ENUM_LABEL_XMB_MENU_COLOR_THEME
+         || id == MENU_ENUM_LABEL_MENU_PIX16_PALETTE
+         || id == MENU_ENUM_LABEL_MENU_PIX16_BACKGROUND
+         || id == MENU_ENUM_LABEL_MENU_PIX16_TRANSITION
+         || id == MENU_ENUM_LABEL_MENU_PIX16_BUTTON_STYLE
+         || menu_setting_has_fixed_diagram_for(id, setting_type)
+         || menu_setting_is_range_for(id, setting_type)
+         || (count >= 2 && count <= MENU_CHOICE_MAX && menu_setting_is_choice_for(id, setting_type)))
+      return id;
+   return MSG_UNKNOWN;
+}
+
+/* A preview never changes a setting or registers a pointer target.
+ * Integer lists can omit unavailable choices, so use their stored value.
+ * Float rows follow the setting's step, independent of translated text. */
+void menu_dropdown_draw(const menu_entry_t *entry, void *ctx, unsigned dims,
+      int x, int y, unsigned unit, uint32_t color, uint32_t idle, menu_grid_rect_t rect)
+{
+   enum msg_hash_enums id = entry->dropdown_id;
+   const rarch_setting_t *s = menu_setting_find_enum(id);
+   int u = (int)unit;
+   unsigned value = entry->dropdown_value;
+   float scalar = 0;
+   if (!s || !u)
+      return;
+   if (s->type == ST_FLOAT)
+      scalar = ((s->flags & SD_FLAG_ENFORCE_MINRANGE) ? s->min : 0.0f)
+            + entry->idx * s->step;
+   else if (s->type == ST_INT)
+      scalar = (float)(int)value;
+   if (s->type == ST_FLOAT && (s->flags & SD_FLAG_ENFORCE_MAXRANGE))
+      scalar = MIN(scalar, s->max);
+   if (menu_setting_has_fixed_diagram_for(id, s->type))
+      menu_diagram_draw(NULL, s, value, scalar, ctx, dims, x, y,
+            0, 0, unit, color, idle, rect);
+   else if (menu_setting_is_choice_for(id, s->type))
+   {
+      unsigned i, count = entry->dropdown_count, index = entry->idx;
+      int pitch = count <= 6 ? 5 : count == 7 ? 4 : 3;
+      if (index >= count || count > MENU_CHOICE_MAX)
+         return;
+      x -= ((int)count * pitch - 1) * u / 2;
+      for (i = 0; i < count; i++, x += pitch * u)
+      {
+         /* Bitmap drivers use the same ink for both states. */
+         int radius = i == index ? 3 : color == idle ? 0 : 1;
+         rect(ctx, dims, x, y - radius * u, (pitch - 1) * u,
+               (2 * radius + 1) * u, i == index ? color : idle);
+      }
+   }
+   else if (id == MENU_ENUM_LABEL_INPUT_ANALOG_RESPONSE_CURVE
+         || id == MENU_ENUM_LABEL_INPUT_ANALOG_ANTI_DEADZONE)
+   {
+      const settings_t *settings = config_get_ptr();
+      float curve = id == MENU_ENUM_LABEL_INPUT_ANALOG_RESPONSE_CURVE
+            ? scalar : settings->floats.input_analog_response_curve;
+      float anti = id == MENU_ENUM_LABEL_INPUT_ANALOG_ANTI_DEADZONE
+            ? scalar : settings->floats.input_analog_anti_deadzone;
+      unsigned i, previous = 0;
+      int left = x - 15 * u;
+      if (!(curve >= 0.5f && curve <= 3.0f))
+         curve = 1.0f;
+      if (!(anti >= 0.0f && anti <= 0.9f))
+         anti = 0.0f;
+      for (i = 0; i < MENU_RESPONSE_SAMPLES; i++)
+      {
+         float v = menu_response_sample(i, curve, anti);
+         unsigned level = (unsigned)(5 * u * v + 0.5f);
+         rect(ctx, dims, left + 3 * (int)i * u, y + 2 * u - (int)level,
+               3 * u, menu_response_stroke(level, previous, unit), color);
+         previous = level;
+      }
+      if (s->max > s->min && scalar >= s->min && scalar <= s->max)
+      {
+         float fraction = (scalar - s->min) / (s->max - s->min);
+         rect(ctx, dims, left + (int)(27 * u * fraction + 0.5f),
+               y + 4 * u, 3 * u, u, color);
+      }
+   }
+   else if (s->max > s->min)
+   {
+      float v = s->type == ST_UINT ? (float)value : scalar;
+      float f = (v - s->min) / (s->max - s->min);
+      menu_input_travel_t travel;
+      unsigned mark;
+      int left = x - 15 * u;
+      int span = 28 * u;
+      bool gain = id == MENU_ENUM_LABEL_AUDIO_VOLUME || id == MENU_ENUM_LABEL_AUDIO_MIXER_VOLUME;
+      if (gain)
+      {
+         /* Adjacent dB steps can round to the same pixel. Show the sign
+          * and mark unity at three quarters of the slider travel. */
+         rect(ctx, dims, left, v == 0 ? y - u : y, 5 * u, u, color);
+         if (v == 0)
+            rect(ctx, dims, left, y + u, 5 * u, u, color);
+         else if (v > 0)
+            rect(ctx, dims, left + 2 * u, y - 2 * u, u, 5 * u, color);
+         left += 8 * u;
+         span -= 8 * u;
+         rect(ctx, dims, left + span * 3 / 4, y - 5 * u, 2 * u, u, color);
+      }
+      if (id != MENU_ENUM_LABEL_INPUT_BUTTON_AXIS_THRESHOLD)
+         rect(ctx, dims, left, y, span + 2 * u, u, idle);
+      if (!gain && menu_input_travel_for(id, NULL, v, f, 30 * u, 2 * u, &travel))
+      {
+         mark = travel.marker;
+         if (id == MENU_ENUM_LABEL_INPUT_BUTTON_AXIS_THRESHOLD)
+         {
+            menu_axis_threshold_draw(ctx, dims, left, y, 30 * u, mark, 2 * u,
+                  u, color, rect);
+            return;
+         }
+         if (id == MENU_ENUM_LABEL_INPUT_ANALOG_SENSITIVITY)
+         {
+            menu_sensitivity_draw(&travel, ctx, dims, left, y, 30 * u, 2 * u,
+                  u, color, rect);
+            return;
+         }
+         if (menu_setting_is_deadzone(id))
+            menu_deadzone_tick(id, &travel, ctx, dims, left, y, u, color, rect);
+         if (menu_setting_has_zero_center(id))
+            rect(ctx, dims, x, y - 2 * u, u, 5 * u, color);
+         if (travel.end > travel.start)
+            rect(ctx, dims, left + (int)travel.start, y - u,
+                  travel.end - travel.start, 3 * u, color);
+      }
+      else
+      {
+         if (gain)
+            f = menu_gain_fraction(v, s->min, s->max);
+         else if (id == MENU_ENUM_LABEL_VIDEO_WINDOW_OPACITY)
+            f = v / 100.0f;
+         mark = (unsigned)(MAX(0.0f, MIN(f, 1.0f)) * span + 0.5f);
+         if (mark)
+            rect(ctx, dims, left, y - u, mark, 3 * u, color);
+      }
+      rect(ctx, dims, left + (int)mark, y - 3 * u, 2 * u, 7 * u, color);
+   }
+}
+
+void menu_dropdown_swatches(gfx_display_t *disp, void *userdata, unsigned dims,
+      int x, int y, unsigned width, unsigned alpha, uint32_t bg, uint32_t panel,
+      uint32_t accent, uint32_t text)
+{
+   struct grid_gpu_ctx ctx;
+   unsigned w = width / 4;
+   ctx.disp = disp;
+   ctx.userdata = userdata;
+   ctx.font = NULL;
+   y -= (int)w / 2;
+   alpha <<= 24;
+   grid_gpu_rect(&ctx, dims, x, y, w, w, alpha | bg);
+   grid_gpu_rect(&ctx, dims, x + w, y, w, w, alpha | panel);
+   grid_gpu_rect(&ctx, dims, x + 2 * w, y, w, w, alpha | accent);
+   grid_gpu_rect(&ctx, dims, x + 3 * w, y, w, w, alpha | text);
+}
+
+void menu_dropdown_gpu(gfx_display_t *disp, void *userdata, unsigned dims,
+      const menu_entry_t *entry, int x, int y, unsigned width, uint32_t color)
+{
+   struct grid_gpu_ctx ctx;
+   if (width < 32 || !(color & 255))
+      return;
+   ctx.disp = disp;
+   ctx.userdata = userdata;
+   ctx.font = NULL;
+   menu_dropdown_draw(entry, &ctx, dims, x + (int)width / 2, y, width / 32,
+         (color >> 8) | (color << 24),
+         (color >> 8) | ((color & 255) / 3 << 24), grid_gpu_rect);
+}
+
+/* A colour meter uses the same draft for its gradient and marker. */
+float menu_setting_meter_preview(const menu_entry_t *entry, uint32_t *preview)
+{
+   const rarch_setting_t *s;
+   float value;
+   if (preview)
+      *preview = 0;
+#ifdef HAVE_AUDIOMIXER
+   if (menu_setting_is_stream_gain(entry))
+   {
+      /* Stream actions have no setting descriptor or bounds. Saturate
+       * only the preview at the master mixer scale endpoints. */
+      value = audio_driver_mixer_get_stream_volume(
+            entry->type - MENU_SETTINGS_AUDIO_MIXER_STREAM_ACTIONS_VOLUME_BEGIN);
+      return menu_gain_fraction(MAX(-80.0f, MIN(value, 12.0f)), -80.0f, 12.0f);
+   }
+#endif
+   if (entry->enum_idx >= MENU_ENUM_LABEL_VALUE_PICKER_NOTIFICATION
+         && entry->enum_idx <= MENU_ENUM_LABEL_VALUE_PICKER_BLUE)
+   {
+      unsigned shift;
+      uint32_t rgb;
+      if (!preview && entry->enum_idx < MENU_ENUM_LABEL_VALUE_PICKER_RED)
+         return 0.0f;
+      rgb = menu_setting_color_preview(entry);
+      if (preview)
+         *preview = rgb;
+      if (entry->enum_idx < MENU_ENUM_LABEL_VALUE_PICKER_RED)
+         return 0.0f;
+      shift = 8 * (MENU_ENUM_LABEL_VALUE_PICKER_BLUE - entry->enum_idx);
+      return ((rgb >> shift) & 255) / 255.0f;
+   }
+   if (!menu_setting_is_range(entry))
+      return -1.0f;
+   s = menu_setting_find_enum(entry->enum_idx);
+   if (!s || s->type != entry->setting_type || !(s->flags & SD_FLAG_HAS_RANGE)
+         || !(s->max > s->min))
+      return -1.0f;
+   if (s->type == ST_UINT)
+   {
+      if (!s->value.target.unsigned_integer)
+         return -1.0f;
+      value = (float)setting_uint_get(s);
+      /* The minimum opacity is 1%, not transparent. */
+      if (entry->enum_idx == MENU_ENUM_LABEL_VIDEO_WINDOW_OPACITY)
+         return value / 100.0f;
+   }
+   else if (s->type == ST_INT)
+   {
+      if (!s->value.target.integer)
+         return -1.0f;
+      value = (float)setting_int_get(s);
+   }
+#ifdef HAVE_REWIND
+   else if (s->type == ST_SIZE)
+   {
+      if (!s->value.target.sizet)
+         return -1.0f;
+      value = (float)*s->value.target.sizet;
+   }
+#endif
+   else
+   {
+      if (!s->value.target.fraction)
+         return -1.0f;
+      value = *s->value.target.fraction;
+   }
+   if (!(value >= s->min && value <= s->max))
+      return -1.0f;
+   if (menu_setting_is_gain(entry) && s->min < 0 && s->max > 0)
+      return menu_gain_fraction(value, s->min, s->max);
+   return (value - s->min) / (s->max - s->min);
+}
+
+float menu_setting_meter_fraction(const menu_entry_t *entry)
+{
+   return menu_setting_meter_preview(entry, NULL);
+}
+
+void menu_setting_meter_draw(gfx_display_t *disp, void *userdata,
+      unsigned dims, const menu_entry_t *entry, int x, int y,
+      unsigned width, uint32_t color, enum menu_meter_style style)
+{
+   float rgba[16];
+   float fraction;
+   float alpha = FONT_COLOR_GET_ALPHA(color) / 255.0f;
+   uint32_t preview = 0;
+   unsigned i, fill, h, index, thumb;
+   int handle;
+   unsigned choices;
+   menu_input_travel_t travel;
+   bool input_travel;
+   if (width < menu_setting_meter_min_width(entry) || alpha <= 0)
+      return;
+   if (menu_setting_has_fixed_diagram(entry))
+   {
+      struct grid_gpu_ctx ctx;
+      ctx.disp = disp;
+      ctx.userdata = userdata;
+      ctx.font = NULL;
+      menu_fixed_diagram_draw(entry, &ctx, dims, x + (int)width / 2, y, 0, 0,
+            MAX(1u, width / ((entry->enum_idx == MENU_ENUM_LABEL_INPUT_ROTATION
+               || entry->enum_idx == MENU_ENUM_LABEL_VIDEO_ROTATION) ? 24 : 30)),
+            (color >> 8) | (color << 24),
+            (color >> 8) | ((uint32_t)(alpha * 85) << 24), grid_gpu_rect);
+      return;
+   }
+   if (menu_setting_is_response(entry))
+   {
+      const float *samples = menu_setting_response_samples();
+      unsigned previous = 0;
+      unsigned height = width / 4;
+      unsigned gap = MAX(1u, width / 48);
+      int bottom = y + (int)height / 2;
+      int marker = menu_response_track(entry, x, y, width, height / 2 + gap,
+            4 * gap);
+      if (marker >= 0)
+      {
+         bottom -= 3 * gap;
+         height -= 3 * gap;
+      }
+      for (i = 0; i < 16; i += 4)
+      {
+         rgba[i]     = FONT_COLOR_GET_RED(color)   / 255.0f;
+         rgba[i + 1] = FONT_COLOR_GET_GREEN(color) / 255.0f;
+         rgba[i + 2] = FONT_COLOR_GET_BLUE(color)  / 255.0f;
+         rgba[i + 3] = alpha;
+      }
+      if (marker >= 0)
+      {
+         gfx_display_set_alpha(rgba, alpha * 0.3f);
+         gfx_display_draw_quad(disp, userdata, dims, x, bottom + (int)(2 * gap),
+               VIDEO_SCALE_PACK(width, gap), dims, rgba, NULL);
+         gfx_display_set_alpha(rgba, alpha);
+      }
+      for (i = 0; i < MENU_RESPONSE_SAMPLES; i++)
+      {
+         unsigned left = width * i / MENU_RESPONSE_SAMPLES;
+         unsigned right = width * (i + 1) / MENU_RESPONSE_SAMPLES;
+         unsigned level = (unsigned)(samples[i] * (height - 2 * gap) + 0.5f);
+         unsigned bar = menu_response_stroke(level, previous, 2 * gap);
+         gfx_display_draw_quad(disp, userdata, dims, x + (int)left,
+               bottom - (int)(level + 2 * gap),
+               VIDEO_SCALE_PACK(right - left, bar), dims, rgba, NULL);
+         previous = level;
+      }
+      if (marker >= 0)
+         gfx_display_draw_quad(disp, userdata, dims, x + marker,
+               bottom + (int)(2 * gap), VIDEO_SCALE_PACK(4 * gap, 2 * gap),
+               dims, rgba, NULL);
+      return;
+   }
+   choices = menu_setting_choice_count(entry, &index);
+   h = MAX(1u, width / 48);
+   thumb = style == MENU_METER_THUMB ? 2 * h : h;
+   input_travel = menu_setting_input_travel(entry, width, thumb, &travel);
+   fraction = choices || input_travel ? 0.0f : menu_setting_meter_preview(entry, &preview);
+   if (!(fraction >= 0.0f && fraction <= 1.0f))
+      return;
+
+   if (menu_picker_channel(entry))
+   {
+      bool centered = style == MENU_METER_PALETTE || style == MENU_METER_SEGMENTS;
+      unsigned radius = centered ? 3 * h : h;
+      int marker = x + (int)(fraction * (width - 2 * h) + 0.5f);
+      menu_picker_track(entry, x, y, width, centered ? 6 * h : 3 * h,
+            marker - x, 2 * h);
+      /* The strip alternates left/right vertices. Interpolate the
+       * endpoints in one quad, without a gradient texture. */
+      for (i = 0; i < 16; i += 4)
+      {
+         uint32_t sample = menu_picker_sample(entry, preview, (i & 4) ? 255 : 0);
+         rgba[i]     = ((sample >> 16) & 255) / 255.0f;
+         rgba[i + 1] = ((sample >> 8) & 255) / 255.0f;
+         rgba[i + 2] = (sample & 255) / 255.0f;
+         rgba[i + 3] = alpha;
+      }
+      gfx_display_draw_quad(disp, userdata, dims, x, y - (int)radius,
+            VIDEO_SCALE_PACK(width, 2 * radius), dims, rgba, NULL);
+      for (i = 0; i < 16; i += 4)
+         rgba[i] = rgba[i + 1] = rgba[i + 2] = 0;
+      gfx_display_draw_quad(disp, userdata, dims, marker - (int)h, y - (int)(radius + h),
+            VIDEO_SCALE_PACK(4 * h, 2 * (radius + h)), dims, rgba, NULL);
+      for (i = 0; i < 16; i += 4)
+         rgba[i] = rgba[i + 1] = rgba[i + 2] = 1;
+      gfx_display_draw_quad(disp, userdata, dims, marker, y - (int)(radius + h),
+            VIDEO_SCALE_PACK(2 * h, 2 * (radius + h)), dims, rgba, NULL);
+      return;
+   }
+   if (!choices && !input_travel)
+   {
+      if (preview)
+      {
+         bool palette = entry->enum_idx == MENU_ENUM_LABEL_VALUE_PICKER_PALETTE;
+         unsigned w = palette ? width / 5 : width;
+         int j;
+         for (j = palette ? -2 : 0; j <= (palette ? 2 : 0); j++)
+         {
+            uint32_t rgb = j ? menu_picker_neighbor(j) : preview;
+            bool large = palette && (style == MENU_METER_PALETTE || style == MENU_METER_SEGMENTS);
+            unsigned height = large ? (j ? w * 2 / 3 : w) : (j ? 2 * h : 3 * h);
+            for (i = 0; i < 16; i += 4)
+            {
+               rgba[i]     = ((rgb >> 16) & 255) / 255.0f;
+               rgba[i + 1] = ((rgb >> 8) & 255) / 255.0f;
+               rgba[i + 2] = (rgb & 255) / 255.0f;
+               rgba[i + 3] = alpha;
+            }
+            gfx_display_draw_quad(disp, userdata, dims,
+                  x + (palette ? (j + 2) * (int)w : 0),
+                  large ? y - (int)height / 2 : (j ? y : y - (int)h),
+                  VIDEO_SCALE_PACK(palette ? w - h : w, height), dims, rgba, NULL);
+         }
+         return;
+      }
+   }
+   fill = (unsigned)(fraction * width + 0.5f);
+   for (i = 0; i < 16; i += 4)
+   {
+      rgba[i]     = FONT_COLOR_GET_RED(color)   / 255.0f;
+      rgba[i + 1] = FONT_COLOR_GET_GREEN(color) / 255.0f;
+      rgba[i + 2] = FONT_COLOR_GET_BLUE(color)  / 255.0f;
+      rgba[i + 3] = alpha * 0.25f;
+   }
+   if (input_travel)
+   {
+      unsigned pos = travel.marker;
+      bool zone = menu_setting_is_deadzone(entry->enum_idx);
+      menu_input_meter_track(entry, x, y, width, MAX(6u, 5 * h), pos, thumb);
+      if (entry->enum_idx == MENU_ENUM_LABEL_INPUT_BUTTON_AXIS_THRESHOLD)
+      {
+         struct grid_gpu_ctx ctx;
+         ctx.disp = disp;
+         ctx.userdata = userdata;
+         ctx.font = NULL;
+         menu_axis_threshold_draw(&ctx, dims, x, y, width, pos, thumb, h,
+               (color >> 8) | (color << 24), grid_gpu_rect);
+         return;
+      }
+      gfx_display_draw_quad(disp, userdata, dims, x, y,
+            VIDEO_SCALE_PACK(width, h), dims, rgba, NULL);
+      gfx_display_set_alpha(rgba, alpha);
+      if (zone || entry->enum_idx == MENU_ENUM_LABEL_INPUT_ANALOG_SENSITIVITY)
+      {
+         struct grid_gpu_ctx ctx;
+         ctx.disp = disp;
+         ctx.userdata = userdata;
+         ctx.font = NULL;
+         if (!zone)
+         {
+            menu_sensitivity_draw(&travel, &ctx, dims, x, y, width, thumb, h,
+                  (color >> 8) | (color << 24), grid_gpu_rect);
+            return;
+         }
+         menu_deadzone_tick(entry->enum_idx, &travel, &ctx, dims, x, y, h,
+               (color >> 8) | (color << 24), grid_gpu_rect);
+      }
+      if (menu_setting_has_zero_center(entry->enum_idx))
+         gfx_display_draw_quad(disp, userdata, dims, x + (int)((width - thumb) / 2),
+               y - (int)h, VIDEO_SCALE_PACK(h, 2 * h), dims, rgba, NULL);
+      if (travel.end > travel.start)
+      {
+         if (style == MENU_METER_SEGMENTS)
+         {
+            unsigned step = width / 12;
+            for (i = travel.start; i < travel.end; i += step)
+               gfx_display_draw_quad(disp, userdata, dims, x + (int)i, y,
+                     VIDEO_SCALE_PACK(MIN(step - h, travel.end - i), 2 * h), dims, rgba, NULL);
+         }
+         else
+            gfx_display_draw_quad(disp, userdata, dims, x + (int)travel.start,
+                  zone ? y - (int)h : y,
+                  VIDEO_SCALE_PACK(travel.end - travel.start, zone ? 3 * h : h), dims, rgba, NULL);
+      }
+      gfx_display_draw_quad(disp, userdata, dims, x + (int)pos,
+            y - (zone ? 3 : 1) * (int)h,
+            VIDEO_SCALE_PACK(thumb, (zone ? 7 : 3) * h), dims, rgba, NULL);
+      return;
+   }
+   if (choices)
+   {
+      for (i = 0; i < choices; i++)
+      {
+         unsigned left = width * i / choices;
+         unsigned step = width * (i + 1) / choices - left;
+         unsigned w = style == MENU_METER_THUMB ? step - MIN(2 * h, step / 2) :
+               style == MENU_METER_LINE && i == index ? step - h : MIN(step - h, 4 * h);
+         unsigned height = (i == index ? 7 : 3) * h;
+         gfx_display_set_alpha(rgba, i == index ? alpha : alpha * 0.5f);
+         gfx_display_draw_quad(disp, userdata, dims,
+               x + (int)(left + (step - w) / 2), y - (int)height / 2,
+               VIDEO_SCALE_PACK(w, height), dims, rgba, NULL);
+      }
+      return;
+   }
+   handle = menu_slider_track(entry, x, y, width, MAX(6u, 5 * h), fraction);
+   if (style == MENU_METER_SEGMENTS)
+   {
+      unsigned lit = menu_setting_meter_steps(entry, fraction, 12);
+      unsigned step = width / 12;
+      if (menu_setting_is_gain(entry))
+      {
+         gfx_display_set_alpha(rgba, alpha);
+         gfx_display_draw_quad(disp, userdata, dims, x + (int)(9 * step - h),
+               y - (int)(3 * h), VIDEO_SCALE_PACK(h, 2 * h), dims, rgba, NULL);
+      }
+      for (i = 0; i < 12; i++)
+      {
+         gfx_display_set_alpha(rgba, i < lit ? alpha : alpha * 0.25f);
+         gfx_display_draw_quad(disp, userdata, dims, x + (int)(i * step), y,
+               VIDEO_SCALE_PACK(step - h, 2 * h), dims, rgba, NULL);
+      }
+      if (handle >= 0)
+      {
+         gfx_display_set_alpha(rgba, alpha);
+         gfx_display_draw_quad(disp, userdata, dims, x + handle, y + (int)(3 * h),
+               VIDEO_SCALE_PACK(menu_slider_thumb_width(width), h), dims, rgba, NULL);
+      }
+      return;
+   }
+   gfx_display_draw_quad(disp, userdata, dims, x, y,
+         VIDEO_SCALE_PACK(width, h), dims, rgba, NULL);
+   gfx_display_set_alpha(rgba, alpha);
+   if (fill)
+      gfx_display_draw_quad(disp, userdata, dims, x, y - (int)h,
+            VIDEO_SCALE_PACK(fill, 3 * h), dims, rgba, NULL);
+   if (menu_setting_is_gain(entry))
+      gfx_display_draw_quad(disp, userdata, dims, x + (int)(width * 3 / 4 - h),
+            y - (int)(4 * h), VIDEO_SCALE_PACK(2 * h, 2 * h), dims, rgba, NULL);
+   if (handle >= 0)
+      gfx_display_draw_quad(disp, userdata, dims, x + handle, y - (int)(2 * h),
+            VIDEO_SCALE_PACK(menu_slider_thumb_width(width), 6 * h), dims, rgba, NULL);
+}
+
+#include "menu_settings_search.inc"
+
 bool menu_driver_search_filter_enabled(const char *label, unsigned type)
 {
    bool filter_enabled = false;
 
    /* > Check for playlists */
-   filter_enabled =    (type == MENU_SETTING_HORIZONTAL_MENU)
+   filter_enabled =    menu_settings_search_enabled(label)
+                    || (type == MENU_SETTING_HORIZONTAL_MENU)
                     || (type == MENU_HISTORY_TAB)
                     || (type == MENU_FAVORITES_TAB)
                     || (type == MENU_IMAGES_TAB)
@@ -3781,6 +9383,7 @@ bool menu_driver_search_filter_enabled(const char *label, unsigned type)
                        || string_is_equal(label, MENU_ENUM_LABEL_VIDEO_SHADER_PRESET_PREPEND_STR)
                        || string_is_equal(label, MENU_ENUM_LABEL_VIDEO_SHADER_PRESET_APPEND_STR)
                        || string_is_equal(label, MENU_ENUM_LABEL_VIDEO_SHADER_PASS_STR)
+                       || string_is_equal(label, MENU_ENUM_LABEL_DEFERRED_VIDEO_SCREEN_SHADER_LIST_STR)
                        /* > Cheat files */
                        || string_is_equal(label, MENU_ENUM_LABEL_CHEAT_FILE_LOAD_STR)
                        || string_is_equal(label, MENU_ENUM_LABEL_CHEAT_FILE_LOAD_APPEND_STR)
@@ -3802,14 +9405,16 @@ static void menu_input_key_bind_poll_bind_state(
    unsigned b;
    bool state_inited                       = input_driver_has_device_state();
    unsigned port                           = state->port;
-   struct menu_bind_state_port *ports;
+   struct menu_bind_state_frame *frame;
 
    /* last frame's stays as it is, to be compared with */
    state->now                              = !state->now;
-   ports                                   = state->state[state->now];
+   frame                                   = &state->state[state->now];
+   frame->mouse_buttons                    = 0;
+   memset(frame->keys, 0, sizeof(frame->keys));
    for (b = 0; b < MAX_USERS; b++)
       if (b == port || ((state->listen >> b) & 1))
-         memset(&ports[b], 0, sizeof(ports[b]));
+         memset(&frame->ports[b], 0, sizeof(frame->ports[b]));
 
    if (state_inited)
    {
@@ -3827,26 +9432,26 @@ static void menu_input_key_bind_poll_bind_state(
                   joy_idx,
                   state->user,
                   RETRO_DEVICE_MOUSE, 0, b))
-            BIT32_SET(ports[port].mouse_buttons, b);
+            BIT32_SET(frame->mouse_buttons, b);
       }
 
-      input_driver_bind_capture_keys(joy_idx, ports[port].keys);
+      input_driver_bind_capture_keys(joy_idx, frame->keys);
    }
 
    state->skip                = timed_out;
 
    /* the controller itself: polled, then read as it has it */
    input_driver_capture_pad(port, true,
-         &ports[port].buttons, MENU_MAX_BUTTONS,
-         ports[port].axes,    MENU_MAX_AXES,
-         ports[port].hats,    MENU_MAX_HATS);
+         &frame->ports[port].buttons, MENU_MAX_BUTTONS,
+         frame->ports[port].axes,    MENU_MAX_AXES,
+         frame->ports[port].hats,    MENU_MAX_HATS);
    /* and for a hotkey, the controllers sharing its core port */
    for (b = 0; b < MAX_USERS; b++)
       if (b != port && ((state->listen >> b) & 1))
          input_driver_capture_pad(b, false,
-               &ports[b].buttons, MENU_MAX_BUTTONS,
-               ports[b].axes,    MENU_MAX_AXES,
-               ports[b].hats,    MENU_MAX_HATS);
+               &frame->ports[b].buttons, MENU_MAX_BUTTONS,
+               frame->ports[b].axes,    MENU_MAX_AXES,
+               frame->ports[b].hats,    MENU_MAX_HATS);
 }
 
 MENU_NOINLINE static int menu_dialog_iterate(
@@ -4330,33 +9935,8 @@ void menu_display_common_image_upload(void *data, void *user_data, unsigned type
    free(user_data);
 }
 
-static enum menu_driver_id_type menu_driver_set_id(
-      const char *driver_name)
-{
-   if (driver_name && *driver_name)
-   {
-#ifdef HAVE_RGUI
-      if (!strcmp(driver_name, "rgui"))
-         return MENU_DRIVER_ID_RGUI;
-#endif
-#ifdef HAVE_OZONE
-      if (!strcmp(driver_name, "ozone"))
-         return MENU_DRIVER_ID_OZONE;
-#endif
-#ifdef HAVE_MATERIALUI
-      if (!strcmp(driver_name, "glui"))
-         return MENU_DRIVER_ID_GLUI;
-#endif
-#ifdef HAVE_XMB
-      if (!strcmp(driver_name, "xmb"))
-         return MENU_DRIVER_ID_XMB;
-#endif
-   }
-   return MENU_DRIVER_ID_UNKNOWN;
-}
-
 static bool menu_entries_search_push(const char *search_term,
-      size_t selection)
+      size_t selection, bool settings_scope)
 {
    size_t i;
    char *slot;
@@ -4372,7 +9952,7 @@ static bool menu_entries_search_push(const char *search_term,
    /* The term is clipped straight into the next free slot, and only
     * counted if no existing term matches it as clipped */
    slot = search->terms[search->size];
-   strlcpy(slot, search_term, sizeof(search->terms[search->size]));
+   menu_search_set_term(search, search->size, search_term);
 
    for (i = 0; i < search->size; i++)
    {
@@ -4383,6 +9963,7 @@ static bool menu_entries_search_push(const char *search_term,
       }
    }
 
+   search->settings_scope = settings_scope;
    search->selection[search->size] = selection;
    search->size++;
 
@@ -4419,45 +10000,21 @@ menu_search_terms_t *menu_entries_search_get_terms(void)
    return search;
 }
 
+void menu_entries_search_append_terms_len(char *s, size_t len, size_t used)
+{
+   menu_search_terms_t *search = menu_entries_search_get_terms_internal();
+   if (search && search->size && s && used < len)
+      menu_search_append_terms(s, len, used, search);
+}
+
 void menu_entries_search_append_terms_string(char *s, size_t len)
 {
    menu_search_terms_t *search = menu_entries_search_get_terms_internal();
-
-   if (    search
-       && (search->size > 0)
-       && s)
+   if (search && search->size && s)
    {
-      size_t i;
-      size_t _len = strlen(s);
-
-      /* If buffer is already 'full', nothing
-       * further can be added */
-      if (_len >= len)
-         return;
-
-      for (i = 0; i < search->size; i++)
-      {
-         /* strlcpy() reports the length it was handed rather than the
-          * length it wrote, so an append that truncates would carry
-          * _len past len and leave the next len - _len wrapping to a
-          * very large size_t. Eight terms of MENU_SEARCH_FILTER_MAX_LENGTH
-          * do not fit a title, so this is reached by typing. */
-         size_t tlen = strlen(search->terms[i]);
-
-         if (_len + 3 >= len)
-            break;
-
-         _len += strlcpy_lit(s + _len, " > ", len - _len);
-
-         if (_len + tlen >= len)
-         {
-            strlcpy(s + _len, search->terms[i], len - _len);
-            break;
-         }
-
-         memcpy(s + _len, search->terms[i], tlen + 1);
-         _len += tlen;
-      }
+      size_t used = strlen(s);
+      if (used < len)
+         menu_search_append_terms(s, len, used, search);
    }
 }
 
@@ -4594,11 +10151,12 @@ static void menu_input_search_cb(void *userdata, const char *str)
    /* Do not apply search filter if string
     * consists of a single Latin alphabet
     * character */
-   if ( ((str[1] != '\0') || (!ISALPHA(str[0])))
+   if ( ((str[1] != '\0') || (!ISALPHA(str[0])) || menu_settings_search_enabled(label))
        && menu_driver_search_filter_enabled(label, type))
    {
       /* Add search term */
-      if (menu_entries_search_push(str, menu_st->selection_ptr))
+      if (menu_entries_search_push(str, menu_st->selection_ptr,
+               menu_settings_search_enabled(label)))
       {
          /* Reset navigation pointer */
          menu_st->selection_ptr     = 0;
@@ -4630,6 +10188,16 @@ end:
 int menu_entry_action(menu_entry_t *entry, size_t i, enum menu_action action)
 {
    struct menu_state *menu_st     = &menu_driver_state;
+   if (menu_tiles_action(action))
+      return 0;
+   /* A filtered archive can have no rows at all. Back still belongs
+    * to the browser even when there is no entry callback to invoke. */
+   if (action == MENU_ACTION_CANCEL)
+   {
+      file_list_t *list = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
+      if (list && list->browser_status && !list->size)
+         return generic_menu_entry_action(menu_st->userdata, entry, i, action);
+   }
    if (     menu_st->driver_ctx
          && menu_st->driver_ctx->entry_action)
       return menu_st->driver_ctx->entry_action(
@@ -4651,6 +10219,473 @@ static struct item_file *menu_entry_drag_drop_item(size_t i,
          || !selection_buf->list[i].actiondata)
       return NULL;
    return &selection_buf->list[i];
+}
+
+/* Snapshot the single path before opening a browser or loading a core:
+ * native clipboard storage is only borrowed for the read callback. */
+static bool menu_clipboard_path(const char *text, size_t len, void *userdata)
+{
+   char *path = (char*)userdata;
+   while (len && (text[len - 1] == '\n' || text[len - 1] == '\r'))
+      len--;
+   /* Explorer's Copy as path surrounds the filename with quotes. */
+   if (len >= 2 && text[0] == '"' && text[len - 1] == '"')
+   {
+      text++;
+      len -= 2;
+   }
+   if (!len || len >= PATH_MAX_LENGTH ||
+         memchr(text, '\r', len) || memchr(text, '\n', len))
+      return false;
+   memcpy(path, text, len);
+   path[len] = '\0';
+   return true;
+}
+
+bool menu_driver_read_clipboard_path(char *path)
+{
+   return frontend_clipboard_read_text(menu_clipboard_path, path);
+}
+
+bool menu_directory_settings_active(void)
+{
+   struct menu_state *menu = &menu_driver_state;
+   file_list_t *stack = menu->entries.list ? MENU_LIST_GET(menu->entries.list, 0) : NULL;
+   const char *label;
+   if (!stack || !stack->size)
+      return false;
+   label = stack->list[stack->size - 1].label;
+   return string_is_equal(label, MENU_ENUM_LABEL_DIRECTORY_SETTINGS_STR)
+       || string_is_equal(label, MENU_ENUM_LABEL_DEFERRED_DIRECTORY_SETTINGS_LIST_STR);
+}
+
+/* Match the file filters of the corresponding Settings browsers. */
+static const char *menu_setting_file_extension(const rarch_setting_t *setting)
+{
+   if (!setting || setting->type != ST_PATH)
+      return NULL;
+   switch (setting->enum_idx)
+   {
+      case MENU_ENUM_LABEL_MENU_WALLPAPER:
+         return "png";
+      case MENU_ENUM_LABEL_VIDEO_FONT_PATH:
+      case MENU_ENUM_LABEL_XMB_FONT:
+      case MENU_ENUM_LABEL_OZONE_FONT:
+         return "ttf";
+      default:
+         return NULL;
+   }
+}
+
+bool menu_path_setting_supported(const rarch_setting_t *setting)
+{
+   return setting && (setting->browser_selection_type == ST_DIR
+         || menu_setting_file_extension(setting));
+}
+
+int menu_path_setting_apply(rarch_setting_t *setting)
+{
+   settings_redraw = true;
+   if (setting->enum_idx == MENU_ENUM_LABEL_MENU_WALLPAPER)
+   {
+      menu_apply_wallpaper_path(setting->value.target.string);
+      return 0;
+   }
+   return menu_setting_generic(setting, 0, false);
+}
+
+static rarch_setting_t *menu_selected_path_setting(void)
+{
+   struct menu_state *menu = &menu_driver_state;
+   file_list_t *list;
+   menu_file_list_cbs_t *cbs;
+   if (!(menu->flags & MENU_ST_FLAG_ALIVE) || !menu->entries.list
+         || menu_input_dialog_get_display_kb())
+      return NULL;
+   list = MENU_LIST_GET_SELECTION(menu->entries.list, 0);
+   if (!list || menu->selection_ptr >= list->size)
+      return NULL;
+   cbs = (menu_file_list_cbs_t*)list->list[menu->selection_ptr].actiondata;
+   if (!cbs || !cbs->action_drop || !menu_path_setting_supported(cbs->setting)
+         || !cbs->setting->value.target.string)
+      return NULL;
+   if (cbs->setting->type == ST_DIR)
+      return menu_directory_settings_active() ? cbs->setting : NULL;
+   return cbs->setting->type == ST_PATH ? cbs->setting : NULL;
+}
+
+/* Validate before writing the permanent setting storage. The change
+ * handler runs only after the clipboard has released its native view. */
+bool menu_path_setting_store(rarch_setting_t *setting, const char *path)
+{
+   size_t len;
+   if (!setting || !setting->value.target.string || string_is_empty(path))
+      return false;
+   len = strlen(path);
+   if (len >= setting->size)
+      return false;
+   if (setting->browser_selection_type == ST_DIR)
+   {
+      if (!path_is_directory(path))
+         return false;
+   }
+   else
+   {
+      const char *ext = menu_setting_file_extension(setting);
+      if (!ext || !string_is_equal_noncase(path_get_extension(path), ext)
+            || !path_is_valid(path) || path_is_directory(path))
+         return false;
+   }
+   memcpy(setting->value.target.string, path, len + 1);
+   return true;
+}
+
+static bool menu_path_setting_text(const char *text, size_t len, void *userdata)
+{
+   rarch_setting_t *setting = (rarch_setting_t*)userdata;
+   if (menu_selected_path_setting() != setting || !len || len >= PATH_MAX_LENGTH ||
+         memchr(text, 0, len))
+      return false;
+   if (text[0] == '"' || memchr(text, '\n', len) || memchr(text, '\r', len))
+   {
+      char path[PATH_MAX_LENGTH];
+      return menu_clipboard_path(text, len, path) && menu_path_setting_store(setting, path);
+   }
+   return menu_path_setting_store(setting, text);
+}
+
+#ifdef HAVE_RPNG
+static bool menu_wallpaper_paste(rarch_setting_t *setting);
+#endif
+
+bool menu_path_clipboard_shortcut(bool paste)
+{
+   rarch_setting_t *setting = menu_selected_path_setting();
+   const char *message;
+   if (!setting)
+      return false;
+   if (paste)
+   {
+      bool directory = setting->type == ST_DIR;
+      char *file;
+      bool ok;
+#ifdef HAVE_RPNG
+      if (setting->enum_idx == MENU_ENUM_LABEL_MENU_WALLPAPER)
+         return menu_wallpaper_paste(setting);
+#endif
+      file = frontend_clipboard_get_file();
+      ok = file ? menu_selected_path_setting() == setting && menu_path_setting_store(setting, file)
+            : frontend_clipboard_read_text(menu_path_setting_text, setting);
+      free(file);
+      if (ok && menu_selected_path_setting() == setting)
+      {
+         menu_path_setting_apply(setting);
+         return true;
+      }
+      message = msg_hash_to_str(directory ? MENU_ENUM_LABEL_VALUE_DIRECTORY_NOT_FOUND
+            : MSG_FAILED_TO_LOAD);
+   }
+   else
+   {
+      const char *path = setting->value.target.string;
+      message = msg_hash_to_str(*path && frontend_clipboard_set_text(path)
+            ? MSG_TILES_PATH_COPIED : MSG_TILES_COPY_FAILED);
+   }
+   runloop_msg_queue_push(message, strlen(message), 1, 100, true, NULL,
+         MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
+   return true;
+}
+
+static struct item_file *menu_load_content_row(size_t i)
+{
+   struct menu_state *menu = &menu_driver_state;
+   file_list_t *list;
+   menu_file_list_cbs_t *cbs;
+   if (!(menu->flags & MENU_ST_FLAG_ALIVE) || !menu->entries.list ||
+         menu_input_dialog_get_display_kb())
+      return NULL;
+   list = MENU_LIST_GET_SELECTION(menu->entries.list, 0);
+   if (!list || i >= list->size)
+      return NULL;
+   cbs = (menu_file_list_cbs_t*)list->list[i].actiondata;
+   return cbs && cbs->enum_idx == MENU_ENUM_LABEL_LOAD_CONTENT_LIST
+         ? &list->list[i] : NULL;
+}
+
+static struct item_file *menu_selected_load_content(void)
+{
+   return menu_load_content_row(menu_driver_state.selection_ptr);
+}
+
+#if defined(HAVE_NETWORKING)
+static void menu_http_movie_deinit(void);
+static retro_task_t *menu_content_download;
+static size_t menu_content_download_row;
+static bool menu_content_download_viewer;
+
+static bool menu_content_url(const char *text, size_t len)
+{
+   return (len > 7 && string_starts_with_case_insensitive(text, "http://"))
+       || (len > 8 && string_starts_with_case_insensitive(text, "https://"));
+}
+
+static void menu_request_content_url(const char *url, bool viewer, size_t row);
+#endif
+
+static bool menu_paste_viewer_active(void)
+{
+   return (menu_driver_state.flags & MENU_ST_FLAG_ALIVE)
+         && !menu_input_dialog_get_display_kb() && menu_driver_fullscreen_viewer();
+}
+
+#ifdef HAVE_CLIPBOARD_IMAGE_WRITE
+/* Keep the owned decode only for an image with no backing file. */
+static struct texture_image viewer_image;
+
+void menu_driver_release_viewer_image(void)
+{
+   image_texture_free(&viewer_image);
+}
+#endif
+
+static void menu_open_image_texture(struct menu_state *menu, struct texture_image *texture)
+{
+#ifdef HAVE_NETWORKING
+   menu_content_download = NULL;
+#endif
+   if (!texture->pixels || !menu->driver_ctx || !menu->driver_ctx->environ_cb
+         || menu->driver_ctx->environ_cb(MENU_ENVIRON_OPEN_CLIPBOARD_IMAGE,
+               texture, menu->userdata) != 0)
+   {
+      const char *msg = msg_hash_to_str(MSG_FAILED_TO_LOAD_CONTENT);
+      runloop_msg_queue_push(msg, strlen(msg), 1, 180, true, NULL,
+            MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_ERROR);
+   }
+   else
+   {
+      menu->external_image_row = menu->selection_ptr + 1;
+#ifdef HAVE_CLIPBOARD_IMAGE_WRITE
+      image_texture_free(&viewer_image);
+      viewer_image = *texture;
+      memset(texture, 0, sizeof(*texture));
+#endif
+   }
+}
+
+static void menu_open_image_file(struct menu_state *menu, const char *path)
+{
+   struct texture_image image = {0};
+   if (path_is_media_type(path) != RARCH_CONTENT_IMAGE)
+      return;
+   image_texture_load(&image, path);
+   menu_open_image_texture(menu, &image);
+   image_texture_free(&image);
+}
+
+bool menu_driver_copy_viewer_image(void)
+{
+#ifdef HAVE_CLIPBOARD_IMAGE_WRITE
+   struct menu_state *menu = &menu_driver_state;
+   if (menu_paste_viewer_active())
+   {
+      menu->driver_ctx->environ_cb(MENU_ENVIRON_COPY_VIEWER_IMAGE,
+            &viewer_image, menu->userdata);
+      return true;
+   }
+#endif
+   return false;
+}
+
+#ifdef HAVE_AUDIOMIXER
+static void menu_mixer_load_failed(void)
+{
+   const char *msg = msg_hash_to_str(MSG_FAILED_TO_LOAD);
+   runloop_msg_queue_push(msg, strlen(msg), 1, 180, true, NULL,
+         MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_ERROR);
+}
+
+#ifdef HAVE_NETWORKING
+static retro_task_t *menu_mixer_downloads[AUDIO_MIXER_MAX_STREAMS];
+
+static void menu_mixer_downloaded(retro_task_t *task, void *data,
+      void *userdata, const char *error)
+{
+   audio_mixer_stream_params_t *params = (audio_mixer_stream_params_t*)userdata;
+   http_transfer_data_t *response = (http_transfer_data_t*)data;
+   unsigned slot = params->slot_selection_idx;
+   if (menu_mixer_downloads[slot] == task)
+   {
+      bool ok = false;
+      menu_mixer_downloads[slot] = NULL;
+      if (!error && response && response->status >= 200 && response->status < 300
+            && response->data && response->len)
+      {
+         params->buf = response->data;
+         params->bufsize = response->len;
+         ok = audio_driver_mixer_add_stream(params);
+      }
+      if (!ok)
+         menu_mixer_load_failed();
+   }
+   free(params->basename);
+   free(params);
+}
+#endif
+
+bool menu_mixer_load_slot(unsigned slot, const char *source)
+{
+   if (slot >= AUDIO_MIXER_MAX_STREAMS || string_is_empty(source))
+      return false;
+#ifdef HAVE_NETWORKING
+   if (menu_content_url(source, strlen(source)))
+   {
+      char path[PATH_MAX_LENGTH];
+      size_t len = strcspn(source, "?#");
+      audio_mixer_stream_params_t *params;
+      enum audio_mixer_type type;
+      retro_task_t *task;
+      if (len >= sizeof(path))
+         goto failed;
+      memcpy(path, source, len);
+      path[len] = 0;
+      type = audio_driver_mixer_type_for_extension(path_get_extension(path));
+      if (type == AUDIO_MIXER_TYPE_NONE)
+         goto failed;
+      params = (audio_mixer_stream_params_t*)calloc(1, sizeof(*params));
+      if (!params)
+         goto failed;
+      params->basename = strdup(path_basename_nocompression(path));
+      params->volume = 1.0f;
+      params->slot_selection_type = AUDIO_MIXER_SLOT_SELECTION_MANUAL;
+      params->slot_selection_idx = slot;
+      params->stream_type = AUDIO_STREAM_TYPE_USER;
+      params->state = AUDIO_STREAM_STATE_STOPPED;
+      params->type = type;
+      task = params->basename ? (retro_task_t*)task_push_http_transfer(
+            source, true, NULL, menu_mixer_downloaded, params) : NULL;
+      if (!task)
+      {
+         free(params->basename);
+         free(params);
+         goto failed;
+      }
+      menu_mixer_downloads[slot] = task;
+      return true;
+   }
+#endif
+   if (audio_driver_mixer_extension_supported(path_get_extension(source))
+         && path_is_valid(source) && !path_is_directory(source)
+         && task_push_audio_mixer_load(source, NULL, NULL, false,
+               AUDIO_MIXER_SLOT_SELECTION_MANUAL, slot))
+   {
+#ifdef HAVE_NETWORKING
+      menu_mixer_downloads[slot] = NULL;
+#endif
+      return true;
+   }
+failed:
+   menu_mixer_load_failed();
+   return false;
+}
+
+static unsigned menu_selected_mixer_slot(void)
+{
+   struct menu_state *menu = &menu_driver_state;
+   file_list_t *list;
+   if (!(menu->flags & MENU_ST_FLAG_ALIVE) || !menu->entries.list
+         || menu_input_dialog_get_display_kb())
+      return AUDIO_MIXER_MAX_STREAMS;
+   list = MENU_LIST_GET_SELECTION(menu->entries.list, 0);
+   if (!list || menu->selection_ptr >= list->size)
+      return AUDIO_MIXER_MAX_STREAMS;
+   return list->list[menu->selection_ptr].type - MENU_SETTINGS_AUDIO_MIXER_STREAM_BEGIN;
+}
+#endif
+
+bool menu_driver_paste_load_content(void)
+{
+   char path[PATH_MAX_LENGTH];
+   struct item_file *item;
+   size_t idx;
+   bool file_reference = false;
+   bool viewer = menu_paste_viewer_active();
+
+#ifdef HAVE_AUDIOMIXER
+   unsigned slot = menu_selected_mixer_slot();
+   if (!viewer && slot < AUDIO_MIXER_MAX_STREAMS)
+   {
+      char *file = frontend_clipboard_get_file();
+      if ((file || menu_driver_read_clipboard_path(path))
+            && slot == menu_selected_mixer_slot())
+         menu_mixer_load_slot(slot, file ? file : path);
+      free(file);
+      return true;
+   }
+#endif
+   if (!viewer && !menu_selected_load_content())
+      return false;
+   {
+      char *file = frontend_clipboard_get_file();
+      if (file)
+      {
+         size_t len = strlcpy(path, file, sizeof(path));
+         file_reference = true;
+         free(file);
+         if (!len || len >= sizeof(path))
+            return true;
+      }
+      else
+      {
+         struct clipboard_image image = {0};
+         if (frontend_clipboard_get_image(&image))
+         {
+            struct texture_image texture = {0};
+            texture.width  = image.width;
+            texture.height = image.height;
+            texture.pixels = image.pixels;
+            if (viewer ? menu_paste_viewer_active() : menu_selected_load_content() != NULL)
+            {
+               size_t i;
+               struct menu_state *menu = &menu_driver_state;
+               for (i = 0; i < (size_t)texture.width * texture.height; i++)
+                  texture.pixels[i] |= 0xff000000u;
+               menu_open_image_texture(menu, &texture);
+            }
+            image_texture_free(&texture);
+            return true;
+         }
+         if (!menu_driver_read_clipboard_path(path))
+            return true;
+      }
+   }
+   /* Some native clipboard readers pump events while awaiting a reply. */
+#ifdef HAVE_NETWORKING
+   if (menu_content_url(path, strlen(path)))
+   {
+      if (viewer ? menu_paste_viewer_active() : menu_selected_load_content() != NULL)
+         menu_request_content_url(path, viewer, menu_driver_state.selection_ptr);
+      return true;
+   }
+#endif
+   if (viewer)
+   {
+      if (menu_paste_viewer_active())
+         menu_open_image_file(&menu_driver_state, path);
+      return true;
+   }
+   if (!(item = menu_selected_load_content()))
+      return true;
+   idx = menu_driver_state.selection_ptr;
+   if (path_is_directory(path))
+   {
+      filebrowser_set_type(FILEBROWSER_SELECT_FILE);
+      generic_action_ok_displaylist_push(item->path, path, MENU_ENUM_LABEL_FAVORITES_STR,
+            FILE_TYPE_DIRECTORY, idx, item->entry_idx, ACTION_OK_DL_CONTENT_LIST);
+   }
+   else
+      menu_load_content_file(path, item->path, item->label, item->type,
+            idx, item->entry_idx, file_reference);
+   return true;
 }
 
 int menu_entry_drag(size_t i, const struct string_list *payload)
@@ -4684,26 +10719,441 @@ static retro_atomic_ptr_t menu_drop_pending;
 static retro_atomic_int_t menu_drop_accept;
 #endif
 
-bool menu_driver_drop(struct string_list *payload)
+static retro_atomic_int_t menu_osk_open;
+
+/* Platform drop handlers can run on a different thread. Only the
+ * packed RGB crosses threads, never a pointer into native text. */
+#define PICKER_DROP_READY 1
+#define PICKER_DROP_RGB   0x1000000
+static retro_atomic_int_t picker_drop;
+static bool picker_drop_screen;
+
+void menu_picker_drop_begin(void)
+{
+   picker_drop_screen = true;
+}
+
+bool menu_driver_accepts_drop_text(void)
+{
+   return retro_atomic_load_acquire_int(&menu_osk_open) != 0
+       || retro_atomic_load_acquire_int(&picker_drop) == PICKER_DROP_READY;
+}
+
+static void menu_picker_drop_poll(void)
+{
+   int state;
+   if (!picker_drop_screen)
+      return;
+   state = retro_atomic_load_acquire_int(&picker_drop);
+   picker_drop_screen = menu_picker_active();
+   if (!picker_drop_screen || color_grid.draft || picker_tracks.row
+         || menu_input_dialog_get_display_kb())
+   {
+      if (state)
+         retro_atomic_store_release_int(&picker_drop, 0);
+      return;
+   }
+   if (!state)
+      retro_atomic_store_release_int(&picker_drop, PICKER_DROP_READY);
+   else if ((state & PICKER_DROP_RGB)
+         && retro_atomic_cas_int(&picker_drop, state, PICKER_DROP_READY))
+   {
+      menu_picker_stage_rgb((unsigned)state);
+      settings_redraw = true;
+   }
+}
+
+bool menu_drop_hits_thumbnail(const struct menu_file_drop *drop,
+      gfx_thumbnail_t *thumb, float x, float y, unsigned box,
+      enum gfx_thumbnail_alignment alignment)
+{
+   float dw, dh;
+   if (thumb->status == GFX_THUMBNAIL_STATUS_MISSING)
+      return drop->x >= x && drop->x < x + VIDEO_SCALE_W(box)
+            && drop->y >= y && drop->y < y + VIDEO_SCALE_H(box);
+   if (!box || thumb->status != GFX_THUMBNAIL_STATUS_AVAILABLE || thumb->alpha <= 0.0f)
+      return false;
+   gfx_thumbnail_get_draw_dimensions(thumb, box, 1.0f, &dw, &dh);
+   x += (VIDEO_SCALE_W(box) - dw) * 0.5f;
+   if (alignment == GFX_THUMBNAIL_ALIGN_CENTRE)
+      y += (VIDEO_SCALE_H(box) - dh) * 0.5f;
+   else if (alignment == GFX_THUMBNAIL_ALIGN_BOTTOM)
+      y += VIDEO_SCALE_H(box) - dh;
+   return drop->x >= x && drop->x < x + dw && drop->y >= y && drop->y < y + dh;
+}
+
+#if defined(HAVE_RPNG) || defined(HAVE_IMAGEVIEWER) || defined(HAVE_NETWORKING)
+static enum image_type_enum menu_drop_image_type(const char *src, size_t len)
+{
+   if (len >= 8 && !memcmp(src, "\x89PNG\r\n\x1a\n", 8))
+      return IMAGE_TYPE_PNG;
+   if (len >= 3 && !memcmp(src, "\xff\xd8\xff", 3))
+      return IMAGE_TYPE_JPEG;
+   if (len >= 12 && !memcmp(src, "RIFF", 4) && !memcmp(src + 8, "WEBP", 4))
+      return IMAGE_TYPE_WEBP;
+   if (len >= 14 && !memcmp(src, "BM", 2))
+      return IMAGE_TYPE_BMP;
+   if (len >= 6 && (!memcmp(src, "GIF89a", 6) || !memcmp(src, "GIF87a", 6)))
+      return IMAGE_TYPE_GIF;
+   return IMAGE_TYPE_NONE;
+}
+#endif
+
+#ifdef HAVE_RPNG
+static bool menu_write_dropped_image(const char *dst, enum image_type_enum type,
+      const void *bytes, size_t len)
+{
+   char temp[PATH_MAX_LENGTH];
+   struct texture_image image = {0};
+   image_texture_request_t request = {0};
+   bool ok = false;
+
+   if (len > 0 && image_texture_load_buffer_request(&image, type, bytes,
+            (size_t)len, &request, NULL, NULL) && image.pixels)
+   {
+      fill_pathname_basedir(temp, dst, sizeof(temp));
+      if (!path_is_directory(temp) && !path_mkdir(temp))
+         goto end;
+      if (type == IMAGE_TYPE_PNG)
+         ok = filestream_write_file_atomic(dst, bytes, len);
+      else if (filestream_atomic_temp_name(temp, sizeof(temp), dst))
+      {
+         ok = rpng_save_image_argb(temp, image.pixels, image.width,
+               image.height, image.width * sizeof(uint32_t));
+         ok = filestream_finish_atomic_temp(dst, temp, ok) == 0;
+      }
+   }
+end:
+   image_texture_free(&image);
+   return ok;
+}
+
+/* Keep imported wallpaper beside the configuration so it survives restarts. */
+static bool menu_wallpaper_destination(char *dst, size_t size)
+{
+   size_t used;
+   if (path_is_empty(RARCH_PATH_CONFIG))
+      return false;
+   used = fill_pathname_basedir(dst, path_get(RARCH_PATH_CONFIG), size);
+   return used < size && strlcpy(dst + used, "retroarch-imported-wallpaper.png",
+         size - used) < size - used;
+}
+
+static void menu_wallpaper_failed(void)
+{
+   const char *msg = msg_hash_to_str(MSG_FAILED_TO_LOAD);
+   runloop_msg_queue_push(msg, strlen(msg), 1, 180, true, NULL,
+         MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_ERROR);
+}
+
+static bool menu_wallpaper_bytes(const void *bytes, size_t len)
+{
+   char dst[PATH_MAX_LENGTH];
+   enum image_type_enum type = menu_drop_image_type((const char*)bytes, len);
+   if (type == IMAGE_TYPE_NONE || !menu_wallpaper_destination(dst, sizeof(dst))
+         || !menu_write_dropped_image(dst, type, bytes, len))
+      return false;
+   menu_apply_wallpaper_path(dst);
+   return true;
+}
+
+#ifdef HAVE_NETWORKING
+static retro_task_t *menu_wallpaper_download;
+
+static void menu_wallpaper_downloaded(retro_task_t *task, void *data,
+      void *userdata, const char *error)
+{
+   http_transfer_data_t *response = (http_transfer_data_t*)data;
+   if (task == menu_wallpaper_download)
+   {
+      menu_wallpaper_download = NULL;
+      if (string_is_equal((const char*)userdata, config_get_ptr()->paths.path_menu_wallpaper)
+            && (error || !response || response->status < 200 || response->status >= 300
+               || !response->data || !menu_wallpaper_bytes(response->data, response->len)))
+         menu_wallpaper_failed();
+   }
+   free(userdata);
+}
+#endif
+
+static bool menu_wallpaper_source(rarch_setting_t *setting, const char *source)
+{
+   void *bytes = NULL;
+   int64_t len = 0;
+   bool ok;
+#ifdef HAVE_NETWORKING
+   menu_wallpaper_download = NULL;
+   if (menu_content_url(source, strlen(source)))
+   {
+      char *previous = strdup(config_get_ptr()->paths.path_menu_wallpaper);
+      if (previous)
+      {
+         menu_wallpaper_download = (retro_task_t*)task_push_http_transfer(source,
+               true, NULL, menu_wallpaper_downloaded, previous);
+         if (!menu_wallpaper_download)
+            free(previous);
+      }
+      return menu_wallpaper_download != NULL;
+   }
+#endif
+   if (menu_path_setting_store(setting, source))
+   {
+      menu_path_setting_apply(setting);
+      return true;
+   }
+   if (path_is_media_type(source) != RARCH_CONTENT_IMAGE
+         || !filestream_read_file(source, &bytes, &len))
+      return false;
+   ok = len > 0 && menu_wallpaper_bytes(bytes, (size_t)len);
+   free(bytes);
+   return ok;
+}
+
+static bool menu_wallpaper_paste(rarch_setting_t *setting)
+{
+   char path[PATH_MAX_LENGTH];
+   char *file = frontend_clipboard_get_file();
+   bool ok = false;
+   if (file)
+   {
+      if (menu_selected_path_setting() == setting)
+         ok = menu_wallpaper_source(setting, file);
+      free(file);
+   }
+   else
+   {
+      struct clipboard_image image = {0};
+      if (frontend_clipboard_get_image(&image))
+      {
+         char temp[PATH_MAX_LENGTH];
+         if (menu_selected_path_setting() == setting
+               && menu_wallpaper_destination(path, sizeof(path))
+               && filestream_atomic_temp_name(temp, sizeof(temp), path))
+         {
+            size_t i;
+#ifdef HAVE_NETWORKING
+            menu_wallpaper_download = NULL;
+#endif
+            for (i = 0; i < (size_t)image.width * image.height; i++)
+               image.pixels[i] |= 0xff000000u;
+            ok = rpng_save_image_argb(temp, image.pixels, image.width,
+                  image.height, image.width * sizeof(uint32_t));
+            ok = filestream_finish_atomic_temp(path, temp, ok) == 0;
+            if (ok)
+               menu_apply_wallpaper_path(path);
+         }
+         free(image.pixels);
+      }
+      else
+      if (menu_driver_read_clipboard_path(path) && menu_selected_path_setting() == setting)
+         ok = menu_wallpaper_source(setting, path);
+   }
+   if (!ok)
+      menu_wallpaper_failed();
+   return true;
+}
+
+#ifdef HAVE_NETWORKING
+static void menu_thumbnail_url_loaded(retro_task_t *task, void *data,
+      void *userdata, const char *error)
+{
+   http_transfer_data_t *response = (http_transfer_data_t*)data;
+   struct menu_state *menu = menu_state_get_ptr();
+   bool ok = false;
+   if (!error && response && response->status >= 200 && response->status < 300
+         && response->data && response->len && response->len <= 64u * 1024u * 1024u)
+   {
+      enum image_type_enum type = menu_drop_image_type(response->data, response->len);
+      if (type != IMAGE_TYPE_NONE)
+         ok = menu_write_dropped_image((const char*)userdata, type,
+               response->data, response->len);
+   }
+   free(userdata);
+   if (ok && (menu->flags & MENU_ST_FLAG_ALIVE) && menu->driver_ctx
+         && menu->driver_ctx->refresh_thumbnail_image)
+      menu->driver_ctx->refresh_thumbnail_image(menu->userdata,
+            menu->selection_ptr, MENU_THUMBNAIL_REFRESH_CONTENT);
+   if (!ok)
+   {
+      const char *msg = msg_hash_to_str(MSG_FAILED_TO_LOAD_CONTENT);
+      runloop_msg_queue_push(msg, strlen(msg), 1, 180, true, NULL,
+            MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_ERROR);
+   }
+}
+#endif
+#endif
+
+/* Only a repository artwork path may be replaced. A driver's preview
+ * may also display the content itself, a savestate or a camera frame. */
+bool menu_thumbnail_replace(const struct menu_file_drop *drop, const char *shown,
+      const gfx_thumbnail_path_data_t *entry)
+{
+#ifdef HAVE_RPNG
+   const char *root = config_get_ptr()->paths.directory_thumbnails;
+   char dst[PATH_MAX_LENGTH], relative[PATH_MAX_LENGTH];
+   char *system_end, *type_end;
+   enum image_type_enum type;
+   const char *src;
+   void *bytes = NULL;
+   int64_t len = 0;
+   bool ok;
+
+   if (!shown || !*shown || !*root || drop->files.size != 1 || !entry
+         || !entry->content_img[0] || strpbrk(entry->content_img, "/\\")
+         || string_is_equal(shown, entry->content_path)
+         || image_texture_get_type(entry->content_img) != IMAGE_TYPE_PNG)
+      return false;
+   {
+      size_t used = fill_pathname_basedir(dst, shown, sizeof(dst));
+      size_t n = strlen(root);
+      if (used >= sizeof(dst) || strlcpy(dst + used, entry->content_img,
+               sizeof(dst) - used) >= sizeof(dst) - used)
+         return false;
+      while (n && PATH_CHAR_IS_SLASH(root[n-1]))
+         n--;
+      if (strncmp(root, dst, n) || !PATH_CHAR_IS_SLASH(dst[n])
+            || strlcpy(relative, dst + n + 1, sizeof(relative)) >= sizeof(relative))
+         return false;
+   }
+   system_end = strpbrk(relative, "/\\");
+   if (!system_end || system_end == relative)
+      return false;
+   *system_end++ = 0;
+   type_end = strpbrk(system_end, "/\\");
+   if (!type_end || !type_end[1] || strpbrk(type_end + 1, "/\\")
+         || string_is_equal(relative, "..") || string_is_equal(relative, "."))
+      return false;
+   *type_end = 0;
+   if (!string_is_equal(system_end, "Named_Boxarts")
+         && !string_is_equal(system_end, "Named_Snaps")
+         && !string_is_equal(system_end, "Named_Titles"))
+      return false;
+   src = drop->files.elems[0].data;
+#ifdef HAVE_NETWORKING
+   if (drop->url)
+   {
+      char *target = strdup(dst);
+      if (!target || !task_push_http_transfer(src, true, NULL,
+               menu_thumbnail_url_loaded, target))
+         free(target);
+      /* The completion callback refreshes the menu after the write. */
+      return false;
+   }
+#endif
+   if (drop->image_size)
+   {
+      len = drop->image_size;
+      bytes = drop->files.elems[0].data;
+      type = menu_drop_image_type(src, drop->image_size);
+      if (type == IMAGE_TYPE_NONE)
+         return false;
+   }
+   else
+   {
+      type = image_texture_get_type(src);
+      if (type == IMAGE_TYPE_NONE || type == IMAGE_TYPE_PDF || image_type_is_movie(type)
+            || !filestream_read_file(src, &bytes, &len))
+         return false;
+   }
+   ok = menu_write_dropped_image(dst, type, bytes, len);
+   if (!drop->image_size)
+      free(bytes);
+   return ok;
+#else
+   return false;
+#endif
+}
+
+struct string_list *menu_driver_drop_new(int x, int y)
+{
+   struct menu_file_drop *drop = (struct menu_file_drop*)calloc(1, sizeof(*drop));
+   if (!drop)
+      return NULL;
+   if (!string_list_initialize(&drop->files))
+   {
+      free(drop);
+      return NULL;
+   }
+   drop->x = x;
+   drop->y = y;
+   return &drop->files;
+}
+
+bool menu_driver_drop(struct string_list *files)
 {
 #ifdef RETRO_ATOMIC_HAS_PTR
-   if (     payload
-         && payload->size
-         && retro_atomic_load_acquire_int(&menu_drop_accept))
+   if (files && files->size && retro_atomic_load_acquire_int(&menu_drop_accept))
    {
       string_list_free((struct string_list*)
-            retro_atomic_exchange_ptr(&menu_drop_pending, payload));
+            retro_atomic_exchange_ptr(&menu_drop_pending, files));
       return true;
    }
 #endif
-   string_list_free(payload);
+   string_list_free(files);
    return false;
 }
 
-bool menu_driver_drop_uri_list(char *list)
+bool menu_driver_drop_image(const void *data, size_t size, int x, int y)
+{
+   struct string_list *files;
+   union string_list_elem_attr attr = {0};
+   if (!data || !size || size > 64u * 1024u * 1024u || x < 0 || y < 0)
+      return false;
+   files = menu_driver_drop_new(x, y);
+   if (!files)
+      return false;
+   if (!string_list_append_n(files, (const char*)data, size, attr))
+   {
+      string_list_free(files);
+      return false;
+   }
+   ((struct menu_file_drop*)files)->image_size = size;
+   return menu_driver_drop(files);
+}
+
+bool menu_driver_drop_text(const char *text, size_t len, int x, int y)
+{
+   struct string_list *list;
+   union string_list_elem_attr attr = {0};
+   bool osk = retro_atomic_load_acquire_int(&menu_osk_open) != 0;
+   if (!len)
+      return false;
+#ifdef HAVE_NETWORKING
+   if (!osk && menu_content_url(text, len))
+   {
+      while (len && (text[len - 1] == '\n' || text[len - 1] == '\r'))
+         len--;
+      if (memchr(text, 0, len) || memchr(text, '\r', len) || memchr(text, '\n', len))
+         return false;
+   }
+   else
+#endif
+   if (!osk)
+   {
+      unsigned rgb;
+      if (retro_atomic_load_acquire_int(&picker_drop) != PICKER_DROP_READY
+            || !menu_picker_parse_hex(text, len, &rgb))
+         return false;
+      return retro_atomic_cas_int(&picker_drop, PICKER_DROP_READY,
+            PICKER_DROP_RGB | (int)rgb);
+   }
+   list = menu_driver_drop_new(x, y);
+   if (!list)
+      return false;
+   if (!string_list_append_n(list, text, len, attr))
+   {
+      string_list_free(list);
+      return false;
+   }
+   ((struct menu_file_drop*)list)->text = osk;
+   ((struct menu_file_drop*)list)->url = !osk;
+   return menu_driver_drop(list);
+}
+
+bool menu_driver_drop_uri_list(char *list, int x, int y)
 {
    union string_list_elem_attr attr;
-   struct string_list *files = string_list_new();
+   struct string_list *files = menu_driver_drop_new(x, y);
    char *line                = list;
 
    if (!files)
@@ -4731,6 +11181,14 @@ bool menu_driver_drop_uri_list(char *list)
             return false;
          }
       }
+#ifdef HAVE_NETWORKING
+      else if (!files->size && menu_content_url(line, strlen(line)))
+      {
+         bool queued = menu_driver_drop_text(line, strlen(line), x, y);
+         string_list_free(files);
+         return queued;
+      }
+#endif
       line = next;
    }
    return menu_driver_drop(files);
@@ -4738,6 +11196,17 @@ bool menu_driver_drop_uri_list(char *list)
 
 static void menu_driver_drop_accept(bool accept)
 {
+   if (!accept)
+   {
+      retro_atomic_store_release_int(&picker_drop, 0);
+      menu_driver_state.external_image_row = 0;
+#ifdef HAVE_NETWORKING
+      menu_content_download = NULL;
+#endif
+#ifdef HAVE_CLIPBOARD_IMAGE_WRITE
+      image_texture_free(&viewer_image);
+#endif
+   }
 #ifdef RETRO_ATOMIC_HAS_PTR
    retro_atomic_store_release_int(&menu_drop_accept, accept ? 1 : 0);
    if (!accept)
@@ -4771,6 +11240,42 @@ bool menu_entries_append(
          type, directory_ptr, entry_idx, setting);
 }
 
+unsigned menu_entries_append_action(file_list_t *list,
+      enum msg_hash_enums value, const char *label, enum msg_hash_enums id)
+{
+   return menu_entries_append_internal(list, msg_hash_to_str(value), NULL,
+         label, id, MENU_SETTING_ACTION, 0, 0, NULL);
+}
+
+unsigned menu_entries_append_info(file_list_t *list, const char *path,
+      enum msg_hash_enums id, size_t entry_idx)
+{
+   return menu_entries_append_internal(list, path, NULL, "", id,
+         MENU_SETTINGS_CORE_INFO_NONE, 0, entry_idx, NULL);
+}
+
+/* Keep the option ID separate from its row. Skipped options and failed
+ * appends can leave the two at different indices. */
+unsigned menu_entries_append_dropdown(file_list_t *list,
+      const char *path, const char *label, enum msg_hash_enums id,
+      unsigned type, size_t directory_ptr, size_t entry_idx, bool selected)
+{
+   if (!menu_entries_append_internal(list, path, NULL, label,
+            id, type, directory_ptr, entry_idx, NULL))
+      return 0;
+
+   if (selected)
+   {
+      size_t index = list->size - 1;
+      menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)
+            list->list[index].actiondata;
+      if (cbs)
+         cbs->checked = true;
+      menu_driver_state.selection_ptr = index;
+   }
+   return 1;
+}
+
 bool menu_entries_append_owned(
       file_list_t *list,
       char *path,
@@ -4797,7 +11302,7 @@ static bool menu_entries_append_internal(
       rarch_setting_t *setting)
 {
    menu_ctx_list_t list_info;
-   size_t idx, lbl_len;
+   size_t idx;
    const char *menu_path       = NULL;
    menu_file_list_cbs_t *cbs   = NULL;
    struct menu_state  *menu_st = &menu_driver_state;
@@ -4805,6 +11310,10 @@ static bool menu_entries_append_internal(
 
    if (!list || !label)
       return false;
+
+   if (list == &settings_scan)
+      return (enum_idx != MSG_UNKNOWN || setting) &&
+            file_list_append(list, path, label, type, 0, (size_t)enum_idx);
 
    if (!(cbs = menu_cbs_alloc()))
       return false;
@@ -4870,26 +11379,7 @@ static bool menu_entries_append_internal(
    cbs->enum_idx                   = enum_idx;
    cbs->checked                    = false;
    cbs->setting                    = setting;
-   cbs->action_iterate             = NULL;
-   cbs->action_deferred_push       = NULL;
-   cbs->action_select              = NULL;
-   cbs->action_get_title           = NULL;
-   cbs->action_ok                  = NULL;
-   cbs->action_cancel              = NULL;
-   cbs->action_scan                = NULL;
-   cbs->action_start               = NULL;
-   cbs->action_drag                = NULL;
-   cbs->action_drop                = NULL;
-   cbs->action_info                = NULL;
-   cbs->action_left                = NULL;
-   cbs->action_right               = NULL;
-   cbs->action_label               = NULL;
-   cbs->action_sublabel            = NULL;
-   cbs->action_get_value           = NULL;
-
-   cbs->search                     = NULL;
-
-   list->list[idx].actiondata      = cbs;
+   cbs->data.search                = NULL;
 
    if (!cbs->setting && enum_idx != MSG_UNKNOWN)
    {
@@ -4901,11 +11391,10 @@ static bool menu_entries_append_internal(
          cbs->setting                 = menu_setting_find_enum(enum_idx);
    }
 
-   lbl_len  = strlen(label);
-
+   list->list[idx].actiondata      = cbs;
    menu_cbs_init(menu_st,
          menu_st->driver_ctx,
-         list, cbs, path, label, lbl_len, type, idx);
+         list, cbs, path, label, type, idx);
 
    return true;
 }
@@ -4915,7 +11404,6 @@ void menu_entries_prepend(file_list_t *list,
       enum msg_hash_enums enum_idx,
       unsigned type, size_t directory_ptr, size_t entry_idx)
 {
-   size_t lbl_len;
    menu_ctx_list_t list_info;
    size_t idx                  = 0;
    const char *menu_path       = NULL;
@@ -4961,32 +11449,13 @@ void menu_entries_prepend(file_list_t *list,
    cbs->enum_idx                   = enum_idx;
    cbs->checked                    = false;
    cbs->setting                    = menu_setting_find_enum(cbs->enum_idx);
-   cbs->action_iterate             = NULL;
-   cbs->action_deferred_push       = NULL;
-   cbs->action_select              = NULL;
-   cbs->action_get_title           = NULL;
-   cbs->action_ok                  = NULL;
-   cbs->action_cancel              = NULL;
-   cbs->action_scan                = NULL;
-   cbs->action_start               = NULL;
-   cbs->action_drag                = NULL;
-   cbs->action_drop                = NULL;
-   cbs->action_info                = NULL;
-   cbs->action_left                = NULL;
-   cbs->action_right               = NULL;
-   cbs->action_label               = NULL;
-   cbs->action_sublabel            = NULL;
-   cbs->action_get_value           = NULL;
-
-   cbs->search                     = NULL;
+   cbs->data.search                = NULL;
 
    list->list[idx].actiondata      = cbs;
 
-   lbl_len  = strlen(label);
-
    menu_cbs_init(menu_st,
          menu_st->driver_ctx,
-         list, cbs, path, label, lbl_len, type, idx);
+         list, cbs, path, label, type, idx);
 }
 
 void menu_entries_flush_stack(const char *needle, unsigned final_type)
@@ -5063,25 +11532,23 @@ bool menu_display_submit_wallpaper_file(struct gfx_surface *s,
       const char *path, bool supports_rgba)
 {
    image_texture_request_t req;
-   struct texture_image *img;
+   struct texture_image img = {0};
    unsigned cap = menu_display_wallpaper_cap();
    if (!cap)
       return gfx_surface_submit_file(s, path, supports_rgba);
    if (!s || !path || !*path)
       return false;
-   if (!(img = (struct texture_image*)calloc(1, sizeof(*img))))
-      return false;
    gfx_surface_image_request(&req, supports_rgba, GFX_SURFACE_REQ_COMPRESSED);
-   if (!image_texture_load_request_sink(img, path, &req, cap,
+   if (!image_texture_load_request_sink(&img, path, &req, cap,
             &image_texture_downscale_sink))
-   {
-      free(img);
       return false;
-   }
    /* The formats no decoder streams, reduced the ordinary way; one
     * already at its size is left as it is */
-   image_texture_scale(img, 0, cap);
-   return gfx_surface_submit_image(s, img);
+   image_texture_scale(&img, 0, cap);
+   if (gfx_surface_take_image(s, &img))
+      return true;
+   image_texture_free(&img);
+   return false;
 }
 
 void menu_display_handle_wallpaper_upload(
@@ -5111,7 +11578,10 @@ void menu_driver_frame(bool menu_is_alive, video_frame_info_t *video_info)
       }
 #endif
       p_disp->media_shader_active = video_info->media_shader_active;
+      if (!menu_st->driver_ctx->set_texture)
+         menu_picker_tracks_clear();
       menu_st->driver_ctx->frame(menu_st->userdata, video_info);
+      menu_tiles_button(video_info);
       /* Nothing the menu gathered may still be waiting when the frame
        * it belongs to is over */
       gfx_display_flush_batch(p_disp);
@@ -5153,6 +11623,11 @@ void menu_driver_frame(bool menu_is_alive, video_frame_info_t *video_info)
 void menu_driver_destroy(
       struct menu_state *menu_st)
 {
+   color_grid.draft = NULL;
+   color_grid.closing = false;
+   picker_tracks.row = 0;
+   picker_tracks.sliding = picker_tracks.released = false;
+   menu_picker_tracks_clear();
    menu_pointer_outside_press = false;
    if (!task_content_load_pending() || (menu_driver_media_startup_token() & 1))
       menu_driver_media_open(NULL);
@@ -5219,6 +11694,7 @@ static void menu_input_key_event(bool down, unsigned keycode,
 void menu_input_dialog_end(void)
 {
    struct menu_state *menu_st                 = &menu_driver_state;
+   retro_atomic_store_release_int(&menu_osk_open, 0);
    menu_st->input_dialog_kb_idx               = 0;
    menu_st->input_dialog_kb_text_type         = MENU_INPUT_DIALOG_KB_TYPE_TEXT;
    menu_st->flags                            &= ~MENU_ST_FLAG_INP_DLG_KB_DISPLAY;
@@ -5328,15 +11804,7 @@ static bool menu_driver_init_internal(
 {
    if (menu_st->driver_ctx)
    {
-      const char *ident = menu_st->driver_ctx->ident;
-      /* ID must be set first, since it is required for
-       * the proper determination of pixel/DPI scaling
-       * parameters (and some menu drivers fetch the
-       * current pixel/dpi scale during 'menu_driver_ctx->init()') */
-      if (ident)
-         p_disp->menu_driver_id             = menu_driver_set_id(ident);
-      else
-         p_disp->menu_driver_id             = MENU_DRIVER_ID_UNKNOWN;
+      p_disp->scale_policy = NULL;
 
       if (menu_st->driver_ctx->init)
       {
@@ -5424,9 +11892,7 @@ bool menu_driver_init(bool video_is_threaded)
       }
    }
 
-   /* If driver initialisation failed, must reset
-    * driver id to 'unknown' */
-   p_disp->menu_driver_id = MENU_DRIVER_ID_UNKNOWN;
+   p_disp->scale_policy = NULL;
 
    return false;
 }
@@ -5444,6 +11910,7 @@ void menu_driver_context_rebuild(void)
    /* context_reset loads every texture into its slot without looking
     * at what the slot held, so on its own it leaks the set already
     * loaded. Release that set first, as on a video driver swap. */
+   menu_tiles_reset();
    if (menu_st->driver_ctx->context_destroy)
       menu_st->driver_ctx->context_destroy(menu_st->userdata);
    if (menu_st->driver_ctx->context_reset)
@@ -5658,8 +12125,14 @@ MENU_NOINLINE static bool menu_input_key_bind_iterate(
    uint64_t input_bind_timeout_us = settings->uints.input_bind_timeout * 1000000;
    unsigned bind_id               = _binds->begin - MENU_SETTINGS_BIND_BEGIN;
 
+   /* An ordered run has more than one target even on the last step. */
+   if (_binds->order || _binds->begin != _binds->last)
+      snprintf(heard, sizeof(heard), "  %u/%u", (unsigned)_binds->order + 1,
+            (unsigned)ARRAY_SIZE(input_config_bind_order));
+   else
+      heard[0] = '\0';
+
    /* a hotkey says whose controllers it hears */
-   heard[0] = '\0';
    if (bind_id >= RARCH_FIRST_META_KEY && bind_id < RARCH_BIND_LIST_END)
    {
       size_t _len = strlcpy(heard, "\n", sizeof(heard));
@@ -5668,6 +12141,17 @@ MENU_NOINLINE static bool menu_input_key_bind_iterate(
             input_config_user_player(input_config_hotkey_user()) + 1);
    }
 
+   if (bind_id < RARCH_BIND_LIST_END && strlen(heard) + 2 < sizeof(heard))
+   {
+      size_t used = strlen(heard);
+      heard[used++] = '\n';
+      input_config_get_bind_string(settings, heard + used,
+            input_config_bind(_binds->out_user, bind_id),
+            input_config_get_bind_auto(_binds->out_user, bind_id),
+            input_config_bind_names(_binds->out_user, bind_id),
+            input_autoconf_bind_names(_binds->out_user, bind_id), true,
+            sizeof(heard) - used);
+   }
    snprintf(bind->s, bind->len,
          "%s..\n(%s %1.1f %s)\n \n%s%s\n \n",
          msg_hash_to_str(MSG_INPUT_BIND_PRESS),
@@ -6042,6 +12526,7 @@ static unsigned input_combo_type_onkeyup_lut[INPUT_COMBO_LAST] =
  * release, Resume first of all, acts on the menu's first frame and
  * shuts it again. A dropped press would otherwise act as it lifts. */
 static bool menu_event_starts_afresh;
+static enum menu_pointer_type menu_press_device = MENU_POINTER_DISABLED;
 
 /* Set as the menu opens, if it was not up: a press held then is dropped
  * as one held across a window change is */
@@ -6057,6 +12542,95 @@ static bool menu_event_opens;
 #define MENU_REPEAT_PER_SECOND  20
 #define MENU_REPEAT_INTERVAL_US (1000000 / MENU_REPEAT_PER_SECOND)
 
+static INLINE unsigned menu_button_id(enum menu_action action,
+      const settings_t *settings)
+{
+   switch (action)
+   {
+      case MENU_ACTION_OK:
+      case MENU_ACTION_CANCEL:
+         return ((action == MENU_ACTION_OK) !=
+               settings->bools.input_menu_swap_ok_cancel_buttons)
+               ? RETRO_DEVICE_ID_JOYPAD_A : RETRO_DEVICE_ID_JOYPAD_B;
+      case MENU_ACTION_UP:
+         return RETRO_DEVICE_ID_JOYPAD_UP;
+      case MENU_ACTION_DOWN:
+         return RETRO_DEVICE_ID_JOYPAD_DOWN;
+      case MENU_ACTION_LEFT:
+         return RETRO_DEVICE_ID_JOYPAD_LEFT;
+      case MENU_ACTION_RIGHT:
+         return RETRO_DEVICE_ID_JOYPAD_RIGHT;
+      case MENU_ACTION_SEARCH:
+         return RETRO_DEVICE_ID_JOYPAD_X;
+      case MENU_ACTION_SCAN:
+         return RETRO_DEVICE_ID_JOYPAD_Y;
+      case MENU_ACTION_SCROLL_UP:
+         return RETRO_DEVICE_ID_JOYPAD_L;
+      case MENU_ACTION_SCROLL_DOWN:
+         return RETRO_DEVICE_ID_JOYPAD_R;
+      case MENU_ACTION_INFO:
+         return RETRO_DEVICE_ID_JOYPAD_SELECT;
+      case MENU_ACTION_START:
+         return RETRO_DEVICE_ID_JOYPAD_START;
+      default:
+         return RARCH_FIRST_CUSTOM_BIND;
+   }
+}
+
+static unsigned menu_button_name_family(const char *name)
+{
+   if (compat_strcasestr(name, "PlayStation") || compat_strcasestr(name, "DualShock")
+         || compat_strcasestr(name, "DualSense"))
+      return MENU_BUTTONS_PLAYSTATION;
+   if (compat_strcasestr(name, "Nintendo") || compat_strcasestr(name, "Switch Pro")
+         || compat_strcasestr(name, "Joy-Con"))
+      return MENU_BUTTONS_NINTENDO;
+   if (compat_strcasestr(name, "Xbox") || compat_strcasestr(name, "XInput"))
+      return MENU_BUTTONS_XBOX;
+   return MENU_BUTTONS_AUTO;
+}
+
+/* The name changes with Plays As, while the bind generation advances
+ * every menu frame. Don't scan names on a bind edit. */
+static void menu_button_update(struct menu_state *menu)
+{
+   unsigned pad = menu->legend_pad;
+   unsigned generation = input_config_plays_as_generation();
+   const char *name;
+   const char *display;
+
+   if (menu->legend_profile == pad + 1
+         && menu->legend_generation == generation)
+      return;
+   menu->legend_profile    = pad + 1;
+   menu->legend_generation = generation;
+   menu->legend_family     = MENU_BUTTONS_AUTO;
+   if (pad >= MAX_USERS)
+      return;
+   switch (input_config_get_device_vid(pad))
+   {
+      case 0x054c:
+         menu->legend_family = MENU_BUTTONS_PLAYSTATION;
+         return;
+      case 0x057e:
+         menu->legend_family = MENU_BUTTONS_NINTENDO;
+         return;
+      case 0x045e:
+         menu->legend_family = MENU_BUTTONS_XBOX;
+         return;
+   }
+   name = input_config_get_device_name(pad);
+   if (name)
+      menu->legend_family = menu_button_name_family(name);
+   if (menu->legend_family != MENU_BUTTONS_AUTO)
+      return;
+   /* Autoconfig often uses the device name as the display name.
+    * Only search a second string when the profile supplied one. */
+   display = input_config_get_device_display_name(pad);
+   if (display && (!name || !string_is_equal(name, display)))
+      menu->legend_family = menu_button_name_family(display);
+}
+
 unsigned menu_event(
       settings_t *settings,
       input_bits_t *p_input,
@@ -6066,6 +12640,7 @@ unsigned menu_event(
    int i;
    /* the mouse or the touchscreen is in use this frame */
    bool pointer_active                             = false;
+   bool tiles_direction                            = false;
    /* Used for key repeat */
    /* The auto-repeat of a held direction, on a clock of real time: the
     * first repeat comes the scroll delay after the press, the next ones
@@ -6080,9 +12655,16 @@ unsigned menu_event(
    static retro_time_t list_last_us                = 0;
    static bool list_started                        = false;
    static bool holding                             = false;
+   static unsigned ignored_touch_buttons           = 0;
+   static bool mouse_poll_paused                   = false;
+   static bool touch_overlaps_click                = false;
+   static bool touch_poll_paused                   = false;
    static unsigned ok_old                          = 0;
    static uint8_t switch_old                       = 0;
    static size_t ok_enum_idx                       = 0;
+   bool tiles_grid                                 = menu_tiles_grid_active();
+   bool select_trigger                             = BIT256_GET_PTR(p_trigger_input,
+         RETRO_DEVICE_ID_JOYPAD_SELECT) != 0;
    static bool keydown[RARCH_FIRST_CUSTOM_BIND]    = {false};
    static bool navigation_reset_delay              = true;
    unsigned ret                                    = MENU_ACTION_NOOP;
@@ -6095,7 +12677,19 @@ unsigned menu_event(
    menu_handle_t *menu                             = menu_st->driver_data;
    bool menu_mouse_enable                          = settings->bools.menu_mouse_enable;
    bool menu_pointer_enable                        = settings->bools.menu_pointer_enable;
-   bool swap_ok_cancel_btns                        = settings->bools.input_menu_swap_ok_cancel_buttons;
+   bool pointer_disabled                           = (!menu_mouse_enable && !menu_pointer_enable)
+#ifdef HAVE_COCOATOUCH
+         /* Ignore touches from the iOS keyboard while a dialog is open. */
+         || (menu_st->flags & MENU_ST_FLAG_INP_DLG_KB_DISPLAY)
+#endif
+         ;
+   bool active_pointer_disabled = pointer_disabled
+         || (!menu_pointer_enable && menu_input->pointer.type == MENU_POINTER_TOUCHSCREEN)
+         || (!menu_mouse_enable && menu_input->pointer.type == MENU_POINTER_MOUSE
+#ifdef HAVE_OPENXR
+             && !menu_input_headset_drives
+#endif
+            );
    bool swap_scroll_btns                           = settings->bools.input_menu_swap_scroll_buttons;
    bool menu_scroll_fast                           = settings->bools.menu_scroll_fast;
    bool pointer_enabled                            = settings->bools.menu_pointer_enable;
@@ -6115,13 +12709,14 @@ unsigned menu_event(
    bool input_overlay_enable                       = false;
    bool overlay_active                             = false;
 #endif
-   unsigned menu_ok_btn                            = swap_ok_cancel_btns ?
-         RETRO_DEVICE_ID_JOYPAD_B : RETRO_DEVICE_ID_JOYPAD_A;
-   unsigned menu_cancel_btn                        = swap_ok_cancel_btns ?
-         RETRO_DEVICE_ID_JOYPAD_A : RETRO_DEVICE_ID_JOYPAD_B;
+   unsigned menu_ok_btn     = menu_button_id(MENU_ACTION_OK, settings);
+   unsigned menu_cancel_btn = menu_button_id(MENU_ACTION_CANCEL, settings);
    unsigned ok_current                             =
             BIT256_GET_PTR(p_input, menu_ok_btn)
-         || (   (pointer_hw_state->flags & MENU_INP_PTR_FLG_PRESS_SELECT)
+         || (   !active_pointer_disabled
+             && menu_input->pointer.type != MENU_POINTER_DISABLED
+             && !menu_input->select_inhibit
+             && (pointer_hw_state->flags & MENU_INP_PTR_FLG_PRESS_SELECT)
              && !menu_driver_state.dialog_st.confirm_cmd
              && !menu_driver_state.dialog_st.button_count);
    unsigned ok_trigger                             = ok_current & ~ok_old;
@@ -6175,33 +12770,40 @@ unsigned menu_event(
       return MENU_ACTION_NOOP;
    }
 
-   /* Clear OK if dragged */
-   if (menu_input->pointer.flags & MENU_INP_PTR_FLG_DRAGGED)
+   /* Disabled devices skip post-iterate release handling. Drop stale
+    * drag state before it can suppress keyboard or controller OK. */
+   if (active_pointer_disabled)
+   {
+      menu_st->legend_pointer = false;
+      /* Post-iterate may not run until another device clicks.
+       * Forget the old press without inhibiting that fresh click. */
+      menu_press_device                   = MENU_POINTER_DISABLED;
+      pointer_hw_state->flags             = 0;
+      menu_input->pointer.type            = MENU_POINTER_DISABLED;
+      menu_input->pointer.flags           = 0;
+      menu_input->pointer.press_duration  = 0;
+      menu_input->pointer.press_direction = MENU_INPUT_PRESS_DIRECTION_NONE;
+      menu_input->pointer.delta           = 0;
+      menu_input->pointer.y_accel         = 0.0f;
+   }
+   else if (menu_input->pointer.flags & MENU_INP_PTR_FLG_DRAGGED)
       ok_current = ok_trigger = ok_trigger_release = 0;
 
-   ok_old                                          = ok_current;
+   ok_old = ok_current;
+   menu_button_update(menu_st);
 
-   /* Get pointer (mouse + touchscreen) input
-    * Note: Must be done regardless of menu screensaver
-    *       state */
-
-   /* > If pointer input is disabled, do nothing */
-   if (!menu_mouse_enable && !menu_pointer_enable)
-      menu_input->pointer.type = MENU_POINTER_DISABLED;
-#ifdef HAVE_COCOATOUCH
-   /* > Also disable when keyboard dialog is active to prevent touch events
-    *   from iOS keyboard (e.g., Return button) from being interpreted as
-    *   menu input that could reopen the keyboard */
-   else if (menu_st->flags & MENU_ST_FLAG_INP_DLG_KB_DISPLAY)
-      menu_input->pointer.type = MENU_POINTER_DISABLED;
-#endif
-   else
+   /* Poll pointer devices even when the screensaver is active. */
+   if (!pointer_disabled)
    {
       static unsigned last_window                        = 0;
       unsigned window                                    =
          video_driver_get_ui_layer_window(VIDEO_WINDOW_UI_MENU);
       menu_input_pointer_hw_state_t mouse_hw_state       = {0};
       menu_input_pointer_hw_state_t touchscreen_hw_state = {0};
+      bool cancel_press;
+      bool multiple_touches = false;
+      uint32_t second_touch = 0;
+      bool reset_pointer = window != last_window || menu_event_opens;
       bool was_pressed                                   =
          (pointer_hw_state->flags & MENU_INP_PTR_FLG_PRESS_SELECT) ? true : false;
 #ifdef HAVE_OPENXR
@@ -6214,6 +12816,7 @@ unsigned menu_event(
          menu_input_get_mouse_hw_state(
                p_disp,
                menu,
+               mouse_poll_paused,
                menu_mouse_enable,
                input_overlay_enable,
                overlay_active,
@@ -6225,20 +12828,65 @@ unsigned menu_event(
        * concern - and it isn't - user can just disable touch
        * screen support) */
       if (menu_pointer_enable)
-         menu_input_get_touchscreen_hw_state(
+         multiple_touches = menu_input_get_touchscreen_hw_state(
                p_disp,
                menu,
                overlay_active,
                pointer_enabled,
                input_touch_scale,
-               &touchscreen_hw_state);
+               &touchscreen_hw_state, &second_touch);
+
+      if (touch_poll_paused)
+         ignored_touch_buttons = touchscreen_hw_state.flags
+               & (MENU_INP_PTR_FLG_PRESS_SELECT | MENU_INP_PTR_FLG_PRESS_CANCEL);
+      if (touch_poll_paused || ignored_touch_buttons)
+      {
+         /* The first sample may retain coordinates from a tap that
+          * ended while polling was paused. Ignore that motion and
+          * any held contact through release, but allow new buttons. */
+         ignored_touch_buttons &= touchscreen_hw_state.flags;
+         touchscreen_hw_state.flags &= ~ignored_touch_buttons;
+         if (!(touchscreen_hw_state.flags
+               & (MENU_INP_PTR_FLG_PRESS_SELECT | MENU_INP_PTR_FLG_PRESS_CANCEL)))
+            touchscreen_hw_state.flags &= ~MENU_INP_PTR_FLG_ACTIVE;
+      }
 
 #ifdef HAVE_OPENXR
       headset_on = menu_input_get_headset_hw_state(p_disp, menu,
             &headset_hw_state);
 #endif
 
-      /* Mouse takes precedence */
+      /* Switching to the mouse for Back would otherwise deliver
+       * a touch release at the mouse position before cancelling. */
+      cancel_press = was_pressed
+            && menu_input->pointer.type == MENU_POINTER_TOUCHSCREEN
+            && (mouse_hw_state.flags & MENU_INP_PTR_FLG_PRESS_CANCEL)
+            && (mouse_hw_state.flags & MENU_INP_PTR_FLG_ACTIVE);
+
+      /* A touch overlapping mouse Back or a left-button release
+       * must lift before it can tap the destination screen. */
+      if (!(touchscreen_hw_state.flags & MENU_INP_PTR_FLG_PRESS_SELECT))
+         touch_overlaps_click = false;
+      else if ((mouse_hw_state.flags & MENU_INP_PTR_FLG_PRESS_CANCEL)
+            || (was_pressed && menu_input->pointer.type == MENU_POINTER_MOUSE
+               && (mouse_hw_state.flags & MENU_INP_PTR_FLG_ACTIVE)
+               && !(mouse_hw_state.flags & MENU_INP_PTR_FLG_PRESS_SELECT)))
+         touch_overlaps_click = true;
+
+      if (touch_overlaps_click)
+         touchscreen_hw_state.flags &= ~MENU_INP_PTR_FLG_PRESS_SELECT;
+
+      /* Motion and wheel input must not mask a tap or release it
+       * at the mouse position. Preserve a mouse press through its
+       * own release, which also reports no buttons down. */
+      if (!(mouse_hw_state.flags & (MENU_INP_PTR_FLG_PRESS_SELECT
+                                  | MENU_INP_PTR_FLG_PRESS_CANCEL))
+            && (was_pressed
+               ? menu_input->pointer.type == MENU_POINTER_TOUCHSCREEN
+               : (touchscreen_hw_state.flags & MENU_INP_PTR_FLG_PRESS_SELECT)))
+         mouse_hw_state.flags = 0;
+
+      /* Mouse buttons still take precedence. */
       if (mouse_hw_state.flags & MENU_INP_PTR_FLG_ACTIVE)
          menu_input->pointer.type = MENU_POINTER_MOUSE;
       else if (touchscreen_hw_state.flags & MENU_INP_PTR_FLG_ACTIVE)
@@ -6270,23 +12918,55 @@ unsigned menu_event(
       else if (menu_input->pointer.type == MENU_POINTER_TOUCHSCREEN)
          memcpy(pointer_hw_state, &touchscreen_hw_state, sizeof(menu_input_pointer_hw_state_t));
 
+      if (multiple_touches && menu_input->pointer.type == MENU_POINTER_TOUCHSCREEN &&
+            (pointer_hw_state->flags & MENU_INP_PTR_FLG_PRESS_SELECT))
+      {
+         unsigned dims = menu && menu->driver_ctx && menu->driver_ctx->set_texture
+               ? p_disp->framebuf_dims : video_driver_get_ui_layer_dims(VIDEO_WINDOW_UI_MENU);
+         menu_tiles_pinch(pointer_hw_state->pos, second_touch, dims);
+         cancel_press = true;
+      }
+      else
+         menu_tiles_pinch(0, 0, 0);
+
+      /* A fresh direction takes over an existing Tiles press. Keep
+       * suppressing pointer-bound OK and Cancel through release. */
+      if (was_pressed && !reset_pointer && !multiple_touches && !cancel_press &&
+            menu_tiles_grid_active() &&
+            (BIT256_GET_PTR(p_trigger_input, RETRO_DEVICE_ID_JOYPAD_UP) ||
+             BIT256_GET_PTR(p_trigger_input, RETRO_DEVICE_ID_JOYPAD_DOWN) ||
+             BIT256_GET_PTR(p_trigger_input, RETRO_DEVICE_ID_JOYPAD_LEFT) ||
+             BIT256_GET_PTR(p_trigger_input, RETRO_DEVICE_ID_JOYPAD_RIGHT)))
+      {
+         tiles_direction = true;
+         cancel_press = true;
+      }
+
+      /* Tiles dispatches the release before the wheel. Cancel the click
+       * even when a notch arrives on release or cannot move past an edge. */
+      if ((pointer_hw_state->flags & (MENU_INP_PTR_FLG_PRESS_UP | MENU_INP_PTR_FLG_PRESS_DOWN))
+            && (was_pressed || (pointer_hw_state->flags & MENU_INP_PTR_FLG_PRESS_SELECT))
+            && menu_input->pointer.type == MENU_POINTER_MOUSE && menu_tiles_grid_active())
+         cancel_press = true;
+
       /* A press held as the menu changes window, down where it goes,
        * down as it opens, or let go while it was closed, is no tap or
        * cancel there: dropped until it lifts */
-      if (window != last_window || menu_event_opens)
+      if (cancel_press || (reset_pointer
+            && (was_pressed || (pointer_hw_state->flags & MENU_INP_PTR_FLG_PRESS_SELECT))))
       {
-         if (     was_pressed
-               || (pointer_hw_state->flags & MENU_INP_PTR_FLG_PRESS_SELECT))
-         {
-            menu_input->select_inhibit          = true;
-            menu_input->pointer.flags          &= ~(MENU_INP_PTR_FLG_PRESSED
-                                                  | MENU_INP_PTR_FLG_DRAGGED);
-            menu_input->pointer.press_duration  = 0;
-            menu_input->pointer.press_direction = MENU_INPUT_PRESS_DIRECTION_NONE;
-            menu_input->pointer.delta           = 0;
-            menu_input->pointer.y_accel         = 0.0f;
-            menu_event_starts_afresh            = true;
-         }
+         menu_input->select_inhibit          = true;
+         menu_input->pointer.flags          &= ~(MENU_INP_PTR_FLG_PRESSED
+                                               | MENU_INP_PTR_FLG_DRAGGED);
+         menu_input->pointer.press_duration  = 0;
+         menu_input->pointer.press_direction = MENU_INPUT_PRESS_DIRECTION_NONE;
+         menu_input->pointer.delta           = 0;
+         menu_input->pointer.y_accel         = 0.0f;
+         if (reset_pointer)
+            menu_event_starts_afresh = true;
+      }
+      if (reset_pointer)
+      {
          if (pointer_hw_state->flags & MENU_INP_PTR_FLG_PRESS_CANCEL)
             menu_input->cancel_inhibit = true;
          last_window      = window;
@@ -6295,6 +12975,7 @@ unsigned menu_event(
 
       if (pointer_hw_state->flags & MENU_INP_PTR_FLG_ACTIVE)
       {
+         menu_st->legend_pointer = true;
          menu_st->input_last_time_us = menu_st->current_time_us;
          /* Prevent double trigger when OK/Cancel has mouse binds: the
           * pointer acts through the pointer path this frame, not as a
@@ -6311,10 +12992,17 @@ unsigned menu_event(
 #endif
          {
             pointer_active           = true;
-            input_driver_hold_held_input();
+            /* The press edge already held back its button bindings.
+             * Rearming every frame would swallow fresh D-pad input. */
+            if (!was_pressed || !menu_tiles_grid_active() ||
+                  !(pointer_hw_state->flags & MENU_INP_PTR_FLG_PRESS_SELECT))
+               input_driver_hold_held_input();
          }
       }
    }
+
+   mouse_poll_paused = pointer_disabled || !menu_mouse_enable;
+   touch_poll_paused = pointer_disabled || !menu_pointer_enable;
 
    /* Populate menu_input_state
     * Note: dx, dy, ptr, y_accel, etc. entries are set elsewhere */
@@ -6387,6 +13075,11 @@ unsigned menu_event(
       if (BIT256_GET_PTR(p_input, navigation_buttons[i]))
          navigation_current        |= (1 << navigation_buttons[i]);
    }
+
+   /* In Tiles, Select is a release action, not a direction. It must
+    * neither lock the D-pad nor build up navigation repeat speed. */
+   if (tiles_grid)
+      BIT32_CLEAR(navigation_current, RETRO_DEVICE_ID_JOYPAD_SELECT);
 
    /* Ignore Start when both Start and OK are pressed
     * by non-unified menu input (Enter) */
@@ -6722,19 +13415,14 @@ unsigned menu_event(
 
          if (setting_type == ST_BOOL)
          {
-            char value[8];
+            const char *value = entry.enum_idx == MENU_ENUM_LABEL_CHEEVOS_PASSWORD
+                  ? entry.password_value : entry.value;
 
-            if (entry.enum_idx == MENU_ENUM_LABEL_CHEEVOS_PASSWORD)
-               strlcpy(value, entry.password_value, sizeof(value));
-            else
-               strlcpy(value, entry.value, sizeof(value));
-
-            /* Ignore direction if switch is already in that position */
-            if (     (  string_is_equal(value, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_ON))
-                     && BIT256_GET_PTR(p_input, RETRO_DEVICE_ID_JOYPAD_RIGHT))
-                  || (  string_is_equal(value, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_OFF))
-                     && BIT256_GET_PTR(p_input, RETRO_DEVICE_ID_JOYPAD_LEFT))
-               )
+            /* Compare the full translated label for the pressed direction. */
+            if (   (BIT256_GET_PTR(p_input, RETRO_DEVICE_ID_JOYPAD_RIGHT)
+                    && string_is_equal(value, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_ON)))
+                || (BIT256_GET_PTR(p_input, RETRO_DEVICE_ID_JOYPAD_LEFT)
+                    && string_is_equal(value, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_OFF))))
                switch_trigger   = 0;
          }
          else
@@ -6787,8 +13475,8 @@ unsigned menu_event(
       else if (BIT256_GET_PTR(p_trigger_input, RETRO_DEVICE_ID_JOYPAD_R2))
          menu_st->scroll.mode = (swap_scroll_btns) ? MENU_SCROLL_PAGE : MENU_SCROLL_START_LETTER;
 
-      MENU_ACTION_RET(RETRO_DEVICE_ID_JOYPAD_L, MENU_ACTION_SCROLL_UP);
-      MENU_ACTION_RET(RETRO_DEVICE_ID_JOYPAD_R, MENU_ACTION_SCROLL_DOWN);
+      MENU_ACTION_RET(menu_button_id(MENU_ACTION_SCROLL_UP, settings), MENU_ACTION_SCROLL_UP);
+      MENU_ACTION_RET(menu_button_id(MENU_ACTION_SCROLL_DOWN, settings), MENU_ACTION_SCROLL_DOWN);
 
       MENU_ACTION_RET(RETRO_DEVICE_ID_JOYPAD_L2, MENU_ACTION_SCROLL_UP);
       MENU_ACTION_RET(RETRO_DEVICE_ID_JOYPAD_R2, MENU_ACTION_SCROLL_DOWN);
@@ -6798,10 +13486,18 @@ unsigned menu_event(
 
       if (ret == MENU_ACTION_NOOP && !ok_trigger && !ok_trigger_release)
       {
-         MENU_ACTION_RET(RETRO_DEVICE_ID_JOYPAD_START, MENU_ACTION_START);
-         MENU_ACTION_RET(RETRO_DEVICE_ID_JOYPAD_SELECT, MENU_ACTION_INFO);
-         MENU_ACTION_RET(RETRO_DEVICE_ID_JOYPAD_X, MENU_ACTION_SEARCH);
-         MENU_ACTION_RET(RETRO_DEVICE_ID_JOYPAD_Y, MENU_ACTION_SCAN);
+         MENU_ACTION_RET(menu_button_id(MENU_ACTION_START, settings), MENU_ACTION_START);
+         /* Navigation clears keydown. Only a fresh Select edge (not
+          * a generated repeat) can start another hold in Tiles. */
+         if (!tiles_grid || (ret == MENU_ACTION_NOOP &&
+               (keydown[RETRO_DEVICE_ID_JOYPAD_SELECT] || select_trigger)))
+         {
+            if (tiles_grid && select_trigger)
+               menu_tiles_hold_select(true);
+            MENU_ACTION_RET(menu_button_id(MENU_ACTION_INFO, settings), MENU_ACTION_INFO);
+         }
+         MENU_ACTION_RET(menu_button_id(MENU_ACTION_SEARCH, settings), MENU_ACTION_SEARCH);
+         MENU_ACTION_RET(menu_button_id(MENU_ACTION_SCAN, settings), MENU_ACTION_SCAN);
       }
       else
       {
@@ -6853,7 +13549,12 @@ unsigned menu_event(
     * nothing, and the mouse's press, wheel and long press are built on
     * that. */
    if (     !(menu_st->flags & MENU_ST_FLAG_ALIVE)
-         || pointer_active)
+         || (pointer_active && !(tiles_direction &&
+               (ret == MENU_ACTION_UP || ret == MENU_ACTION_DOWN ||
+                ret == MENU_ACTION_LEFT || ret == MENU_ACTION_RIGHT))))
+      ret = MENU_ACTION_NOOP;
+
+   if (ret == MENU_ACTION_INFO && menu_tiles_hold_select(false))
       ret = MENU_ACTION_NOOP;
 
    return ret;
@@ -6873,6 +13574,8 @@ unsigned menu_event(
 static bool menu_input_wheel_scroll(struct menu_state *menu_st,
       int notches)
 {
+   if (menu_tiles_scroll(notches))
+      return true;
    if (     menu_st->driver_ctx
          && menu_st->driver_ctx->wheel_scroll)
       return menu_st->driver_ctx->wheel_scroll(
@@ -6894,7 +13597,6 @@ MENU_NOINLINE static int menu_input_post_iterate(
    static uint16_t dx_start_left_max               = 0;
    static uint16_t dy_start_up_max                 = 0;
    static uint16_t dy_start_down_max               = 0;
-   static bool last_select_pressed                 = false;
    static uint8_t press_epoch                      = 0;
    static bool last_cancel_pressed                 = false;
    static bool last_left_pressed                   = false;
@@ -6967,10 +13669,20 @@ MENU_NOINLINE static int menu_input_post_iterate(
          static float accel0 = 0.0f;
          static float accel1 = 0.0f;
 
-         /* Transition from select unpressed to select pressed */
-         if (!last_select_pressed)
+         /* A mouse click taking over from touch starts at its own
+          * position and time, even without an intervening release. */
+         if (menu_press_device != menu_input->pointer.type)
          {
             menu_ctx_pointer_t point;
+
+            if (menu_press_device != MENU_POINTER_DISABLED)
+            {
+               menu_input->pointer.flags &= ~MENU_INP_PTR_FLG_DRAGGED;
+               menu_input->pointer.press_duration  = 0;
+               menu_input->pointer.press_direction = MENU_INPUT_PRESS_DIRECTION_NONE;
+               menu_input->pointer.delta           = 0;
+               menu_input->pointer.y_accel         = 0.0f;
+            }
 
             /* Initialise variables */
             start_time                = current_time;
@@ -7194,7 +13906,7 @@ MENU_NOINLINE static int menu_input_post_iterate(
             last_pos                           = VIDEO_POS_PACK(x, y);
          }
       }
-      else if (last_select_pressed)
+      else if (menu_press_device != MENU_POINTER_DISABLED)
       {
          /* Transition from select pressed to select unpressed */
          int16_t x;
@@ -7470,15 +14182,11 @@ MENU_NOINLINE static int menu_input_post_iterate(
    if (!(pointer_hw_state->flags & MENU_INP_PTR_FLG_PRESS_CANCEL))
       menu_input->cancel_inhibit = false;
 
-   if (!messagebox_active)
+   /* Block both wheel axes behind overlays, but keep the tilt edge
+    * detectors below in sync while the keyboard or dialog is open. */
+   if (!messagebox_active && !osk_active)
    {
-      /* Up/Down
-       * > Note 1: These always correspond to a mouse wheel, which
-       *   handles differently from other inputs - i.e. we don't
-       *   want a 'last pressed' check
-       * > Note 2: If a message box is currently shown, must
-       *   inhibit input */
-
+      /* Each vertical wheel notch counts, even on consecutive frames. */
       /* > Up */
       if (pointer_hw_state->flags & MENU_INP_PTR_FLG_PRESS_UP)
       {
@@ -7509,17 +14217,7 @@ MENU_NOINLINE static int menu_input_post_iterate(
          }
       }
 
-      /* Left/Right
-       * > Note 1: These also always correspond to a mouse wheel...
-       *   In this case, it's a mouse wheel *tilt* operation, which
-       *   is incredibly annoying because holding a tilt direction
-       *   rapidly toggles the input state. The repeat speed is so
-       *   high that any sort of useable control is impossible - so
-       *   we have to apply a 'low pass' filter by ignoring inputs
-       *   that occur below a certain frequency...
-       * > Note 2: If a message box is currently shown, must
-       *   inhibit input */
-
+      /* A held wheel tilt can toggle rapidly. Rate-limit its edges. */
       /* > Left */
       if (     (pointer_hw_state->flags & MENU_INP_PTR_FLG_PRESS_LEFT)
             && !last_left_pressed)
@@ -7550,7 +14248,8 @@ MENU_NOINLINE static int menu_input_post_iterate(
       }
    }
 
-   last_select_pressed = ((pointer_hw_state->flags & MENU_INP_PTR_FLG_PRESS_SELECT) > 0);
+   menu_press_device = (pointer_hw_state->flags & MENU_INP_PTR_FLG_PRESS_SELECT)
+         ? menu_input->pointer.type : MENU_POINTER_DISABLED;
    last_cancel_pressed = ((pointer_hw_state->flags & MENU_INP_PTR_FLG_PRESS_CANCEL) > 0);
    last_left_pressed   = ((pointer_hw_state->flags & MENU_INP_PTR_FLG_PRESS_LEFT)   > 0);
    last_right_pressed  = ((pointer_hw_state->flags & MENU_INP_PTR_FLG_PRESS_RIGHT)  > 0);
@@ -8111,6 +14810,7 @@ bool menu_driver_ctl(enum rarch_menu_ctl_state state, void *data)
          menu_displaylist_staged_deinit();
          if (menu_media_launch_browsing || (menu_driver_media_startup_token() & 1))
             menu_driver_media_open(NULL);
+         menu_tiles_reset();
          if (     menu_st->driver_ctx
                && menu_st->driver_ctx->context_destroy)
             menu_st->driver_ctx->context_destroy(menu_st->userdata);
@@ -8122,6 +14822,7 @@ bool menu_driver_ctl(enum rarch_menu_ctl_state state, void *data)
          if (menu_st->flags & MENU_ST_FLAG_DATA_OWN)
             return true;
 
+         menu_session_setup_deinit();
          gfx_thumbnail_parked_free();
 
          /* Abandon a pending deferred playlist parse before the
@@ -8186,7 +14887,7 @@ bool menu_driver_ctl(enum rarch_menu_ctl_state state, void *data)
             if (menu_st->userdata)
                free(menu_st->userdata);
             menu_st->userdata = NULL;
-            p_disp->menu_driver_id = MENU_DRIVER_ID_UNKNOWN;
+            p_disp->scale_policy = NULL;
 
 #ifndef HAVE_DYNAMIC
             if (frontend_driver_has_fork())
@@ -8205,6 +14906,9 @@ bool menu_driver_ctl(enum rarch_menu_ctl_state state, void *data)
             /* Every list is gone, so every cbs has come back to the
              * pool; the chunks behind them go back to libc here. */
             menu_cbs_pool_deinit();
+#ifdef HAVE_NETWORKING
+            menu_http_movie_deinit();
+#endif
             menu_driver_drop_accept(false);
             /* Same point in teardown: every node has been released, so
              * nothing is still sharing a fullpath. */
@@ -8266,6 +14970,8 @@ bool menu_driver_ctl(enum rarch_menu_ctl_state state, void *data)
                point->retcode = 0;
                return false;
             }
+            if (menu_tiles_pointer(point->x, point->y, dims, true, MENU_INPUT_GESTURE_NONE, &point->retcode))
+               return true;
             if (!menu_st->driver_ctx || !menu_st->driver_ctx->pointer_down)
             {
                point->retcode = 0;
@@ -8296,6 +15002,8 @@ bool menu_driver_ctl(enum rarch_menu_ctl_state state, void *data)
                point->retcode = 0;
                return false;
             }
+            if (menu_tiles_pointer(point->x, point->y, dims, false, point->gesture, &point->retcode))
+               return true;
             if (!menu_st->driver_ctx || !menu_st->driver_ctx->pointer_up)
             {
                point->retcode = 0;
@@ -8648,7 +15356,8 @@ int action_cycle_thumbnail(unsigned mode)
    if (menu_st->driver_ctx)
    {
       if (menu_st->driver_ctx->refresh_thumbnail_image)
-         menu_st->driver_ctx->refresh_thumbnail_image(menu_st->userdata, menu_st->selection_ptr);
+         menu_st->driver_ctx->refresh_thumbnail_image(menu_st->userdata,
+               menu_st->selection_ptr, MENU_THUMBNAIL_REFRESH_TYPE);
    }
 
    return 0;
@@ -8683,6 +15392,390 @@ static void menu_dialog_buttons_action(struct menu_state *menu_st,
          break;
    }
 }
+
+/* Use the exact drawn thumb bounds, including one-pixel bitmap handles. */
+void menu_input_meter_track(const menu_entry_t *entry, int x, int y,
+      int width, int radius, int marker, int thumb)
+{
+   struct picker_track *track = &picker_tracks.slider;
+   track->stream_type = menu_setting_is_stream_gain(entry) ? entry->type : 0;
+   picker_tracks.slider_id = entry->enum_idx;
+   picker_tracks.slider_visible = true;
+   track->x = x;
+   track->y = y;
+   track->width = width;
+   track->radius = radius;
+   track->thumb = thumb;
+   track->marker = marker;
+}
+
+/* The bars show stick response. A separate handle below them tracks
+ * the parameter being edited, using the same bounds as pointer input. */
+int menu_response_track(const menu_entry_t *entry, int x, int y,
+      int width, int radius, int thumb)
+{
+   float fraction = menu_setting_meter_fraction(entry);
+   int pos;
+   if (!(fraction >= 0.0f && fraction <= 1.0f) || width <= thumb)
+      return -1;
+   pos = (int)(fraction * (width - thumb) + 0.5f);
+   menu_input_meter_track(entry, x, y, width, radius, pos, thumb);
+   return pos;
+}
+
+/* Only live, continuously adjustable settings belong here. In particular
+ * do not restart audio or resize the menu on every pointer sample. */
+int menu_slider_track(const menu_entry_t *entry, int x, int y,
+      int width, int radius, float fraction)
+{
+   int thumb;
+   switch (entry->enum_idx)
+   {
+#ifdef HAVE_REWIND
+      case MENU_ENUM_LABEL_REWIND_BUFFER_SIZE:
+      case MENU_ENUM_LABEL_REWIND_BUFFER_SIZE_STEP:
+#endif
+      case MENU_ENUM_LABEL_VIDEO_FRAME_DELAY:
+      case MENU_ENUM_LABEL_INPUT_BIND_HOLD:
+      case MENU_ENUM_LABEL_INPUT_BIND_TIMEOUT:
+      case MENU_ENUM_LABEL_INPUT_RUMBLE_GAIN:
+      case MENU_ENUM_LABEL_AUDIO_VOLUME:
+      case MENU_ENUM_LABEL_AUDIO_MIXER_VOLUME:
+      case MENU_ENUM_LABEL_MIDI_VOLUME:
+      case MENU_ENUM_LABEL_VIDEO_WINDOW_OPACITY:
+      case MENU_ENUM_LABEL_XMB_ALPHA_FACTOR:
+      case MENU_ENUM_LABEL_XMB_RIBBON_OPACITY:
+      case MENU_ENUM_LABEL_MENU_XMB_THUMBNAIL_SCALE_FACTOR:
+      case MENU_ENUM_LABEL_MENU_THUMBNAIL_UPSCALE_THRESHOLD:
+      case MENU_ENUM_LABEL_MENU_RGUI_THUMBNAIL_DELAY:
+      case MENU_ENUM_LABEL_MENU_SCREENSAVER_TIMEOUT:
+      case MENU_ENUM_LABEL_VIDEO_MESSAGE_BGCOLOR_OPACITY:
+      case MENU_ENUM_LABEL_MENU_TICKER_SPEED:
+      case MENU_ENUM_LABEL_MENU_SCREENSAVER_ANIMATION_SPEED:
+      case MENU_ENUM_LABEL_MENU_RGUI_PARTICLE_EFFECT_SPEED:
+      case MENU_ENUM_LABEL_OZONE_THUMBNAIL_SCALE_FACTOR:
+      case MENU_ENUM_LABEL_MENU_WALLPAPER_OPACITY:
+      case MENU_ENUM_LABEL_MENU_FRAMEBUFFER_OPACITY:
+#ifdef HAVE_OVERLAY
+      case MENU_ENUM_LABEL_OVERLAY_OPACITY:
+      case MENU_ENUM_LABEL_OSK_OVERLAY_OPACITY:
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_MOUSE_HOLD_MSEC:
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_MOUSE_DTAP_MSEC:
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_MOUSE_SPEED:
+      case MENU_ENUM_LABEL_INPUT_OVERLAY_MOUSE_SWIPE_THRESHOLD:
+#endif
+         break;
+      default:
+         if (!menu_setting_is_stream_gain(entry))
+            return -1;
+         break;
+   }
+   if (width < 2 || !(fraction >= 0.0f && fraction <= 1.0f))
+      return -1;
+   thumb = (int)menu_slider_thumb_width(width);
+   menu_input_meter_track(entry, x, y, width, radius,
+         (int)(fraction * (width - thumb) + 0.5f), thumb);
+   return picker_tracks.slider.marker;
+}
+
+/* Resolve the selected row each time. A list refresh must never leave
+ * the pointer holding a borrowed setting or editing a different row. */
+static rarch_setting_t *menu_slider_setting(struct menu_state *menu_st,
+      enum msg_hash_enums id)
+{
+   file_list_t *list = menu_st->entries.list
+         ? MENU_LIST_GET_SELECTION(menu_st->entries.list, 0) : NULL;
+   menu_file_list_cbs_t *cbs;
+   if (!list || menu_st->selection_ptr >= list->size)
+      return NULL;
+   cbs = (menu_file_list_cbs_t*)list->list[menu_st->selection_ptr].actiondata;
+   if (!cbs || !cbs->setting || cbs->setting->enum_idx != id
+         || !(cbs->setting->flags & SD_FLAG_HAS_RANGE) || !(cbs->setting->step > 0))
+      return NULL;
+   return cbs->setting;
+}
+
+static float menu_gain_from_fraction(float fraction, float low, float high)
+{
+   return fraction <= 0.75f ? low * (1.0f - fraction / 0.75f)
+                            : high * (fraction - 0.75f) * 4.0f;
+}
+
+static void menu_slider_apply(rarch_setting_t *s, float fraction)
+{
+   float value = s->min + fraction * (s->max - s->min);
+   if (s->enum_idx == MENU_ENUM_LABEL_VIDEO_FRAME_DELAY)
+   {
+      float rate = config_get_ptr()->floats.video_refresh_rate;
+      /* Keep the starting unit where representable. Below 20% only
+       * milliseconds are available; above 19 ms use percentages. */
+      float ms;
+      if (!(rate > 0.0f))
+         return;
+      ms = fraction * 1000.0f / rate;
+      if (fraction >= 0.2f && (picker_tracks.percent || ms >= 19.5f))
+         value = fraction * 100.0f;
+      else
+         value = MIN(ms, 19.0f);
+   }
+   /* Deadzone markers represent physical travel, not the fraction
+    * of the allowed setting range. Outer travel runs right to left. */
+   else if (s->enum_idx == MENU_ENUM_LABEL_INPUT_ANALOG_OUTER_DEADZONE)
+      value = 1.0f - fraction;
+   else if (s->enum_idx == MENU_ENUM_LABEL_INPUT_ANALOG_DEADZONE
+         || s->enum_idx == MENU_ENUM_LABEL_INPUT_ANALOG_TRIGGER_DEADZONE
+         || s->enum_idx == MENU_ENUM_LABEL_INPUT_BUTTON_AXIS_THRESHOLD)
+      value = fraction;
+#ifdef HAVE_REWIND
+   else if (s->enum_idx == MENU_ENUM_LABEL_REWIND_GRANULARITY)
+      value = menu_rewind_steps[(unsigned)(fraction * (ARRAY_SIZE(menu_rewind_steps) - 1) + 0.5f)];
+#endif
+   else if (s->enum_idx == MENU_ENUM_LABEL_INPUT_HOTKEY_BLOCK_DELAY
+         || s->enum_idx == MENU_ENUM_LABEL_INPUT_TURBO_PERIOD
+         || s->enum_idx == MENU_ENUM_LABEL_INPUT_TURBO_DUTY_CYCLE)
+      value = fraction <= 0.5f ? s->min + 2.0f * fraction * (10.0f - s->min)
+            : 10.0f + (2.0f * fraction - 1.0f) * (s->max - 10.0f);
+   else if (s->enum_idx == MENU_ENUM_LABEL_FASTFORWARD_RATIO)
+   {
+      float pos = fraction * 28.0f;
+      value = pos <= 20.0f ? pos * 0.5f
+            : 10.0f + (pos - 20.0f) * (s->max - 10.0f) / 8.0f;
+   }
+   /* The timer starts at zero even though timeout starts at one. */
+   else if (s->enum_idx == MENU_ENUM_LABEL_INPUT_BIND_TIMEOUT)
+      value = fraction * s->max;
+   else if (s->enum_idx == MENU_ENUM_LABEL_VIDEO_WINDOW_OPACITY)
+      value = fraction * 100.0f;
+   else if (s->enum_idx == MENU_ENUM_LABEL_AUDIO_VOLUME
+         || s->enum_idx == MENU_ENUM_LABEL_AUDIO_MIXER_VOLUME)
+      value = menu_gain_from_fraction(fraction, s->min, s->max);
+#ifdef HAVE_REWIND
+   /* Snap to whole buffer increments in bytes. Starting the grid at
+    * the 1 MB minimum would turn the default 10 MB steps into 11, 21...
+    * Keep both endpoints reachable for steps that don't divide 1024. */
+   if (s->enum_idx == MENU_ENUM_LABEL_REWIND_BUFFER_SIZE)
+      value = fraction >= 1.0f ? s->max : fraction <= 0.0f ? s->min
+            : floorf(value / s->step + 0.5f) * s->step;
+   else
+#endif
+      value = s->min + floorf((value - s->min) / s->step + 0.5f) * s->step;
+   value = MAX(s->min, MIN(s->max, value));
+   if (s->type == ST_UINT && s->value.target.unsigned_integer)
+   {
+      if (setting_uint_get(s) == (unsigned)value)
+         return;
+      setting_uint_set(s, (unsigned)value);
+   }
+#ifdef HAVE_REWIND
+   else if (s->type == ST_SIZE && s->value.target.sizet
+         && s->enum_idx == MENU_ENUM_LABEL_REWIND_BUFFER_SIZE)
+   {
+      if (*s->value.target.sizet == (size_t)value)
+         return;
+      *s->value.target.sizet = (size_t)value;
+   }
+#endif
+   else if (s->type == ST_INT && s->value.target.integer)
+   {
+      if (setting_int_get(s) == (int)value)
+         return;
+      setting_int_set(s, (int)value);
+   }
+   else if (s->type == ST_FLOAT && s->value.target.fraction)
+   {
+      if (fabsf(*s->value.target.fraction - value) < s->step * 0.001f)
+         return;
+      *s->value.target.fraction = value;
+   }
+   else
+      return;
+   menu_setting_generic(s, 0, false);
+   settings_redraw = true;
+}
+
+static bool menu_track_input(struct menu_state *menu_st, bool picker)
+{
+   menu_input_t *input = &menu_st->input_state;
+   const menu_input_pointer_hw_state_t *hw = &menu_st->input_pointer_hw_state;
+   enum menu_pointer_type device = input->pointer.type;
+   bool pressed = (hw->flags & MENU_INP_PTR_FLG_PRESS_SELECT) != 0;
+   int x = VIDEO_POS_X(hw->pos);
+   int y = VIDEO_POS_Y(hw->pos);
+   int dx, span;
+   bool vertical = false;
+   bool valid = false;
+#ifdef HAVE_AUDIOMIXER
+   unsigned slot = AUDIO_MIXER_MAX_STREAMS;
+#endif
+   rarch_setting_t *setting = NULL;
+
+   if (!picker)
+   {
+      if (!picker_tracks.sliding && (!pressed || !picker_tracks.slider_visible))
+         return false;
+#ifdef HAVE_AUDIOMIXER
+      /* Stream actions have no setting descriptor. Keep the captured
+       * slot tied to its row even if the menu changes during a drag. */
+      if (picker_tracks.sliding ? picker_tracks.drag.stream_type
+                                : picker_tracks.slider.stream_type)
+      {
+         unsigned type = picker_tracks.sliding ? picker_tracks.drag.stream_type
+                                               : picker_tracks.slider.stream_type;
+         file_list_t *list = menu_st->entries.list
+               ? MENU_LIST_GET_SELECTION(menu_st->entries.list, 0) : NULL;
+         slot = type - MENU_SETTINGS_AUDIO_MIXER_STREAM_ACTIONS_VOLUME_BEGIN;
+         valid = slot < AUDIO_MIXER_MAX_STREAMS && list
+               && menu_st->selection_ptr < list->size
+               && list->list[menu_st->selection_ptr].type == type;
+      }
+      else
+#endif
+      {
+         setting = menu_slider_setting(menu_st, picker_tracks.sliding
+               ? picker_tracks.drag_id : picker_tracks.slider_id);
+         valid = setting != NULL;
+      }
+      if (!valid && !picker_tracks.sliding)
+         return false;
+      /* Project both the initial hit and the captured drag onto the
+       * drawn axis. Keep the perpendicular coordinate for hit testing. */
+      vertical = setting && (setting->enum_idx == MENU_ENUM_LABEL_VIDEO_MESSAGE_POS_Y
+#ifdef HAVE_OVERLAY
+            || setting->enum_idx == MENU_ENUM_LABEL_OVERLAY_Y_OFFSET_LANDSCAPE
+            || setting->enum_idx == MENU_ENUM_LABEL_OVERLAY_ASPECT_ADJUST_PORTRAIT
+            || setting->enum_idx == MENU_ENUM_LABEL_OVERLAY_Y_OFFSET_PORTRAIT
+            || setting->enum_idx == MENU_ENUM_LABEL_OVERLAY_Y_SEPARATION_LANDSCAPE
+            || setting->enum_idx == MENU_ENUM_LABEL_OVERLAY_Y_SEPARATION_PORTRAIT
+#endif
+            );
+      if (vertical)
+      {
+         x = VIDEO_POS_Y(hw->pos);
+         y = VIDEO_POS_X(hw->pos);
+      }
+   }
+   if (!picker_tracks.row && !picker_tracks.sliding)
+   {
+      unsigned i;
+      if (!pressed || device == MENU_POINTER_DISABLED || input->select_inhibit
+            || input->cancel_inhibit || menu_press_device != MENU_POINTER_DISABLED)
+         return false;
+      for (i = 0; i < (picker ? 3u : 1u); i++)
+      {
+         const struct picker_track *track = picker
+               ? &picker_tracks.rows[i] : &picker_tracks.slider;
+         if ((picker && !(picker_tracks.visible & (1u << i)))
+               || x < track->x || x >= track->x + track->width
+               || abs(y - track->y) > track->radius)
+            continue;
+         picker_tracks.device = device;
+         picker_tracks.drag = *track;
+         picker_tracks.grab_x = x;
+         picker_tracks.on_thumb = x - track->x >= track->marker
+               && x - track->x < track->marker + track->thumb;
+         if (!picker)
+         {
+            picker_tracks.sliding = true;
+            picker_tracks.drag_id = picker_tracks.slider_id;
+            if (menu_setting_is_overlay_separation(picker_tracks.drag_id)
+                  || menu_overlay_frame(picker_tracks.drag_id))
+               picker_tracks.overlay_start = *setting->value.target.fraction;
+            picker_tracks.percent = picker_tracks.drag_id == MENU_ENUM_LABEL_VIDEO_FRAME_DELAY
+                  && config_get_ptr()->uints.video_frame_delay >= 20;
+            break;
+         }
+         picker_tracks.row = i + 1;
+         if (menu_st->selection_ptr != picker_tracks.row)
+         {
+            menu_st->selection_ptr = picker_tracks.row;
+            if (menu_st->driver_ctx->navigation_set)
+               menu_st->driver_ctx->navigation_set(menu_st->userdata, true);
+         }
+         break;
+      }
+      if (!picker_tracks.row && !picker_tracks.sliding)
+         return false;
+   }
+
+   /* Consume the release as well. Touch coordinates may be invalid
+    * once the finger lifts, so retain the last pressed sample. */
+   input->pointer.flags &= ~(MENU_INP_PTR_FLG_PRESSED | MENU_INP_PTR_FLG_DRAGGED);
+   input->pointer.y_accel = 0.0f;
+   input->pointer.delta = 0;
+   if (!picker && (!pressed || device != picker_tracks.device || !valid))
+   {
+      picker_tracks.sliding = false;
+      picker_tracks.released = true;
+   }
+   if (device != picker_tracks.device || (!pressed && device != MENU_POINTER_MOUSE)
+         || (!picker && !valid))
+   {
+      picker_tracks.row = 0;
+      return true;
+   }
+   /* Multiple values may share a pixel. Preserve the exact value
+    * when the thumb is pressed without moving. */
+   if (picker_tracks.on_thumb && x == picker_tracks.grab_x)
+   {
+      if (!pressed)
+         picker_tracks.row = 0;
+      return true;
+   }
+   picker_tracks.on_thumb = false;
+   span = picker_tracks.drag.width - 1;
+   dx = MAX(0, MIN(span, x - picker_tracks.drag.x));
+   if (!picker)
+   {
+      int inset = picker_tracks.drag.thumb / 2;
+      if (menu_setting_is_overlay_separation(picker_tracks.drag_id)
+            || menu_overlay_frame(picker_tracks.drag_id))
+      {
+         /* Keep the grabbed half even when crossing the midpoint.
+          * Allow equal drag travel on both axes outside the tiny glyph. */
+         int center = picker_tracks.drag.x + picker_tracks.drag.width / 2;
+         int travel = picker_tracks.drag.width * (vertical ? 8 : 2);
+         int motion = x - picker_tracks.grab_x;
+         float range = setting->max - setting->min;
+         float start = (picker_tracks.overlay_start - setting->min) / range;
+         /* Drag right to enlarge, or up for portrait height. */
+         if (menu_overlay_frame(picker_tracks.drag_id) ? vertical
+               : picker_tracks.grab_x < center)
+            motion = -motion;
+         menu_slider_apply(setting, start + (float)motion / travel);
+         return true;
+      }
+      /* Map the thumb centre to the pointer, including both ends. */
+      span = picker_tracks.drag.width - picker_tracks.drag.thumb;
+      /* Give zero a small detent even on odd-width bitmap tracks. */
+      if (menu_setting_has_zero_center(picker_tracks.drag_id)
+            && abs(dx - inset - span / 2) <= MAX(1, inset))
+         menu_slider_apply(setting, 0.5f);
+      else if (span > 0)
+      {
+         int pos = MAX(0, MIN(span, dx - inset));
+         float fraction = (float)(vertical ? span - pos : pos) / span;
+#ifdef HAVE_AUDIOMIXER
+         if (slot < AUDIO_MIXER_MAX_STREAMS)
+         {
+            float gain = floorf(menu_gain_from_fraction(fraction, -80.0f, 12.0f) + 0.5f);
+            if (gain != audio_driver_mixer_get_stream_volume(slot))
+            {
+               audio_driver_mixer_set_stream_volume(slot, gain);
+               settings_redraw = true;
+            }
+         }
+         else
+#endif
+            menu_slider_apply(setting, fraction);
+      }
+   }
+   else if (menu_picker_set_channel(picker_tracks.row, (dx * 255 + span / 2) / span))
+      settings_redraw = true;
+   if (!pressed)
+      picker_tracks.row = 0;
+   return true;
+}
+
 
 /**
  * menu_iterate:
@@ -8734,7 +15827,37 @@ static int generic_menu_iterate(
          label                     = list->list[list->size - 1].label;
    }
 
-   iterate_type                    = action_iterate_type(label, menu_st);
+   color_grid.closing = false;
+   picker_tracks.released = false;
+   iterate_type = action_iterate_type(label, menu_st);
+   if (color_grid.draft || picker_tracks.visible || picker_tracks.row
+         || picker_tracks.slider_visible || picker_tracks.sliding)
+   {
+      bool picker = label && string_is_equal(label, "color_picker");
+      if (picker || iterate_type != ITERATE_TYPE_DEFAULT || menu_input_dialog_get_display_kb())
+         picker_tracks.sliding = false;
+      if (!menu_input_dialog_get_display_kb()
+            && ((picker && (color_grid.draft || menu_track_input(menu_st, true)))
+               || (!picker && iterate_type == ITERATE_TYPE_DEFAULT
+                  && menu_track_input(menu_st, false))))
+      {
+         if (color_grid.draft)
+            grid_input(menu_st, action, menu_st->driver_ctx->set_texture
+                  ? p_disp->framebuf_dims : video_driver_get_ui_layer_dims(VIDEO_WINDOW_UI_MENU));
+         menu_input_set_pointer_visibility(&menu_st->input_pointer_hw_state,
+               &menu_st->input_state, current_time);
+         BIT64_SET(menu->state, MENU_STATE_RENDER_FRAMEBUFFER);
+         BIT64_SET(menu->state, MENU_STATE_BLIT);
+         return 0;
+      }
+      if (!picker)
+      {
+         color_grid.draft = NULL;
+         picker_tracks.row = 0;
+         picker_tracks.visible = 0;
+      }
+   }
+
    menu_st->flags                 &= ~MENU_ST_FLAG_IS_BINDING;
 
    if (     action != MENU_ACTION_NOOP
@@ -9218,6 +16341,13 @@ static int generic_menu_iterate(
       size_t selection         = menu_st->selection_ptr;
       size_t new_selection_ptr = selection;
       menu_entries_pop_stack(&new_selection_ptr, 0, 0);
+      /* While Information covers Tiles, a driver's list layout may
+       * select a different row. Restore the tile saved on entry. */
+      if (iterate_type == ITERATE_TYPE_INFO &&
+            settings->uints.menu_file_browser_view == MENU_FILE_BROWSER_VIEW_TILES &&
+            menu_tiles_in_browser() &&
+            new_selection_ptr < MENU_LIST_GET_SELECTION(menu_st->entries.list, 0)->size)
+         selection = new_selection_ptr;
       menu_st->selection_ptr   = selection;
       /* Play sound for closing the info box */
 #ifdef HAVE_AUDIOMIXER
@@ -9264,18 +16394,89 @@ static int generic_menu_iterate(
    return 0;
 }
 
+bool menu_driver_fullscreen_viewer(void)
+{
+   struct menu_state *menu_st = &menu_driver_state;
+   return menu_st->driver_ctx && menu_st->driver_ctx->environ_cb
+      && menu_st->driver_ctx->environ_cb(
+            MENU_ENVIRON_QUERY_FULLSCREEN_THUMBNAILS, NULL, menu_st->userdata) == 0;
+}
+
 bool menu_driver_dismiss_fullscreen(void)
 {
    struct menu_state *menu_st = &menu_driver_state;
    menu_entry_t entry;
-   if (!menu_st->driver_ctx || !menu_st->driver_ctx->environ_cb
-         || menu_st->driver_ctx->environ_cb(
-            MENU_ENVIRON_QUERY_FULLSCREEN_THUMBNAILS, NULL, menu_st->userdata) != 0)
+   /* into a viewer's shader options, or from its pages back to it */
+   if (     menu_st->driver_ctx && menu_st->driver_ctx->environ_cb
+         && menu_st->driver_ctx->environ_cb(
+            MENU_ENVIRON_FULLSCREEN_SHADERS, NULL, menu_st->userdata) == 0)
+      return true;
+   if (!menu_driver_fullscreen_viewer())
       return false;
    MENU_ENTRY_INITIALIZE(entry);
    menu_entry_get(&entry, 0, menu_st->selection_ptr, NULL, true);
    menu_entry_action(&entry, menu_st->selection_ptr, MENU_ACTION_CANCEL);
    return true;
+}
+
+/* A preview refresh often leaves the selected name in the same slot.
+ * Require the full path and type even there, since sorting can move it. */
+static size_t menu_preview_find_row(const file_list_t *list, size_t previous,
+      unsigned type, const char *path)
+{
+   size_t i;
+   if (previous < list->size && list->list[previous].type == type
+         && string_is_equal(list->list[previous].path, path))
+      return previous;
+
+   /* Probe large name-sorted lists without building a separate index.
+    * Archive groups can break name ordering, so keep the full scan
+    * as a fallback whenever the probe cannot find an exact match. */
+   if (list->browser_sortable && list->size >= 64
+         && (type == FILE_TYPE_DIRECTORY || menu_entry_is_filename(type)))
+   {
+      const settings_t *settings = config_get_ptr();
+      if (settings->uints.menu_file_browser_sort == MENU_BROWSER_SORT_NAME)
+      {
+         bool desc = settings->bools.menu_file_browser_descending;
+         size_t lo = 0, hi = list->size;
+         while (lo < hi)
+         {
+            size_t mid = lo + (hi - lo) / 2;
+            const struct item_file *item = &list->list[mid];
+            int order;
+            if (!item->path)
+               break;
+            if ((item->type == FILE_TYPE_DIRECTORY) != (type == FILE_TYPE_DIRECTORY))
+               order = item->type == FILE_TYPE_DIRECTORY ? -1 : 1;
+            else
+               order = desc ? strcasecmp(path, item->path)
+                            : strcasecmp(item->path, path);
+            if (!order)
+            {
+               if (item->type == type && string_is_equal(item->path, path))
+                  return mid;
+               /* Case-sensitive shares can have several spellings of
+                * the same folded name. Check the tied run first. */
+               i = mid;
+               while (i > lo && string_is_equal_noncase(list->list[i - 1].path, path))
+                  i--;
+               for (; i < hi && string_is_equal_noncase(list->list[i].path, path); i++)
+                  if (list->list[i].type == type && string_is_equal(list->list[i].path, path))
+                     return i;
+               break;
+            }
+            if (order < 0)
+               lo = mid + 1;
+            else
+               hi = mid;
+         }
+      }
+   }
+   for (i = 0; i < list->size; i++)
+      if (list->list[i].type == type && string_is_equal(list->list[i].path, path))
+         break;
+   return i;
 }
 
 int generic_menu_entry_action(
@@ -9294,10 +16495,11 @@ int generic_menu_entry_action(
    menu_list_t *menu_list         = menu_st->entries.list;
    file_list_t *selection_buf     = menu_list ? MENU_LIST_GET_SELECTION(menu_list, (unsigned)0) : NULL;
    file_list_t *menu_stack        = menu_list ? MENU_LIST_GET(menu_list, (unsigned)0) : NULL;
-   size_t entries_size            = menu_list ? MENU_LIST_GET_SELECTION(menu_list, 0)->size : 0;
    size_t selection_buf_size      = selection_buf ? selection_buf->size : 0;
-   menu_file_list_cbs_t *cbs      = selection_buf && selection_buf->size ?
-      (menu_file_list_cbs_t*)selection_buf->list[i].actiondata : NULL;
+   bool empty_browser             = selection_buf && selection_buf->browser_status;
+   const struct item_file *row    = i < selection_buf_size
+      ? &selection_buf->list[i] : NULL;
+   menu_file_list_cbs_t *cbs      = row ? (menu_file_list_cbs_t*)row->actiondata : NULL;
 #ifdef HAVE_ACCESSIBILITY
    bool accessibility_enable      = settings->bools.accessibility_enable;
    unsigned accessibility_narrator_speech_speed = settings->uints.accessibility_narrator_speech_speed;
@@ -9333,7 +16535,7 @@ int generic_menu_entry_action(
                if (menu_driver_ctx->navigation_decrement)
                   menu_driver_ctx->navigation_decrement(menu_userdata);
 #ifdef HAVE_AUDIOMIXER
-               if (entries_size != 1)
+               if (selection_buf_size != 1)
                   audio_driver_mixer_play_scroll_sound(true);
 #endif
             }
@@ -9379,7 +16581,7 @@ int generic_menu_entry_action(
                if (menu_driver_ctx->navigation_increment)
                   menu_driver_ctx->navigation_increment(menu_userdata);
 #ifdef HAVE_AUDIOMIXER
-               if (entries_size != 1)
+               if (selection_buf_size != 1)
                   audio_driver_mixer_play_scroll_sound(false);
 #endif
             }
@@ -9447,7 +16649,7 @@ int generic_menu_entry_action(
             {
                unsigned scroll_speed  = (unsigned)((MAX(scroll_accel, 2) - 2) / 4 + 10);
 #ifdef HAVE_AUDIOMIXER
-               if (menu_st->selection_ptr != entries_size - 1)
+               if (menu_st->selection_ptr != selection_buf_size - 1)
                   audio_driver_mixer_play_scroll_sound(false);
 #endif
                if (!(menu_st->selection_ptr >= selection_buf_size - 1
@@ -9527,7 +16729,7 @@ int generic_menu_entry_action(
 #ifdef HAVE_AUDIOMIXER
          size_t selection_old   = menu_st->selection_ptr;
 #endif
-         menu_st->selection_ptr = entries_size ? entries_size - 1 : 0;
+         menu_st->selection_ptr = selection_buf_size ? selection_buf_size - 1 : 0;
          if (menu_st->driver_ctx->navigation_set)
             menu_st->driver_ctx->navigation_set(menu_st->userdata, true);
 
@@ -9545,10 +16747,12 @@ int generic_menu_entry_action(
          if (cbs && cbs->action_cancel)
             ret = cbs->action_cancel(entry->path,
                   entry->label, entry->type, i);
+         else if (empty_browser && !selection_buf_size)
+            ret = action_cancel_pop_default(NULL, NULL, 0, 0);
          break;
       case MENU_ACTION_OK:
          if (cbs && cbs->action_ok)
-            ret = cbs->action_ok(entry->path,
+            ret = cbs->action_ok(cbs->action_ok_full_path ? row->path : entry->path,
                   entry->label, entry->type, i, entry->entry_idx);
          break;
       case MENU_ACTION_START:
@@ -9588,7 +16792,7 @@ int generic_menu_entry_action(
          break;
    }
 
-   if (MENU_ENTRIES_NEEDS_REFRESH(menu_st) && selection_buf_size
+   if (MENU_ENTRIES_NEEDS_REFRESH(menu_st) && (selection_buf_size || empty_browser)
          && !menu_displaylist_filebrowser_busy())
    {
       /* The action handler dispatched above is free to tear the menu
@@ -9630,24 +16834,43 @@ int generic_menu_entry_action(
           * is the same row as the list grows, so the cursor holds
           * across the size. */
          bool rows_in_place    = menu_displaylist_staged_pending();
-         char *preview_path    = NULL;
+         bool keep_sorted_game = rows_in_place && old_selection < old_size
+               && selection_buf->list[old_selection].type == FILE_TYPE_RPL_ENTRY
+               && menu_displaylist_playlist_view_title_order();
+         size_t game_index     = keep_sorted_game
+               ? selection_buf->list[old_selection].entry_idx : 0;
+         const char *preview_path = NULL;
+         char *preview_copy = NULL;
+         struct file_list_strings *preview_strings = NULL;
 
-         if (     action == MENU_ACTION_NOOP
-               && old_selection < old_size
-               && selection_buf->list[old_selection].path)
+         if (old_selection < old_size && selection_buf->list[old_selection].path)
          {
-            old_type    = selection_buf->list[old_selection].type;
-            old_hash    = djb2_calculate(
-                  selection_buf->list[old_selection].path);
-            keep_cursor = true;
-         }
-         if ((menu_dirwalk_preview_active() || menu_displaylist_filebrowser_pending())
-               && old_selection < old_size
-               && selection_buf->list[old_selection].path)
-         {
-            /* The rebuild frees the old list; keep just the chosen name. */
-            preview_path = strdup(selection_buf->list[old_selection].path);
-            old_type = selection_buf->list[old_selection].type;
+            const struct item_file *selected = &selection_buf->list[old_selection];
+            old_type = selected->type;
+            if (menu_dirwalk_preview_active() || menu_displaylist_filebrowser_pending())
+            {
+               /* Prefer the action snapshot. After a move or truncation,
+                * keep the immutable name pool alive across the rebuild. */
+               if (entry == &menu_st->iterate_entry && i == old_selection
+                     && string_is_equal(entry->path, selected->path))
+                  preview_path = entry->path;
+               else if (file_list_strings_has(selection_buf->strings, selected->path))
+               {
+                  preview_strings = selection_buf->strings;
+                  file_list_strings_retain(preview_strings);
+                  preview_path = selected->path;
+               }
+               else
+               {
+                  preview_copy = strdup(selected->path);
+                  preview_path = preview_copy;
+               }
+            }
+            if (!preview_path && action == MENU_ACTION_NOOP)
+            {
+               old_hash = djb2_calculate(selected->path);
+               keep_cursor = true;
+            }
          }
 
          menu_driver_displaylist_push(
@@ -9662,18 +16885,37 @@ int generic_menu_entry_action(
                   ? MENU_LIST_GET_SELECTION(menu_st->entries.list, 0) : NULL;
             const file_list_t *new_stack = menu_st->entries.list
                   ? MENU_LIST_GET(menu_st->entries.list, 0) : NULL;
-            size_t index;
             if (new_buf && new_stack && new_stack->size == old_depth)
-               for (index = 0; index < new_buf->size; index++)
-                  if (new_buf->list[index].type == old_type
-                        && string_is_equal(new_buf->list[index].path, preview_path))
-                  {
-                     menu_st->selection_ptr = index;
-                     if (menu_st->driver_ctx && menu_st->driver_ctx->navigation_set)
-                        menu_st->driver_ctx->navigation_set(menu_st->userdata, true);
-                     break;
-                  }
-            free(preview_path);
+            {
+               size_t index = menu_preview_find_row(new_buf, old_selection,
+                     old_type, preview_path);
+               if (index < new_buf->size)
+               {
+                  menu_st->selection_ptr = index;
+                  if (menu_st->driver_ctx && menu_st->driver_ctx->navigation_set)
+                     menu_st->driver_ctx->navigation_set(menu_st->userdata, true);
+               }
+            }
+            if (preview_strings)
+               file_list_strings_release(preview_strings);
+            else if (preview_copy)
+               free(preview_copy);
+         }
+         else if (keep_sorted_game)
+         {
+            const menu_list_t *lists = menu_st->entries.list;
+            const file_list_t *games = lists ? MENU_LIST_GET_SELECTION(lists, 0) : NULL;
+            const file_list_t *stack = lists ? MENU_LIST_GET(lists, 0) : NULL;
+            size_t index;
+            for (index = 0; games && stack && stack->size == old_depth && index < games->size; index++)
+               if (games->list[index].type == FILE_TYPE_RPL_ENTRY
+                     && games->list[index].entry_idx == game_index)
+               {
+                  menu_st->selection_ptr = index;
+                  if (menu_st->driver_ctx && menu_st->driver_ctx->navigation_set)
+                     menu_st->driver_ctx->navigation_set(menu_st->userdata, true);
+                  break;
+               }
          }
          else if (keep_cursor && menu_st->selection_ptr != old_selection)
          {
@@ -9881,6 +17123,7 @@ static void menu_driver_media_launch_clear(void)
    free(menu_media_launch_path);
    menu_media_launch_path = NULL;
    menu_media_launch_browsing = false;
+   menu_media_launch_external_image = false;
 }
 
 bool menu_driver_media_can_open(const char *path)
@@ -9892,6 +17135,15 @@ bool menu_driver_media_can_open(const char *path)
    enum image_type_enum type;
    if (!path)
       return false;
+#ifdef HAVE_MENU_DVD
+   if (gfx_dvd_player_candidate(path)
+         && !string_is_equal_noncase(path_get_extension(path), "iso"))
+      return settings->bools.multimedia_builtin_mediaplayer_enable
+         && (string_is_equal(ident, "ozone") || string_is_equal(ident, "xmb"));
+   if (string_starts_with_size(path, "cdrom://", STRLEN_CONST("cdrom://")))
+      return settings->bools.multimedia_builtin_mediaplayer_enable
+         && (string_is_equal(ident, "ozone") || string_is_equal(ident, "xmb"));
+#endif
 #ifdef HAVE_AUDIOMIXER
    if (path_is_media_type(path) == RARCH_CONTENT_MUSIC)
       return settings->bools.multimedia_builtin_mediaplayer_enable
@@ -9905,8 +17157,8 @@ bool menu_driver_media_can_open(const char *path)
    return !(type == IMAGE_TYPE_NONE || type == IMAGE_TYPE_DDS
          || strstr(path, "://")
          || (path_contains_compressed_file(path)
-            && (type == IMAGE_TYPE_MP4 || type == IMAGE_TYPE_WEBM))
-         || ((type == IMAGE_TYPE_MP4 || type == IMAGE_TYPE_WEBM)
+            && (image_type_is_movie(type)))
+         || ((image_type_is_movie(type))
             ? !settings->bools.multimedia_builtin_mediaplayer_enable
             : !settings->bools.multimedia_builtin_imageviewer_enable)
          || (!string_is_equal(ident, "ozone") && !string_is_equal(ident, "xmb")
@@ -9931,7 +17183,8 @@ static bool menu_driver_launch_open(const char *path, bool cover)
    }
    memcpy(copy, path, length);
    copy[length] = '\0';
-   if (!path_resolve_realpath(copy, PATH_MAX_LENGTH, false)
+   if ((!string_starts_with_size(copy, "cdrom://", STRLEN_CONST("cdrom://"))
+            && !path_resolve_realpath(copy, PATH_MAX_LENGTH, false))
          || (member && strlcat(copy, member, PATH_MAX_LENGTH) >= PATH_MAX_LENGTH))
    {
       free(copy);
@@ -9940,6 +17193,7 @@ static bool menu_driver_launch_open(const char *path, bool cover)
    free(menu_media_launch_path);
    menu_media_launch_path = copy;
    menu_media_launch_browsing = menu_media_launch_activate = false;
+   menu_media_launch_external_image = false;
    menu_media_launch_serial = menu_media_launch_serial >= 0x3fffffffU
       ? 1 : menu_media_launch_serial + 1;
    retro_atomic_store_release_int(&menu_media_startup,
@@ -9958,7 +17212,19 @@ bool menu_driver_media_open(const char *path)
    }
    if (!menu_driver_media_can_open(path))
       return false;
+#ifdef HAVE_MENU_DVD
+   if (gfx_dvd_player_candidate(path))
+      return menu_driver_launch_open(path, false);
+#endif
    return menu_driver_launch_open(path, true);
+}
+
+bool menu_driver_open_external_image(const char *path)
+{
+   if (!menu_driver_media_open(path))
+      return false;
+   menu_media_launch_external_image = true;
+   return true;
 }
 
 bool menu_driver_detect_core_open(const char *path)
@@ -9985,6 +17251,16 @@ static enum menu_action menu_driver_media_launch(struct menu_state *menu_st,
    if (!menu_media_launch_path || !menu_st->driver_data
          || !menu_st->entries.list || task_content_load_pending())
       return action;
+#ifdef HAVE_MENU_DVD
+   if (gfx_dvd_player_candidate(menu_media_launch_path)
+         && menu_st->driver_ctx && menu_st->driver_ctx->environ_cb)
+   {
+      menu_st->driver_ctx->environ_cb(MENU_ENVIRON_OPEN_DVD,
+            menu_media_launch_path, menu_st->userdata);
+      menu_driver_media_open(NULL);
+      return MENU_ACTION_NOOP;
+   }
+#endif
    if (action != MENU_ACTION_NOOP)
    {
       menu_driver_media_open(NULL);
@@ -10040,6 +17316,8 @@ static enum menu_action menu_driver_media_launch(struct menu_state *menu_st,
          menu_st->selection_ptr = i;
          if (menu_st->driver_ctx->navigation_set)
             menu_st->driver_ctx->navigation_set(menu_st->userdata, true);
+         if (menu_media_launch_external_image)
+            menu_st->external_image_row = i + 1;
          menu_driver_media_launch_clear();
          menu_media_launch_activate = true;
          return MENU_ACTION_OK;
@@ -10124,7 +17402,7 @@ void menu_driver_pads_alike_changed(void)
 
 /* While two connected controllers show one name on a list of them, and
  * once more after, to clear what was kept then. Each pad is read where
- * the poll left it (input_driver_pads_held()). RGUI draws only what
+ * the poll left it (input_driver_pad_held()). RGUI draws only what
  * changed, so a mark coming or going asks it to. */
 static void menu_driver_mark_pressed_pads(struct menu_state *menu_st,
       gfx_display_t *p_disp, retro_time_t current_time)
@@ -10135,15 +17413,15 @@ static void menu_driver_mark_pressed_pads(struct menu_state *menu_st,
 
    if (share)
    {
-      uint32_t held[MAX_INPUT_DEVICES];
-      int16_t axes[MAX_INPUT_DEVICES][INPUT_PAD_VIEW_AXES];
-      uint32_t named = input_driver_pads_held(held, axes);
+      int16_t scratch[INPUT_PAD_VIEW_AXES];
       unsigned s;
       for (s = 0; s < MAX_INPUT_DEVICES; s++)
       {
          unsigned a;
          uint16_t off = 0;
-         if (!(named & (1u << s)))
+         uint32_t held;
+         const int16_t *axes = input_driver_pad_held(s, &held, scratch);
+         if (!axes)
          {
             menu_st->pad_pressed_us[s] = 0;
             menu_st->pad_down[s]       = 0;
@@ -10154,21 +17432,23 @@ static void menu_driver_mark_pressed_pads(struct menu_state *menu_st,
          /* an axis is pressed half its range from where it rested */
          if (!(menu_st->pad_rest_known & (1u << s)))
          {
-            memcpy(menu_st->pad_axis_rest[s], axes[s], sizeof(axes[s]));
+            memcpy(menu_st->pad_axis_rest[s], axes,
+                  sizeof(menu_st->pad_axis_rest[s]));
             menu_st->pad_rest_known |= 1u << s;
          }
-         for (a = 0; a < INPUT_PAD_VIEW_AXES; a++)
-         {
-            int d = axes[s][a] - menu_st->pad_axis_rest[s][a];
-            if (d > 0x4000 || d < -0x4000)
-               off |= (uint16_t)(1u << a);
-         }
+         else
+            for (a = 0; a < INPUT_PAD_VIEW_AXES; a++)
+            {
+               int d = axes[a] - menu_st->pad_axis_rest[s][a];
+               if (d > 0x4000 || d < -0x4000)
+                  off |= (uint16_t)(1u << a);
+            }
          /* only a new press marks: a button left down (a shifter in
           * gear, a toggle) would hide the row's value */
-         if (     (held[s] & ~menu_st->pad_down[s])
+         if (     (held & ~menu_st->pad_down[s])
                || (off & ~menu_st->pad_axis_off[s]))
             menu_st->pad_pressed_us[s] = current_time;
-         menu_st->pad_down[s]     = held[s];
+         menu_st->pad_down[s]     = held;
          menu_st->pad_axis_off[s] = off;
          if (     menu_st->pad_pressed_us[s]
                && current_time - menu_st->pad_pressed_us[s]
@@ -10214,6 +17494,481 @@ static VIDEO_NOINLINE void menu_driver_frame_work(struct menu_state *menu_st,
       menu_driver_mark_pressed_pads(menu_st, p_disp, current_time);
 }
 
+#ifdef HAVE_NETWORKING
+/* Only directory stack frames allocate this snapshot. The normal stack
+ * destructor frees the search state and the trailing markup together. */
+struct menu_http_directory
+{
+   menu_search_terms_t search;
+   char html[1];
+};
+
+static struct item_file *menu_http_directory_page(void)
+{
+   file_list_t *stack = menu_driver_state.entries.list
+      ? MENU_LIST_GET(menu_driver_state.entries.list, 0) : NULL;
+   struct item_file *page = stack && stack->size ? &stack->list[stack->size - 1] : NULL;
+   return page && page->type == FILE_TYPE_HTTP_DIRECTORY_PAGE ? page : NULL;
+}
+
+struct menu_http_movie
+{
+   char *url;
+   bool direct;
+   char file[PATH_MAX_LENGTH];
+   char directory[DIR_MAX_LENGTH];
+};
+
+static struct menu_http_movie *menu_cached_movie;
+
+static void menu_http_movie_free(struct menu_http_movie *movie)
+{
+   if (!movie)
+      return;
+   if (*movie->file)
+      filestream_delete(movie->file);
+   if (*movie->directory)
+      filestream_delete(movie->directory);
+   free(movie->url);
+   free(movie);
+}
+
+static void menu_http_movie_finish(retro_task_t *task, void *data, void *userdata,
+      const char *error)
+{
+   struct menu_http_movie *movie = (struct menu_http_movie*)userdata;
+   struct item_file *page = menu_http_directory_page();
+   http_transfer_data_t *response = (http_transfer_data_t*)data;
+   file_list_t *list = page ? MENU_LIST_GET_SELECTION(menu_driver_state.entries.list, 0) : NULL;
+   char url[PATH_MAX_LENGTH];
+   if (task == menu_content_download)
+   {
+      bool target_valid;
+      menu_content_download = NULL;
+      if (movie->direct)
+         target_valid = menu_load_content_row(menu_content_download_row)
+               && !menu_paste_viewer_active();
+      else
+         target_valid = list && menu_content_download_row < list->size
+               && net_http_url_join(url, sizeof(url), page->path,
+                     list->list[menu_content_download_row].label) >= 0
+               && string_is_equal(url, movie->url);
+      if (target_valid && !error && response
+            && response->status >= 200 && response->status < 300
+            && menu_driver_media_open(movie->file))
+      {
+         menu_http_movie_free(menu_cached_movie);
+         menu_cached_movie = movie;
+         return;
+      }
+   }
+   menu_http_movie_free(movie);
+}
+
+static int menu_http_movie_open(const char *url, const char *name, size_t row, bool direct)
+{
+   const char *parent = config_get_ptr()->paths.directory_cache;
+   char fallback[DIR_MAX_LENGTH], leaf[96];
+   struct menu_http_movie *movie;
+   retro_task_t *task;
+   int n;
+
+   /* Opening a remote movie inline can block the menu on network reads
+    * for both video and audio. Queue one transfer to disk and let both
+    * decoders seek the local file after completion. */
+   if (menu_cached_movie && string_is_equal(url, menu_cached_movie->url)
+         && menu_driver_media_open(menu_cached_movie->file))
+   {
+      menu_content_download = NULL;
+      return 0;
+   }
+   if (!*parent)
+   {
+      if (path_is_empty(RARCH_PATH_CONFIG))
+         return -1;
+      fill_pathname_basedir(fallback, path_get(RARCH_PATH_CONFIG), sizeof(fallback));
+      parent = fallback;
+   }
+   if (!path_is_directory(parent) && !path_mkdir(parent))
+      return -1;
+   movie = (struct menu_http_movie*)calloc(1, sizeof(*movie));
+   if (!movie)
+      return -1;
+   snprintf(leaf, sizeof(leaf), "retroarch-movie-%llu",
+         (unsigned long long)cpu_features_get_time_usec());
+   if (fill_pathname_join(movie->directory, parent, leaf, sizeof(movie->directory))
+            >= sizeof(movie->directory) || retro_vfs_mkdir_impl(movie->directory) != 0)
+   {
+      free(movie);
+      return -1;
+   }
+   movie->direct = direct;
+   /* The viewer uses the cached basename as its title. Keep the
+    * remote name within the private directory and preserve its suffix. */
+   n = -1;
+   if (*name && *path_get_extension(name) && strlen(name) <= 255
+         && !strpbrk(name, "/\\:*?\"<>|#\r\n"))
+      n = snprintf(movie->file, sizeof(movie->file), "%s%c%s",
+            movie->directory, PATH_DEFAULT_SLASH_C(), name);
+   if (n < 0 || (size_t)n >= sizeof(movie->file))
+      n = snprintf(movie->file, sizeof(movie->file), "%s%cMovie.%s",
+            movie->directory, PATH_DEFAULT_SLASH_C(), path_get_extension(name));
+   if (n < 0 || (size_t)n >= sizeof(movie->file))
+      *movie->file = 0;
+   if (*movie->file && (movie->url = strdup(url)) &&
+         (task = (retro_task_t*)task_push_http_download_file(url, movie->file,
+            false, name, menu_http_movie_finish, movie)))
+   {
+      menu_content_download = task;
+      menu_content_download_row = row;
+      return 0;
+   }
+   menu_http_movie_free(movie);
+   return -1;
+}
+
+static void menu_http_movie_deinit(void)
+{
+#ifdef HAVE_RPNG
+   menu_wallpaper_download = NULL;
+#endif
+   menu_content_download = NULL;
+   menu_http_movie_free(menu_cached_movie);
+   menu_cached_movie = NULL;
+}
+
+static int menu_http_entry_open(const char *path, const char *label,
+      unsigned type, size_t idx, size_t entry_idx)
+{
+   struct item_file *page = menu_http_directory_page();
+   char url[PATH_MAX_LENGTH];
+   if (!page || net_http_url_join(url, sizeof(url), page->path, label) < 0)
+      return -1;
+   if (type == FILE_TYPE_MOVIE && menu_driver_media_can_open(path))
+   {
+      return menu_http_movie_open(url, path, idx, false);
+   }
+   if (type == FILE_TYPE_DIRECTORY || type == FILE_TYPE_IMAGEVIEWER)
+      menu_request_content_url(url, false, idx);
+   else
+   {
+      enum rarch_core_type core = retroarch_builtin_core_type(path);
+      if (core == CORE_TYPE_PLAIN)
+         return -1;
+      return menu_load_content_path(url, core);
+   }
+   return 0;
+}
+
+unsigned menu_http_directory_rows(file_list_t *list)
+{
+   struct item_file *page = menu_http_directory_page();
+   menu_file_list_cbs_t *cbs = page ? (menu_file_list_cbs_t*)page->actiondata : NULL;
+   struct menu_http_directory *index = cbs ? (struct menu_http_directory*)cbs->data.search : NULL;
+   const char *p = index ? index->html : NULL;
+   unsigned count = 0;
+   while (p && (p = compat_strcasestr(p, "<a href=")) != NULL)
+   {
+      char href[PATH_MAX_LENGTH], name[PATH_MAX_LENGTH];
+      const char *end, *slash;
+      size_t len;
+      unsigned type;
+      char quote = p[8];
+      p += 8;
+      if (quote != '"' && quote != '\'')
+         continue;
+      end = strchr(++p, quote);
+      if (!end)
+         break;
+      len = end - p;
+      if (!len || len >= sizeof(href))
+      {
+         p = end + 1;
+         continue;
+      }
+      memcpy(href, p, len);
+      href[len] = 0;
+      p = end + 1;
+      /* Apache's sorting controls, parent link and page decorations
+       * are not children. Back already returns to the previous page. */
+      slash = strchr(href, '/');
+      if (href[0] == '/' || strpbrk(href, "?#:\\") || (slash && slash != href + len - 1)
+            || string_is_equal(href, "../") || string_is_equal(href, "./"))
+         continue;
+      type = slash ? FILE_TYPE_DIRECTORY : FILE_TYPE_PLAIN;
+      if (!slash)
+      {
+         switch (path_is_media_type(href))
+         {
+            case RARCH_CONTENT_MOVIE: type = FILE_TYPE_MOVIE; break;
+            case RARCH_CONTENT_MUSIC: type = FILE_TYPE_MUSIC; break;
+            case RARCH_CONTENT_IMAGE: type = FILE_TYPE_IMAGEVIEWER; break;
+            default: break;
+         }
+      }
+      if (net_http_urldecode(name, sizeof(name), href) <= 0)
+         continue;
+      if (type == FILE_TYPE_PLAIN && image_type_is_movie(image_texture_get_type(name)))
+         type = FILE_TYPE_MOVIE;
+      if (!menu_entries_append(list, name, href, MSG_UNKNOWN, type, 0, 0, NULL))
+         break;
+      cbs = (menu_file_list_cbs_t*)list->list[list->size - 1].actiondata;
+      cbs->action_ok = menu_http_entry_open;
+      cbs->action_ok_full_path = true;
+      count++;
+   }
+   return count;
+}
+
+static bool menu_open_http_directory(const char *url, const char *data, size_t len)
+{
+   struct menu_http_directory *index;
+   struct item_file *page;
+   char base[PATH_MAX_LENGTH];
+   size_t n = strcspn(url, "?#");
+   if (len > 8 * 1024 * 1024 || n + 2 > sizeof(base) || !n
+         || memchr(data, 0, len))
+      return false;
+   index = (struct menu_http_directory*)calloc(1, sizeof(*index) + len);
+   if (!index)
+      return false;
+   memcpy(index->html, data, len);
+   if (!compat_strcasestr(index->html, "<title>Index of ")
+         && !compat_strcasestr(index->html, "<h1>Index of "))
+      goto failure;
+   memcpy(base, url, n);
+   if (base[n-1] != '/')
+      base[n++] = '/';
+   base[n] = 0;
+   if (generic_action_ok_displaylist_push(base, NULL, NULL, FILE_TYPE_HTTP_DIRECTORY_PAGE,
+            menu_driver_state.selection_ptr, 0, ACTION_OK_DL_BROWSE_URL_START) != 0
+         || !(page = menu_http_directory_page()))
+      goto failure;
+   ((menu_file_list_cbs_t*)page->actiondata)->data.search = &index->search;
+   return true;
+failure:
+   free(index);
+   return false;
+}
+
+static void menu_url_result(retro_task_t *task, void *task_data,
+      void *userdata, const char *error)
+{
+   struct menu_state *menu = &menu_driver_state;
+   http_transfer_data_t *response = (http_transfer_data_t*)task_data;
+   struct texture_image image = {0};
+   image_texture_request_t request = {0};
+   if (menu_content_download != task)
+      return;
+   menu_content_download = NULL;
+   if (!(menu->flags & MENU_ST_FLAG_ALIVE) || menu_input_dialog_get_display_kb())
+      return;
+   if (menu_content_download_viewer)
+   {
+      if (!menu_paste_viewer_active())
+         return;
+   }
+   else
+   {
+      file_list_t *list = menu->entries.list ? MENU_LIST_GET_SELECTION(menu->entries.list, 0) : NULL;
+      menu_file_list_cbs_t *cbs = list && menu_content_download_row < list->size
+         ? (menu_file_list_cbs_t*)list->list[menu_content_download_row].actiondata : NULL;
+      if (!cbs || menu_paste_viewer_active())
+         return;
+      if (cbs->action_ok == menu_http_entry_open)
+      {
+         struct item_file *page = menu_http_directory_page();
+         char expected[PATH_MAX_LENGTH];
+         if (!page || net_http_url_join(expected, sizeof(expected), page->path,
+                  list->list[menu_content_download_row].label) < 0
+               || !string_is_equal(expected, (const char*)userdata))
+            return;
+      }
+      else if (cbs->enum_idx != MENU_ENUM_LABEL_LOAD_CONTENT_LIST)
+         return;
+   }
+   if (error || !response || response->status < 200 || response->status >= 300)
+   {
+      char status[96];
+      const char *msg = error ? error : msg_hash_to_str(MSG_DOWNLOAD_FAILED);
+      if (response && response->status >= 300)
+      {
+         snprintf(status, sizeof(status), "%s (HTTP %d)",
+               msg_hash_to_str(MSG_DOWNLOAD_FAILED), response->status);
+         msg = status;
+      }
+      runloop_msg_queue_push(msg, strlen(msg), 1, 180, true, NULL,
+            MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_ERROR);
+      return;
+   }
+   if (response->data)
+   {
+      enum image_type_enum type = menu_drop_image_type(response->data, response->len);
+      if (type == IMAGE_TYPE_NONE && !menu_content_download_viewer
+            && menu_open_http_directory((const char*)userdata, response->data, response->len))
+         return;
+      if (type != IMAGE_TYPE_NONE)
+         image_texture_load_buffer_request(&image, type, response->data,
+               response->len, &request, NULL, NULL);
+   }
+   menu_open_image_texture(menu, &image);
+   image_texture_free(&image);
+}
+
+static void menu_content_url_loaded(retro_task_t *task, void *data, void *userdata,
+      const char *error)
+{
+   menu_url_result(task, data, userdata, error);
+   free(userdata);
+}
+
+static void menu_request_content_url(const char *url, bool viewer, size_t row)
+{
+   char name[PATH_MAX_LENGTH];
+   size_t n = strcspn(url, "?#");
+   char *copy;
+   retro_task_t *task;
+   if (!viewer && n < sizeof(name))
+   {
+      memcpy(name, url, n);
+      name[n] = 0;
+      if (image_type_is_movie(image_texture_get_type(name))
+            && menu_driver_media_can_open(path_basename(name)))
+      {
+         if (menu_http_movie_open(url, path_basename(name), row, true) < 0)
+         {
+            const char *msg = msg_hash_to_str(MSG_FAILED_TO_LOAD_CONTENT);
+            runloop_msg_queue_push(msg, strlen(msg), 1, 180, true, NULL,
+                  MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_ERROR);
+         }
+         return;
+      }
+   }
+   copy = strdup(url);
+   task = copy ? (retro_task_t*)task_push_http_transfer(url, true, NULL,
+         menu_content_url_loaded, copy) : NULL;
+   if (task)
+   {
+      menu_content_download = task;
+      menu_content_download_viewer = viewer;
+      menu_content_download_row = row;
+   }
+   else
+   {
+      const char *msg = msg_hash_to_str(MSG_FAILED_TO_LOAD_CONTENT);
+      free(copy);
+      runloop_msg_queue_push(msg, strlen(msg), 1, 180, true, NULL,
+            MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_ERROR);
+   }
+}
+#endif
+
+#ifdef HAVE_IMAGEVIEWER
+static void menu_open_dropped_image(struct menu_state *menu, const struct menu_file_drop *drop)
+{
+   struct texture_image image = {0};
+   const char *src = drop->files.elems[0].data;
+
+#ifdef HAVE_NETWORKING
+   if (drop->url)
+   {
+      menu_request_content_url(src, true, 0);
+      return;
+   }
+#endif
+   if (drop->image_size)
+   {
+      image_texture_request_t request = {0};
+      enum image_type_enum type = menu_drop_image_type(src, drop->image_size);
+      if (type != IMAGE_TYPE_NONE)
+         image_texture_load_buffer_request(&image, type, src,
+               drop->image_size, &request, NULL, NULL);
+   }
+   else
+   {
+      menu_open_image_file(menu, src);
+      return;
+   }
+   menu_open_image_texture(menu, &image);
+   image_texture_free(&image);
+}
+#endif
+
+static void menu_dispatch_entry_drop(struct menu_state *menu, const struct menu_file_drop *drop)
+{
+   file_list_t *list;
+   struct menu_drop_row row;
+   if (drop->x < 0 || drop->y < 0 || !menu->driver_ctx || !menu->driver_ctx->environ_cb)
+   {
+#ifdef HAVE_NETWORKING
+      if (drop->url)
+      {
+#ifdef HAVE_AUDIOMIXER
+         if (menu_selected_mixer_slot() < AUDIO_MIXER_MAX_STREAMS)
+            menu_entry_drop(menu->selection_ptr, &drop->files);
+         else
+#endif
+         if (menu_selected_load_content())
+            menu_request_content_url(drop->files.elems[0].data, false, menu->selection_ptr);
+         return;
+      }
+#endif
+      if (!drop->image_size)
+         menu_entry_drop(menu->selection_ptr, &drop->files);
+      return;
+   }
+   if (!menu->entries.list || menu_input_dialog_get_display_kb())
+      return;
+   list = MENU_LIST_GET_SELECTION(menu->entries.list, 0);
+   row.x = drop->x;
+   row.y = drop->y;
+   for (row.index = 0; list && row.index < list->size; row.index++)
+   {
+      menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)list->list[row.index].actiondata;
+      if (!cbs || !cbs->action_drop)
+         continue;
+      row.node = list->list[row.index].userdata;
+      if (menu->driver_ctx->environ_cb(MENU_ENVIRON_DROP_HIT_ENTRY, &row, menu->userdata) == 0)
+      {
+#ifdef HAVE_RPNG
+         if (cbs->setting && cbs->setting->enum_idx == MENU_ENUM_LABEL_MENU_WALLPAPER)
+         {
+            const char *src = drop->files.elems[0].data;
+#ifdef HAVE_NETWORKING
+            menu_wallpaper_download = NULL;
+#endif
+            if (drop->files.size != 1 || !(drop->image_size
+                     ? menu_wallpaper_bytes(src, drop->image_size)
+                     : menu_wallpaper_source(cbs->setting, src)))
+               menu_wallpaper_failed();
+            return;
+         }
+#endif
+#ifdef HAVE_NETWORKING
+         if (drop->url)
+         {
+#ifdef HAVE_AUDIOMIXER
+            if (list->list[row.index].type - MENU_SETTINGS_AUDIO_MIXER_STREAM_BEGIN
+                  < AUDIO_MIXER_MAX_STREAMS)
+               menu_entry_drop(row.index, &drop->files);
+            else
+#endif
+            if (cbs->enum_idx == MENU_ENUM_LABEL_LOAD_CONTENT_LIST)
+               menu_request_content_url(drop->files.elems[0].data, false, row.index);
+            return;
+         }
+#endif
+         if (!drop->image_size)
+            menu_entry_drop(row.index, &drop->files);
+#ifdef HAVE_IMAGEVIEWER
+         else if (cbs->enum_idx == MENU_ENUM_LABEL_LOAD_CONTENT_LIST)
+            menu_open_dropped_image(menu, drop);
+#endif
+         return;
+      }
+   }
+}
+
 bool menu_driver_iterate(
       struct menu_state *menu_st,
       gfx_display_t *p_disp,
@@ -10225,22 +17980,47 @@ bool menu_driver_iterate(
 #ifdef HAVE_AUDIOMIXER
    gfx_music_player_reap();
 #endif
+   menu_picker_drop_poll();
    menu_dirwalk_poll();
    menu_displaylist_filebrowser_poll();
    menu_displaylist_staged_poll();
    if (menu_st->frame_work)
       menu_driver_frame_work(menu_st, p_disp, settings, current_time);
    action = menu_driver_media_launch(menu_st, action);
+   if (action != MENU_ACTION_NOOP && menu_tiles_sort_action(action))
+      action = MENU_ACTION_NOOP;
 
 #ifdef RETRO_ATOMIC_HAS_PTR
    if (retro_atomic_load_relaxed_ptr(&menu_drop_pending))
    {
-      struct string_list *files = (struct string_list*)
+      struct menu_file_drop *drop = (struct menu_file_drop*)
             retro_atomic_exchange_ptr(&menu_drop_pending, NULL);
-      if (files)
+      if (drop)
       {
-         menu_entry_drop(menu_st->selection_ptr, files);
-         string_list_free(files);
+         if (drop->text)
+         {
+            if (retro_atomic_load_acquire_int(&menu_osk_open) && menu_input_dialog_get_display_kb()
+                  && !input_osk_native_active() && menu_st->driver_ctx
+                  && menu_st->driver_ctx->osk_pointer_over_textbox
+                  && menu_st->driver_ctx->osk_pointer_over_textbox(menu_st->userdata,
+                     drop->x, drop->y, video_driver_get_ui_layer_dims(VIDEO_WINDOW_UI_MENU)))
+            {
+               const char *text = drop->files.elems[0].data;
+               input_driver_keyboard_line_append(text, strlen(text));
+               input_driver_set_keyboard_textbox_focus(true);
+            }
+         }
+#ifdef HAVE_IMAGEVIEWER
+         else if (!menu_input_dialog_get_display_kb() && menu_driver_fullscreen_viewer())
+            menu_open_dropped_image(menu_st, drop);
+#endif
+         else if (drop->x < 0 || drop->y < 0 || !menu_st->driver_ctx
+               || !menu_st->driver_ctx->environ_cb
+               || menu_st->driver_ctx->environ_cb(drop->url
+                     ? MENU_ENVIRON_DROP_COVER_URL : MENU_ENVIRON_DROP_THUMBNAIL,
+                     drop, menu_st->userdata) != 0)
+            menu_dispatch_entry_drop(menu_st, drop);
+         string_list_free(&drop->files);
       }
    }
 #endif
@@ -10274,6 +18054,7 @@ bool menu_input_dialog_start_search(void)
 
    if (!menu || settings->bools.menu_disable_search_button)
       return false;
+   retro_atomic_store_release_int(&menu_osk_open, 1);
 
 #ifdef HAVE_MIST
    steam_open_osk();
@@ -10346,6 +18127,7 @@ bool menu_input_dialog_start(menu_input_ctx_line_t *line)
 #ifdef HAVE_MIST
    steam_open_osk();
 #endif
+   retro_atomic_store_release_int(&menu_osk_open, 1);
    menu_st->flags |= MENU_ST_FLAG_INP_DLG_KB_DISPLAY;
 
    /* The label is kept by input_driver_text_entry_open() below. */
@@ -10791,7 +18573,7 @@ void menu_dialog_confirm_set(struct menu_state *menu_st, unsigned msg, unsigned 
    /* A Cancel/OK confirm takes over from named buttons; the warning
     * waits for it and comes back */
    menu_st->dialog_st.button_count     = 0;
-   menu_st->dialog_st.button_highlight = 1;
+   menu_st->dialog_st.button_highlight = (cmd == CMD_EVENT_DELETE_STATE) ? 0 : 1;
    menu_st->dialog_st.button_hover     = -1;
    menu_st->dialog_st.confirm_hover_ok     = false;
    menu_st->dialog_st.confirm_hover_back   = false;
@@ -10813,6 +18595,882 @@ void menu_dialog_confirm(struct menu_state *menu_st)
 {
    menu_st->dialog_st.pending_cmd = menu_st->dialog_st.confirm_cmd;
    menu_dialog_confirm_reset(menu_st);
+}
+
+/* A manual bind names a physical button. Find its position in the
+ * connected controller's profile, independently of core remaps. */
+static unsigned menu_button_position(unsigned pad, unsigned id,
+      const struct retro_keybind *bind)
+{
+   unsigned j;
+   if (bind->joykey == NO_BTN && bind->joyaxis == AXIS_NONE)
+      return id;
+   for (j = 0; j < RARCH_FIRST_CUSTOM_BIND; j++)
+   {
+      const struct retro_keybind *profile = input_autoconf_bind(pad, j);
+      if (bind->joykey != NO_BTN ? bind->joykey == profile->joykey
+            : bind->joyaxis == profile->joyaxis)
+         return j;
+   }
+   return RARCH_FIRST_CUSTOM_BIND;
+}
+
+/* Recognize built-in face labels by address before parsing profile text. */
+static const char menu_button_circle[]   = "Circle";
+static const char menu_button_cross[]    = "Cross";
+static const char menu_button_triangle[] = "Triangle";
+static const char menu_button_square[]   = "Square";
+
+static const char *menu_button_default_label(unsigned pos, unsigned family)
+{
+   switch (pos)
+   {
+      case RETRO_DEVICE_ID_JOYPAD_A:
+         return family == MENU_BUTTONS_PLAYSTATION ? menu_button_circle
+              : family == MENU_BUTTONS_XBOX ? "B" : "A";
+      case RETRO_DEVICE_ID_JOYPAD_B:
+         return family == MENU_BUTTONS_PLAYSTATION ? menu_button_cross
+              : family == MENU_BUTTONS_XBOX ? "A" : "B";
+      case RETRO_DEVICE_ID_JOYPAD_X:
+         return family == MENU_BUTTONS_PLAYSTATION ? menu_button_triangle
+              : family == MENU_BUTTONS_XBOX ? "Y" : "X";
+      case RETRO_DEVICE_ID_JOYPAD_Y:
+         return family == MENU_BUTTONS_PLAYSTATION ? menu_button_square
+              : family == MENU_BUTTONS_XBOX ? "X" : "Y";
+      case RETRO_DEVICE_ID_JOYPAD_L:
+         return family == MENU_BUTTONS_PLAYSTATION ? "L1"
+              : family == MENU_BUTTONS_XBOX ? "LB" : "L";
+      case RETRO_DEVICE_ID_JOYPAD_R:
+         return family == MENU_BUTTONS_PLAYSTATION ? "R1"
+              : family == MENU_BUTTONS_XBOX ? "RB" : "R";
+      case RETRO_DEVICE_ID_JOYPAD_L2:
+         return family == MENU_BUTTONS_XBOX ? "LT"
+              : family == MENU_BUTTONS_NINTENDO ? "ZL" : "L2";
+      case RETRO_DEVICE_ID_JOYPAD_R2:
+         return family == MENU_BUTTONS_XBOX ? "RT"
+              : family == MENU_BUTTONS_NINTENDO ? "ZR" : "R2";
+      case RETRO_DEVICE_ID_JOYPAD_UP:
+      case RETRO_DEVICE_ID_JOYPAD_DOWN:
+      case RETRO_DEVICE_ID_JOYPAD_LEFT:
+      case RETRO_DEVICE_ID_JOYPAD_RIGHT:
+         return msg_hash_to_str((enum msg_hash_enums)(
+               MENU_ENUM_LABEL_VALUE_INPUT_JOYPAD_UP
+               + (pos - RETRO_DEVICE_ID_JOYPAD_UP)));
+      case RETRO_DEVICE_ID_JOYPAD_L3: return "L3";
+      case RETRO_DEVICE_ID_JOYPAD_R3: return "R3";
+      case RETRO_DEVICE_ID_JOYPAD_START:
+         return family == MENU_BUTTONS_XBOX ? "MENU"
+              : family == MENU_BUTTONS_NINTENDO ? "+" : "START";
+      case RETRO_DEVICE_ID_JOYPAD_SELECT:
+         return family == MENU_BUTTONS_XBOX ? "VIEW"
+              : family == MENU_BUTTONS_NINTENDO ? "-" : "SELECT";
+      default: return NULL;
+   }
+}
+
+static const char *menu_button_resolve(enum menu_action action,
+      unsigned style, unsigned *icon, unsigned *position)
+{
+   struct menu_state *menu = menu_state_get_ptr();
+   const settings_t *settings = config_get_ptr();
+   unsigned id = menu_button_id(action, settings);
+   unsigned pad = menu->legend_pad;
+   unsigned family = style < MENU_BUTTONS_AUTO ? style : menu->legend_family;
+   unsigned pos;
+   const struct retro_keybind *bind;
+   const char *label;
+
+   if (position)
+   {
+      *position = RARCH_FIRST_CUSTOM_BIND;
+      if (menu->legend_pointer)
+      {
+         /* Keep Ozone's icon-only arrows for touch paging. */
+         if (!menu_button_touch_only(menu)
+               || (id >= RETRO_DEVICE_ID_JOYPAD_UP && id <= RETRO_DEVICE_ID_JOYPAD_RIGHT))
+            *position = id;
+         return NULL;
+      }
+   }
+   if (icon)
+      *icon = RARCH_FIRST_CUSTOM_BIND;
+   if (id >= RARCH_FIRST_CUSTOM_BIND)
+      return NULL;
+   if (menu_button_uses_keyboard(menu))
+   {
+      if (settings->bools.menu_unified_controls)
+      {
+         /* Keep only a descriptor index. An edit or port change
+          * invalidates the hit as soon as the bound key differs. */
+         static uint8_t last[RARCH_FIRST_CUSTOM_BIND];
+         unsigned key = RETRO_KEYBIND_KEY(input_config_bind(menu->legend_port, id));
+         unsigned k = last[id];
+         if (!key)
+            return NULL;
+         if (key_descriptors[k].key == key)
+            return key_descriptors[k].desc;
+         for (k = 0; k < RARCH_MAX_KEYS; k++)
+            if (key_descriptors[k].key == key)
+            {
+               last[id] = (uint8_t)k;
+               return key_descriptors[k].desc;
+            }
+         return NULL;
+      }
+      switch (action)
+      {
+         case MENU_ACTION_UP:     return "Up";
+         case MENU_ACTION_DOWN:   return "Down";
+         case MENU_ACTION_LEFT:   return "Left";
+         case MENU_ACTION_RIGHT:  return "Right";
+         case MENU_ACTION_OK:     return "Enter";
+         case MENU_ACTION_CANCEL: return "Bksp";
+         case MENU_ACTION_SEARCH: return "/";
+         case MENU_ACTION_SCAN:   return "Del";
+         case MENU_ACTION_INFO:   return "RShift";
+         case MENU_ACTION_START:  return "Space";
+         case MENU_ACTION_SCROLL_UP: return "PgUp";
+         case MENU_ACTION_SCROLL_DOWN: return "PgDn";
+         default:                 return NULL;
+      }
+   }
+
+   bind = input_config_bind(menu->legend_port, id);
+   pos = menu_button_position(pad, id, bind);
+   if (pos >= RARCH_FIRST_CUSTOM_BIND)
+   {
+      /* The HID driver's extra buttons, including rear paddles, can
+       * occupy the upper half of its 32-bit button mask. */
+      static const char numbers[][4] = {
+         "#0", "#1", "#2", "#3", "#4", "#5", "#6", "#7",
+         "#8", "#9", "#10", "#11", "#12", "#13", "#14", "#15",
+         "#16", "#17", "#18", "#19", "#20", "#21", "#22", "#23",
+         "#24", "#25", "#26", "#27", "#28", "#29", "#30", "#31"
+      };
+      const struct input_bind_label *names;
+      unsigned key = bind->joykey;
+      /* Resolve the primary hat even if a custom name takes precedence.
+       * Other hats would need a number to identify them. */
+      switch (key)
+      {
+         case HAT_UP_MASK:    pos = RETRO_DEVICE_ID_JOYPAD_UP; break;
+         case HAT_DOWN_MASK:  pos = RETRO_DEVICE_ID_JOYPAD_DOWN; break;
+         case HAT_LEFT_MASK:  pos = RETRO_DEVICE_ID_JOYPAD_LEFT; break;
+         case HAT_RIGHT_MASK: pos = RETRO_DEVICE_ID_JOYPAD_RIGHT; break;
+      }
+      if (position)
+         *position = pos;
+      names = input_config_bind_names(menu->legend_port, id);
+      label = key == NO_BTN ? names->joyaxis : names->joykey;
+      if (!string_is_empty(label))
+         return label;
+      if ((label = input_autoconf_physical_label(pad, bind)))
+         return label;
+      if (pos < RARCH_FIRST_CUSTOM_BIND)
+         return position ? NULL : menu_button_default_label(pos, family);
+      return key < ARRAY_SIZE(numbers) ? numbers[key] : NULL;
+   }
+   if (position)
+      *position = pos;
+   if (style >= MENU_BUTTONS_AUTO)
+   {
+      const struct input_bind_label *names = input_autoconf_bind_names(pad, pos);
+      bool axis = bind->joykey == NO_BTN && (bind->joyaxis != AXIS_NONE
+            || input_autoconf_bind(pad, pos)->joykey == NO_BTN);
+      const char *name = axis ? names->joyaxis : names->joykey;
+      if (!string_is_empty(name))
+      {
+         if (icon)
+         {
+            label = menu_button_default_label(pos, family);
+            if (label && string_is_equal_noncase(name, label))
+               *icon = pos;
+         }
+         return name;
+      }
+   }
+   /* A native D-pad icon already identifies the direction. Text-only
+    * drivers still get the translated name. */
+   if (position && pos >= RETRO_DEVICE_ID_JOYPAD_UP
+         && pos <= RETRO_DEVICE_ID_JOYPAD_RIGHT)
+      return NULL;
+   if (icon)
+      *icon = pos;
+   return menu_button_default_label(pos, family);
+}
+
+bool menu_button_state_update(menu_button_state_t *state,
+      const struct menu_state *menu, const settings_t *settings)
+{
+   bool keys = menu_button_uses_keyboard(menu);
+   bool unified = keys && settings && settings->bools.menu_unified_controls;
+   bool mapped = !keys || unified;
+   bool swap = mapped && settings && settings->bools.input_menu_swap_ok_cancel_buttons;
+   /* The device generation tells menu_button_update when to classify
+    * the pad again. Only the resulting family and active binding rows
+    * affect these legends. Fixed keyboard shortcuts use neither row. */
+   unsigned port = mapped ? menu->legend_port : 0;
+   unsigned pad = keys ? MAX_USERS : menu->legend_pad;
+   unsigned family = keys ? MENU_BUTTONS_AUTO : menu->legend_family;
+   unsigned edits = mapped ? input_config_bind_edits(port, pad) : 0;
+
+   if (state->keys == keys && state->unified == unified
+         && state->swap == swap && state->port == port
+         && state->pad == pad && state->family == family && state->edits == edits)
+      return false;
+   state->keys    = keys;
+   state->unified = unified;
+   state->swap    = swap;
+   state->port    = port;
+   state->pad     = pad;
+   state->family  = family;
+   state->edits   = edits;
+   return true;
+}
+
+const char *menu_button_label(enum menu_action action)
+{
+   if (menu_button_touch_only(menu_state_get_ptr()))
+      return NULL;
+   return menu_button_resolve(action, MENU_BUTTONS_AUTO, NULL, NULL);
+}
+
+const char *menu_button_style_label(enum menu_action action,
+      unsigned style, unsigned *icon)
+{
+   return menu_button_resolve(action, style, icon, NULL);
+}
+
+/* Match the resolved name, including explicit autoconfig labels. */
+enum menu_button_symbol menu_button_symbol_id(const char *label)
+{
+   if (string_is_empty(label))
+      return MENU_SYMBOL_NONE;
+   if (!label[1])
+   {
+      switch (label[0])
+      {
+         case 'A': case 'a': return MENU_SYMBOL_A;
+         case 'B': case 'b': return MENU_SYMBOL_B;
+         case 'X': case 'x': return MENU_SYMBOL_X;
+         case 'Y': case 'y': return MENU_SYMBOL_Y;
+         default: return MENU_SYMBOL_NONE;
+      }
+   }
+   /* Reject unrelated profile labels before comparing the suffix. */
+   switch (label[0])
+   {
+      case 'T': case 't':
+         if (label == menu_button_triangle
+               || string_is_equal_case_insensitive(label + 1, "riangle"))
+            return MENU_SYMBOL_TRIANGLE;
+         break;
+      case 'S': case 's':
+         if (label == menu_button_square
+               || string_is_equal_case_insensitive(label + 1, "quare"))
+            return MENU_SYMBOL_SQUARE;
+         break;
+      case 'C': case 'c':
+      {
+         int second;
+         if (label == menu_button_circle)
+            return MENU_SYMBOL_CIRCLE;
+         if (label == menu_button_cross)
+            return MENU_SYMBOL_CROSS;
+         second = tolower((unsigned char)label[1]);
+         if (second == 'r')
+            return string_is_equal_case_insensitive(label + 2, "oss")
+                  ? MENU_SYMBOL_CROSS : MENU_SYMBOL_NONE;
+         if (second == 'i' && string_is_equal_case_insensitive(label + 2, "rcle"))
+            return MENU_SYMBOL_CIRCLE;
+         break;
+      }
+   }
+   return MENU_SYMBOL_NONE;
+}
+
+/* Six-pixel masks for direct framebuffer drawing, in symbol order. */
+const uint8_t *menu_button_pixels(enum menu_button_symbol id)
+{
+   static const uint8_t pixels[][6] = {
+      { 0x1E, 0x21, 0x21, 0x21, 0x21, 0x1E },
+      { 0x21, 0x12, 0x0C, 0x0C, 0x12, 0x21 },
+      { 0x3F, 0x21, 0x21, 0x21, 0x21, 0x3F },
+      { 0x0C, 0x0C, 0x12, 0x12, 0x21, 0x3F },
+      { 0x0C, 0x12, 0x12, 0x1E, 0x12, 0x12 },
+      { 0x1C, 0x12, 0x1C, 0x12, 0x12, 0x1C },
+      { 0x21, 0x12, 0x0C, 0x0C, 0x12, 0x21 },
+      { 0x21, 0x12, 0x0C, 0x0C, 0x0C, 0x0C }
+   };
+   return id > MENU_SYMBOL_NONE && id <= MENU_SYMBOL_Y ? pixels[id - 1] : NULL;
+}
+
+/* Precomputed at 7.5 degree intervals to keep subpixel precision. */
+static const float menu_button_ring[][8] = {
+   { 50, 0, 43.47f, 0.43f, 50, 10, 44.78f, 10.34f },
+   { 43.47f, 0.43f, 37.06f, 1.70f, 44.78f, 10.34f, 39.65f, 11.36f },
+   { 37.06f, 1.70f, 30.87f, 3.81f, 39.65f, 11.36f, 34.69f, 13.04f },
+   { 30.87f, 3.81f, 25, 6.70f, 34.69f, 13.04f, 30, 15.36f },
+   { 25, 6.70f, 19.56f, 10.33f, 30, 15.36f, 25.65f, 18.27f },
+   { 19.56f, 10.33f, 14.64f, 14.64f, 25.65f, 18.27f, 21.72f, 21.72f },
+   { 14.64f, 14.64f, 10.33f, 19.56f, 21.72f, 21.72f, 18.27f, 25.65f },
+   { 10.33f, 19.56f, 6.70f, 25.00f, 18.27f, 25.65f, 15.36f, 30.00f },
+   { 6.70f, 25.00f, 3.81f, 30.87f, 15.36f, 30.00f, 13.04f, 34.69f },
+   { 3.81f, 30.87f, 1.70f, 37.06f, 13.04f, 34.69f, 11.36f, 39.65f },
+   { 1.70f, 37.06f, 0.43f, 43.47f, 11.36f, 39.65f, 10.34f, 44.78f },
+   { 0.43f, 43.47f, 0, 50.00f, 10.34f, 44.78f, 10, 50.00f },
+   { 0, 50.00f, 0.43f, 56.53f, 10, 50.00f, 10.34f, 55.22f },
+   { 0.43f, 56.53f, 1.70f, 62.94f, 10.34f, 55.22f, 11.36f, 60.35f },
+   { 1.70f, 62.94f, 3.81f, 69.13f, 11.36f, 60.35f, 13.04f, 65.31f },
+   { 3.81f, 69.13f, 6.70f, 75.00f, 13.04f, 65.31f, 15.36f, 70.00f },
+   { 6.70f, 75.00f, 10.33f, 80.44f, 15.36f, 70.00f, 18.27f, 74.35f },
+   { 10.33f, 80.44f, 14.64f, 85.36f, 18.27f, 74.35f, 21.72f, 78.28f },
+   { 14.64f, 85.36f, 19.56f, 89.67f, 21.72f, 78.28f, 25.65f, 81.73f },
+   { 19.56f, 89.67f, 25, 93.30f, 25.65f, 81.73f, 30, 84.64f },
+   { 25, 93.30f, 30.87f, 96.19f, 30, 84.64f, 34.69f, 86.96f },
+   { 30.87f, 96.19f, 37.06f, 98.30f, 34.69f, 86.96f, 39.65f, 88.64f },
+   { 37.06f, 98.30f, 43.47f, 99.57f, 39.65f, 88.64f, 44.78f, 89.66f },
+   { 43.47f, 99.57f, 50.00f, 100, 44.78f, 89.66f, 50.00f, 90 },
+   { 50.00f, 100, 56.53f, 99.57f, 50.00f, 90, 55.22f, 89.66f },
+   { 56.53f, 99.57f, 62.94f, 98.30f, 55.22f, 89.66f, 60.35f, 88.64f },
+   { 62.94f, 98.30f, 69.13f, 96.19f, 60.35f, 88.64f, 65.31f, 86.96f },
+   { 69.13f, 96.19f, 75.00f, 93.30f, 65.31f, 86.96f, 70.00f, 84.64f },
+   { 75.00f, 93.30f, 80.44f, 89.67f, 70.00f, 84.64f, 74.35f, 81.73f },
+   { 80.44f, 89.67f, 85.36f, 85.36f, 74.35f, 81.73f, 78.28f, 78.28f },
+   { 85.36f, 85.36f, 89.67f, 80.44f, 78.28f, 78.28f, 81.73f, 74.35f },
+   { 89.67f, 80.44f, 93.30f, 75, 81.73f, 74.35f, 84.64f, 70 },
+   { 93.30f, 75, 96.19f, 69.13f, 84.64f, 70, 86.96f, 65.31f },
+   { 96.19f, 69.13f, 98.30f, 62.94f, 86.96f, 65.31f, 88.64f, 60.35f },
+   { 98.30f, 62.94f, 99.57f, 56.53f, 88.64f, 60.35f, 89.66f, 55.22f },
+   { 99.57f, 56.53f, 100, 50, 89.66f, 55.22f, 90, 50 },
+   { 100, 50, 99.57f, 43.47f, 90, 50, 89.66f, 44.78f },
+   { 99.57f, 43.47f, 98.30f, 37.06f, 89.66f, 44.78f, 88.64f, 39.65f },
+   { 98.30f, 37.06f, 96.19f, 30.87f, 88.64f, 39.65f, 86.96f, 34.69f },
+   { 96.19f, 30.87f, 93.30f, 25, 86.96f, 34.69f, 84.64f, 30 },
+   { 93.30f, 25, 89.67f, 19.56f, 84.64f, 30, 81.73f, 25.65f },
+   { 89.67f, 19.56f, 85.36f, 14.64f, 81.73f, 25.65f, 78.28f, 21.72f },
+   { 85.36f, 14.64f, 80.44f, 10.33f, 78.28f, 21.72f, 74.35f, 18.27f },
+   { 80.44f, 10.33f, 75, 6.70f, 74.35f, 18.27f, 70, 15.36f },
+   { 75, 6.70f, 69.13f, 3.81f, 70, 15.36f, 65.31f, 13.04f },
+   { 69.13f, 3.81f, 62.94f, 1.70f, 65.31f, 13.04f, 60.35f, 11.36f },
+   { 62.94f, 1.70f, 56.53f, 0.43f, 60.35f, 11.36f, 55.22f, 10.34f },
+   { 56.53f, 0.43f, 50, 0, 55.22f, 10.34f, 50, 10 }
+};
+
+/* Each stroke is a quad, in hundredths of the button size. The short
+ * arms overlap the diagonal slightly to cover its antialiased edge. */
+typedef struct menu_button_shape
+{
+   const float (*quads)[8];
+   uint8_t count;
+} menu_button_shape_t;
+
+static INLINE const menu_button_shape_t *menu_button_shape(unsigned id)
+{
+   static const float triangle[][8] = {
+      { 50, 0, 0, 100, 50, 24, 20, 88 },
+      { 0, 100, 100, 100, 20, 88, 80, 88 },
+      { 100, 100, 50, 0, 80, 88, 50, 24 }
+   };
+   static const float square[][8] = {
+      { 0, 0, 0, 100, 12, 12, 12, 88 },
+      { 0, 100, 100, 100, 12, 88, 88, 88 },
+      { 100, 100, 100, 0, 88, 88, 88, 12 },
+      { 100, 0, 0, 0, 88, 12, 12, 12 }
+   };
+   static const float cross[][8] = {
+      { 0, 10, 90, 100, 10, 0, 100, 90 },
+      { 90, 0, 48, 42, 100, 10, 58, 52 },
+      { 42, 48, 0, 90, 52, 58, 10, 100 }
+   };
+   /* The letters sit inside the same outline used by Circle. */
+   static const float a[][8] = {
+      { 55, 25, 35, 75, 45, 25, 25, 75 },
+      { 45, 25, 65, 75, 55, 25, 75, 75 },
+      { 38, 55, 62, 55, 36, 63, 64, 63 }
+   };
+   static const float b[][8] = {
+      { 42, 25, 42, 75, 33, 25, 33, 75 },
+      { 38, 25, 52, 25, 38, 33, 52, 33 },
+      { 38, 45, 52, 45, 38, 53, 52, 53 },
+      { 38, 67, 53, 67, 38, 75, 53, 75 },
+      { 52, 25, 56.64f, 25.69f, 52, 33, 53.85f, 33.29f },
+      { 56.64f, 25.69f, 60.82f, 27.67f, 53.85f, 33.29f, 55.53f, 34.15f },
+      { 60.82f, 27.67f, 64.14f, 30.77f, 55.53f, 34.15f, 56.85f, 35.47f },
+      { 64.14f, 30.77f, 66.27f, 34.67f, 56.85f, 35.47f, 57.71f, 37.15f },
+      { 66.27f, 34.67f, 67, 39, 57.71f, 37.15f, 58, 39 },
+      { 67, 39, 66.27f, 43.33f, 58, 39, 57.71f, 40.85f },
+      { 66.27f, 43.33f, 64.14f, 47.23f, 57.71f, 40.85f, 56.85f, 42.53f },
+      { 64.14f, 47.23f, 60.82f, 50.33f, 56.85f, 42.53f, 55.53f, 43.85f },
+      { 60.82f, 50.33f, 56.64f, 52.31f, 55.53f, 43.85f, 53.85f, 44.71f },
+      { 56.64f, 52.31f, 52, 53, 53.85f, 44.71f, 52, 45 },
+      { 53, 45, 57.94f, 45.73f, 53, 53, 55.16f, 53.34f },
+      { 57.94f, 45.73f, 62.40f, 47.86f, 55.16f, 53.34f, 57.11f, 54.34f },
+      { 62.40f, 47.86f, 65.94f, 51.18f, 57.11f, 54.34f, 58.66f, 55.89f },
+      { 65.94f, 51.18f, 68.22f, 55.36f, 58.66f, 55.89f, 59.66f, 57.84f },
+      { 68.22f, 55.36f, 69, 60, 59.66f, 57.84f, 60, 60 },
+      { 69, 60, 68.22f, 64.64f, 60, 60, 59.66f, 62.16f },
+      { 68.22f, 64.64f, 65.94f, 68.82f, 59.66f, 62.16f, 58.66f, 64.11f },
+      { 65.94f, 68.82f, 62.40f, 72.14f, 58.66f, 64.11f, 57.11f, 65.66f },
+      { 62.40f, 72.14f, 57.94f, 74.27f, 57.11f, 65.66f, 55.16f, 66.66f },
+      { 57.94f, 74.27f, 53, 75, 55.16f, 66.66f, 53, 67 }
+   };
+   static const float x[][8] = {
+      { 39, 25, 73, 75, 27, 25, 61, 75 },
+      { 73, 25, 39, 75, 61, 25, 27, 75 }
+   };
+   static const float y[][8] = {
+      { 37, 25, 55, 54, 26, 25, 45, 56 },
+      { 74, 25, 55, 56, 63, 25, 45, 54 },
+      { 55, 52, 55, 75, 45, 52, 45, 75 }
+   };
+
+   static const menu_button_shape_t shapes[] = {
+      { NULL, 0 },
+      { menu_button_ring, ARRAY_SIZE(menu_button_ring) },
+      { cross, ARRAY_SIZE(cross) },
+      { square, ARRAY_SIZE(square) },
+      { triangle, ARRAY_SIZE(triangle) },
+      { a, ARRAY_SIZE(a) },
+      { b, ARRAY_SIZE(b) },
+      { x, ARRAY_SIZE(x) },
+      { y, ARRAY_SIZE(y) }
+   };
+   return &shapes[id];
+}
+
+#define MENU_BUTTON_SIZE 120
+#define MENU_BUTTON_GRID (MENU_BUTTON_SIZE * 4)
+#define MENU_BUTTON_MASK_SIDE (MENU_BUTTON_GRID / 2)
+static gfx_surface_t *menu_button_cache[MENU_SYMBOL_Y + 1][3];
+
+/* Fill the union of the strokes so overlapping joins stay opaque. */
+static void menu_button_mask(uint8_t *mask, enum menu_button_symbol id)
+{
+   const menu_button_shape_t *shape = menu_button_shape(id);
+   unsigned ring = id >= MENU_SYMBOL_A ? ARRAY_SIZE(menu_button_ring) : 0;
+   unsigned i;
+   memset(mask, 0, MENU_BUTTON_MASK_SIDE * MENU_BUTTON_MASK_SIDE);
+   for (i = 0; i < ring + shape->count; i++)
+   {
+      const float *q = i < ring ? menu_button_ring[i] : shape->quads[i - ring];
+      static const unsigned order[] = {0, 2, 6, 4, 0};
+      float low = MIN(MIN(q[1], q[3]), MIN(q[5], q[7]));
+      float high = MAX(MAX(q[1], q[3]), MAX(q[5], q[7]));
+      unsigned first = (unsigned)(low * (MENU_BUTTON_GRID / 100.0f));
+      unsigned last = (unsigned)(high * (MENU_BUTTON_GRID / 100.0f));
+      unsigned y;
+      for (y = first; y <= last && y < MENU_BUTTON_GRID; y++)
+      {
+         float scan = (y + 0.5f) * (100.0f / MENU_BUTTON_GRID);
+         float left = 100, right = 0;
+         unsigned j;
+         for (j = 0; j < 4; j++)
+         {
+            const float *a = q + order[j];
+            const float *b = q + order[j + 1];
+            if ((a[1] > scan) != (b[1] > scan))
+            {
+               float x = a[0] + (scan - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+               left = MIN(left, x);
+               right = MAX(right, x);
+            }
+         }
+         if (right > left)
+         {
+            unsigned start = (unsigned)(left * (MENU_BUTTON_GRID / 100.0f) + 0.5f);
+            unsigned end = (unsigned)(right * (MENU_BUTTON_GRID / 100.0f) + 0.5f);
+            uint8_t *row = mask + (y / 2) * MENU_BUTTON_MASK_SIDE;
+            unsigned shift = (y & 1) * 2;
+            unsigned col;
+            if (start == end)
+               continue;
+            /* Keep four samples per byte so overlapping quads set
+             * the same bits before the first coverage average. */
+            if (start & 1)
+            {
+               row[start / 2] |= 2u << shift;
+               start++;
+            }
+            for (col = start / 2; col < end / 2; col++)
+               row[col] |= 3u << shift;
+            if (end & 1)
+               row[col] |= 1u << shift;
+         }
+      }
+   }
+   /* Rounded average of four binary samples, indexed by occupancy. */
+   {
+      static const uint8_t alpha[16] = {
+         0, 64, 64, 128, 64, 128, 128, 191,
+         64, 128, 128, 191, 128, 191, 191, 255
+      };
+      for (i = 0; i < MENU_BUTTON_MASK_SIDE * MENU_BUTTON_MASK_SIDE; i++)
+         mask[i] = alpha[mask[i]];
+   }
+}
+
+/* Average coverage before upload, including on drivers without mipmaps. */
+static void menu_button_reduce(uint8_t *mask, unsigned size)
+{
+   unsigned x, y;
+   for (y = 0; y < size; y++)
+      for (x = 0; x < size; x++)
+      {
+         const uint8_t *p = mask + 4 * size * y + 2 * x;
+         mask[y * size + x] = (p[0] + p[1] + p[2 * size] + p[2 * size + 1] + 2) / 4;
+      }
+}
+
+void menu_button_textures_init(void)
+{
+   unsigned id, level;
+   uint8_t *mask = NULL;
+   for (id = MENU_SYMBOL_CIRCLE; id <= MENU_SYMBOL_Y; id++)
+   {
+      unsigned side = 0;
+      for (level = 0; level < 3; level++)
+      {
+         unsigned size = MENU_BUTTON_SIZE >> level;
+         unsigned i;
+         struct texture_image img = {0};
+         gfx_surface_t **slot = &menu_button_cache[id][level];
+         if (*slot && ((*slot)->handle || (*slot)->inflight))
+            continue;
+         /* Generate only as far as the smallest missing level. */
+         if (!side)
+         {
+            if (!mask)
+            {
+               mask = (uint8_t*)malloc(MENU_BUTTON_MASK_SIDE * MENU_BUTTON_MASK_SIDE);
+               if (!mask)
+                  return;
+            }
+            menu_button_mask(mask, (enum menu_button_symbol)id);
+            side = MENU_BUTTON_MASK_SIDE;
+         }
+         while (side > size)
+         {
+            side /= 2;
+            menu_button_reduce(mask, side);
+         }
+         img.pixels = (uint32_t*)malloc(size * size * sizeof(uint32_t));
+         if (!img.pixels)
+            continue;
+         img.width = img.height = size;
+         img.supports_rgba = gfx_surface_wants_rgba();
+         for (i = 0; i < size * size; i++)
+            img.pixels[i] = ((uint32_t)mask[i] << 24) | 0xffffffu;
+         if (!gfx_surface_take_image(gfx_surface_still(slot, TEXTURE_FILTER_LINEAR), &img))
+            image_texture_free(&img);
+      }
+   }
+   free(mask);
+}
+
+void menu_button_textures_free(void)
+{
+   unsigned id, level;
+   for (id = MENU_SYMBOL_CIRCLE; id <= MENU_SYMBOL_Y; id++)
+      for (level = 0; level < 3; level++)
+      {
+         gfx_surface_free(menu_button_cache[id][level]);
+         menu_button_cache[id][level] = NULL;
+      }
+}
+
+uintptr_t menu_button_texture(enum menu_button_symbol id, float size)
+{
+   unsigned level = size <= 30.5f ? 2 : size <= 60.5f ? 1 : 0;
+   if (id <= MENU_SYMBOL_NONE || id > MENU_SYMBOL_Y || size > MENU_BUTTON_SIZE)
+      return 0;
+   return GFX_SURFACE_HANDLE(menu_button_cache[id][level]);
+}
+
+
+void menu_button_glyph_set_id(menu_button_glyph_t *hint,
+      enum menu_button_symbol id)
+{
+   const menu_button_shape_t *shape = menu_button_shape(id);
+   hint->id = (uint8_t)id;
+   hint->ring = id >= MENU_SYMBOL_A ? ARRAY_SIZE(menu_button_ring) : 0;
+   hint->strokes = shape->count + hint->ring;
+}
+
+void menu_button_glyph_set(menu_button_glyph_t *hint,
+      const char *button)
+{
+   menu_button_glyph_set_id(hint, menu_button_symbol_id(button));
+}
+
+/* The caller owns blending. Fixed-quad blitters can fall back to
+ * merged pixel spans when no texture is available. */
+void menu_button_glyph_quads(const menu_button_glyph_t *glyph,
+      gfx_display_t *display, void *userdata, unsigned dims, uintptr_t texture)
+{
+   const uint8_t *rows;
+   gfx_display_ctx_draw_t draw = {0};
+   struct video_coords coords = {0};
+   float color[16];
+   int edge[7];
+   int x = (int)(glyph->x + 0.5f);
+   int bottom = (int)VIDEO_SCALE_H(dims) - (int)(glyph->y + 0.5f);
+   unsigned i, row;
+   for (i = 0; i < 4; i++)
+      color[i] = color[4 + i] = color[8 + i] = color[12 + i]
+            = glyph->rgba[i] * (1.0f / 255.0f);
+   coords.vertices = 4;
+   coords.color = color;
+   draw.coords = &coords;
+   draw.scale_factor = 1.0f;
+   draw.texture = texture;
+   if (draw.texture)
+   {
+      /* Match the rounding of the final edge in the span fallback. */
+      int side = (int)(glyph->size * 6 / 6.0f + 0.5f);
+      draw.pos = VIDEO_POS_PACK(x, bottom - side);
+      draw.dims = VIDEO_SCALE_PACK(side, side);
+      gfx_display_draw(display->dispctx, &draw, userdata, dims);
+      return;
+   }
+   rows = menu_button_pixels((enum menu_button_symbol)glyph->id);
+   if (!rows)
+      return;
+   edge[0] = 0;
+   for (i = 1; i <= 6; i++)
+      edge[i] = (int)(glyph->size * i / 6.0f + 0.5f);
+   for (row = 0; row < 6; )
+   {
+      unsigned next = row + 1;
+      /* Each six-bit mask indexes its leftmost lit span. The high
+       * nibble is the first column and the low one the exclusive end. */
+      static const uint8_t span[64] = {
+         0x00, 0x56, 0x45, 0x46, 0x34, 0x34, 0x35, 0x36,
+         0x23, 0x23, 0x23, 0x23, 0x24, 0x24, 0x25, 0x26,
+         0x12, 0x12, 0x12, 0x12, 0x12, 0x12, 0x12, 0x12,
+         0x13, 0x13, 0x13, 0x13, 0x14, 0x14, 0x15, 0x16,
+         0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+         0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+         0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02,
+         0x03, 0x03, 0x03, 0x03, 0x04, 0x04, 0x05, 0x06
+      };
+      unsigned bits = rows[row] & 0x3f;
+      while (next < 6 && rows[next] == rows[row])
+         next++;
+      while (bits)
+      {
+         unsigned run = span[bits];
+         unsigned start = run >> 4;
+         unsigned col = run & 15;
+         bits &= 0x3fu >> col;
+         draw.pos = VIDEO_POS_PACK(x + edge[start], bottom - edge[next]);
+         draw.dims = VIDEO_SCALE_PACK(edge[col] - edge[start], edge[next] - edge[row]);
+         gfx_display_draw(display->dispctx, &draw, userdata, dims);
+      }
+      row = next;
+   }
+}
+
+/* Write flat glyphs directly to avoid copying partially updated vertices. */
+static INLINE void menu_button_vertex(gfx_display_mesh_vertex_t *v,
+      float x, float y, const uint8_t *rgba)
+{
+   v->x = x;
+   v->y = y;
+   v->z = 0;
+   v->u = v->v = 0;
+   /* Clang combines the fixed-size copy into one store. A short
+    * loop avoids bounds-check calls in fortified GCC builds. */
+#ifdef __clang__
+   memcpy(v->rgba, rgba, sizeof(v->rgba));
+#else
+   {
+      unsigned i;
+      for (i = 0; i < 4; i++)
+         v->rgba[i] = rgba[i];
+   }
+#endif
+}
+
+unsigned menu_button_glyph_write(void *data, gfx_display_mesh_vertex_t *vertices)
+{
+   const menu_button_glyph_t *hint = (const menu_button_glyph_t*)data;
+   float unit = hint->size * 0.01f;
+   float x = hint->x * 2 / hint->width - 1;
+   float y = 1 - hint->y * 2 / hint->height;
+   float dx = unit * 2 / hint->width;
+   float dy = unit * 2 / hint->height;
+   const float (*symbol)[8];
+   uint8_t clear[4], ink[4];
+   unsigned edge, out = 0;
+   /* Half a pixel on each side of the nominal edge. Limit the
+    * inset so thin strokes retain an opaque centre. */
+   float fade = 5.0f / MAX(hint->size, 12.0f);
+
+   if (!hint->strokes)
+      return 0;
+   symbol = menu_button_shape(hint->id)->quads;
+   memcpy(ink, hint->rgba, sizeof(ink));
+   memcpy(clear, ink, sizeof(clear));
+   clear[3] = 0;
+   for (edge = 0; edge < hint->strokes; edge++)
+   {
+      const float *stroke = edge < hint->ring
+            ? menu_button_ring[edge] : symbol[edge - hint->ring];
+      float ax = x + stroke[0] * dx;
+      float ay = y - stroke[1] * dy;
+      float bx = x + stroke[2] * dx;
+      float by = y - stroke[3] * dy;
+      float ux = (stroke[4] - stroke[0]) * dx;
+      float uy = (stroke[1] - stroke[5]) * dy;
+      float vx = (stroke[6] - stroke[2]) * dx;
+      float vy = (stroke[3] - stroke[7]) * dy;
+      float x0 = ax - fade * ux;
+      float y0 = ay - fade * uy;
+      float x1 = bx - fade * vx;
+      float y1 = by - fade * vy;
+      const uint8_t *outer = clear;
+      unsigned band;
+
+      for (band = 0; band < 3; band++)
+      {
+         float t = band == 0 ? fade : (band == 1 ? 1 - fade : 1 + fade);
+         float x2 = ax + t * ux;
+         float y2 = ay + t * uy;
+         float x3 = bx + t * vx;
+         float y3 = by + t * vy;
+         const uint8_t *inner = band == 2 ? clear : ink;
+         menu_button_vertex(&vertices[out++], x0, y0, outer);
+         menu_button_vertex(&vertices[out++], x1, y1, outer);
+         menu_button_vertex(&vertices[out++], x2, y2, inner);
+         menu_button_vertex(&vertices[out++], x2, y2, inner);
+         menu_button_vertex(&vertices[out++], x1, y1, outer);
+         menu_button_vertex(&vertices[out++], x3, y3, inner);
+         x0 = x2;
+         y0 = y2;
+         x1 = x3;
+         y1 = y3;
+         outer = inner;
+      }
+   }
+   return out;
+}
+
+static unsigned menu_button_batch_write(void *data, gfx_display_mesh_vertex_t *vertices)
+{
+   menu_button_batch_t *batch = (menu_button_batch_t*)data;
+   unsigned i, out = 0;
+   for (i = 0; i < batch->count; i++)
+      out += menu_button_glyph_write(&batch->glyphs[i], vertices + out);
+   return out;
+}
+
+void menu_button_batch_flush(menu_button_batch_t *batch, gfx_display_t *display,
+      void *userdata, unsigned dims)
+{
+   gfx_display_mesh_stream_t stream;
+   gfx_display_mesh_draw_t draw = {0};
+   if (!batch->count)
+      return;
+   stream.write = menu_button_batch_write;
+   stream.user = batch;
+   stream.vertex_count = batch->vertices;
+   draw.program = GFX_MESH_PROGRAM_COLORED;
+   gfx_display_mesh_stream_draw(display, userdata, dims, &stream, &draw);
+   batch->count = batch->vertices = 0;
+}
+
+bool menu_button_draw(menu_button_batch_t *batch,
+      gfx_display_t *display, void *userdata,
+      font_data_t *font, const char *key, float top,
+      float x, float y, float size, unsigned dims, uint32_t color)
+{
+   size_t len;
+   int width;
+   if (string_is_empty(key))
+      return false;
+   if (display && display->dispctx && size >= 8.0f
+         && (display->dispctx->mesh_draw || display->dispctx->handles_vertex_strip
+            || display->dispctx->draw)
+         && VIDEO_SCALE_W(dims) && VIDEO_SCALE_H(dims)
+         && !menu_button_uses_keyboard(menu_state_get_ptr()))
+   {
+      enum menu_button_symbol id = menu_button_symbol_id(key);
+      if (id != MENU_SYMBOL_NONE)
+      {
+         bool quads = menu_button_quads_only(display);
+         uintptr_t texture;
+         menu_button_glyph_t single;
+         menu_button_glyph_t *glyph = batch && !quads
+               ? &batch->glyphs[batch->count] : &single;
+
+         /* Inset the glyph inside the existing hit target, leaving a
+          * gap before the action caption even at narrow footer sizes. */
+         glyph->size = size * 0.72f;
+         glyph->x = x + (size - glyph->size) * 0.5f;
+         glyph->y = top + (size - glyph->size) * 0.5f;
+         glyph->rgba[0] = FONT_COLOR_GET_RED(color);
+         glyph->rgba[1] = FONT_COLOR_GET_GREEN(color);
+         glyph->rgba[2] = FONT_COLOR_GET_BLUE(color);
+         glyph->rgba[3] = FONT_COLOR_GET_ALPHA(color);
+         texture = display->dispctx->draw ? menu_button_texture(id, glyph->size) : 0;
+         if (quads || texture)
+         {
+            glyph->id = (uint8_t)id;
+            menu_button_glyph_quads(glyph, display, userdata, dims, texture);
+            return true;
+         }
+
+         menu_button_glyph_set_id(glyph, id);
+         glyph->width = VIDEO_SCALE_W(dims);
+         glyph->height = VIDEO_SCALE_H(dims);
+         if (batch)
+         {
+            batch->vertices += glyph->strokes * MENU_BUTTON_STROKE_VERTICES;
+            if (++batch->count == ARRAY_SIZE(batch->glyphs))
+               menu_button_batch_flush(batch, display, userdata, dims);
+         }
+         else
+         {
+            gfx_display_mesh_stream_t stream;
+            gfx_display_mesh_draw_t draw = {0};
+            stream.write = menu_button_glyph_write;
+            stream.user = glyph;
+            stream.vertex_count = glyph->strokes * MENU_BUTTON_STROKE_VERTICES;
+            draw.program = GFX_MESH_PROGRAM_COLORED;
+            gfx_display_mesh_stream_draw(display, userdata, dims, &stream, &draw);
+         }
+         return true;
+      }
+   }
+   len = strlen(key);
+   width = font_driver_get_message_width(font, key, len, 1.0f);
+   if (width <= 0 || width > size * 2.5f)
+      return false;
+   gfx_display_draw_text_len(font, key, len, x + size * 0.5f, y, dims, color,
+         TEXT_ALIGN_CENTER, MIN(1.0f, size / width), false, 1.0f, false);
+   return true;
+}
+
+unsigned menu_button_draw_legend(menu_button_batch_t *batch,
+      gfx_display_t *display, void *userdata,
+      font_data_t *font, enum menu_action action, float top,
+      float x, float y, float size, unsigned dims, uint32_t color,
+      const uint16_t *textures)
+{
+   unsigned position;
+   const char *key = menu_button_resolve(action, MENU_BUTTONS_AUTO,
+         NULL, &position);
+   if (menu_button_draw(batch, display, userdata, font, key, top, x, y, size, dims, color))
+      position = RARCH_FIRST_CUSTOM_BIND;
+   return textures[position];
+}
+
+const char *menu_dialog_legend(unsigned icon)
+{
+   if (!icon || menu_state_get_ptr()->legend_pointer)
+      return NULL;
+   return menu_button_label(menu_dialog_button_action(icon));
 }
 
 void menu_dialog_get_buttons(struct menu_state *menu_st,
@@ -10846,7 +19504,9 @@ void menu_dialog_get_buttons(struct menu_state *menu_st,
    b->classic  = true;
    b->highlight = d->button_highlight;
    b->label[0] = MENU_ENUM_LABEL_VALUE_BASIC_MENU_CONTROLS_CANCEL;
-   b->label[1] = MENU_ENUM_LABEL_VALUE_BASIC_MENU_CONTROLS_OK;
+   b->label[1] = d->confirm_msg == MSG_PIX16_QUIT_CONFIRM
+         ? MENU_ENUM_LABEL_VALUE_BASIC_MENU_CONTROLS_QUIT
+         : MENU_ENUM_LABEL_VALUE_BASIC_MENU_CONTROLS_OK;
    b->icon[0]  = MENU_DIALOG_ICON_CANCEL;
    b->icon[1]  = MENU_DIALOG_ICON_OK;
    if (d->confirm_hover_back)
@@ -10874,15 +19534,25 @@ int menu_dialog_buttons_layout(const int *w, unsigned count, int gap,
       int box_x, int box_w, int *x)
 {
    unsigned i;
-   int need  = 0;
+   int need;
    int extra = 0;
    int at    = box_x;
-   for (i = 0; i < count; i++)
-      need += w[i] + (i ? gap : 0);
+   if (!count)
+      return 0;
+   need = w[0];
+   for (i = 1; i < count; i++)
+      need += w[i] + gap;
    if (!x)
       return need;
    if (box_w > need)
    {
+      if (count == 2)
+      {
+         /* The single gap absorbs all spare space. */
+         x[0] = box_x;
+         x[1] = box_x + (box_w - w[1]);
+         return need;
+      }
       if (count > 1)
          extra = (box_w - need) / (int)(count - 1);
       else
@@ -10914,25 +19584,34 @@ const int *menu_dialog_label_widths(menu_dialog_label_widths_t *c,
       const menu_dialog_buttons_t *b, font_data_t *font, float size)
 {
    unsigned i;
+   unsigned language = msg_hash_get_generation();
    uint32_t gen = font_driver_get_generation();
-   bool same    = c->font == font && c->size == size
+   bool same_font = c->font == font && c->size == size
          && c->font_generation == gen;
+   bool same_language = c->language_generation == language;
    for (i = 0; i < b->count; i++)
    {
-      /* A language's strings are its own: a new one is a new pointer */
-      const char *str = msg_hash_to_str((enum msg_hash_enums)b->label[i]);
-      if (!same || i >= c->count || c->str[i] != str)
+      if (!same_language || i >= c->count || c->label[i] != b->label[i])
       {
+         const char *str = msg_hash_to_str((enum msg_hash_enums)b->label[i]);
+         c->label[i] = b->label[i];
+         if (same_font && i < c->count && c->str[i] == str)
+            continue;
          c->str[i] = str;
-         c->w[i]   = font_driver_get_message_width(font, str,
-               strlen(str), 1.0f);
       }
+      else if (same_font)
+         continue;
+      c->w[i] = font_driver_get_message_width(font, c->str[i],
+            strlen(c->str[i]), 1.0f);
    }
+   if (same_font && same_language && c->count >= b->count)
+      return c->w;
+   /* Slots outside this row may still hold the previous language or font. */
+   c->count           = b->count;
+   c->language_generation = language;
    c->font            = font;
    c->size            = size;
    c->font_generation = gen;
-   if (!same || c->count < b->count)
-      c->count        = b->count;
    return c->w;
 }
 

@@ -98,6 +98,13 @@ bool msg_queue_try_push(msg_queue_t *queue, const char *msg,
       const char *title,
       enum message_queue_icon icon, enum message_queue_category category);
 
+/* Clear and push, reusing a matching node when possible. As with clear,
+ * all borrowed messages expire. Inputs must be independent of the queue. */
+void msg_queue_replace(msg_queue_t *queue, const char *msg,
+      unsigned prio, unsigned duration,
+      const char *title,
+      enum message_queue_icon icon, enum message_queue_category category);
+
 void msg_queue_push(msg_queue_t *queue, const char *msg,
       unsigned prio, unsigned duration,
       char *title,
@@ -114,6 +121,11 @@ void msg_queue_push(msg_queue_t *queue, const char *msg,
  **/
 const char *msg_queue_pull(msg_queue_t *queue);
 
+/* Advance one pull and copy the message into dst, including a terminator.
+ * Empty queues produce an empty string. NULL or zero capacity skips the
+ * copy while still counting the pull. */
+void msg_queue_pull_copy(msg_queue_t *queue, char *dst, size_t capacity);
+
 /**
  * msg_queue_extract:
  * @queue             : pointer to queue object
@@ -125,6 +137,14 @@ const char *msg_queue_pull(msg_queue_t *queue);
  * Returns: false if no messages in queue, otherwise true
  **/
 bool msg_queue_extract(msg_queue_t *queue, msg_queue_entry_t *queue_entry);
+
+/* Remove the highest priority message and lend its text to cb until
+ * it returns. len excludes the terminator. As with msg_queue_extract(),
+ * missing text is empty and the limit is sizeof(msg_queue_entry_t.msg) - 1. */
+typedef void (*msg_queue_consumer_t)(const char *msg, size_t len,
+      unsigned duration, enum message_queue_category category);
+
+bool msg_queue_consume(msg_queue_t *queue, msg_queue_consumer_t cb);
 
 /**
  * msg_queue_size:

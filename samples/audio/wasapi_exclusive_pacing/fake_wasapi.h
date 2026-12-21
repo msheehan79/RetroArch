@@ -244,10 +244,9 @@ struct IAudioClient3 { const IAudioClient3Vtbl *lpVtbl; void *fake; };
 #define _IAudioClient3_Release(This)                                  ((This)->lpVtbl->Release(This))
 
 /* --- Win32 calls ----------------------------------------------------- */
-#ifndef _WIN32
+#define CreateThread fake_CreateThread
 HANDLE CreateThread(void *sa, size_t stack, void (*entry)(void*),
       void *data, DWORD flags, DWORD *id);
-#endif
 HANDLE CreateEventA(void *sa, BOOL manual, BOOL initial, const char *name);
 BOOL   CloseHandle(HANDLE h);
 BOOL   SetEvent(HANDLE h);
@@ -262,11 +261,7 @@ void       *mmdevice_init_device(const char *id, unsigned data_flow);
 const char *mmdevice_hresult_name(int hr);
 void       *mmdevice_list_new(const void *u, unsigned data_flow);
 char       *mmdevice_name(void *data);
-#if defined(_WIN32) && !defined(HAVE_THREADS)
-DWORD WINAPI mmdevice_thread(void *data);
-#else
 void        mmdevice_thread(void *data);
-#endif
 #define WASAPI_SH_BUFFER_AUDIO_LATENCY 0
 #define WASAPI_SH_BUFFER_DEVICE_PERIOD 32
 #define WASAPI_SH_BUFFER_CLIENT_BUFFER 64
@@ -276,6 +271,9 @@ typedef struct
 {
    unsigned periods;            /* device periods elapsed since Start */
    unsigned periods_unanswered; /* of those, with no buffer released for them */
+   unsigned clock_requests;
+   unsigned size_queries;
+   unsigned latency_queries;
    unsigned buffers_released;   /* ReleaseBuffer calls */
    unsigned frames_consumed;    /* frames the device took from released buffers */
    unsigned period_frames;      /* the exclusive period, frames */
@@ -289,6 +287,7 @@ void fake_device_configure(unsigned rate, REFERENCE_TIME min_period_hns,
  * shared-mode period; when locked_period_frames > 0 another stream
  * holds the engine there and any other period is refused with
  * AUDCLNT_E_ENGINE_PERIODICITY_LOCKED. */
+unsigned fake_client_activations(void);
 void fake_device_configure_engine(unsigned engine_min_frames, unsigned locked_period_frames);
 /* The pin's PCM channel limit (0: any) and whether it takes AC-3 over
  * IEC 61937 in exclusive mode - a TV on HDMI: 2 and true. */

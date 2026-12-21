@@ -27,9 +27,11 @@
 #include <unistd.h>
 #endif
 #include <stdint.h>
+#include <limits.h>
 #include <string.h>
 
 #include <retro_endianness.h>
+#include <retro_inline.h>
 #include <boolean.h>
 #include <streams/file_stream.h>
 
@@ -97,6 +99,32 @@ static const uint8_t MPF_NIL      = _MPF_NIL;
  * case recursion bounded. */
 #define RMSGPACK_MAX_DEPTH 32
 
+/* Keep retries out of the usual single-write path. */
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static int rmsgpack_write_more(intfstream_t *fd, const uint8_t *src,
+      size_t len, int64_t n)
+{
+   size_t left = len;
+   while (n > 0 && (uint64_t)n < left)
+   {
+      src += n;
+      left -= (size_t)n;
+      n = intfstream_write(fd, src, left);
+   }
+   return n > 0 && (uint64_t)n == left ? (int)len : -1;
+}
+
+static INLINE int rmsgpack_write_exact(intfstream_t *fd,
+      const uint8_t *src, size_t len)
+{
+   int64_t n = intfstream_write(fd, src, len);
+   if (n == (int64_t)len)
+      return (int)len;
+   return rmsgpack_write_more(fd, src, len, n);
+}
+
 int rmsgpack_write_array_header(intfstream_t *fd, uint32_t size)
 {
    uint8_t buf[5];
@@ -122,9 +150,7 @@ int rmsgpack_write_array_header(intfstream_t *fd, uint32_t size)
       len    = 1 + sizeof(uint32_t);
    }
 
-   if (intfstream_write(fd, buf, len) == -1)
-      return -1;
-   return (int)len;
+   return rmsgpack_write_exact(fd, buf, len);
 }
 
 int rmsgpack_write_map_header(intfstream_t *fd, uint32_t size)
@@ -152,14 +178,34 @@ int rmsgpack_write_map_header(intfstream_t *fd, uint32_t size)
       len    = 1 + sizeof(uint32_t);
    }
 
-   if (intfstream_write(fd, buf, len) == -1)
+   return rmsgpack_write_exact(fd, buf, len);
+}
+
+#define RMSGPACK_SMALL_FIELD 64
+
+static INLINE int rmsgpack_write_field(intfstream_t *fd, uint8_t *hdr,
+      size_t hdr_len, const void *src, uint32_t len)
+{
+   uint64_t total = (uint64_t)hdr_len + len;
+   /* Most keys and hashes fit beside the header in one write. */
+   if (total <= RMSGPACK_SMALL_FIELD)
+   {
+      if (len)
+         memcpy(hdr + hdr_len, src, len);
+      return rmsgpack_write_exact(fd, hdr, (size_t)total);
+   }
+
+   /* The public byte count must fit in an int. */
+   if (total > INT_MAX ||
+         rmsgpack_write_exact(fd, hdr, hdr_len) < 0 ||
+         rmsgpack_write_exact(fd, (const uint8_t*)src, len) < 0)
       return -1;
-   return (int)len;
+   return (int)total;
 }
 
 int rmsgpack_write_string(intfstream_t *fd, const char *s, uint32_t len)
 {
-   uint8_t hdr[5];
+   uint8_t hdr[RMSGPACK_SMALL_FIELD];
    size_t  hdr_len;
 
    if (len < 32)
@@ -188,30 +234,12 @@ int rmsgpack_write_string(intfstream_t *fd, const char *s, uint32_t len)
       hdr_len = 1 + sizeof(uint32_t);
    }
 
-   /* Short strings (most map keys): single write for header + payload */
-   if (hdr_len + len <= 64)
-   {
-      uint8_t tmp[64];
-      memcpy(tmp, hdr, hdr_len);
-      memcpy(tmp + hdr_len, s, len);
-      if (intfstream_write(fd, tmp, hdr_len + len) == -1)
-         return -1;
-   }
-   else
-   {
-      /* Longer strings: coalesced header + separate payload */
-      if (intfstream_write(fd, hdr, hdr_len) == -1)
-         return -1;
-      if (intfstream_write(fd, s, len) == -1)
-         return -1;
-   }
-
-   return (int)(hdr_len + len);
+   return rmsgpack_write_field(fd, hdr, hdr_len, s, len);
 }
 
 int rmsgpack_write_bin(intfstream_t *fd, const void *s, uint32_t len)
 {
-   uint8_t hdr[5];
+   uint8_t hdr[RMSGPACK_SMALL_FIELD];
    size_t  hdr_len;
 
    if (len == (uint8_t)len)
@@ -235,40 +263,19 @@ int rmsgpack_write_bin(intfstream_t *fd, const void *s, uint32_t len)
       hdr_len = 1 + sizeof(uint32_t);
    }
 
-   /* Short binary (CRC=4, MD5=16, SHA1=20): single write */
-   if (hdr_len + len <= 64)
-   {
-      uint8_t tmp[64];
-      memcpy(tmp, hdr, hdr_len);
-      memcpy(tmp + hdr_len, s, len);
-      if (intfstream_write(fd, tmp, hdr_len + len) == -1)
-         return -1;
-   }
-   else
-   {
-      if (intfstream_write(fd, hdr, hdr_len) == -1)
-         return -1;
-      if (intfstream_write(fd, s, len) == -1)
-         return -1;
-   }
-
-   return (int)(hdr_len + len);
+   return rmsgpack_write_field(fd, hdr, hdr_len, s, len);
 }
 
 int rmsgpack_write_nil(intfstream_t *fd)
 {
    static const uint8_t val = _MPF_NIL;
-   if (intfstream_write(fd, &val, 1) == -1)
-      return -1;
-   return 1;
+   return intfstream_write(fd, &val, 1) == 1 ? 1 : -1;
 }
 
 int rmsgpack_write_bool(intfstream_t *fd, int value)
 {
    uint8_t val = value ? _MPF_TRUE : _MPF_FALSE;
-   if (intfstream_write(fd, &val, 1) == -1)
-      return -1;
-   return 1;
+   return intfstream_write(fd, &val, 1) == 1 ? 1 : -1;
 }
 
 int rmsgpack_write_int(intfstream_t *fd, int64_t value)
@@ -315,9 +322,7 @@ int rmsgpack_write_int(intfstream_t *fd, int64_t value)
       len    = 1 + sizeof(int64_t);
    }
 
-   if (intfstream_write(fd, buf, len) == -1)
-      return -1;
-   return (int)len;
+   return rmsgpack_write_exact(fd, buf, len);
 }
 
 int rmsgpack_write_uint(intfstream_t *fd, uint64_t value)
@@ -353,19 +358,30 @@ int rmsgpack_write_uint(intfstream_t *fd, uint64_t value)
       len    = 1 + sizeof(uint64_t);
    }
 
-   if (intfstream_write(fd, buf, len) == -1)
-      return -1;
-   return (int)len;
+   return rmsgpack_write_exact(fd, buf, len);
+}
+
+/* Keep the retry loop out of the common single-read path. */
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static int rmsgpack_read_more(intfstream_t *fd, uint8_t *dst, size_t len,
+      int64_t n)
+{
+   while (n > 0 && (uint64_t)n < len)
+   {
+      dst += n;
+      len -= (size_t)n;
+      n = intfstream_read(fd, dst, len);
+   }
+   return n > 0 && (uint64_t)n == len ? 0 : -1;
 }
 
 /**
  * rmsgpack_read_exact:
  *
- * intfstream_read() reports a hard error as -1, but signals
- * end-of-file as a zero-length or short read.  Every length in a
- * MsgPack stream is exact - a type byte is one byte, a declared
- * payload is that many bytes - so a short read is a truncated or
- * malformed stream and never a successful parse.
+ * A positive short read can be followed by more data. Every length
+ * in a MsgPack stream is exact, so EOF before completion is an error.
  *
  * Checking only for -1 (as every read site here used to) makes the
  * reader treat EOF as success: rmsgpack_read() would leave its
@@ -379,11 +395,13 @@ int rmsgpack_write_uint(intfstream_t *fd, uint64_t value)
  */
 static int rmsgpack_read_exact(intfstream_t *fd, void *s, size_t len)
 {
-   if (len == 0)
+   int64_t n;
+   if (!len)
       return 0;
-   if (intfstream_read(fd, s, len) != (int64_t)len)
-      return -1;
-   return 0;
+   n = intfstream_read(fd, s, len);
+   if (n == (int64_t)len)
+      return 0;
+   return rmsgpack_read_more(fd, (uint8_t*)s, len, n);
 }
 
 int rmsgpack_read_uint(intfstream_t *fd, uint64_t *s, size_t len)
@@ -449,24 +467,21 @@ static void rmsgpack_src_init(struct rmsgpack_src *s, intfstream_t *fd)
 /* Puts the stream back on the position */
 static void rmsgpack_src_done(struct rmsgpack_src *s)
 {
-   if (s->lent)
+   if (s->lent && s->p != s->end)
       intfstream_seek(s->fd, (int64_t)s->pos, RETRO_VFS_SEEK_POSITION_START);
    s->lent = false;
    s->p    = s->end = NULL;
 }
 
-/* Whether @len octets at the position are lent */
-static bool rmsgpack_src_window(struct rmsgpack_src *s, size_t len)
+/* Whether @len octets at the position are lent: a new window when
+ * the one lent runs short */
+static bool rmsgpack_src_window_more(struct rmsgpack_src *s, size_t len)
 {
    const uint8_t *ptr = NULL;
    int64_t        n;
-   if ((size_t)(s->end - s->p) >= len)
-      return true;
-   if (!s->view)
-      return false;
-   if (     s->lent
-         && intfstream_seek(s->fd, (int64_t)s->pos,
-            RETRO_VFS_SEEK_POSITION_START) < 0)
+   /* A partial loan belongs to the caller until it consumes the
+    * remaining bytes. Even a failed seek could invalidate it. */
+   if (!s->view || s->p != s->end)
       return false;
    n       = intfstream_view(s->fd, len > RMSGPACK_VIEW ? len : RMSGPACK_VIEW, &ptr);
    s->lent = n > 0;
@@ -482,20 +497,37 @@ static bool rmsgpack_src_window(struct rmsgpack_src *s, size_t len)
    return (size_t)n >= len;
 }
 
+static INLINE bool rmsgpack_src_window(struct rmsgpack_src *s, size_t len)
+{
+   if (s->lent && (size_t)(s->end - s->p) >= len)
+      return true;
+   return rmsgpack_src_window_more(s, len);
+}
+
 /* @len octets at the position into @dst, and past them */
-static int rmsgpack_src_read(struct rmsgpack_src *s, void *dst, size_t len)
+static INLINE int rmsgpack_src_read(struct rmsgpack_src *s, void *dst, size_t len)
 {
    if (!len)
       return 0;
-   if (rmsgpack_src_window(s, len))
+   if (s->p == s->end)
+      rmsgpack_src_window_more(s, len);
+   if (s->lent)
    {
-      memcpy(dst, s->p, len);
-      s->p   += len;
-      s->pos += len;
-      return 0;
+      size_t take = (size_t)(s->end - s->p);
+      if (take > len)
+         take = len;
+      memcpy(dst, s->p, take);
+      s->p   += take;
+      s->pos += take;
+      if (take == len)
+         return 0;
+      /* The file is already positioned just past the loan. Consume
+       * its tail before the read invalidates the borrowed bytes. */
+      s->lent = false;
+      s->p = s->end = NULL;
+      dst = (uint8_t*)dst + take;
+      len -= take;
    }
-   /* more than a window: read where the position is */
-   rmsgpack_src_done(s);
    if (rmsgpack_read_exact(s->fd, dst, len) == -1)
       return -1;
    s->pos += len;
@@ -522,24 +554,68 @@ static int rmsgpack_src_uint(struct rmsgpack_src *s, uint64_t *v, size_t len)
    return 0;
 }
 
-/* @len octets, the payload of a string or binary, in a fresh
- * allocation ending in a 0 */
 /* the octets the stream has left */
 static uint64_t rmsgpack_src_left(const struct rmsgpack_src *s)
 {
    return s->size > s->pos ? s->size - s->pos : 0;
 }
 
-static int rmsgpack_src_buff(struct rmsgpack_src *s, uint64_t len, char **pbuff)
+struct rmsgpack_string_pool
+{
+   struct rmsgpack_string_pool *prev;
+   char *next;
+   size_t left;
+};
+
+void rmsgpack_string_pool_free(struct rmsgpack_string_pool *pool)
+{
+   while (pool)
+   {
+      struct rmsgpack_string_pool *prev = pool->prev;
+      free(pool);
+      pool = prev;
+   }
+}
+
+/* Never relocate a published string. Start small for short lists. */
+static char *rmsgpack_string_reserve(struct rmsgpack_string_pool **pool,
+      size_t size)
+{
+   struct rmsgpack_string_pool *block = *pool;
+   if (!block || block->left < size)
+   {
+      size_t capacity = block ? 16384 : 1024;
+      if (capacity < size)
+         capacity = size;
+      if (capacity > (size_t)-1 - sizeof(*block))
+         return NULL;
+      block = (struct rmsgpack_string_pool*)malloc(sizeof(*block) + capacity);
+      if (!block)
+         return NULL;
+      block->prev = *pool;
+      block->next = (char*)(block + 1);
+      block->left = capacity;
+      *pool = block;
+   }
+   return block->next;
+}
+
+/* Read the payload directly into its final storage. The pooled
+ * caller advances the block only when it accepts the string. */
+static int rmsgpack_src_buff(struct rmsgpack_src *s, uint64_t len, char **pbuff,
+      struct rmsgpack_string_pool **pool)
 {
    /* a payload claims no more than the stream has left */
    if (len > rmsgpack_src_left(s) || len >= (uint64_t)((size_t)-1))
       return -1;
-   if (!(*pbuff = (char*)malloc((size_t)len + 1)))
+   *pbuff = pool ? rmsgpack_string_reserve(pool, (size_t)len + 1)
+                 : (char*)malloc((size_t)len + 1);
+   if (!*pbuff)
       return -1;
    if (rmsgpack_src_read(s, *pbuff, (size_t)len) == -1)
    {
-      free(*pbuff);
+      if (!pool)
+         free(*pbuff);
       *pbuff = NULL;
       return -1;
    }
@@ -608,7 +684,7 @@ static int rmsgpack_src_value(struct rmsgpack_src *s,
       return rmsgpack_src_items(s, type - MPF_FIXARRAY, false, callbacks, data, depth);
    else if (type < MPF_NIL)
    {
-      if (rmsgpack_src_buff(s, type - MPF_FIXSTR, &buff) == -1)
+      if (rmsgpack_src_buff(s, type - MPF_FIXSTR, &buff, NULL) == -1)
          return -1;
       if (callbacks->read_string)
          return callbacks->read_string(buff, (uint32_t)(type - MPF_FIXSTR), data);
@@ -642,7 +718,7 @@ static int rmsgpack_src_value(struct rmsgpack_src *s,
          bool str = type >= _MPF_STR8;
          if (     rmsgpack_src_uint(s, &tmp_len,
                      (size_t)1 << (type - (str ? _MPF_STR8 : _MPF_BIN8))) == -1
-               || rmsgpack_src_buff(s, tmp_len, &buff) == -1)
+               || rmsgpack_src_buff(s, tmp_len, &buff, NULL) == -1)
             return -1;
          if (str && callbacks->read_string)
             return callbacks->read_string(buff, (uint32_t)tmp_len, data);
@@ -690,6 +766,460 @@ static int rmsgpack_src_value(struct rmsgpack_src *s,
 
    free(buff);
    return 0;
+}
+
+/* Past @len octets at the position, no more than the stream has */
+static INLINE int rmsgpack_src_skip(struct rmsgpack_src *s, uint64_t len)
+{
+   /* Within the window: within the stream */
+   if (len <= (uint64_t)(s->end - s->p))
+   {
+      s->p   += len;
+      s->pos += len;
+      return 0;
+   }
+   if (len > rmsgpack_src_left(s))
+      return -1;
+   if (!len)
+      return 0;
+   if (rmsgpack_src_window(s, (size_t)len))
+   {
+      s->p   += len;
+      s->pos += len;
+      return 0;
+   }
+   rmsgpack_src_done(s);
+   if (intfstream_seek(s->fd, (int64_t)(s->pos + len),
+            RETRO_VFS_SEEK_POSITION_START) < 0)
+      return -1;
+   s->pos += len;
+   return 0;
+}
+
+static INLINE int rmsgpack_src_byte(struct rmsgpack_src *s, uint8_t *b)
+{
+   if (s->p < s->end)
+   {
+      *b = *s->p++;
+      s->pos++;
+      return 0;
+   }
+   return rmsgpack_src_read(s, b, 1);
+}
+
+/* Whether @type starts a string, and its length */
+static int rmsgpack_src_str_len(struct rmsgpack_src *s, uint8_t type,
+      uint64_t *len)
+{
+   if (type >= _MPF_FIXSTR && type < _MPF_NIL)
+   {
+      *len = type - _MPF_FIXSTR;
+      return 1;
+   }
+   if (type < _MPF_STR8 || type > _MPF_STR32)
+      return 0;
+   if (rmsgpack_src_uint(s, len, (size_t)1 << (type - _MPF_STR8)) == -1)
+      return -1;
+   return 1;
+}
+
+/* rmsgpack_skip_value_depth() over the window, its type read */
+static int rmsgpack_src_skip_typed(struct rmsgpack_src *s, uint8_t type,
+      unsigned depth);
+
+static int rmsgpack_src_skip_value(struct rmsgpack_src *s, unsigned depth)
+{
+   uint8_t type;
+   if (depth >= RMSGPACK_MAX_DEPTH || rmsgpack_src_byte(s, &type) == -1)
+      return -1;
+   /* A positive fixint or a fixstr in the window, most of what a
+    * record holds, without the call */
+   if (type < _MPF_FIXMAP)
+      return 0;
+   if (     type >= _MPF_FIXSTR && type < _MPF_NIL
+         && (size_t)(type - _MPF_FIXSTR) <= (size_t)(s->end - s->p))
+   {
+      s->p   += type - _MPF_FIXSTR;
+      s->pos += type - _MPF_FIXSTR;
+      return 0;
+   }
+   return rmsgpack_src_skip_typed(s, type, depth + 1);
+}
+
+static int rmsgpack_src_skip_values(struct rmsgpack_src *s, uint64_t n,
+      unsigned depth)
+{
+   uint64_t i;
+   for (i = 0; i < n; i++)
+      if (rmsgpack_src_skip_value(s, depth) < 0)
+         return -1;
+   return 0;
+}
+
+static int rmsgpack_src_skip_typed(struct rmsgpack_src *s, uint8_t type,
+      unsigned depth)
+{
+   uint64_t len = 0;
+   if (type < _MPF_FIXMAP)
+      return 0;
+   if (type < _MPF_FIXARRAY)
+      return rmsgpack_src_skip_values(s, (uint64_t)(type - _MPF_FIXMAP) * 2,
+            depth);
+   if (type < _MPF_FIXSTR)
+      return rmsgpack_src_skip_values(s, type - _MPF_FIXARRAY, depth);
+   if (type < _MPF_NIL)
+      return rmsgpack_src_skip(s, type - _MPF_FIXSTR);
+   if (type > _MPF_MAP32)
+      return 0;
+   switch (type)
+   {
+      case _MPF_NIL:
+      case _MPF_FALSE:
+      case _MPF_TRUE:
+         return 0;
+      case _MPF_BIN8:  case _MPF_STR8:
+      case _MPF_BIN16: case _MPF_STR16:
+      case _MPF_BIN32: case _MPF_STR32:
+         if (rmsgpack_src_uint(s, &len, (size_t)1 << (type
+                  - (type >= _MPF_STR8 ? _MPF_STR8 : _MPF_BIN8))) == -1)
+            return -1;
+         return rmsgpack_src_skip(s, len);
+      case _MPF_UINT8:  case _MPF_INT8:
+         return rmsgpack_src_skip(s, 1);
+      case _MPF_UINT16: case _MPF_INT16:
+         return rmsgpack_src_skip(s, 2);
+      case _MPF_UINT32: case _MPF_INT32:
+         return rmsgpack_src_skip(s, 4);
+      case _MPF_UINT64: case _MPF_INT64:
+         return rmsgpack_src_skip(s, 8);
+      case _MPF_ARRAY16:
+      case _MPF_ARRAY32:
+         if (rmsgpack_src_uint(s, &len,
+                  (size_t)2 << (type - _MPF_ARRAY16)) == -1)
+            return -1;
+         return rmsgpack_src_skip_values(s, len, depth);
+      case _MPF_MAP16:
+      case _MPF_MAP32:
+         if (rmsgpack_src_uint(s, &len,
+                  (size_t)2 << (type - _MPF_MAP16)) == -1)
+            return -1;
+         return rmsgpack_src_skip_values(s, len * 2, depth);
+   }
+   return -1;
+}
+
+int rmsgpack_read_string_field(intfstream_t *fd, const char *field,
+      size_t field_len, char **out)
+{
+   return rmsgpack_read_string_field_pool(fd, field, field_len, out, NULL);
+}
+
+int rmsgpack_read_string_field_pool(intfstream_t *fd, const char *field,
+      size_t field_len, char **out, struct rmsgpack_string_pool **pool)
+{
+   struct rmsgpack_src s;
+   uint64_t pairs = 0, i;
+   uint8_t  type;
+
+   *out = NULL;
+   rmsgpack_src_init(&s, fd);
+   if (rmsgpack_src_byte(&s, &type) == -1)
+      goto fail;
+   if (type == _MPF_NIL)
+   {
+      rmsgpack_src_done(&s);
+      return 1;
+   }
+   if (type >= _MPF_FIXMAP && type < _MPF_FIXARRAY)
+      pairs = type - _MPF_FIXMAP;
+   else if (type == _MPF_MAP16 || type == _MPF_MAP32)
+   {
+      if (rmsgpack_src_uint(&s, &pairs,
+               (size_t)2 << (type - _MPF_MAP16)) == -1)
+         goto fail;
+   }
+   else
+   {
+      /* Not a map: no fields, stepped over */
+      if (rmsgpack_src_skip_typed(&s, type, 1) < 0)
+         goto fail;
+      rmsgpack_src_done(&s);
+      return 2;
+   }
+
+   for (i = 0; i < pairs; i++)
+   {
+      uint64_t len   = 0;
+      int      str, match = 0;
+
+      /* The key: compared in the window when a string of the field's
+       * length */
+      if (     rmsgpack_src_byte(&s, &type) == -1
+            || (str = rmsgpack_src_str_len(&s, type, &len)) < 0)
+         goto fail;
+      if (!str)
+      {
+         if (rmsgpack_src_skip_typed(&s, type, 1) < 0)
+            goto fail;
+      }
+      else if (len == field_len && len <= rmsgpack_src_left(&s))
+      {
+         if (rmsgpack_src_window(&s, (size_t)len))
+         {
+            match   = !memcmp(s.p, field, field_len);
+            s.p    += len;
+            s.pos  += len;
+         }
+         else
+         {
+            char key[64];
+            size_t off = 0;
+            match = true;
+            while (off < field_len)
+            {
+               size_t n = field_len - off;
+               if (n > sizeof(key))
+                  n = sizeof(key);
+               if (rmsgpack_src_read(&s, key, n) == -1)
+                  goto fail;
+               if (memcmp(key, field + off, n))
+                  match = false;
+               off += n;
+            }
+         }
+      }
+      else if (rmsgpack_src_skip(&s, len) < 0)
+         goto fail;
+
+      /* The value: the first non-empty string under the field, copied
+       * up to its first NUL */
+      if (match && !*out)
+      {
+         if (     rmsgpack_src_byte(&s, &type) == -1
+               || (str = rmsgpack_src_str_len(&s, type, &len)) < 0)
+            goto fail;
+         if (str)
+         {
+            char *buf = NULL;
+            if (rmsgpack_src_buff(&s, len, &buf, pool) == -1)
+               goto fail;
+            if (*buf)
+            {
+               if (pool)
+               {
+                  (*pool)->next += (size_t)len + 1;
+                  (*pool)->left -= (size_t)len + 1;
+               }
+               *out = buf;
+            }
+            else if (!pool)
+               free(buf);
+            continue;
+         }
+         if (rmsgpack_src_skip_typed(&s, type, 1) < 0)
+            goto fail;
+         continue;
+      }
+      if (rmsgpack_src_skip_value(&s, 0) < 0)
+         goto fail;
+   }
+   rmsgpack_src_done(&s);
+   return 0;
+
+fail:
+   rmsgpack_src_done(&s);
+   if (!pool)
+      free(*out);
+   *out = NULL;
+   return -1;
+}
+
+int rmsgpack_reader_read(rmsgpack_reader_t *rd,
+      struct rmsgpack_read_callbacks *callbacks, void *data)
+{
+   return rmsgpack_src_value(rd, callbacks, data, 0);
+}
+
+/* The value at @rd as a binary of at most @cap octets, into @dst: 0,
+ * or 1 with the value stepped over when it is anything else or longer,
+ * or -1 on a read error */
+int rmsgpack_reader_bin(rmsgpack_reader_t *rd, void *dst, size_t cap,
+      uint64_t *len)
+{
+   uint8_t  type;
+   uint64_t n = 0;
+   if (rmsgpack_src_byte(rd, &type) == -1)
+      return -1;
+   if (type < _MPF_BIN8 || type > _MPF_BIN32)
+      return rmsgpack_src_skip_typed(rd, type, 1) < 0 ? -1 : 1;
+   if (rmsgpack_src_uint(rd, &n, (size_t)1 << (type - _MPF_BIN8)) == -1)
+      return -1;
+   if (n > cap)
+      return rmsgpack_src_skip(rd, n) < 0 ? -1 : 1;
+   if (n > rmsgpack_src_left(rd) || rmsgpack_src_read(rd, dst, (size_t)n) == -1)
+      return -1;
+   *len = n;
+   return 0;
+}
+
+/* The value at @rd as a string shorter than @cap octets, into @dst and
+ * NUL-terminated: as rmsgpack_reader_bin() */
+int rmsgpack_reader_str(rmsgpack_reader_t *rd, char *dst, size_t cap,
+      uint64_t *len)
+{
+   uint8_t  type;
+   uint64_t n = 0;
+   int      str;
+   if (     rmsgpack_src_byte(rd, &type) == -1
+         || (str = rmsgpack_src_str_len(rd, type, &n)) < 0)
+      return -1;
+   if (!str)
+      return rmsgpack_src_skip_typed(rd, type, 1) < 0 ? -1 : 1;
+   if (n >= cap)
+      return rmsgpack_src_skip(rd, n) < 0 ? -1 : 1;
+   if (n > rmsgpack_src_left(rd) || rmsgpack_src_read(rd, dst, (size_t)n) == -1)
+      return -1;
+   dst[n] = '\0';
+   *len   = n;
+   return 0;
+}
+
+/* The value at @rd as an unsigned integer (a positive fixint or uint
+ * 8 to 64): as rmsgpack_reader_bin() */
+int rmsgpack_reader_uint(rmsgpack_reader_t *rd, uint64_t *v)
+{
+   uint8_t type;
+   if (rmsgpack_src_byte(rd, &type) == -1)
+      return -1;
+   if (type < _MPF_FIXMAP)
+   {
+      *v = type;
+      return 0;
+   }
+   if (type >= _MPF_UINT8 && type <= _MPF_UINT64)
+      return rmsgpack_src_uint(rd, v,
+            (size_t)1 << (type - _MPF_UINT8)) == -1 ? -1 : 0;
+   return rmsgpack_src_skip_typed(rd, type, 1) < 0 ? -1 : 1;
+}
+
+int rmsgpack_read_map_select(intfstream_t *fd, uint64_t max_pairs,
+      int (*want)(void *ud, const char *key, size_t key_len),
+      int (*take)(void *ud, const char *key, size_t key_len,
+         rmsgpack_reader_t *rd),
+      void *ud)
+{
+   struct rmsgpack_src s;
+   uint64_t pairs = 0, i;
+   uint8_t  type;
+   bool     skip_rest = false;
+
+   rmsgpack_src_init(&s, fd);
+   if (rmsgpack_src_byte(&s, &type) == -1)
+      goto fail;
+   if (type == _MPF_NIL)
+   {
+      rmsgpack_src_done(&s);
+      return 1;
+   }
+   if (type >= _MPF_FIXMAP && type < _MPF_FIXARRAY)
+      pairs = type - _MPF_FIXMAP;
+   else if (type == _MPF_MAP16 || type == _MPF_MAP32)
+   {
+      if (rmsgpack_src_uint(&s, &pairs,
+               (size_t)2 << (type - _MPF_MAP16)) == -1)
+         goto fail;
+   }
+   else
+   {
+      rmsgpack_src_done(&s);
+      return 2;
+   }
+   if (pairs > max_pairs)
+   {
+      rmsgpack_src_done(&s);
+      return 2;
+   }
+
+   for (i = 0; i < pairs; i++)
+   {
+      char     key[64];
+      uint64_t len = 0;
+      int      str;
+
+      if (skip_rest)
+      {
+         if (     rmsgpack_src_skip_value(&s, 0) < 0
+               || rmsgpack_src_skip_value(&s, 0) < 0)
+            goto fail;
+         continue;
+      }
+
+      /* A string key short enough to name a field is offered; any
+       * other key, and its value, is stepped over */
+      if (     rmsgpack_src_byte(&s, &type) == -1
+            || (str = rmsgpack_src_str_len(&s, type, &len)) < 0)
+         goto fail;
+      if (!str)
+      {
+         if (     rmsgpack_src_skip_typed(&s, type, 1) < 0
+               || rmsgpack_src_skip_value(&s, 0) < 0)
+            goto fail;
+         continue;
+      }
+      if (len >= sizeof(key))
+      {
+         if (     rmsgpack_src_skip(&s, len) < 0
+               || rmsgpack_src_skip_value(&s, 0) < 0)
+            goto fail;
+         continue;
+      }
+      /* Asked in the window where it can be; kept, NUL-terminated,
+       * for the taker, which may move the window */
+      if (rmsgpack_src_window(&s, (size_t)len))
+      {
+         const uint8_t *kp = s.p;
+         s.p   += len;
+         s.pos += len;
+         if (!want(ud, (const char*)kp, (size_t)len))
+         {
+            if (rmsgpack_src_skip_value(&s, 0) < 0)
+               goto fail;
+            continue;
+         }
+         memcpy(key, kp, (size_t)len);
+         key[len] = '\0';
+      }
+      else
+      {
+         if (rmsgpack_src_read(&s, key, (size_t)len) == -1)
+            goto fail;
+         key[len] = '\0';
+         if (!want(ud, key, (size_t)len))
+         {
+            if (rmsgpack_src_skip_value(&s, 0) < 0)
+               goto fail;
+            continue;
+         }
+      }
+
+      /* The value is the taker's to read, from the same window */
+      switch (take(ud, key, (size_t)len, &s))
+      {
+         case 0:
+            break;
+         case 1:
+            skip_rest = true;
+            break;
+         default:
+            goto fail;
+      }
+   }
+   rmsgpack_src_done(&s);
+   return 0;
+
+fail:
+   rmsgpack_src_done(&s);
+   return -1;
 }
 
 int rmsgpack_read(intfstream_t *fd,

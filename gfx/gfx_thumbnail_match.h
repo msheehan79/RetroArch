@@ -58,7 +58,9 @@ typedef struct gfx_thumbnail_match_sort
 } gfx_thumbnail_match_sort_t;
 
 /* base and scratch: count elements of size bytes; scratch is borrowed
- * until a step returns false. */
+ * until a step returns false. With NULL scratch, the caller must
+ * supply dst before stepping whenever width == 1 and count > 1.
+ * The ordered scan yields on the first inversion to allow this. */
 void gfx_thumbnail_match_sort_begin(gfx_thumbnail_match_sort_t *s,
       void *base, void *scratch, size_t count, size_t size,
       int (*cmp)(const void *a, const void *b));
@@ -100,12 +102,24 @@ enum gfx_thumbnail_match_status gfx_thumbnail_match_find_first(
       const gfx_thumbnail_match_index_t *idx, const char * const *queries,
       size_t num_queries, bool other_regions, const char **out);
 
+/* Like find_first with a single candidate. All strings are borrowed
+ * for this call only. */
+bool gfx_thumbnail_match_single(const char *name, const char * const *queries,
+      size_t num_queries, bool other_regions);
+
 /* find_first's queries, each parsed once for any number of finds: a
  * string equal to an earlier one is not parsed or searched again. The
  * strings are borrowed until the next _set. false on OOM. */
 gfx_thumbnail_match_query_t *gfx_thumbnail_match_query_new(void);
 bool gfx_thumbnail_match_query_set(gfx_thumbnail_match_query_t *q,
       const char * const *queries, size_t num_queries, bool other_regions);
+/* Like _set when the caller has already removed duplicate strings. */
+bool gfx_thumbnail_match_query_set_unique(gfx_thumbnail_match_query_t *q,
+      const char * const *queries, size_t num_queries, bool other_regions);
+/* Whether an indexed filename matches the scrubbed query at @i
+ * followed by a single extension. */
+bool gfx_thumbnail_match_query_is_exact(gfx_thumbnail_match_query_t *q,
+      size_t i, const char *found);
 /* find_first over the names added with any of @types. */
 enum gfx_thumbnail_match_status gfx_thumbnail_match_query_find(
       const gfx_thumbnail_match_index_t *idx, gfx_thumbnail_match_query_t *q,

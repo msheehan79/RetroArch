@@ -284,14 +284,17 @@ static void oracle_case(const char *name, const char *src, int frames,
    size_t rlen;
    int nf = 0;
    long bad;
+   int mono = !strncmp(pix, "gray", 4);
+   const char *ref_pix = mono ? (!strcmp(pix, "gray") ? "yuv420p" : "yuv420p10le") : pix;
+   const char *range = mono ? "-vf scale=in_range=full:out_range=full" : "";
    snprintf(mp4, sizeof(mp4), "%s/%s.mp4", dir, name);
    snprintf(yuv, sizeof(yuv), "%s/%s.yuv", dir, name);
    snprintf(label, sizeof(label), "%s (%s %s) byte-exact vs ffmpeg",
          name, pix, x264);
    if (run("ffmpeg -v error -y -f lavfi -i \"%s\" -frames:v %d -c:v libx264 "
            "%s -pix_fmt %s %s '%s' && "
-           "ffmpeg -v error -y -i '%s' -fps_mode passthrough -f rawvideo -pix_fmt %s '%s'",
-           src, frames, rate, pix, x264, mp4, mp4, pix, yuv) != 0
+           "ffmpeg -v error -y -i '%s' -fps_mode passthrough %s -f rawvideo -pix_fmt %s '%s'",
+           src, frames, rate, pix, x264, mp4, mp4, range, ref_pix, yuv) != 0
        || !(ref = slurp(yuv, &rlen)))
    {
       check(label, 0);
@@ -400,6 +403,455 @@ static size_t escape(const uint8_t *s, size_t n, uint8_t *d)
       z = s[i] ? 0 : z + 1;
    }
    return o;
+}
+
+static void bw_fixed(bw_t *w, unsigned value, int bits)
+{
+   while (bits--)
+      bw_bit(w, (value >> bits) & 1);
+}
+
+static size_t finish_pcm_nal(bw_t *w, uint8_t *nal, uint8_t header)
+{
+   size_t n;
+   bw_bit(w, 1);
+   nal[0] = 0; nal[1] = 0; nal[2] = 1; nal[3] = header;
+   n = escape(w->b, (w->pos + 7) / 8, nal + 4);
+   memset(w->b, 0, w->cap);
+   w->pos = 0;
+   return 4 + n;
+}
+
+/* Each pair starts with one PCM macroblock. The other field uses P-skip
+ * to predict every sample from that first field's reference slot. */
+static void field_reference_loan_case(int bottom_first)
+{
+   static const uint8_t params[] = {
+      0, 0, 1, 0x67, 0xf4, 0, 0x14, 0xf2, 0xd3, 0x24, /* 16x32 monochrome */
+      0, 0, 1, 0x68, 0xce, 0x38, 0x80
+   };
+   uint8_t rbsp[512] = {0}, packet[1024];
+   bw_t w = {rbsp, sizeof(rbsp), 0};
+   rh264_video *v = rh264_video_open();
+   void *owner = NULL;
+   const uint8_t *held = NULL;
+   int held_stride = 0, pair, ok = v != NULL;
+   for (pair = 0; ok && pair < 2; pair++)
+   {
+      int field, x, y, rc = 0, stride, width, height;
+      const uint8_t *plane;
+      for (field = 0; field < 2; field++)
+      {
+         size_t n = 0;
+         if (!pair && !field)
+         {
+            memcpy(packet, params, sizeof(params));
+            n = sizeof(params);
+         }
+         bw_ue(&w, 0); bw_ue(&w, field ? 0 : 2); bw_ue(&w, 0);
+         bw_fixed(&w, 0, 4); bw_bit(&w, 1); bw_bit(&w, bottom_first ^ field);
+         if (!field)
+         {
+            bw_ue(&w, pair); bw_fixed(&w, 0, 2); /* IDR marking */
+            bw_se(&w, 0); bw_ue(&w, 25);
+            while (w.pos & 7) bw_bit(&w, 0);
+            for (y = 0; y < 16; y++)
+               for (x = 0; x < 16; x++)
+                  bw_fixed(&w, 1 + x + 3*y + 64*pair, 8);
+         }
+         else
+         {
+            bw_fixed(&w, 0, 2); /* default reference count and list */
+            bw_se(&w, 0); bw_ue(&w, 1); /* skip one macroblock */
+         }
+         n += finish_pcm_nal(&w, packet + n, field ? 0x01 : 0x65);
+         rc = rh264_video_decode(v, packet, n);
+         if (rc < 0) break;
+      }
+      if (!rc) rc = rh264_video_drain(v) == 0;
+      plane = rh264_video_plane(v, 0, &stride, &width, &height);
+      ok = rc == 1 && plane && width == 16 && height == 32;
+      for (y = 0; ok && y < height; y++)
+         for (x = 0; x < width; x++)
+            if (plane[y*stride+x] != 1 + x + 3*(y/2) + 64*pair) ok = 0;
+      if (ok && !pair)
+      {
+         owner = rh264_video_retain_planes(v);
+         held = plane;
+         held_stride = stride;
+         ok = owner != NULL;
+      }
+   }
+   rh264_video_close(v);
+   if (ok)
+   {
+      int x, y;
+      for (y = 0; y < 32; y++)
+         for (x = 0; x < 16; x++)
+            if (held[y*held_stride+x] != 1 + x + 3*(y/2)) ok = 0;
+   }
+   rh264_video_release_planes(owner);
+   check(bottom_first ? "bottom field predicts top; retained pair survives close"
+                      : "top field predicts bottom; retained pair survives close", ok);
+}
+
+/* A single PCM macroblock. Its ramp patterns expose swapped component
+ * depths, bit packing and precision loss in the borrowed output. */
+/* Two trailing ones in each AC block. At the top-left of each plane
+ * the first field MB has no neighbour; all subsequent neighbours have
+ * TotalCoeff=2, including the top MB of a frame-coded pair. */
+static void two_ac_blocks(bw_t *w, int blocks, int has_top, int signs, int uneven_first)
+{
+   int i;
+   for (i = 0; i < blocks; i++)
+   {
+      if (!i && uneven_first)
+      {
+         bw_fixed(w, 3, 5); /* three trailing ones, nC=0 */
+         bw_fixed(w, 2, 3);
+         bw_fixed(w, 5, 4); /* total_zeros = 0 */
+         continue;
+      }
+      bw_fixed(w, i || has_top ? 3 : 1, 3);
+      bw_fixed(w, signs, 2);
+      bw_fixed(w, 7, 3); /* total_zeros = 0 */
+   }
+}
+
+static void mixed_depth_case(int ybits, int cbits, int format, int mb_type, int mbaff_mode)
+{
+   uint8_t rbsp[4096] = {0}, au[8192];
+   bw_t w = {rbsp, sizeof(rbsp), 0};
+   rh264_video *v = rh264_video_open();
+   size_t n;
+   int c, i, mb, rc, depth = ybits > cbits ? ybits : cbits;
+   int cw = format == 3 ? 16 : 8, ch = format == 1 ? 8 : 16;
+   int pcm_tail = mbaff_mode == 9 || mbaff_mode == 10;
+   int pcm_prefix = mbaff_mode == 11 || mbaff_mode == 12;
+   int dc_prefix = mbaff_mode == 13 || mbaff_mode == 14;
+   int chroma_dc = mb_type == 7 || mb_type == 23;
+   int empty_ac = mb_type == 15 || mb_type == 23;
+   int plane_counts = mbaff_mode == 17 || mbaff_mode == 18;
+   int distant_pair = mbaff_mode == 19 || mbaff_mode == 20;
+   int two_ac = mbaff_mode == 15 || mbaff_mode == 16 || plane_counts || distant_pair;
+   int varying_pairs = two_ac && !plane_counts;
+   int mbaff = mbaff_mode != 0;
+   int field_pair = mbaff_mode >= 2 && mbaff_mode != 8 && mbaff_mode != 10 && mbaff_mode != 12 && mbaff_mode != 14 && mbaff_mode != 16 && mbaff_mode != 18 && mbaff_mode != 20;
+   int predict_pair = mbaff_mode >= 3, filter_pair = mbaff_mode >= 4 && mbaff_mode <= 6;
+   int two_slices = mbaff_mode >= 5 && !pcm_tail && !pcm_prefix && !dc_prefix && !two_ac, mixed_pairs = mbaff_mode >= 7;
+   int first_idc = mbaff_mode == 7 ? 2 : !filter_pair;
+   int second_idc = mbaff_mode == 7 ? 1 : (mbaff_mode == 5 ? 0 : 2);
+   int ok = 1;
+
+   bw_fixed(&w, 244, 8); bw_fixed(&w, 0, 8); bw_fixed(&w, 10, 8);
+   bw_ue(&w, 0); bw_ue(&w, format); /* SPS 0 */
+   if (format == 3) bw_bit(&w, 0); /* jointly coded */
+   bw_ue(&w, ybits - 8); bw_ue(&w, cbits - 8); bw_fixed(&w, 0, 2);
+   bw_ue(&w, 0); bw_ue(&w, 2); bw_ue(&w, 1); bw_bit(&w, 0);
+   bw_ue(&w, dc_prefix || varying_pairs ? 2 : predict_pair); bw_ue(&w, 0); bw_bit(&w, !mbaff);
+   if (mbaff) bw_bit(&w, 1); /* mb_adaptive_frame_field_flag */
+   bw_fixed(&w, 4, 3); /* direct inference, no crop or VUI */
+   n = finish_pcm_nal(&w, au, 0x67);
+
+   bw_ue(&w, 0); bw_ue(&w, 0); bw_fixed(&w, 0, 2); /* PPS 0, CAVLC */
+   bw_ue(&w, 0); bw_ue(&w, 0); bw_ue(&w, 0); bw_fixed(&w, 0, 3);
+   bw_se(&w, 0); bw_se(&w, 0); bw_se(&w, 0); bw_fixed(&w, 4, 3);
+   n += finish_pcm_nal(&w, au + n, 0x68);
+
+   bw_ue(&w, 0); bw_ue(&w, 2); bw_ue(&w, 0); /* first MB, I, PPS 0 */
+   bw_fixed(&w, 0, 4); /* frame_num */
+   if (mbaff) bw_bit(&w, 0); /* frame picture */
+   bw_ue(&w, 0); bw_fixed(&w, 0, 2);
+   bw_se(&w, dc_prefix ? 18 : 0); bw_ue(&w, first_idc);
+   if (first_idc != 1) { bw_se(&w, 2); bw_se(&w, 2); }
+   if (mbaff) bw_bit(&w, field_pair); /* mb_field_decoding_flag */
+   for (mb = 0; mb <= mbaff; mb++)
+   {
+      int has_top = !field_pair && mb;
+      bw_ue(&w, mb_type);
+      if (mb_type != 25)
+      {
+         if (format != 3) bw_ue(&w, 0); /* DC chroma prediction */
+         bw_se(&w, 0); /* mb_qp_delta */
+         if (dc_prefix)
+         {
+            bw_fixed(&w, 1, 2); /* one trailing one in the DC block */
+            bw_bit(&w, mb);     /* opposite signs in the two macroblocks */
+            bw_bit(&w, 1);      /* total_zeros = 0 */
+         }
+         else if (two_ac && has_top) bw_fixed(&w, 3, 2); /* zero DC, nC=2 */
+         else bw_bit(&w, 1); /* zero luma DC coefficients */
+         if (two_ac) two_ac_blocks(&w, 16, has_top, 1 + mb, distant_pair && !mb);
+         else if (empty_ac) bw_fixed(&w, 0xffff, 16); /* sixteen zero luma AC tokens */
+         if (chroma_dc)
+         {
+            for (c = 1; c < 3; c++)
+            {
+               bw_fixed(&w, 1, format == 1 ? 1 : 2); /* one trailing one */
+               bw_bit(&w, mb ^ (c == 2)); /* opposite signs on Cb and Cr */
+               bw_bit(&w, 1); /* total_zeros = 0 */
+            }
+         }
+         if (empty_ac)
+         {
+            for (c = 1; c < 3; c++)
+            {
+               if (format == 3)
+               {
+                  if (two_ac && !plane_counts && has_top) bw_fixed(&w, 3, 2);
+                  else bw_bit(&w, 1); /* zero chroma DC */
+               }
+               if (plane_counts)
+               {
+                  for (i = 0; i < cw * ch / 16; i++)
+                  {
+                     if (c == 1) bw_bit(&w, 1); /* zero Cb AC */
+                     else bw_fixed(&w, 5, 4); /* one positive Cr AC, no zeros */
+                  }
+               }
+               else if (two_ac) two_ac_blocks(&w, cw * ch / 16, has_top, c ^ mb, 0);
+               else for (i = 0; i < cw * ch / 16; i++) bw_bit(&w, 1);
+            }
+         }
+         else if (format == 3) bw_fixed(&w, 3, 2); /* and Cb / Cr DC */
+      }
+      else while (w.pos & 7) bw_bit(&w, 0);
+      for (c = 0; mb_type == 25 && c < 3; c++)
+         for (i = 0; i < (c ? cw * ch : 256); i++)
+            {
+               int sample = filter_pair ? 64 + 4 * (i / (c ? cw : 16) / 4) : 17 * i;
+               if (two_slices)
+                  sample = (1 << ((c ? cbits : ybits) - 1)) - 2 + mb - c;
+               else
+                  sample += c + mb * 31;
+               bw_fixed(&w, sample, c ? cbits : ybits);
+            }
+   }
+   if (dc_prefix)
+   {
+      int pair;
+      for (pair = 1; pair <= 2; pair++)
+      {
+         bw_bit(&w, pair == 1 ? !field_pair : field_pair);
+         for (mb = 0; mb < 2; mb++)
+         {
+            bw_ue(&w, 2); /* horizontal Intra16 */
+            if (format != 3) bw_ue(&w, 1);
+            bw_se(&w, 0); bw_bit(&w, 1); /* zero DC, nC=0 */
+            if (format == 3) bw_fixed(&w, 3, 2);
+         }
+      }
+   }
+   else if (predict_pair)
+   {
+      if (two_slices)
+      {
+         n += finish_pcm_nal(&w, au + n, 0x65);
+         bw_ue(&w, 1); bw_ue(&w, 2); bw_ue(&w, 0); /* second pair, I slice */
+         bw_fixed(&w, 0, 5); bw_ue(&w, 0); bw_fixed(&w, 0, 2);
+         bw_se(&w, 0); bw_ue(&w, second_idc);
+         if (second_idc != 1) { bw_se(&w, 5); bw_se(&w, 5); }
+      }
+      bw_bit(&w, distant_pair ? field_pair : (!mixed_pairs || !field_pair)); /* second pair's coding mode */
+      for (mb = 0; mb < 2; mb++)
+      {
+         if (two_ac)
+         {
+            int second_is_field = distant_pair ? field_pair : !field_pair;
+            int nc = second_is_field || !mb ? 2 : 1;
+            bw_ue(&w, 2); /* horizontal Intra16 */
+            if (format != 3) bw_ue(&w, 1);
+            bw_se(&w, 0);
+            for (c = 0; c < (format == 3 ? 3 : 1); c++)
+            {
+               int high_context = nc == 2 && (!plane_counts || c == 0);
+               bw_fixed(&w, high_context ? 3 : 1, high_context ? 2 : 1);
+            }
+            continue;
+         }
+         if (pcm_tail)
+         {
+            bw_ue(&w, 25);
+            while (w.pos & 7) bw_bit(&w, 0);
+            for (c = 0; c < 3; c++)
+               for (i = 0; i < (c ? cw * ch : 256); i++)
+                  bw_fixed(&w, 17 * i + c + mb * 31, c ? cbits : ybits);
+            continue;
+         }
+         if (two_slices)
+         {
+            /* Joint 4:4:4 DC prediction without neighbours. Each plane
+             * uses the zero-coefficient token for nC=0. */
+            bw_ue(&w, 3); bw_se(&w, 0); bw_fixed(&w, 7, 3);
+            continue;
+         }
+         bw_ue(&w, 2); /* Intra16 horizontal, no AC */
+         if (format != 3) bw_ue(&w, 1); /* horizontal chroma */
+         bw_se(&w, 0);
+         bw_fixed(&w, 3, 6); /* zero DC coefficients, PCM neighbour */
+         if (format == 3)
+         {
+            bw_fixed(&w, 3, 6);
+            bw_fixed(&w, 3, 6);
+         }
+      }
+   }
+   if (varying_pairs)
+   {
+      /* Switch back. The immediately preceding pair has zero AC counts,
+       * whereas the first pair has two per block. */
+      bw_bit(&w, distant_pair ? !field_pair : field_pair);
+      for (mb = 0; mb < 2; mb++)
+      {
+         bw_ue(&w, 2);
+         if (format != 3) bw_ue(&w, 1);
+         bw_se(&w, 0); bw_bit(&w, 1);
+         if (format == 3) bw_fixed(&w, 3, 2);
+      }
+   }
+   n += finish_pcm_nal(&w, au + n, 0x65);
+
+   rc = v ? rh264_video_decode(v, au, n) : -1;
+   if (!rc) rc = rh264_video_drain(v);
+   if (rc == 1)
+   {
+      size_t size = rh264_video_state_size(v);
+      void *state = malloc(size);
+      if (!state || !size || rh264_video_save_state(v, state, size) != size ||
+          rh264_video_load_state(v, state, size) != 0)
+         ok = 0;
+      free(state);
+   }
+   if (rc != 1 || rh264_video_bit_depth(v) != depth)
+      ok = 0;
+   else for (c = 0; c < 3; c++)
+   {
+      int stride, width, height, bits = c ? cbits : ybits;
+      const uint16_t *p = (const uint16_t *)rh264_video_plane(v, c,
+            &stride, &width, &height);
+      if (!p || width != (c ? cw : 16) * (1 + predict_pair + (dc_prefix || varying_pairs)) || height != (c ? ch : 16) * (1 + mbaff))
+         ok = 0;
+      else if (two_ac)
+      {
+         /* JM 19 plane hashes by chroma format and starting pair mode. */
+         static const uint32_t expected[3][2][3] = {
+            {{0x08b3c5c5U, 0x61f41305U, 0x393dd605U}, {0x1256eac5U, 0x41ac7445U, 0xd6beebc5U}},
+            {{0x08b3c5c5U, 0x6e9f48c5U, 0x7daa4a45U}, {0x1256eac5U, 0x1ac4b745U, 0x0f4b7145U}},
+            {{0x08b3c5c5U, 0x4cb0b3c5U, 0xcfcf4ec5U}, {0x1256eac5U, 0xa8787dc5U, 0xf517b5c5U}}
+         };
+         uint32_t hash = 2166136261U;
+         for (i = 0; i < width * height; i++)
+            hash = (hash ^ (p[i / width * stride + i % width] >> (depth - bits))) * 16777619U;
+         if (distant_pair)
+         {
+            static const uint32_t distant[3][2][3] = {
+               {{0xdcdcb3f5U,0x61f41305U,0x393dd605U},
+                {0xb68921adU,0x41ac7445U,0xd6beebc5U}},
+               {{0xdcdcb3f5U,0x6e9f48c5U,0x7daa4a45U},
+                {0xb68921adU,0x1ac4b745U,0x0f4b7145U}},
+               {{0xdcdcb3f5U,0x4cb0b3c5U,0xcfcf4ec5U},
+                {0xb68921adU,0xa8787dc5U,0xf517b5c5U}}
+            };
+            if (hash != distant[format-1][field_pair][c]) ok = 0;
+         }
+         else if (plane_counts)
+         {
+            static const uint32_t per_plane[3][2][3] = {
+               {{0xc81675c5U, 0xb20437c5U, 0x17ba37c5U}, {0x2e64e6c5U, 0xf44c9c45U, 0xd17e2985U}},
+               {{0xc81675c5U, 0x4e1696c5U, 0x28789245U}, {0x2e64e6c5U, 0x4eb0dac5U, 0x6b28f345U}},
+               {{0xc81675c5U, 0x68c16dc5U, 0x16ef7dc5U}, {0x2e64e6c5U, 0xb6d16dc5U, 0x4741bdc5U}}
+            };
+            if (hash != per_plane[format-1][field_pair][c]) ok = 0;
+         }
+         else if (hash != expected[format-1][field_pair][c]) ok = 0;
+      }
+      else if (dc_prefix)
+      {
+         for (i = 0; i < width * height; i++)
+         {
+            int row = i / width;
+            int lower_mb = field_pair ? row % 2 : row >= (c ? ch : 16);
+            /* JM 19: the bottom frame MB predicts DC from the top MB,
+             * while the two field MBs each start at the midpoint. */
+            int sample = 1 << (bits - 1);
+            if (!c)
+               sample = field_pair ? (lower_mb ? 122 : 135) : (lower_mb ? 512 : 538);
+            else if (chroma_dc)
+            {
+               /* JM reconstruction by format, initial field/frame mode,
+                * component, and macroblock in the first pair. */
+               static const uint16_t chroma_samples[2][2][2][2] = {
+                  {{{134,129}, {123,129}}, {{534,490}, {490,534}}},
+                  {{{132,128}, {124,128}}, {{528,496}, {496,528}}}
+               };
+               sample = chroma_samples[format - 1][field_pair][c - 1][lower_mb];
+            }
+            if (p[row * stride + i % width] != sample << (depth - bits))
+               ok = 0;
+         }
+      }
+      else if (filter_pair)
+      {
+         /* Hash visible native samples in raster order, independent of stride
+          * and endianness. Expected values come from the JM 19 decoder. */
+         static const uint32_t expected[][3] = {
+            {0xe9224305U, 0x53e44f85U, 0x83c73485U},
+            {0x18ba4925U, 0x11bd12a5U, 0x1f625b45U}, /* across the slice boundary */
+            {0x12b056c5U, 0x58d4d0c5U, 0x1995e0c5U}  /* within each slice only */
+         };
+         uint32_t hash = 2166136261U;
+         for (i = 0; i < width * height; i++)
+            hash = (hash ^ (p[i / width * stride + i % width] >> (depth - bits))) * 16777619U;
+         if (hash != expected[mbaff_mode - 4][c]) ok = 0;
+      }
+      else for (i = 0; i < width * height; i++)
+      {
+         int row = i / width, mb_height = c ? ch : 16;
+         int parity = field_pair ? row % 2 : row / mb_height;
+         int local_row = field_pair ? row / 2 : row % mb_height;
+         int mb_width = c ? cw : 16;
+         int col = i % width < mb_width ? i % width : mb_width - 1;
+         int sample = (17 * (local_row * mb_width + col) + c + parity * 31) & ((1 << bits) - 1);
+         if (mixed_pairs && !pcm_prefix)
+         {
+            sample = 1 << (bits - 1); /* DC prediction in the new slice */
+            if (i % width < mb_width) sample += parity - 2 - c;
+         }
+         if (mb_type == 3) sample = 1 << (bits - 1);
+         if (pcm_tail && i % width >= mb_width)
+         {
+            int pcm_row = field_pair ? row % mb_height : row / 2;
+            int pcm_mb = field_pair ? row / mb_height : row % 2;
+            sample = (17 * (pcm_row * mb_width + i % mb_width) + c +
+                  pcm_mb * 31) & ((1 << bits) - 1);
+         }
+         if (p[(i / width) * stride + i % width] != sample << (depth - bits))
+            ok = 0;
+      }
+   }
+   if (ok && mb_type == 25 && !filter_pair && !mixed_pairs)
+   {
+      int c = ybits < cbits ? 0 : 1, st, bits;
+      const uint16_t *native = (const uint16_t *)rh264_video_native_plane(v,
+            c, &st, NULL, NULL, &bits);
+      const uint16_t *expanded = (const uint16_t *)rh264_video_plane(v,
+            c, NULL, NULL, NULL);
+      void *owner = rh264_video_retain_planes(v);
+      rh264_video_close(v);
+      v = NULL;
+      ok = owner && native && expanded && native != expanded &&
+           bits == (c ? cbits : ybits) && native[1] == 17 + c &&
+           expanded[1] == (17 + c) << (depth - bits);
+      rh264_video_release_planes(owner);
+   }
+   {
+      char label[112];
+      snprintf(label, sizeof(label), "mixed-depth %dY/%dC %s %s%s",
+            ybits, cbits, format == 3 ? "4:4:4" : format == 2 ? "4:2:2" : "4:2:0",
+            distant_pair ? "Intra16 distant nonuniform pair" : plane_counts ? "Intra16 per-plane AC counts" : two_ac ? "Intra16 two AC coefficients" : empty_ac ? "Intra16 zero AC tokens" : chroma_dc ? "Intra16 chroma DC" : mb_type == 3 ? "Intra16 DC prediction" : "PCM with retained planes", mixed_pairs ? (field_pair ? " (field to frame)" : " (frame to field)") : two_slices ? (mbaff_mode == 5 ? " (across slices)" : " (within slices)") : filter_pair ? " (field deblocking)" : predict_pair ? " (horizontal field prediction)" : field_pair ? " (field pair)" : mbaff ? " (frame pair)" : "");
+      check(label, ok);
+   }
+   if (v) rh264_video_close(v);
 }
 
 /* Rewrite an IDR slice header (CAVLC, frame_mbs_only, POC type 2,
@@ -643,6 +1095,51 @@ int main(void)
          remove(made);
       return bad != 0;
    }
+   {
+      int format;
+      field_reference_loan_case(0);
+      field_reference_loan_case(1);
+      for (format = 1; format <= 3; format++)
+      {
+         mixed_depth_case(8, 10, format, 25, 0);
+         mixed_depth_case(10, 8, format, 25, 0);
+         mixed_depth_case(8, 10, format, 3, 0);
+         mixed_depth_case(10, 8, format, 3, 0);
+         mixed_depth_case(10, 12, format, 3, 0);
+         mixed_depth_case(14, 9, format, 25, 0);
+         mixed_depth_case(10, 8, format, 25, 1);
+         mixed_depth_case(10, 8, format, 25, 2);
+         mixed_depth_case(8, 10, format, 25, 2);
+         mixed_depth_case(8, 10, format, 25, 3);
+         mixed_depth_case(8, 10, format, 3, 9);
+         mixed_depth_case(10, 8, format, 3, 10);
+         mixed_depth_case(8, 10, format, 25, 11);
+         mixed_depth_case(10, 8, format, 25, 12);
+         mixed_depth_case(8, 10, format, 3, 13);
+         mixed_depth_case(10, 8, format, 3, 14);
+         mixed_depth_case(8, 10, format, format == 3 ? 15 : 23, 13);
+         mixed_depth_case(10, 8, format, format == 3 ? 15 : 23, 14);
+         mixed_depth_case(8, 10, format, format == 3 ? 15 : 23, 15);
+         mixed_depth_case(10, 8, format, format == 3 ? 15 : 23, 16);
+         mixed_depth_case(8, 10, format, format == 3 ? 15 : 23, 17);
+         mixed_depth_case(10, 8, format, format == 3 ? 15 : 23, 18);
+         mixed_depth_case(8, 10, format, format == 3 ? 15 : 23, 19);
+         mixed_depth_case(10, 8, format, format == 3 ? 15 : 23, 20);
+         if (format != 3)
+         {
+            mixed_depth_case(8, 10, format, 7, 13);
+            mixed_depth_case(10, 8, format, 7, 14);
+         }
+         if (format == 3)
+         {
+            mixed_depth_case(8, 10, format, 25, 4);
+            mixed_depth_case(8, 10, format, 25, 5);
+            mixed_depth_case(8, 10, format, 25, 6);
+            mixed_depth_case(8, 10, format, 25, 7);
+            mixed_depth_case(8, 10, format, 25, 8);
+         }
+      }
+   }
    if (system("ffmpeg -version >/dev/null 2>&1") != 0)
    {
       printf("rh264_lossless_test: ffmpeg is required (with libx264)\n");
@@ -690,6 +1187,10 @@ int main(void)
     * weighted-prediction offsets, ten-bit I_PCM, the 16-bit kernel
     * instantiation (no SIMD) end to end. */
    printf("10-bit (uint16_t planes), byte-exact vs ffmpeg:\n");
+   oracle_case("mono_cavlc", "testsrc2=s=174x138:r=10", 8, "gray", "-crf 20",
+         "-x264-params cabac=0:bframes=2");
+   oracle_case("mono_cabac_10", "testsrc2=s=174x138:r=10", 8, "gray10le", "-crf 20",
+         "-x264-params cabac=1:bframes=2");
    oracle_case("hb_i_cavlc",   "testsrc2=s=96x80:r=10",    3, "yuv420p10le", "-crf 18",
          "-preset medium -g 1 -x264-params cabac=0:deblock=2,2");
    oracle_case("hb_ipb_cabac", "testsrc2=s=96x80:r=10",    6, "yuv420p10le", "-crf 22",

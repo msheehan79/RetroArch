@@ -169,6 +169,8 @@ static uint8_t g_platform_android_flags  = 0;
 #ifdef HAVE_SAF
 static struct retro_vfs_authorized_location *android_vfs_authorized_locations = NULL;
 static size_t android_vfs_authorized_locations_count = 0;
+/* A successful empty permission query has no array to mark it cached. */
+static bool android_vfs_authorized_locations_valid = false;
 #endif
 #else
 #define PROC_APM_PATH                    "/proc/apm"
@@ -177,6 +179,7 @@ static size_t android_vfs_authorized_locations_count = 0;
 #define PROC_ACPI_SYSFS_BATTERY_PATH     "/sys/class/power_supply"
 #define PROC_ACPI_AC_ADAPTER_PATH        "/proc/acpi/ac_adapter"
 static char unix_cpu_model_name[64]      = {0};
+static bool unix_cpu_model_read          = false;
 #endif
 
 
@@ -590,6 +593,10 @@ static void android_second_wake(struct android_app *android_app)
       ALooper_wake(looper);
 }
 
+/* Whole records must divide the power-of-two ring at every wrap. */
+typedef char android_second_touch_size_check[
+      (sizeof(android_second_touch_t) == 16) ? 1 : -1];
+
 /* A MotionEvent's pointers, read where Java wrote them: one crossing
  * and one wake for the event, whatever its finger count. Downs and
  * moves keep room in the ring for every finger's up. */
@@ -598,8 +605,11 @@ JNIEXPORT void JNICALL Java_com_retroarch_browser_retroactivity_SecondDisplayCon
 {
    /* Ids whose last record written was a down; UI thread only */
    static uint32_t down_ids        = 0;
-   android_second_touch_t touch;
+   retro_spsc_t *queue;
    size_t room;
+   android_second_touch_t *span    = NULL;
+   size_t available                = 0;
+   size_t used                     = 0;
    jint i;
    bool wrote                      = false;
    struct android_app *android_app = g_android_early;
@@ -607,11 +617,15 @@ JNIEXPORT void JNICALL Java_com_retroarch_browser_retroactivity_SecondDisplayCon
 
    if (!android_app || !shared)
       return;
+   queue = &android_app->second_display.touches;
+   if (!queue->buffer)
+      return;
    if (count > MAX_TOUCH)
       count = MAX_TOUCH;
-   room = retro_spsc_write_avail(&android_app->second_display.touches);
+   room = retro_spsc_write_avail(queue) / sizeof(android_second_touch_t);
    for (i = 0; i < count; i++)
    {
+      android_second_touch_t *touch;
       uint32_t bit;
       int32_t word     = shared->touches[i * 2 + 1];
       int32_t id       = word >> 1;
@@ -625,27 +639,36 @@ JNIEXPORT void JNICALL Java_com_retroarch_browser_retroactivity_SecondDisplayCon
       if (id < 0 || id > 31)
          continue;
       bit = (uint32_t)1 << id;
+      if (down ? room <= MAX_TOUCH : (!room || !(down_ids & bit)))
+         continue;
+
+      /* Publish the event together unless the ring wraps. Only accepted
+       * fingers occupy slots, so a skipped move leaves room for an up. */
+      if (used == available)
+      {
+         void *slot;
+         if (used)
+            retro_spsc_write_end(queue, used * sizeof(*span));
+         used      = 0;
+         available = retro_spsc_write_begin(queue, &slot) / sizeof(*span);
+         if (!available)
+            break;
+         span = (android_second_touch_t*)slot;
+      }
+      touch             = &span[used++];
+      touch->pointer_id = id;
+      touch->pos        = (uint32_t)shared->touches[i * 2];
+      touch->generation = generation;
+      touch->down       = down;
       if (down)
-      {
-         if (room < (MAX_TOUCH + 1) * sizeof(touch))
-            continue;
          down_ids |= bit;
-      }
       else
-      {
-         if (!(down_ids & bit) || room < sizeof(touch))
-            continue;
          down_ids &= ~bit;
-      }
-      touch.pointer_id = id;
-      touch.pos        = (uint32_t)shared->touches[i * 2];
-      touch.generation = generation;
-      touch.down       = down;
-      retro_spsc_write(&android_app->second_display.touches, &touch,
-            sizeof(touch));
-      room            -= sizeof(touch);
-      wrote            = true;
+      room--;
+      wrote = true;
    }
+   if (used)
+      retro_spsc_write_end(queue, used * sizeof(*span));
    if (wrote)
       android_second_wake(android_app);
 }
@@ -1146,19 +1169,22 @@ void ANativeActivity_onCreate(ANativeActivity* activity,
 
 void frontend_android_get_manufacturer_model(char *s, size_t len)
 {
-   char manufacturer[PROP_VALUE_MAX] = {0};
-   char model[PROP_VALUE_MAX]        = {0};
+   size_t _len;
 
    if (!s || len == 0)
       return;
 
-   __system_property_get("ro.product.manufacturer", manufacturer);
-   __system_property_get("ro.product.model", model);
+   s[0] = '\0';
+   /* Both properties are read in place, PROP_VALUE_MAX bytes each */
+   if (len < PROP_VALUE_MAX * 2)
+      return;
 
-   if (manufacturer[0])
-      manufacturer[0] = (char)toupper((unsigned char)manufacturer[0]);
-
-   snprintf(s, len, "%s %s", manufacturer, model);
+   __system_property_get("ro.product.manufacturer", s);
+   s[0]      = (char)toupper((unsigned char)s[0]);
+   _len      = strlen(s);
+   s[_len++] = ' ';
+   s[_len]   = '\0';
+   __system_property_get("ro.product.model", s + _len);
 }
 
 void frontend_android_get_name(char *s, size_t len)
@@ -1167,6 +1193,14 @@ void frontend_android_get_name(char *s, size_t len)
 
    if (!s || len == 0)
       return;
+
+   /* In place where the caller has room for any property */
+   if (len >= PROP_VALUE_MAX)
+   {
+      s[0] = '\0';
+      __system_property_get("ro.product.model", s);
+      return;
+   }
 
    __system_property_get("ro.product.model", model);
    strlcpy(s, model, len);
@@ -1243,183 +1277,136 @@ static const char *android_audio_device_type(jint type)
    return NULL;
 }
 
-/* The largest entry of an int[] from Java; 0 when it is empty. With
- * find, whether find is among them instead (1 or 0). */
-static jint android_int_array_scan(JNIEnv *env, jobject arr, jint find,
-      bool want_find)
-{
-   jsize n, k;
-   jint best = 0;
-   jint *v;
-   if (!arr)
-      return 0;
-   n = (*env)->GetArrayLength(env, (jintArray)arr);
-   if (n <= 0 || !(v = (*env)->GetIntArrayElements(env, (jintArray)arr, NULL)))
-      return 0;
-   for (k = 0; k < n; k++)
-   {
-      if (want_find && v[k] == find)
-         best = 1;
-      else if (!want_find && v[k] > best)
-         best = v[k];
-   }
-   (*env)->ReleaseIntArrayElements(env, (jintArray)arr, v, JNI_ABORT);
-   return best;
-}
-
-/* Walks AudioManager's outputs: appends each to list where one is
- * given, and fills the caps of the output with want_id where that is
- * not zero. True when that output was found. */
-static bool android_audio_outputs_walk(struct string_list *list,
-      int32_t want_id, unsigned *max_channels, bool *ac3)
+/* The product name is borrowed until ReleaseStringUTFChars. */
+static void android_audio_append_output(struct string_list *list,
+      jint id, jint type, const char *name)
 {
    union string_list_elem_attr attr;
-   jclass ctx_class, am_class, dev_class = NULL;
-   jmethodID get_service, get_devices;
-   jmethodID get_id = NULL, get_type = NULL, get_name = NULL, to_string = NULL;
-   jmethodID get_counts = NULL, get_encodings = NULL;
-   jobject am, devices;
-   jstring svc;
+   const char *kind = android_audio_device_type(type);
+   const char *label = name && *name ? name : "Unknown";
+   size_t len = strlen(label) + 4; /* first digit, space and parentheses */
+   jint remaining;
+   char *entry;
+
+   for (remaining = id / 10; remaining; remaining /= 10)
+      len++;
+   if (kind)
+      len += 2 + strlen(kind);
+   if (len > 255)
+      len = 255;
+
+   attr.i = 0;
+   if (!(entry = string_list_append_alloc(list, len, attr)))
+      return;
+   if (kind)
+      snprintf(entry, len + 1, "%d (%s, %s)", (int)id, label, kind);
+   else
+      snprintf(entry, len + 1, "%d (%s)", (int)id, label);
+}
+
+static void android_audio_outputs_list(struct string_list *list)
+{
+   jobjectArray devices;
+   jobject activity;
    jsize i, count;
-   bool found  = false;
    JNIEnv *env = jni_thread_getenv();
 
-   if (!env || !g_android || !g_android->activity)
-      return false;
-   if ((*env)->PushLocalFrame(env, 16) != 0)
-   {
-      JNI_EXCEPTION(env);
-      return false;
-   }
-   attr.i = 0;
+   if (!env || !g_android || !g_android->activity || !g_android->getAudioOutputs
+         || !g_android->getAudioOutputInfo || !g_android->getAudioOutputName)
+      return;
 
-   svc = (*env)->NewStringUTF(env, "audio");
-   GET_OBJECT_CLASS(env, ctx_class, g_android->activity->clazz);
-   if (!svc || !ctx_class)
-      goto done;
-   GET_METHOD_ID(env, get_service, ctx_class, "getSystemService",
-         "(Ljava/lang/String;)Ljava/lang/Object;");
-   if (!get_service)
-      goto done;
-   CALL_OBJ_METHOD_PARAM(env, am, g_android->activity->clazz,
-         get_service, svc);
-   if (!am)
-      goto done;
-   GET_OBJECT_CLASS(env, am_class, am);
-   if (!am_class)
-      goto done;
-   GET_METHOD_ID(env, get_devices, am_class, "getDevices",
-         "(I)[Landroid/media/AudioDeviceInfo;");
-   if (!get_devices)
-      goto done;
-   /* AudioManager.GET_DEVICES_OUTPUTS */
-   CALL_OBJ_METHOD_PARAM(env, devices, am, get_devices, (jint)2);
+   activity = g_android->activity->clazz;
+   CALL_OBJ_METHOD(env, devices, activity, g_android->getAudioOutputs);
    if (!devices)
-      goto done;
+      return;
 
-   count = (*env)->GetArrayLength(env, (jobjectArray)devices);
-   for (i = 0; i < count && !found; i++)
+   count = (*env)->GetArrayLength(env, devices);
+   for (i = 0; i < count; i++)
    {
-      jobject dev;
-      jint     id   = 0;
-      jint     type = 0;
-
-      if ((*env)->PushLocalFrame(env, 8) != 0)
+      jlong info;
+      jint id, type;
+      jobject dev = (*env)->GetObjectArrayElement(env, devices, i);
+      if (!dev)
       {
          JNI_EXCEPTION(env);
-         break;
-      }
-      dev = (*env)->GetObjectArrayElement(env, (jobjectArray)devices, i);
-      JNI_EXCEPTION(env);
-      if (dev && !dev_class)
-      {
-         jclass obj_class;
-         /* Popped with the frame below; the IDs outlive it. */
-         GET_OBJECT_CLASS(env, dev_class, dev);
-         FIND_CLASS(env, obj_class, "java/lang/Object");
-         if (dev_class)
-         {
-            GET_METHOD_ID(env, get_id,        dev_class, "getId", "()I");
-            GET_METHOD_ID(env, get_type,      dev_class, "getType", "()I");
-            GET_METHOD_ID(env, get_name,      dev_class, "getProductName",
-                  "()Ljava/lang/CharSequence;");
-            GET_METHOD_ID(env, get_counts,    dev_class, "getChannelCounts", "()[I");
-            GET_METHOD_ID(env, get_encodings, dev_class, "getEncodings", "()[I");
-         }
-         if (obj_class)
-            GET_METHOD_ID(env, to_string, obj_class, "toString",
-                  "()Ljava/lang/String;");
-      }
-      if (!dev || !get_id || !get_type)
-      {
-         (*env)->PopLocalFrame(env, NULL);
          continue;
       }
-      CALL_INT_METHOD(env, id, dev, get_id);
-      CALL_INT_METHOD(env, type, dev, get_type);
 
-      if (want_id && id == want_id)
+      info = (*env)->CallLongMethod(env, activity, g_android->getAudioOutputInfo, dev);
+      if ((*env)->ExceptionCheck(env))
       {
-         jobject counts = NULL, encodings = NULL;
-         found = true;
-         if (get_counts)
-            CALL_OBJ_METHOD(env, counts, dev, get_counts);
-         if (get_encodings)
-            CALL_OBJ_METHOD(env, encodings, dev, get_encodings);
-         if (max_channels)
-            *max_channels = (unsigned)android_int_array_scan(env, counts, 0, false);
-         /* AudioFormat.ENCODING_AC3 */
-         if (ac3)
-            *ac3 = android_int_array_scan(env, encodings, 5, true) != 0;
+         (*env)->ExceptionDescribe(env);
+         (*env)->ExceptionClear(env);
+         (*env)->DeleteLocalRef(env, dev);
+         continue;
       }
+      id   = (jint)(info >> 32);
+      type = (jint)info;
 
       /* Telephony and remote submix are not places to play to. */
-      if (list && get_name && to_string && id > 0 && type != 18 && type != 25)
+      if (id > 0 && type != 18 && type != 25)
       {
-         char entry[256];
          const char *name = NULL;
-         const char *kind = android_audio_device_type(type);
-         jobject cs  = NULL;
-         jstring str = NULL;
-         CALL_OBJ_METHOD(env, cs, dev, get_name);
-         if (cs)
-            CALL_OBJ_METHOD(env, str, cs, to_string);
+         jstring str = (jstring)(*env)->CallObjectMethod(env, activity,
+               g_android->getAudioOutputName, dev);
+         if ((*env)->ExceptionCheck(env))
+         {
+            (*env)->ExceptionDescribe(env);
+            (*env)->ExceptionClear(env);
+            str = NULL;
+         }
          if (str)
+         {
             name = (*env)->GetStringUTFChars(env, str, NULL);
-         if (kind)
-            snprintf(entry, sizeof(entry), "%d (%s, %s)", (int)id,
-                  (name && *name) ? name : "Unknown", kind);
-         else
-            snprintf(entry, sizeof(entry), "%d (%s)", (int)id,
-                  (name && *name) ? name : "Unknown");
+            if (!name)
+               JNI_EXCEPTION(env);
+         }
+         android_audio_append_output(list, id, type, name);
          if (name)
             (*env)->ReleaseStringUTFChars(env, str, name);
-         string_list_append(list, entry, attr);
+         if (str)
+            (*env)->DeleteLocalRef(env, str);
       }
-      (*env)->PopLocalFrame(env, NULL);
+      (*env)->DeleteLocalRef(env, dev);
    }
 
-done:
-   (*env)->PopLocalFrame(env, NULL);
-   return found;
+   (*env)->DeleteLocalRef(env, devices);
 }
 
 struct string_list *frontend_android_audio_outputs_new(void)
 {
    struct string_list *list = string_list_new();
    if (list)
-      android_audio_outputs_walk(list, 0, NULL, NULL);
+      android_audio_outputs_list(list);
    return list;
 }
 
 bool frontend_android_audio_device_caps(int32_t id,
       unsigned *max_channels, bool *ac3)
 {
+   JNIEnv *env;
+   jlong caps;
+
    *max_channels = 0;
    *ac3          = false;
-   if (id <= 0)
+   if (id <= 0 || !g_android || !g_android->activity ||
+       !g_android->getAudioDeviceCaps || !(env = jni_thread_getenv()))
       return false;
-   return android_audio_outputs_walk(NULL, id, max_channels, ac3);
+
+   caps = (*env)->CallLongMethod(env, g_android->activity->clazz,
+         g_android->getAudioDeviceCaps, (jint)id);
+   if ((*env)->ExceptionCheck(env))
+   {
+      (*env)->ExceptionDescribe(env);
+      (*env)->ExceptionClear(env);
+      return false;
+   }
+   if (caps < 0)
+      return false;
+
+   *max_channels = (unsigned)(caps >> 1);
+   *ac3          = (caps & 1) != 0;
+   return true;
 }
 
 static bool device_is_xperia_play(const char *name)
@@ -1466,8 +1453,7 @@ static bool device_is_game_console(const char *name)
  * unset after the intent has been read.
  * ------------------------------------------------------------------- */
 
-/* Clears and reports a pending Java exception; every JNI call below
- * can leave one and must be followed by this check. */
+/* Clear and report pending Java exceptions before continuing with JNI. */
 static bool android_env_exception(JNIEnv *env, const char *what)
 {
    if (!(*env)->ExceptionCheck(env))
@@ -1478,49 +1464,54 @@ static bool android_env_exception(JNIEnv *env, const char *what)
    return true;
 }
 
-/* Copies a jstring into buf and releases the local reference. */
+/* A non-null element is a local reference owned by the caller.
+ * Only a null result needs distinguishing from an array access error. */
+static jstring android_env_string_element(JNIEnv *env, jobjectArray array,
+      jsize index, const char *what)
+{
+   jstring value = (jstring)(*env)->GetObjectArrayElement(env, array, index);
+   if (!value)
+      android_env_exception(env, what);
+   return value;
+}
+
+/* Consume the local reference. An empty string preserves the default. */
 static bool android_env_jstring_copy(JNIEnv *env, jstring jstr,
-      char *buf, size_t len)
+      char *buf, size_t len, const char *what)
 {
    const char *utf;
-
    if (!jstr)
-      return false;
-   utf = (*env)->GetStringUTFChars(env, jstr, 0);
-   if (utf)
    {
-      if (*utf)
-         strlcpy(buf, utf, len);
-      (*env)->ReleaseStringUTFChars(env, jstr, utf);
+      android_env_exception(env, what);
+      return false;
    }
+   utf = (*env)->GetStringUTFChars(env, jstr, NULL);
+   if (!utf)
+   {
+      android_env_exception(env, what);
+      (*env)->DeleteLocalRef(env, jstr);
+      return false;
+   }
+   if (*utf)
+      strlcpy(buf, utf, len);
+   (*env)->ReleaseStringUTFChars(env, jstr, utf);
    (*env)->DeleteLocalRef(env, jstr);
    return (*buf != '\0');
 }
 
-/* File.getAbsolutePath() into buf; releases the File reference. */
-static bool android_env_file_path(JNIEnv *env, jobject file,
-      char *buf, size_t len)
+/* Always read core locations from ApplicationInfo, never launch extras. */
+static bool android_env_appinfo_string(JNIEnv *env, jobject appinfo,
+      jclass appinfo_class, const char *name, char *buf, size_t len)
 {
-   jclass file_class;
-   jmethodID get_absolute_path;
-   jstring jpath;
-
-   if (!file)
-      return false;
-   file_class        = (*env)->GetObjectClass(env, file);
-   get_absolute_path = (*env)->GetMethodID(env, file_class,
-         "getAbsolutePath", "()Ljava/lang/String;");
-   (*env)->DeleteLocalRef(env, file_class);
-   if (android_env_exception(env, "File.getAbsolutePath lookup"))
+   jfieldID fid = (*env)->GetFieldID(env, appinfo_class, name, "Ljava/lang/String;");
+   *buf = '\0';
+   if (!fid)
    {
-      (*env)->DeleteLocalRef(env, file);
+      android_env_exception(env, name);
       return false;
    }
-   jpath = (jstring)(*env)->CallObjectMethod(env, file, get_absolute_path);
-   (*env)->DeleteLocalRef(env, file);
-   if (android_env_exception(env, "File.getAbsolutePath"))
-      return false;
-   return android_env_jstring_copy(env, jpath, buf, len);
+   return android_env_jstring_copy(env,
+         (jstring)(*env)->GetObjectField(env, appinfo, fid), buf, len, name);
 }
 
 /* sourceDir is <install dir>/[~~X/]<package>-Y/base.apk. */
@@ -1529,23 +1520,18 @@ static bool android_env_derive_install_dir(JNIEnv *env,
 {
    char *s;
    size_t _len;
-   jfieldID fid = (*env)->GetFieldID(env, appinfo_class,
-         "packageName", "Ljava/lang/String;");
-   if (     android_env_exception(env, "ApplicationInfo.packageName")
-         || !android_env_jstring_copy(env,
-               (jstring)(*env)->GetObjectField(env, appinfo, fid),
-               android_code_prefix, sizeof(android_code_prefix)))
+   if (!android_env_appinfo_string(env, appinfo, appinfo_class,
+            "sourceDir", android_install_dir, sizeof(android_install_dir)))
+      return false;
+   if (!*apk_dir)
+      strlcpy(apk_dir, android_install_dir, sizeof(apk_dir));
+   if (!android_env_appinfo_string(env, appinfo, appinfo_class,
+            "packageName", android_code_prefix, sizeof(android_code_prefix)))
       return false;
    _len = strlcat(android_code_prefix, "-", sizeof(android_code_prefix));
    if (_len >= sizeof(android_code_prefix))
       return false;
-   fid = (*env)->GetFieldID(env, appinfo_class,
-         "sourceDir", "Ljava/lang/String;");
-   if (     android_env_exception(env, "ApplicationInfo.sourceDir")
-         || !android_env_jstring_copy(env,
-               (jstring)(*env)->GetObjectField(env, appinfo, fid),
-               android_install_dir, sizeof(android_install_dir))
-         || !path_resolve_realpath(android_install_dir,
+   if (     !path_resolve_realpath(android_install_dir,
                sizeof(android_install_dir), true)
          || !(s = strrchr(android_install_dir, '/')))
       return false;
@@ -1561,52 +1547,41 @@ static bool android_env_derive_install_dir(JNIEnv *env,
 
 /* getApplicationInfo().dataDir / .sourceDir for absent DATADIR / APK,
  * and the core folders, which no extra may move. */
-static void android_env_derive_application_info(JNIEnv *env, jobject activity)
+static void android_env_derive_application_info(JNIEnv *env, jobject activity,
+      jclass activity_class)
 {
    static const char *core_dir_fields[] = { "dataDir", "nativeLibraryDir" };
    size_t i;
-   jclass activity_class;
    jclass appinfo_class;
    jmethodID get_application_info;
    jobject appinfo;
 
-   activity_class       = (*env)->GetObjectClass(env, activity);
    get_application_info = (*env)->GetMethodID(env, activity_class,
          "getApplicationInfo", "()Landroid/content/pm/ApplicationInfo;");
-   (*env)->DeleteLocalRef(env, activity_class);
-   if (android_env_exception(env, "getApplicationInfo lookup"))
+   if (!get_application_info)
+   {
+      android_env_exception(env, "getApplicationInfo lookup");
       return;
+   }
    appinfo = (*env)->CallObjectMethod(env, activity, get_application_info);
    if (android_env_exception(env, "getApplicationInfo") || !appinfo)
       return;
    appinfo_class = (*env)->GetObjectClass(env, appinfo);
+   if (!appinfo_class)
+   {
+      android_env_exception(env, "ApplicationInfo class");
+      (*env)->DeleteLocalRef(env, appinfo);
+      return;
+   }
 
-   if (!*app_dir)
-   {
-      jfieldID fid = (*env)->GetFieldID(env, appinfo_class,
-            "dataDir", "Ljava/lang/String;");
-      if (!android_env_exception(env, "ApplicationInfo.dataDir"))
-         android_env_jstring_copy(env,
-               (jstring)(*env)->GetObjectField(env, appinfo, fid),
-               app_dir, sizeof(app_dir));
-   }
-   if (!*apk_dir)
-   {
-      jfieldID fid = (*env)->GetFieldID(env, appinfo_class,
-            "sourceDir", "Ljava/lang/String;");
-      if (!android_env_exception(env, "ApplicationInfo.sourceDir"))
-         android_env_jstring_copy(env,
-               (jstring)(*env)->GetObjectField(env, appinfo, fid),
-               apk_dir, sizeof(apk_dir));
-   }
    for (i = 0; i < ARRAY_SIZE(android_core_dirs); i++)
    {
-      jfieldID fid = (*env)->GetFieldID(env, appinfo_class,
-            core_dir_fields[i], "Ljava/lang/String;");
-      if (     android_env_exception(env, core_dir_fields[i])
-            || !android_env_jstring_copy(env,
-                  (jstring)(*env)->GetObjectField(env, appinfo, fid),
-                  android_core_dirs[i], sizeof(android_core_dirs[i]))
+      bool found = android_env_appinfo_string(env, appinfo, appinfo_class,
+            core_dir_fields[i], android_core_dirs[i], sizeof(android_core_dirs[i]));
+      /* Keep the original dataDir before resolving the core location. */
+      if (!i && found && !*app_dir)
+         strlcpy(app_dir, android_core_dirs[i], sizeof(app_dir));
+      if (     !found
             || !path_resolve_realpath(android_core_dirs[i],
                   sizeof(android_core_dirs[i]), true)
             || (!i && stat(android_core_dirs[i], &android_data_dir_stat)))
@@ -1709,350 +1684,226 @@ const char *android_app_cores_dir(void)
    return *android_cores_dir ? android_cores_dir : NULL;
 }
 
-/* getPackageManager().getPackageInfo(getPackageName(), 0).versionCode. */
-static unsigned android_env_derive_version_code(JNIEnv *env, jobject activity)
+/* Individual lookup for older activities and the optional safe-start key. */
+static jstring android_env_string_extra(JNIEnv *env, struct android_app *app,
+      jobject intent, const char *name)
 {
-   jclass activity_class;
-   jclass pm_class;
-   jclass pi_class;
-   jmethodID get_package_manager;
-   jmethodID get_package_name;
-   jmethodID get_package_info;
-   jfieldID version_code_field;
-   jobject pm;
-   jstring pkg;
-   jobject pi;
-   jint version                = 0;
-
-   activity_class      = (*env)->GetObjectClass(env, activity);
-   get_package_manager = (*env)->GetMethodID(env, activity_class,
-         "getPackageManager", "()Landroid/content/pm/PackageManager;");
-   if (android_env_exception(env, "getPackageManager lookup"))
+   jstring key, value;
+   if (!intent || !app->getStringExtra)
+      return NULL;
+   key = (*env)->NewStringUTF(env, name);
+   if (!key)
    {
-      (*env)->DeleteLocalRef(env, activity_class);
-      return 0;
+      android_env_exception(env, name);
+      return NULL;
    }
-   get_package_name    = (*env)->GetMethodID(env, activity_class,
-         "getPackageName", "()Ljava/lang/String;");
-   (*env)->DeleteLocalRef(env, activity_class);
-   if (android_env_exception(env, "getPackageName lookup"))
-      return 0;
-
-   pm  = (*env)->CallObjectMethod(env, activity, get_package_manager);
-   if (android_env_exception(env, "getPackageManager") || !pm)
-      return 0;
-   pkg = (jstring)(*env)->CallObjectMethod(env, activity, get_package_name);
-   if (android_env_exception(env, "getPackageName") || !pkg)
-   {
-      (*env)->DeleteLocalRef(env, pm);
-      return 0;
-   }
-
-   pm_class         = (*env)->GetObjectClass(env, pm);
-   get_package_info = (*env)->GetMethodID(env, pm_class,
-         "getPackageInfo",
-         "(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;");
-   (*env)->DeleteLocalRef(env, pm_class);
-   if (!android_env_exception(env, "getPackageInfo lookup"))
-   {
-      pi = (*env)->CallObjectMethod(env, pm, get_package_info, pkg, (jint)0);
-      if (!android_env_exception(env, "getPackageInfo") && pi)
-      {
-         pi_class           = (*env)->GetObjectClass(env, pi);
-         version_code_field = (*env)->GetFieldID(env, pi_class,
-               "versionCode", "I");
-         if (!android_env_exception(env, "PackageInfo.versionCode"))
-            version = (*env)->GetIntField(env, pi, version_code_field);
-         (*env)->DeleteLocalRef(env, pi_class);
-         (*env)->DeleteLocalRef(env, pi);
-      }
-   }
-   (*env)->DeleteLocalRef(env, pm);
-   (*env)->DeleteLocalRef(env, pkg);
-   return (unsigned)version;
+   value = (jstring)(*env)->CallObjectMethod(env, intent, app->getStringExtra, key);
+   (*env)->DeleteLocalRef(env, key);
+   return android_env_exception(env, name) ? NULL : value;
 }
 
-/* Settings.Secure.getString(getContentResolver(), "default_input_method")
- * for an absent IME extra. */
-static void android_env_derive_ime(JNIEnv *env, jobject activity,
-      char *buf, size_t len)
+static void android_env_launch_paths(JNIEnv *env, struct android_app *app,
+      jobject intent, struct rarch_main_wrap *args)
 {
-   jclass activity_class;
-   jclass secure_class;
-   jmethodID get_content_resolver;
-   jmethodID get_string;
-   jobject resolver;
-   jstring jval;
-
-   activity_class       = (*env)->GetObjectClass(env, activity);
-   get_content_resolver = (*env)->GetMethodID(env, activity_class,
-         "getContentResolver", "()Landroid/content/ContentResolver;");
-   (*env)->DeleteLocalRef(env, activity_class);
-   if (android_env_exception(env, "getContentResolver lookup"))
-      return;
-   resolver = (*env)->CallObjectMethod(env, activity, get_content_resolver);
-   if (android_env_exception(env, "getContentResolver") || !resolver)
-      return;
-
-   secure_class = (*env)->FindClass(env, "android/provider/Settings$Secure");
-   if (!android_env_exception(env, "Settings.Secure") && secure_class)
+   static char core_path[PATH_MAX_LENGTH];
+   static char content_path[PATH_MAX_LENGTH];
+   /* Order matches RetroActivityCommon.getLaunchPaths(). */
+   static const struct
    {
-      get_string = (*env)->GetStaticMethodID(env, secure_class, "getString",
-            "(Landroid/content/ContentResolver;Ljava/lang/String;)Ljava/lang/String;");
-      if (!android_env_exception(env, "Secure.getString lookup"))
-      {
-         jval = (jstring)(*env)->CallStaticObjectMethod(env, secure_class,
-               get_string, resolver,
-               (*env)->NewStringUTF(env, "default_input_method"));
-         if (!android_env_exception(env, "Secure.getString"))
-            android_env_jstring_copy(env, jval, buf, len);
-      }
-      (*env)->DeleteLocalRef(env, secure_class);
-   }
-   (*env)->DeleteLocalRef(env, resolver);
-}
+      const char *key;
+      char *buf;
+      size_t size;
+   } paths[] = {
+      { "CONFIGFILE", android_config_path, sizeof(android_config_path) },
+      { "LIBRETRO",   core_path, sizeof(core_path) },
+      { "ROM",        content_path, sizeof(content_path) },
+      { "SDCARD",     internal_storage_path, sizeof(internal_storage_path) },
+      { "APK",        apk_dir, sizeof(apk_dir) },
+      { "EXTERNAL",   internal_storage_app_path, sizeof(internal_storage_app_path) },
+      { "DATADIR",    app_dir, sizeof(app_dir) }
+   };
+   jobjectArray values = NULL;
+   unsigned i;
 
-/* AudioManager.getProperty() for absent AUDIO_RATE / AUDIO_FRAMES. */
-static void android_env_derive_audio(JNIEnv *env, jobject activity)
-{
-   int32_t sdk               = 0;
-   jclass activity_class;
-   jclass am_class;
-   jmethodID get_system_service;
-   jmethodID get_property;
-   jobject am;
-   jstring jval;
-   char value[32];
-
-   frontend_android_get_version_sdk(&sdk);
-   if (sdk < 17)
+   if (!intent)
       return;
-
-   activity_class     = (*env)->GetObjectClass(env, activity);
-   get_system_service = (*env)->GetMethodID(env, activity_class,
-         "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;");
-   (*env)->DeleteLocalRef(env, activity_class);
-   if (android_env_exception(env, "getSystemService lookup"))
-      return;
-   am = (*env)->CallObjectMethod(env, activity, get_system_service,
-         (*env)->NewStringUTF(env, "audio"));
-   if (android_env_exception(env, "getSystemService(audio)") || !am)
-      return;
-
-   am_class     = (*env)->GetObjectClass(env, am);
-   get_property = (*env)->GetMethodID(env, am_class,
-         "getProperty", "(Ljava/lang/String;)Ljava/lang/String;");
-   (*env)->DeleteLocalRef(env, am_class);
-   if (!android_env_exception(env, "AudioManager.getProperty lookup"))
+   if (app->getLaunchPaths)
    {
-      if (g_defaults.settings_out_sample_rate <= 0)
+      values = (jobjectArray)(*env)->CallObjectMethod(env,
+            app->activity->clazz, app->getLaunchPaths, intent);
+      if (android_env_exception(env, "getLaunchPaths"))
+         values = NULL;
+      else if (!values)
+         return;
+      else if ((*env)->GetArrayLength(env, values) != (jsize)ARRAY_SIZE(paths))
       {
-         *value = '\0';
-         jval   = (jstring)(*env)->CallObjectMethod(env, am, get_property,
-               (*env)->NewStringUTF(env,
-                  "android.media.property.OUTPUT_SAMPLE_RATE"));
-         if (   !android_env_exception(env, "OUTPUT_SAMPLE_RATE")
-             && android_env_jstring_copy(env, jval, value, sizeof(value)))
-            g_defaults.settings_out_sample_rate = atoi(value);
-      }
-      if (g_defaults.settings_out_block_frames <= 0)
-      {
-         *value = '\0';
-         jval   = (jstring)(*env)->CallObjectMethod(env, am, get_property,
-               (*env)->NewStringUTF(env,
-                  "android.media.property.OUTPUT_FRAMES_PER_BUFFER"));
-         if (   !android_env_exception(env, "OUTPUT_FRAMES_PER_BUFFER")
-             && android_env_jstring_copy(env, jval, value, sizeof(value)))
-            g_defaults.settings_out_block_frames = atoi(value);
-      }
-   }
-   (*env)->DeleteLocalRef(env, am);
-}
-
-/* getExternalFilesDir(null) for an absent EXTERNAL extra: the
- * app-external files directory the Java launcher used to pass,
- * /storage/emulated/0/Android/data/<package>/files.  The framework
- * creates the directory on this call if it does not exist yet. */
-static void android_env_derive_app_storage(JNIEnv *env, jobject activity)
-{
-   jclass activity_class;
-   jmethodID get_external_files_dir;
-   jobject dir;
-
-   activity_class         = (*env)->GetObjectClass(env, activity);
-   get_external_files_dir = (*env)->GetMethodID(env, activity_class,
-         "getExternalFilesDir", "(Ljava/lang/String;)Ljava/io/File;");
-   (*env)->DeleteLocalRef(env, activity_class);
-   if (android_env_exception(env, "getExternalFilesDir lookup"))
-      return;
-   dir = (*env)->CallObjectMethod(env, activity,
-         get_external_files_dir, (jobject)NULL);
-   if (android_env_exception(env, "getExternalFilesDir") || !dir)
-      return;
-   /* android_env_file_path releases dir. */
-   android_env_file_path(env, dir,
-         internal_storage_app_path, sizeof(internal_storage_app_path));
-}
-
-/* External storage locations for absent SDCARD / EXTERNAL extras,
- * following the Java launcher: scoped-storage devices without all-files
- * access use the app's external media dir (created on demand) for the
- * shared location; everything else uses the shared storage root.  The
- * app-external location comes from getExternalFilesDir, with the
- * shared location as a last resort. */
-static void android_env_derive_storage(JNIEnv *env, jobject activity)
-{
-   int32_t sdk           = 0;
-   bool all_files_access = true;
-   jclass env_class;
-   jmethodID get_ext_storage_dir;
-   jobject dir;
-
-   frontend_android_get_version_sdk(&sdk);
-
-   env_class = (*env)->FindClass(env, "android/os/Environment");
-   if (android_env_exception(env, "Environment") || !env_class)
-      return;
-
-   if (sdk >= 30)
-   {
-      jmethodID is_manager = (*env)->GetStaticMethodID(env, env_class,
-            "isExternalStorageManager", "()Z");
-      if (!android_env_exception(env, "isExternalStorageManager lookup"))
-      {
-         all_files_access = (*env)->CallStaticBooleanMethod(env,
-               env_class, is_manager);
-         if (android_env_exception(env, "isExternalStorageManager"))
-            all_files_access = false;
+         (*env)->DeleteLocalRef(env, values);
+         values = NULL;
       }
    }
 
-   if (sdk >= 30 && !all_files_access && !*internal_storage_path)
+   for (i = 0; i < ARRAY_SIZE(paths); i++)
    {
-      /* Scoped storage: app external media dir, created on demand. */
-      jclass activity_class      = (*env)->GetObjectClass(env, activity);
-      jmethodID get_media_dirs   = (*env)->GetMethodID(env, activity_class,
-            "getExternalMediaDirs", "()[Ljava/io/File;");
-      (*env)->DeleteLocalRef(env, activity_class);
-      if (!android_env_exception(env, "getExternalMediaDirs lookup"))
+      char *buf = paths[i].buf;
+      jstring value;
+      if (values)
+         value = android_env_string_element(env, values, (jsize)i, paths[i].key);
+      else
+         value = android_env_string_extra(env, app, intent, paths[i].key);
+      if (!value)
+         continue;
+
+      /* An empty config extra leaves the current config path intact. */
+      if (buf != android_config_path)
+         *buf = '\0';
+      if (!android_env_jstring_copy(env, value, buf, paths[i].size, paths[i].key))
+         continue;
+      __android_log_print(ANDROID_LOG_INFO,
+            "RetroArch", "[ENV] %s: \"%s\".\n", paths[i].key, buf);
+      if (!args)
+         continue;
+      if (buf == android_config_path)
+         args->config_path = buf;
+      else if (buf == core_path)
+         args->libretro_path = buf;
+      else if (buf == content_path)
+         args->content_path = buf;
+   }
+   if (values)
+      (*env)->DeleteLocalRef(env, values);
+}
+
+/* Keep strtoul semantics for launcher overrides, including decimal prefixes. */
+static unsigned android_env_version_code(JNIEnv *env,
+      struct android_app *app, jobject intent)
+{
+   unsigned version = 0;
+
+   if (intent && app->getVersionCodeExtra)
+   {
+      jstring extra = (jstring)(*env)->CallObjectMethod(env,
+            app->activity->clazz, app->getVersionCodeExtra, intent);
+      if (!android_env_exception(env, "getVersionCodeExtra") && extra)
       {
-         jobjectArray dirs = (jobjectArray)(*env)->CallObjectMethod(env,
-               activity, get_media_dirs);
-         if (   !android_env_exception(env, "getExternalMediaDirs")
-             && dirs
-             && (*env)->GetArrayLength(env, dirs) > 0)
+         const char *text = (*env)->GetStringUTFChars(env, extra, NULL);
+         if (text)
          {
-            dir = (*env)->GetObjectArrayElement(env, dirs, 0);
-            if (dir)
-            {
-               jclass file_class = (*env)->GetObjectClass(env, dir);
-               jmethodID mkdirs  = (*env)->GetMethodID(env, file_class,
-                     "mkdirs", "()Z");
-               (*env)->DeleteLocalRef(env, file_class);
-               if (!android_env_exception(env, "File.mkdirs lookup"))
-               {
-                  (*env)->CallBooleanMethod(env, dir, mkdirs);
-                  android_env_exception(env, "File.mkdirs");
-               }
-               /* android_env_file_path releases dir. */
-               android_env_file_path(env, dir,
-                     internal_storage_path, sizeof(internal_storage_path));
-            }
+            version = (unsigned)strtoul(text, NULL, 10);
+            (*env)->ReleaseStringUTFChars(env, extra, text);
          }
-         if (dirs)
-            (*env)->DeleteLocalRef(env, dirs);
+         else
+            android_env_exception(env, "VERSIONCODE value");
+         (*env)->DeleteLocalRef(env, extra);
       }
    }
-
-   if (!*internal_storage_path)
+   if (!version && app->getInstalledVersionCode)
    {
-      get_ext_storage_dir = (*env)->GetStaticMethodID(env, env_class,
-            "getExternalStorageDirectory", "()Ljava/io/File;");
-      if (!android_env_exception(env, "getExternalStorageDirectory lookup"))
-      {
-         dir = (*env)->CallStaticObjectMethod(env, env_class,
-               get_ext_storage_dir);
-         if (!android_env_exception(env, "getExternalStorageDirectory"))
-            android_env_file_path(env, dir,
-                  internal_storage_path, sizeof(internal_storage_path));
-      }
+      jint code = (*env)->CallIntMethod(env, app->activity->clazz,
+            app->getInstalledVersionCode);
+      if (!android_env_exception(env, "getInstalledVersionCode"))
+         version = (unsigned)code;
    }
-   (*env)->DeleteLocalRef(env, env_class);
+   return version;
+}
 
-   if (!*internal_storage_app_path)
-      android_env_derive_app_storage(env, activity);
-   if (*internal_storage_path && !*internal_storage_app_path)
+/* Launch extras override existing defaults, then device properties fill gaps. */
+static void android_env_audio_defaults(JNIEnv *env,
+      struct android_app *app, jobject intent)
+{
+   jlong audio;
+
+   if (!app->getAudioDefaults)
+      return;
+
+   audio = (*env)->CallLongMethod(env, app->activity->clazz,
+         app->getAudioDefaults, intent,
+         (jint)g_defaults.settings_out_sample_rate,
+         (jint)g_defaults.settings_out_block_frames);
+   if (android_env_exception(env, "getAudioDefaults"))
+      return;
+
+   g_defaults.settings_out_sample_rate  = (int32_t)((uint64_t)audio >> 32);
+   g_defaults.settings_out_block_frames = (int32_t)(uint32_t)audio;
+}
+
+/* Resolve only paths needed for this launch. Java keeps the File objects. */
+static bool android_env_storage_path(JNIEnv *env, jobject activity,
+      jclass activity_class, const char *name, char *buf, size_t len)
+{
+   jmethodID method;
+   jstring path;
+
+   method = (*env)->GetMethodID(env, activity_class, name, "()Ljava/lang/String;");
+   if (!method)
+   {
+      android_env_exception(env, name);
+      return false;
+   }
+
+   path = (jstring)(*env)->CallObjectMethod(env, activity, method);
+   if (android_env_exception(env, name) || !path)
+      return false;
+   return android_env_jstring_copy(env, path, buf, len, name);
+}
+
+/* Only lend the framework's files directory to config discovery. Neither
+ * an EXTERNAL override nor the shared fallback identifies that directory. */
+static const char *android_env_derive_storage(JNIEnv *env, jobject activity,
+      jclass activity_class)
+{
+   if (!*internal_storage_path)
+      android_env_storage_path(env, activity, activity_class, "getSharedStoragePath",
+            internal_storage_path, sizeof(internal_storage_path));
+   if (*internal_storage_app_path)
+      return NULL;
+   if (android_env_storage_path(env, activity, activity_class, "getExternalFilesPath",
+            internal_storage_app_path, sizeof(internal_storage_app_path)))
+      return internal_storage_app_path;
+   if (*internal_storage_path)
       strlcpy(internal_storage_app_path, internal_storage_path,
             sizeof(internal_storage_app_path));
+   return NULL;
 }
 
-/* Main config location for an absent CONFIGFILE extra, following the
- * Java launcher's global-config probe order: an existing retroarch.cfg
- * in the app-external files dir, then in the internal files dir; if
- * neither exists yet, the preferred writable location is used and the
- * file is created on the first save. */
-static void android_env_derive_config_path(JNIEnv *env, jobject activity)
+/* Prefer an existing external config, then an existing internal config.
+ * For a new config prefer the app-external directory when available. */
+static void android_env_derive_config_path(JNIEnv *env, jobject activity,
+      jclass activity_class, const char *external)
 {
-   /* Static scratch: this runs once, from the environment pass on the
-    * main thread, and these would otherwise dominate the (inlined)
-    * caller's stack frame. */
-   static char external[DIR_MAX_LENGTH];
+   static char external_buf[DIR_MAX_LENGTH];
    static char internal[DIR_MAX_LENGTH];
-   static char candidate[PATH_MAX_LENGTH];
-   jclass activity_class;
-   jmethodID get_ext_files_dir;
-   jmethodID get_files_dir;
-   jobject dir;
 
-   *external      = '\0';
-   *internal      = '\0';
-   activity_class = (*env)->GetObjectClass(env, activity);
-
-   get_ext_files_dir = (*env)->GetMethodID(env, activity_class,
-         "getExternalFilesDir", "(Ljava/lang/String;)Ljava/io/File;");
-   if (!android_env_exception(env, "getExternalFilesDir lookup"))
+   if (!external)
    {
-      dir = (*env)->CallObjectMethod(env, activity, get_ext_files_dir,
-            (jobject)NULL);
-      if (!android_env_exception(env, "getExternalFilesDir"))
-         android_env_file_path(env, dir, external, sizeof(external));
+      *external_buf = '\0';
+      if (android_env_storage_path(env, activity, activity_class, "getExternalFilesPath",
+               external_buf, sizeof(external_buf)))
+         external = external_buf;
+   }
+   else if (strlen(external) >= sizeof(external_buf))
+   {
+      /* Keep the same directory limit as an independent lookup. */
+      strlcpy(external_buf, external, sizeof(external_buf));
+      external = external_buf;
    }
 
-   get_files_dir = (*env)->GetMethodID(env, activity_class,
-         "getFilesDir", "()Ljava/io/File;");
-   if (!android_env_exception(env, "getFilesDir lookup"))
+   if (external)
    {
-      dir = (*env)->CallObjectMethod(env, activity, get_files_dir);
-      if (!android_env_exception(env, "getFilesDir"))
-         android_env_file_path(env, dir, internal, sizeof(internal));
-   }
-   (*env)->DeleteLocalRef(env, activity_class);
-
-   if (*external)
-   {
-      fill_pathname_join(candidate, external, "retroarch.cfg",
-            sizeof(candidate));
-      if (path_is_valid(candidate))
-      {
-         strlcpy(android_config_path, candidate, sizeof(android_config_path));
-         return;
-      }
-   }
-   if (*internal)
-   {
-      fill_pathname_join(candidate, internal, "retroarch.cfg",
-            sizeof(candidate));
-      if (path_is_valid(candidate))
-      {
-         strlcpy(android_config_path, candidate, sizeof(android_config_path));
-         return;
-      }
-   }
-   if (*external)
       fill_pathname_join(android_config_path, external, "retroarch.cfg",
             sizeof(android_config_path));
-   else if (*internal)
-      fill_pathname_join(android_config_path, internal, "retroarch.cfg",
+      if (path_is_valid(android_config_path))
+         return;
+   }
+
+   *internal = '\0';
+   if (!android_env_storage_path(env, activity, activity_class, "getInternalFilesPath",
+            internal, sizeof(internal)))
+      return;
+
+   fill_pathname_join(android_config_path, internal, "retroarch.cfg",
+         sizeof(android_config_path));
+   if (external && !path_is_valid(android_config_path))
+      fill_pathname_join(android_config_path, external, "retroarch.cfg",
             sizeof(android_config_path));
 }
 
@@ -2089,135 +1940,102 @@ static void android_vfs_authorized_locations_free(void)
 {
    size_t i;
 
+   android_vfs_authorized_locations_valid = false;
    if (!android_vfs_authorized_locations)
       return;
 
    for (i = 0; i < android_vfs_authorized_locations_count; i++)
-   {
       free((void*)android_vfs_authorized_locations[i].path);
-      free((void*)android_vfs_authorized_locations[i].label);
-   }
 
    free(android_vfs_authorized_locations);
    android_vfs_authorized_locations       = NULL;
    android_vfs_authorized_locations_count = 0;
 }
 
+static jobjectArray android_saf_persisted_trees(JNIEnv *env)
+{
+   jobjectArray trees;
+
+   if (!g_android->activity || !g_android->getPersistedSafTrees)
+      return NULL;
+   trees = (jobjectArray)(*env)->CallObjectMethod(env,
+         g_android->activity->clazz, g_android->getPersistedSafTrees);
+   return android_env_exception(env, "getPersistedSafTrees") ? NULL : trees;
+}
+
+/* The serialized path owns its bytes. Release the URI before calling
+ * into the menu or handing the path to the VFS. */
+static char *android_saf_serialize_tree(JNIEnv *env, jstring tree)
+{
+   const char *uri;
+   char *path;
+
+   if (!tree)
+      return NULL;
+   uri = (*env)->GetStringUTFChars(env, tree, NULL);
+   if (!uri)
+   {
+      android_env_exception(env, "SAF tree URI");
+      return NULL;
+   }
+   path = retro_vfs_path_join_saf(uri, "");
+   (*env)->ReleaseStringUTFChars(env, tree, uri);
+   return path;
+}
+
+static char *android_saf_tree_path(JNIEnv *env, jobjectArray trees, jsize i)
+{
+   jstring tree = android_env_string_element(env, trees, i, "SAF tree");
+   char *path;
+
+   if (!tree)
+      return NULL;
+   path = android_saf_serialize_tree(env, tree);
+   (*env)->DeleteLocalRef(env, tree);
+   return path;
+}
+
 static bool android_vfs_authorized_locations_refresh(void)
 {
    JNIEnv *env;
-   jarray trees;
-   jsize trees_length;
+   jobjectArray trees;
+   jsize count;
    jsize i;
 
    android_vfs_authorized_locations_free();
 
-   if (!g_android || !g_android->have_saf)
+   if (!g_android || !g_android->have_saf || !(env = jni_thread_getenv()))
+      return false;
+   if (!(trees = android_saf_persisted_trees(env)))
       return false;
 
-   env = jni_thread_getenv();
-   if (!env)
-      return false;
-
-   trees = (*env)->CallObjectMethod(
-         env,
-         g_android->activity->clazz,
-         g_android->getPersistedSafTrees);
-
-   if ((*env)->ExceptionOccurred(env))
+   count = (*env)->GetArrayLength(env, trees);
+   if (count > 0)
    {
-      (*env)->ExceptionDescribe(env);
-      (*env)->ExceptionClear(env);
-      return false;
-   }
-
-   if (!trees)
-      return false;
-
-   trees_length = (*env)->GetArrayLength(env, trees);
-   if ((*env)->ExceptionOccurred(env))
-   {
-      (*env)->ExceptionDescribe(env);
-      (*env)->ExceptionClear(env);
-      (*env)->DeleteLocalRef(env, trees);
-      return false;
-   }
-
-   if (trees_length <= 0)
-   {
-      (*env)->DeleteLocalRef(env, trees);
-      return true;
-   }
-
-   android_vfs_authorized_locations =
-      (struct retro_vfs_authorized_location*)calloc(
-            (size_t)trees_length,
-            sizeof(*android_vfs_authorized_locations));
-
-   if (!android_vfs_authorized_locations)
-   {
-      (*env)->DeleteLocalRef(env, trees);
-      return false;
-   }
-
-   for (i = 0; i < trees_length; ++i)
-   {
-      jstring tree;
-      const char *tree_chars;
-      char *serialized_path;
-
-      tree = (jstring)(*env)->GetObjectArrayElement(env, trees, i);
-      if ((*env)->ExceptionOccurred(env))
+      const char *label = msg_hash_to_str(MSG_REMOVABLE_STORAGE);
+      android_vfs_authorized_locations =
+         (struct retro_vfs_authorized_location*)calloc(
+               (size_t)count, sizeof(*android_vfs_authorized_locations));
+      if (!android_vfs_authorized_locations)
       {
-         (*env)->ExceptionDescribe(env);
-         (*env)->ExceptionClear(env);
-         continue;
+         (*env)->DeleteLocalRef(env, trees);
+         return false;
       }
 
-      tree_chars = (*env)->GetStringUTFChars(env, tree, NULL);
-      if ((*env)->ExceptionOccurred(env))
+      for (i = 0; i < count; ++i)
       {
-         (*env)->ExceptionDescribe(env);
-         (*env)->ExceptionClear(env);
-         (*env)->DeleteLocalRef(env, tree);
-         continue;
-      }
-
-      serialized_path = retro_vfs_path_join_saf(tree_chars, "");
-
-      if (serialized_path)
-      {
-         const char *label = msg_hash_to_str(MSG_REMOVABLE_STORAGE);
-
-         android_vfs_authorized_locations[android_vfs_authorized_locations_count].path  = serialized_path;
-         android_vfs_authorized_locations[android_vfs_authorized_locations_count].label = strdup(label ? label : "Storage");
-         android_vfs_authorized_locations[android_vfs_authorized_locations_count].flags = 0;
-
-         android_vfs_authorized_locations_count++;
-      }
-
-      (*env)->ReleaseStringUTFChars(env, tree, tree_chars);
-      if ((*env)->ExceptionOccurred(env))
-      {
-         (*env)->ExceptionDescribe(env);
-         (*env)->ExceptionClear(env);
-      }
-
-      (*env)->DeleteLocalRef(env, tree);
-      if ((*env)->ExceptionOccurred(env))
-      {
-         (*env)->ExceptionDescribe(env);
-         (*env)->ExceptionClear(env);
+         struct retro_vfs_authorized_location *location;
+         char *path = android_saf_tree_path(env, trees, i);
+         if (!path)
+            continue;
+         location = &android_vfs_authorized_locations[android_vfs_authorized_locations_count++];
+         location->path  = path;
+         /* All entries borrow the same static translation or literal. */
+         location->label = label ? label : "Storage";
       }
    }
-
    (*env)->DeleteLocalRef(env, trees);
-   if ((*env)->ExceptionOccurred(env))
-   {
-      (*env)->ExceptionDescribe(env);
-      (*env)->ExceptionClear(env);
-   }
-
+   android_vfs_authorized_locations_valid = true;
    return true;
 }
 
@@ -2227,11 +2045,11 @@ bool android_get_vfs_authorized_locations(
    if (!g_android || !g_android->have_saf)
       return false;
 
-   if (!android_vfs_authorized_locations && !android_vfs_authorized_locations_refresh())
-      return false;
-
    if (!locations)
       return true;
+
+   if (!android_vfs_authorized_locations_valid && !android_vfs_authorized_locations_refresh())
+      return false;
 
    locations->locations = android_vfs_authorized_locations;
    locations->count     = android_vfs_authorized_locations_count;
@@ -2293,18 +2111,9 @@ JNIEXPORT void JNICALL Java_com_retroarch_browser_retroactivity_RetroActivityCom
       (JNIEnv *env, jobject this_obj, jstring tree_obj)
 {
 #ifdef HAVE_SAF
-   const char *tree;
-   char *serialized_path;
-
-   tree = (*env)->GetStringUTFChars(env, tree_obj, NULL);
-   if ((*env)->ExceptionOccurred(env))
-   {
-      (*env)->ExceptionDescribe(env);
-      (*env)->ExceptionClear(env);
-      return;
-   }
-
-   if ((serialized_path = retro_vfs_path_join_saf(tree, "")) != NULL)
+#ifdef HAVE_MENU
+   char *serialized_path = android_saf_serialize_tree(env, tree_obj);
+   if (serialized_path)
    {
       generic_action_ok_displaylist_push(
             msg_hash_to_str(MENU_ENUM_LABEL_VALUE_FILE_BROWSER_OPEN_PICKER),
@@ -2316,14 +2125,7 @@ JNIEXPORT void JNICALL Java_com_retroarch_browser_retroactivity_RetroActivityCom
             ACTION_OK_DL_CONTENT_LIST);
       free(serialized_path);
    }
-
-   (*env)->ReleaseStringUTFChars(env, tree_obj, tree);
-   if ((*env)->ExceptionOccurred(env))
-   {
-      (*env)->ExceptionDescribe(env);
-      (*env)->ExceptionClear(env);
-   }
-
+#endif
    android_vfs_authorized_locations_refresh();
 #endif
 }
@@ -2854,24 +2656,24 @@ static enum frontend_powerstate frontend_unix_get_powerstate(
 {
    enum frontend_powerstate ret = FRONTEND_POWERSTATE_NONE;
 #if defined(ANDROID)
-   jint powerstate              = FRONTEND_POWERSTATE_NONE;
-   jint battery_level           = 0;
-   JNIEnv *env                  = jni_thread_getenv();
+   jint battery;
+   JNIEnv *env = jni_thread_getenv();
 
-   if (!env || !g_android)
+   *percent = 0;
+   if (!env || !g_android || !g_android->activity || !g_android->getBatteryStatus)
       return FRONTEND_POWERSTATE_NONE;
 
-   if (g_android->getPowerstate)
-      CALL_INT_METHOD(env, powerstate,
-            g_android->activity->clazz, g_android->getPowerstate);
+   battery = (*env)->CallIntMethod(env, g_android->activity->clazz,
+         g_android->getBatteryStatus);
+   if ((*env)->ExceptionCheck(env))
+   {
+      (*env)->ExceptionDescribe(env);
+      (*env)->ExceptionClear(env);
+      return FRONTEND_POWERSTATE_NONE;
+   }
 
-   if (g_android->getBatteryLevel)
-      CALL_INT_METHOD(env, battery_level,
-            g_android->activity->clazz, g_android->getBatteryLevel);
-
-   *percent = battery_level;
-
-   ret = (enum frontend_powerstate)powerstate;
+   *percent = battery & 0xff;
+   ret      = (enum frontend_powerstate)(battery >> 8);
 #elif defined(RETROFW)
    *percent = retrofw_get_battery_level(&ret);
 
@@ -2946,105 +2748,91 @@ static enum frontend_architecture frontend_unix_get_arch(void)
 }
 
 #ifdef WEBOS
-const char *retroarch_get_webos_version(char *s, size_t len,
-                                       int *major, int *minor)
+/* name and release are lent from the file's buffer */
+static bool webos_os_info_member(void *context,
+      const rjson_span_t *name, const rjson_span_t *value)
 {
-   static char pretty[128];
+   rjson_span_t *info = (rjson_span_t*)context;
+   if (value->type != RJSON_STRING)
+      return true;
+   if (rjson_string_equal(name->data, name->length, "webos_name"))
+      info[0] = *value;
+   else if (rjson_string_equal(name->data, name->length, "webos_release"))
+      info[1] = *value;
+   return true;
+}
 
-   FILE *f = fopen("/usr/lib/os-release", "r");
-   if (!f)
+/* val may start with its quote */
+static void webos_parse_version(const char *val, int *major, int *minor)
+{
+   char *end;
+   if (*val == '"' || *val == '\'')
+      val++;
+   *major = (int)strtol(val, &end, 10);
+   *minor = (*end == '.') ? (int)strtol(end + 1, NULL, 10) : 0;
+}
+
+static size_t webos_get_version(char *s, size_t len, int *major, int *minor)
+{
+   char buf[4096];
+   size_t n;
+   size_t _len = 0;
+   FILE *f     = fopen("/usr/lib/os-release", "r");
+
+   if (f)
    {
-      /* fallback to nyx os_info.json */
-      f = fopen("/var/run/nyx/os_info.json", "r");
-      if (!f)
-         return strlcpy_lit(s, "webOS (unknown)", len), "webOS (unknown)";
-
-      /* read whole file into buffer */
-      char buf[4096];
-      size_t n = fread(buf, 1, sizeof(buf)-1, f);
-      fclose(f);
-      buf[n] = '\0';
-
-      rjson_t *json = rjson_open_string(buf, n);
-      enum rjson_type t;
-      const char *key = NULL, *val = NULL;
-      const char *name_str = NULL, *release_str = NULL;
-
-      while ((t = rjson_next(json)) != RJSON_DONE && t != RJSON_ERROR)
+      while (fgets(buf, sizeof(buf), f))
       {
-         if (t == RJSON_STRING)
+         if (!strncmp(buf, "PRETTY_NAME=", 12))
          {
-            key = rjson_get_string(json, NULL);
-            t = rjson_next(json);
-            if (t == RJSON_STRING)
+            char *val = buf + 12;
+            n         = strcspn(val, "\r\n");
+            if (n > 1 && (*val == '"' || *val == '\'') && val[n - 1] == *val)
             {
-               val = rjson_get_string(json, NULL);
-               if (strcmp(key, "webos_name") == 0)
-                  name_str = val;
-               else if (strcmp(key, "webos_release") == 0)
-                  release_str = val;
-            }
-         }
-      }
-      rjson_free(json);
-
-      if (name_str && release_str)
-         snprintf(pretty, sizeof(pretty), "%s %s", name_str, release_str);
-      else if (name_str)
-         snprintf(pretty, sizeof(pretty), "%s", name_str);
-      else
-         snprintf(pretty, sizeof(pretty), "webOS (unknown)");
-
-      if (release_str) {
-         char *endptr = NULL;
-         long maj = strtol(release_str, &endptr, 10);
-         if (major) *major = (int)maj;
-         if (endptr && *endptr == '.' && minor)
-            *minor = (int)strtol(endptr+1, NULL, 10);
-         else if (minor)
-            *minor = 0;
-      }
-
-      return strlcpy(s, pretty, len), pretty;
-   }
-
-   char line[256];
-   while (fgets(line, sizeof(line), f))
-   {
-      if (strncmp(line, "PRETTY_NAME=", 12) == 0)
-      {
-         char *val = line + 12;
-         char *nl = strchr(val, '\n');
-         if (nl) *nl = '\0';
-         if ((val[0] == '"' || val[0] == '\'')) {
-            size_t l = strlen(val);
-            if (l > 1 && val[l-1] == val[0]) {
-               val[l-1] = '\0';
                val++;
+               n -= 2;
+            }
+            val[n] = '\0';
+            _len   = strlcpy(s, val, len);
+         }
+         else if (!strncmp(buf, "VERSION_ID=", 11))
+            webos_parse_version(buf + 11, major, minor);
+      }
+      fclose(f);
+   }
+   else if ((f = fopen("/var/run/nyx/os_info.json", "r")))
+   {
+      rjson_span_t root;
+      rjson_span_t info[2];
+
+      n      = fread(buf, 1, sizeof(buf) - 1, f);
+      buf[n] = '\0';
+      fclose(f);
+      memset(info, 0, sizeof(info));
+
+      if (rjson_read_span(buf, n, &root, webos_os_info_member, info))
+      {
+         if (     info[0].data
+               && !rjson_decode_string(info[0].data, info[0].length,
+                     s, len, &_len))
+            _len = 0;
+         if (info[1].data)
+         {
+            webos_parse_version(info[1].data, major, minor);
+            if (     _len && _len + 1 < len
+                  && rjson_decode_string(info[1].data, info[1].length,
+                     s + _len + 1, len - _len - 1, &n))
+            {
+               s[_len] = ' ';
+               _len   += n + 1;
             }
          }
-         strlcpy(pretty, val, sizeof(pretty));
-      }
-      else if (strncmp(line, "VERSION_ID=", 11) == 0)
-      {
-         char *val = line + 11;
-         char *nl = strchr(val, '\n');
-         if (nl) *nl = '\0';
-         char *endptr = NULL;
-         long maj = strtol(val, &endptr, 10);
-         if (major) *major = (int)maj;
-         if (endptr && *endptr == '.' && minor)
-            *minor = (int)strtol(endptr+1, NULL, 10);
-         else if (minor)
-            *minor = 0;
       }
    }
-   fclose(f);
 
-   if (pretty[0] == '\0')
-      strlcpy_lit(pretty, "webOS (unknown)", sizeof(pretty));
-
-   return strlcpy(s, pretty, len), pretty;
+   if (!_len)
+      _len = strlcpy_lit(s, "webOS (unknown)", len);
+   return _len;
 }
 #endif
 
@@ -3076,7 +2864,7 @@ static size_t frontend_unix_get_os(char *s,
 #elif defined(__HAIKU__)
    _len = strlcpy_lit(s, "Haiku", len);
 #elif defined(WEBOS)
-   _len = strlcpy(s, retroarch_get_webos_version(s, len, major, minor), len);
+   _len = webos_get_version(s, len, major, minor);
 #else
    _len = strlcpy_lit(s, "Linux", len);
 #endif
@@ -3088,19 +2876,17 @@ static size_t frontend_unix_get_os(char *s,
 static void frontend_unix_get_lakka_version(char *s,
       size_t len)
 {
-   char version[128];
-   size_t version_len;
-   FILE *command_file = popen("cat /etc/release", "r");
+   FILE *f;
 
-   fgets(version, sizeof(version), command_file);
-   version_len = strlen(version);
-
-   if (version_len > 0 && version[version_len-1] == '\n')
-      version[--version_len] = '\0';
-
-   strlcpy(s, version, len);
-
-   pclose(command_file);
+   if (!len)
+      return;
+   s[0] = '\0';
+   if (!(f = fopen("/etc/release", "r")))
+      return;
+   if (!fgets(s, (int)len, f))
+      s[0] = '\0';
+   s[strcspn(s, "\r\n")] = '\0';
+   fclose(f);
 }
 
 static void frontend_unix_set_screen_brightness(int value)
@@ -3169,7 +2955,6 @@ static void frontend_unix_get_env(int *argc,
    struct rarch_main_wrap      *args  = NULL;
    JNIEnv                       *env  = NULL;
    jobject                       obj  = NULL;
-   jstring                      jstr  = NULL;
    struct android_app   *android_app  = (struct android_app*)data;
    char parent_path[PATH_MAX_LENGTH];
 
@@ -3199,262 +2984,62 @@ static void frontend_unix_get_env(int *argc,
    __android_log_print(ANDROID_LOG_INFO,
       "RetroArch", "[ENV] Checking arguments passed from intent ...\n");
 
-   /* Config file. */
-   CALL_OBJ_METHOD_PARAM(env, jstr, obj, android_app->getStringExtra,
-         (*env)->NewStringUTF(env, "CONFIGFILE"));
-
-   if (android_app->getStringExtra && jstr)
-   {
-      const char *argv = (*env)->GetStringUTFChars(env, jstr, 0);
-
-      if (argv && *argv)
-         strlcpy(android_config_path, argv, sizeof(android_config_path));
-      (*env)->ReleaseStringUTFChars(env, jstr, argv);
-
-      __android_log_print(ANDROID_LOG_INFO,
-         "RetroArch", "[ENV] Config file: \"%s\".\n", android_config_path);
-      if (args && *android_config_path)
-         args->config_path = android_config_path;
-   }
+   android_env_launch_paths(env, android_app, obj, args);
 
 #ifdef HAVE_VULKAN_CUSTOM_DRIVER
    /* Safe mode, from the "Safe start" launcher shortcut. */
-   CALL_OBJ_METHOD_PARAM(env, jstr, obj, android_app->getStringExtra,
-         (*env)->NewStringUTF(env, "VULKAN_DRIVER"));
-
    {
       bool safe_mode = false;
-      if (android_app->getStringExtra && jstr)
+      jstring driver = android_env_string_extra(env, android_app, obj, "VULKAN_DRIVER");
+      if (driver)
       {
-         const char *argv = (*env)->GetStringUTFChars(env, jstr, 0);
-
-         safe_mode = string_is_equal(argv, "system");
-         __android_log_print(ANDROID_LOG_INFO,
-            "RetroArch", "[ENV] Vulkan driver: \"%s\".\n", argv);
-         (*env)->ReleaseStringUTFChars(env, jstr, argv);
+         const char *value = (*env)->GetStringUTFChars(env, driver, NULL);
+         if (value)
+         {
+            safe_mode = string_is_equal(value, "system");
+            (*env)->ReleaseStringUTFChars(env, driver, value);
+         }
+         else
+            android_env_exception(env, "VULKAN_DRIVER");
+         (*env)->DeleteLocalRef(env, driver);
       }
       vulkan_custom_driver_set_safe_mode(safe_mode);
    }
 #endif
 
-   /* Current IME. */
-   CALL_OBJ_METHOD_PARAM(env, jstr, obj, android_app->getStringExtra,
-         (*env)->NewStringUTF(env, "IME"));
-
-   if (android_app->getStringExtra && jstr)
+   android_app->controller_ime[0] = '\0';
+   if (android_app->getControllerIme)
    {
-      const char *argv = (*env)->GetStringUTFChars(env, jstr, 0);
-
-      strlcpy(android_app->current_ime, argv,
-            sizeof(android_app->current_ime));
-      (*env)->ReleaseStringUTFChars(env, jstr, argv);
-
-      __android_log_print(ANDROID_LOG_INFO,
-         "RetroArch", "[ENV] Current IME: \"%s\".\n", android_app->current_ime);
+      jstring ime = (jstring)(*env)->CallObjectMethod(env,
+            android_app->activity->clazz, android_app->getControllerIme, obj);
+      if (!android_env_exception(env, "getControllerIme") && ime)
+         android_env_jstring_copy(env, ime, android_app->controller_ime,
+               sizeof(android_app->controller_ime), "controller IME name");
    }
 
-   CALL_OBJ_METHOD_PARAM(env, jstr, obj, android_app->getStringExtra,
-         (*env)->NewStringUTF(env, "USED"));
-
-   if (android_app->getStringExtra && jstr)
-   {
-      const char *argv = (*env)->GetStringUTFChars(env, jstr, 0);
-      bool used        = string_is_equal(argv, "false") ? false : true;
-
-      (*env)->ReleaseStringUTFChars(env, jstr, argv);
-
-      __android_log_print(ANDROID_LOG_INFO,
-         "RetroArch", "[ENV] Used: \"%s\".\n", used ? "true" : "false");
-   }
-
-   /* LIBRETRO. */
-   CALL_OBJ_METHOD_PARAM(env, jstr, obj, android_app->getStringExtra,
-         (*env)->NewStringUTF(env, "LIBRETRO"));
-
-   if (android_app->getStringExtra && jstr)
-   {
-      static char core_path[PATH_MAX_LENGTH];
-      const char *argv = (*env)->GetStringUTFChars(env, jstr, 0);
-
-      *core_path = '\0';
-      if (argv && *argv)
-         strlcpy(core_path, argv, sizeof(core_path));
-      (*env)->ReleaseStringUTFChars(env, jstr, argv);
-
-      __android_log_print(ANDROID_LOG_INFO,
-         "RetroArch", "[ENV] Libretro path: \"%s\".\n", core_path);
-      if (args && *core_path)
-         args->libretro_path = core_path;
-   }
-
-   /* Content. */
-   CALL_OBJ_METHOD_PARAM(env, jstr, obj, android_app->getStringExtra,
-         (*env)->NewStringUTF(env, "ROM"));
-
-   if (android_app->getStringExtra && jstr)
-   {
-      static char path[PATH_MAX_LENGTH];
-      const char *argv = (*env)->GetStringUTFChars(env, jstr, 0);
-
-      *path = '\0';
-
-      if (argv && *argv)
-         strlcpy(path, argv, sizeof(path));
-      (*env)->ReleaseStringUTFChars(env, jstr, argv);
-
-      if (*path)
-      {
-         __android_log_print(ANDROID_LOG_INFO,
-            "RetroArch", "[ENV] Auto-start game \"%s\".\n", path);
-         if (args && *path)
-            args->content_path = path;
-      }
-   }
-
-   /* Internal Storage */
-   CALL_OBJ_METHOD_PARAM(env, jstr, obj, android_app->getStringExtra,
-         (*env)->NewStringUTF(env, "SDCARD"));
-
-   if (android_app->getStringExtra && jstr)
-   {
-      const char *argv = (*env)->GetStringUTFChars(env, jstr, 0);
-
-      internal_storage_path[0] = '\0';
-
-      if (argv && *argv)
-         strlcpy(internal_storage_path, argv,
-               sizeof(internal_storage_path));
-
-      (*env)->ReleaseStringUTFChars(env, jstr, argv);
-
-      if (*internal_storage_path)
-      {
-         __android_log_print(ANDROID_LOG_INFO,
-            "RetroArch", "[ENV] Android internal storage location: \"%s\".\n",
-            internal_storage_path);
-      }
-   }
-
-   CALL_OBJ_METHOD_PARAM(env, jstr, obj, android_app->getStringExtra,
-         (*env)->NewStringUTF(env, "APK"));
-
-   if (android_app->getStringExtra && jstr)
-   {
-      const char *argv = (*env)->GetStringUTFChars(env, jstr, 0);
-
-      *apk_dir = '\0';
-
-      if (argv && *argv)
-         strlcpy(apk_dir, argv, sizeof(apk_dir));
-      (*env)->ReleaseStringUTFChars(env, jstr, argv);
-
-      if (*apk_dir)
-      {
-         __android_log_print(ANDROID_LOG_INFO,
-            "RetroArch", "[ENV] APK location \"%s\".\n", apk_dir);
-      }
-   }
-
-   CALL_OBJ_METHOD_PARAM(env, jstr, obj, android_app->getStringExtra,
-         (*env)->NewStringUTF(env, "EXTERNAL"));
-
-   if (android_app->getStringExtra && jstr)
-   {
-      const char *argv = (*env)->GetStringUTFChars(env, jstr, 0);
-
-      *internal_storage_app_path = '\0';
-
-      if (argv && *argv)
-         strlcpy(internal_storage_app_path, argv,
-               sizeof(internal_storage_app_path));
-
-      (*env)->ReleaseStringUTFChars(env, jstr, argv);
-
-      if (*internal_storage_app_path)
-      {
-         __android_log_print(ANDROID_LOG_INFO,
-            "RetroArch", "[ENV] Android external files location \"%s\".\n",
-            internal_storage_app_path);
-      }
-   }
-
-   /* Device-optimal audio output parameters, queried from
-    * AudioManager on the Java side.  These become the defaults;
-    * values saved in the config file still win. */
-   CALL_OBJ_METHOD_PARAM(env, jstr, obj, android_app->getStringExtra,
-         (*env)->NewStringUTF(env, "AUDIO_RATE"));
-
-   if (android_app->getStringExtra && jstr)
-   {
-      const char *argv = (*env)->GetStringUTFChars(env, jstr, 0);
-      int rate         = 0;
-
-      if (argv && *argv)
-         rate = atoi(argv);
-      (*env)->ReleaseStringUTFChars(env, jstr, argv);
-
-      if (rate > 0)
-      {
-         g_defaults.settings_out_sample_rate = rate;
-         __android_log_print(ANDROID_LOG_INFO,
-            "RetroArch", "[ENV] Device sample rate: %d Hz.\n", rate);
-      }
-   }
-
-   CALL_OBJ_METHOD_PARAM(env, jstr, obj, android_app->getStringExtra,
-         (*env)->NewStringUTF(env, "AUDIO_FRAMES"));
-
-   if (android_app->getStringExtra && jstr)
-   {
-      const char *argv = (*env)->GetStringUTFChars(env, jstr, 0);
-      int frames       = 0;
-
-      if (argv && *argv)
-         frames = atoi(argv);
-      (*env)->ReleaseStringUTFChars(env, jstr, argv);
-
-      if (frames > 0)
-      {
-         g_defaults.settings_out_block_frames = frames;
-         __android_log_print(ANDROID_LOG_INFO,
-            "RetroArch", "[ENV] Device audio block frames: %d.\n", frames);
-      }
-   }
-
-   /* Content. */
-   CALL_OBJ_METHOD_PARAM(env, jstr, obj, android_app->getStringExtra,
-         (*env)->NewStringUTF(env, "DATADIR"));
-
-   if (android_app->getStringExtra && jstr)
-   {
-      const char *argv = (*env)->GetStringUTFChars(env, jstr, 0);
-
-      *app_dir = '\0';
-
-      if (argv && *argv)
-         strlcpy(app_dir, argv, sizeof(app_dir));
-      (*env)->ReleaseStringUTFChars(env, jstr, argv);
-
-      __android_log_print(ANDROID_LOG_INFO,
-         "RetroArch", "[ENV] App dir: \"%s\".\n", app_dir);
-   }
+   android_env_audio_defaults(env, android_app, obj);
 
    /* Anything the intent did not supply is derived from the
     * application context, so a direct launch of the native activity
     * behaves like one through the Java launcher.  Extras always win:
     * a value an extra can set is derived only while it is still unset. */
-   android_env_derive_application_info(env, android_app->activity->clazz);
-   if (!*internal_storage_path || !*internal_storage_app_path)
-      android_env_derive_storage(env, android_app->activity->clazz);
-   if (!*android_app->current_ime)
-      android_env_derive_ime(env, android_app->activity->clazz,
-            android_app->current_ime, sizeof(android_app->current_ime));
-   if (   g_defaults.settings_out_sample_rate  <= 0
-       || g_defaults.settings_out_block_frames <= 0)
-      android_env_derive_audio(env, android_app->activity->clazz);
+   {
+      jobject activity = android_app->activity->clazz;
+      jclass activity_class = (*env)->GetObjectClass(env, activity);
+      if (activity_class)
+      {
+         const char *app_files_dir;
+         android_env_derive_application_info(env, activity, activity_class);
+         app_files_dir = android_env_derive_storage(env, activity, activity_class);
+         if (args && !args->config_path)
+            android_env_derive_config_path(env, activity, activity_class, app_files_dir);
+         (*env)->DeleteLocalRef(env, activity_class);
+      }
+      else
+         android_env_exception(env, "startup activity");
+   }
    if (args && !args->config_path)
    {
-      android_env_derive_config_path(env, android_app->activity->clazz);
       if (*android_config_path)
       {
          __android_log_print(ANDROID_LOG_INFO,
@@ -3617,26 +3202,14 @@ static void frontend_unix_get_env(int *argc,
     * code gates extraction to app upgrades (see menu_driver.c).
     * These settings are intentionally not bound to the config
     * file on Android (see configuration.c). */
-   CALL_OBJ_METHOD_PARAM(env, jstr, obj, android_app->getStringExtra,
-         (*env)->NewStringUTF(env, "VERSIONCODE"));
-
    {
       settings_t *settings = config_get_ptr();
-      unsigned version     = 0;
+      unsigned version     = (settings && *apk_dir && *app_dir)
+            ? android_env_version_code(env, android_app, obj) : 0;
 
-      if (android_app->getStringExtra && jstr)
-      {
-         const char *argv = (*env)->GetStringUTFChars(env, jstr, 0);
-
-         if (argv && *argv)
-            version = (unsigned)strtoul(argv, NULL, 10);
-         (*env)->ReleaseStringUTFChars(env, jstr, argv);
-      }
-      if (!version)
-         version = android_env_derive_version_code(env,
-               android_app->activity->clazz);
-
-      if (version && settings && *apk_dir && *app_dir)
+      if (obj)
+         (*env)->DeleteLocalRef(env, obj);
+      if (version)
       {
          configuration_set_string(settings,
                settings->paths.bundle_assets_src, apk_dir);
@@ -4162,28 +3735,66 @@ static void frontend_unix_init(void *data)
          "getRefreshRate", "()F");
    GET_METHOD_ID(env, android_app->getHdrMaxLuminance, class,
          "getHdrMaxLuminance", "()F");
-   GET_METHOD_ID(env, android_app->getDisplayModes, class,
-         "getDisplayModes", "()[I");
-   GET_METHOD_ID(env, android_app->getCurrentDisplayModeId, class,
-         "getCurrentDisplayModeId", "()I");
+   GET_METHOD_ID(env, android_app->getDisplayModeSnapshot, class,
+         "getDisplayModeSnapshot", "()[I");
+   GET_METHOD_ID(env, android_app->getCurrentDisplayInfo, class,
+         "getCurrentDisplayInfo", "()J");
    GET_METHOD_ID(env, android_app->setDisplayModeId, class,
          "setDisplayModeId", "(I)Z");
-   GET_METHOD_ID(env, android_app->getPowerstate, class,
-         "getPowerstate", "()I");
-   GET_METHOD_ID(env, android_app->getBatteryLevel, class,
-         "getBatteryLevel", "()I");
+   GET_METHOD_ID(env, android_app->getVersionCodeExtra, class,
+         "getVersionCodeExtra", "(Landroid/content/Intent;)Ljava/lang/String;");
+   GET_METHOD_ID(env, android_app->getInstalledVersionCode, class,
+         "getInstalledVersionCode", "()I");
+   GET_METHOD_ID(env, android_app->isInputDevicePresent, class,
+         "isInputDevicePresent", "(I)Z");
+   GET_METHOD_ID(env, android_app->lookupInputDevice, class,
+         "lookupInputDevice", "(I)Landroid/view/InputDevice;");
+   GET_METHOD_ID(env, android_app->keyboardIdsDiffer, class,
+         "keyboardIdsDiffer", "(IIII)Z");
+   GET_METHOD_ID(env, android_app->lookupInputDeviceName, class,
+         "lookupInputDeviceName", "(I)Ljava/lang/String;");
+   GET_METHOD_ID(env, android_app->getInputDeviceName, class,
+         "getInputDeviceName", "(Landroid/view/InputDevice;)Ljava/lang/String;");
+   GET_METHOD_ID(env, android_app->getInputDeviceHardwareIds, class,
+         "getInputDeviceHardwareIds", "(Landroid/view/InputDevice;)J");
+   GET_METHOD_ID(env, android_app->readClipboardText, class,
+         "readClipboardText", "()[B");
+   GET_METHOD_ID(env, android_app->readClipboardFile, class,
+         "readClipboardFile", "()[B");
+   GET_METHOD_ID(env, android_app->readClipboardFiles, class,
+         "readClipboardFiles", "()[B");
+   GET_METHOD_ID(env, android_app->writeClipboardText, class,
+         "writeClipboardText", "([B)V");
+   GET_METHOD_ID(env, android_app->readClipboardImage, class,
+         "readClipboardImage", "()[I");
+   GET_METHOD_ID(env, android_app->getLaunchPaths, class,
+         "getLaunchPaths", "(Landroid/content/Intent;)[Ljava/lang/String;");
+   GET_METHOD_ID(env, android_app->getControllerIme, class,
+         "getControllerIme", "(Landroid/content/Intent;)Ljava/lang/String;");
+   GET_METHOD_ID(env, android_app->getAudioDefaults, class,
+         "getAudioDefaults", "(Landroid/content/Intent;II)J");
+   GET_METHOD_ID(env, android_app->getAudioOutputs, class,
+         "getAudioOutputs", "()[Ljava/lang/Object;");
+   GET_METHOD_ID(env, android_app->getAudioOutputInfo, class,
+         "getAudioOutputInfo", "(Ljava/lang/Object;)J");
+   GET_METHOD_ID(env, android_app->getAudioOutputName, class,
+         "getAudioOutputName", "(Ljava/lang/Object;)Ljava/lang/String;");
+   GET_METHOD_ID(env, android_app->getAudioDeviceCaps, class,
+         "getAudioDeviceCaps", "(I)J");
+   GET_METHOD_ID(env, android_app->getBatteryStatus, class,
+         "getBatteryStatus", "()I");
    GET_METHOD_ID(env, android_app->setSustainedPerformanceMode, class,
          "setSustainedPerformanceMode", "(Z)V");
    GET_METHOD_ID(env, android_app->setWindowSettings, class,
          "setWindowSettings", "(ZZ)V");
    GET_METHOD_ID(env, android_app->setScreenOrientation, class,
          "setScreenOrientation", "(I)V");
+   GET_METHOD_ID(env, android_app->isAlphabeticKeyboard, class,
+         "isAlphabeticKeyboard", "(I)Z");
    GET_METHOD_ID(env, android_app->doVibrate, class,
          "doVibrate", "(IIII)V");
    GET_METHOD_ID(env, android_app->doVibrateJoypad, class,
-         "doVibrateJoypad", "(IIII)V");
-   GET_METHOD_ID(env, android_app->doVibrateUSB, class,
-         "doVibrateUSB", "(III)Z");
+         "doVibrateJoypad", "(III)V");
    GET_METHOD_ID(env, android_app->doHapticFeedback, class,
          "doHapticFeedback", "(I)V");
    GET_METHOD_ID(env, android_app->getUserLanguageString, class,
@@ -4194,18 +3805,16 @@ static void frontend_unix_init(void *data)
          "isMetaQuestBuild", "()Z");
    GET_METHOD_ID(env, android_app->getAvailableCores, class,
          "getAvailableCores", "()[Ljava/lang/String;");
-   GET_METHOD_ID(env, android_app->getInstalledCores, class,
-         "getInstalledCores", "()[Ljava/lang/String;");
+   GET_METHOD_ID(env, android_app->isCoreInstalled, class,
+         "isCoreInstalled", "(Ljava/lang/String;)Z");
    GET_METHOD_ID(env, android_app->downloadCore, class,
-         "downloadCore", "(Ljava/lang/String;)V");
+         "downloadCore", "(Ljava/lang/String;I)V");
    GET_METHOD_ID(env, android_app->deleteCore, class,
          "deleteCore", "(Ljava/lang/String;)V");
    CALL_OBJ_METHOD(env, obj, android_app->activity->clazz,
          android_app->getIntent);
-   GET_METHOD_ID(env, android_app->getVolumeCount, class,
-         "getVolumeCount", "()I");
-   GET_METHOD_ID(env, android_app->getVolumePath, class,
-         "getVolumePath", "(Ljava/lang/String;)Ljava/lang/String;");
+   GET_METHOD_ID(env, android_app->getVolumePaths, class,
+         "getVolumePaths", "()[Ljava/lang/String;");
    GET_METHOD_ID(env, android_app->inputGrabMouse, class,
          "inputGrabMouse", "(Z)V");
    GET_METHOD_ID(env, android_app->isScreenReaderEnabled, class,
@@ -4310,24 +3919,12 @@ static int frontend_unix_parse_drive_list(void *data, bool load_content)
 #ifdef ANDROID
 
    JNIEnv *env = jni_thread_getenv();
-   jint output           = 0;
-   jstring jstr          = NULL;
-
-   int volume_count = 0;
-   int i;
    /* The shared-storage path already appended below, so the volume
     * loop does not list the primary volume a second time. */
    const char *listed_storage_path = "";
 
    if (!env || !g_android)
       return 0;
-
-   if (!g_android->is_play_store_build && g_android->getVolumeCount)
-   {
-      CALL_INT_METHOD(env, output,
-         g_android->activity->clazz, g_android->getVolumeCount);
-      volume_count = output;
-   }
 
    if (!g_android->is_play_store_build)
    {
@@ -4399,36 +3996,35 @@ static int frontend_unix_parse_drive_list(void *data, bool load_content)
             msg_hash_to_str(MSG_APPLICATION_DIR),
             enum_idx,
             FILE_TYPE_DIRECTORY, 0, 0, NULL);
-   for (i = 0; i < volume_count; i++)
+   if (!g_android->is_play_store_build && g_android->getVolumePaths)
    {
-      static char aux_path[PATH_MAX_LENGTH];
-      char index[2];
-      index[0] = '\0';
-
-      snprintf(index, sizeof(index), "%d", i);
-
-      CALL_OBJ_METHOD_PARAM(env, jstr, g_android->activity->clazz, g_android->getVolumePath,
-         (*env)->NewStringUTF(env, index));
-
-      if (jstr)
+      jobjectArray paths = (jobjectArray)(*env)->CallObjectMethod(env,
+            g_android->activity->clazz, g_android->getVolumePaths);
+      if (!android_env_exception(env, "getVolumePaths") && paths)
       {
-         const char *str = (*env)->GetStringUTFChars(env, jstr, 0);
-
-         aux_path[0] = '\0';
-
-         if (str && *str)
-            strlcpy(aux_path, str,
-                  sizeof(aux_path));
-
-         (*env)->ReleaseStringUTFChars(env, jstr, str);
-         /* The primary volume is the shared-storage entry appended
-          * above; listing it again only duplicates the path. */
-         if (*aux_path && !string_is_equal(aux_path, listed_storage_path))
-            menu_entries_append(list,
-                  aux_path,
-                  msg_hash_to_str(MSG_APPLICATION_DIR),
-                  enum_idx,
-                  FILE_TYPE_DIRECTORY, 0, 0, NULL);
+         jsize i;
+         jsize count = (*env)->GetArrayLength(env, paths);
+         for (i = 0; i < count; i++)
+         {
+            jstring path = android_env_string_element(env, paths, i, "volume path");
+            const char *str;
+            if (!path)
+               continue;
+            str = (*env)->GetStringUTFChars(env, path, NULL);
+            if (str)
+            {
+               /* The menu copies the path before the borrow ends. */
+               if (*str && !string_is_equal(str, listed_storage_path))
+                  menu_entries_append(list, str,
+                        msg_hash_to_str(MSG_APPLICATION_DIR),
+                        enum_idx, FILE_TYPE_DIRECTORY, 0, 0, NULL);
+               (*env)->ReleaseStringUTFChars(env, path, str);
+            }
+            else
+               android_env_exception(env, "volume path text");
+            (*env)->DeleteLocalRef(env, path);
+         }
+         (*env)->DeleteLocalRef(env, paths);
       }
    }
 
@@ -4530,81 +4126,20 @@ static int frontend_unix_parse_drive_list(void *data, bool load_content)
 #if defined(ANDROID) && defined(HAVE_SAF)
    if (g_android->have_saf)
    {
-      JNIEnv *env = jni_thread_getenv();
-
-      if (env != NULL)
+      jobjectArray trees = android_saf_persisted_trees(env);
+      if (trees)
       {
-         jarray trees = (*env)->CallObjectMethod(env, g_android->activity->clazz, g_android->getPersistedSafTrees);
-         if ((*env)->ExceptionOccurred(env))
+         jsize i;
+         jsize count = (*env)->GetArrayLength(env, trees);
+         for (i = 0; i < count; ++i)
          {
-            (*env)->ExceptionDescribe(env);
-            (*env)->ExceptionClear(env);
+            char *path = android_saf_tree_path(env, trees, i);
+            if (path && !menu_entries_append_owned(list, path,
+                     msg_hash_to_str(MSG_REMOVABLE_STORAGE), enum_idx,
+                     FILE_TYPE_DIRECTORY, 0, 0, NULL))
+               free(path);
          }
-         else
-         {
-            jsize trees_length = (*env)->GetArrayLength(env, trees);
-            if ((*env)->ExceptionOccurred(env))
-            {
-               (*env)->ExceptionDescribe(env);
-               (*env)->ExceptionClear(env);
-            }
-            else
-            {
-               jsize i;
-               for (i = 0; i < trees_length; ++i)
-               {
-                  const char *tree_chars;
-                  char *serialized_path;
-                  jstring tree = (*env)->GetObjectArrayElement(env, trees, i);
-                  if ((*env)->ExceptionOccurred(env))
-                  {
-                     (*env)->ExceptionDescribe(env);
-                     (*env)->ExceptionClear(env);
-                     continue;
-                  }
-                  tree_chars = (*env)->GetStringUTFChars(env, tree, NULL);
-                  if ((*env)->ExceptionOccurred(env))
-                  {
-                     (*env)->ExceptionDescribe(env);
-                     (*env)->ExceptionClear(env);
-                     (*env)->DeleteLocalRef(env, tree);
-                     if ((*env)->ExceptionOccurred(env))
-                     {
-                        (*env)->ExceptionDescribe(env);
-                        (*env)->ExceptionClear(env);
-                     }
-                     continue;
-                  }
-                  if ((serialized_path = retro_vfs_path_join_saf(tree_chars, "")) != NULL)
-                  {
-                     menu_entries_append(list,
-                           serialized_path,
-                           msg_hash_to_str(MSG_REMOVABLE_STORAGE),
-                           enum_idx,
-                           FILE_TYPE_DIRECTORY, 0, 0, NULL);
-                     free(serialized_path);
-                  }
-                  (*env)->ReleaseStringUTFChars(env, tree, tree_chars);
-                  if ((*env)->ExceptionOccurred(env))
-                  {
-                     (*env)->ExceptionDescribe(env);
-                     (*env)->ExceptionClear(env);
-                  }
-                  (*env)->DeleteLocalRef(env, tree);
-                  if ((*env)->ExceptionOccurred(env))
-                  {
-                     (*env)->ExceptionDescribe(env);
-                     (*env)->ExceptionClear(env);
-                  }
-               }
-            }
-            (*env)->DeleteLocalRef(env, trees);
-            if ((*env)->ExceptionOccurred(env))
-            {
-               (*env)->ExceptionDescribe(env);
-               (*env)->ExceptionClear(env);
-            }
-         }
+         (*env)->DeleteLocalRef(env, trees);
       }
 
       menu_entries_append(list,
@@ -4796,51 +4331,26 @@ static void frontend_unix_destroy_signal_handler_state(void)
 
 #ifdef ANDROID
 #ifdef HAVE_VULKAN
-/* Whether the device declares Vulkan 1.1 or later, from
- * PackageManager.hasSystemFeature("android.hardware.vulkan.version",
- * 0x00401000).  The feature is what the device's Vulkan driver passed
- * conformance at, so it is read from the system rather than by loading
- * the driver and creating an instance.  The (String, int) overload is
- * API 24; nothing older declares a Vulkan version at all. */
+/* Only resolve this on a defaults reset or first start. Query the
+ * declared version without loading a driver or creating an instance. */
 static bool android_has_vulkan_1_1(JNIEnv *env, jobject activity)
 {
    jclass activity_class;
-   jclass pm_class;
-   jmethodID get_package_manager;
-   jmethodID has_feature;
-   jobject pm;
-   jstring name;
-   jboolean ret = JNI_FALSE;
+   jmethodID method;
+   jboolean supported;
 
-   activity_class      = (*env)->GetObjectClass(env, activity);
-   get_package_manager = (*env)->GetMethodID(env, activity_class,
-         "getPackageManager", "()Landroid/content/pm/PackageManager;");
+   if (!activity)
+      return false;
+   activity_class = (*env)->GetObjectClass(env, activity);
+   if (android_env_exception(env, "Vulkan activity class") || !activity_class)
+      return false;
+   method = (*env)->GetMethodID(env, activity_class, "hasVulkan11", "()Z");
    (*env)->DeleteLocalRef(env, activity_class);
-   if (android_env_exception(env, "getPackageManager lookup"))
+   if (android_env_exception(env, "hasVulkan11 lookup") || !method)
       return false;
 
-   pm = (*env)->CallObjectMethod(env, activity, get_package_manager);
-   if (android_env_exception(env, "getPackageManager") || !pm)
-      return false;
-
-   pm_class    = (*env)->GetObjectClass(env, pm);
-   has_feature = (*env)->GetMethodID(env, pm_class,
-         "hasSystemFeature", "(Ljava/lang/String;I)Z");
-   (*env)->DeleteLocalRef(env, pm_class);
-   if (!android_env_exception(env, "hasSystemFeature lookup"))
-   {
-      if ((name = (*env)->NewStringUTF(env,
-                  "android.hardware.vulkan.version")))
-      {
-         ret = (*env)->CallBooleanMethod(env, pm, has_feature, name,
-               (jint)0x00401000);
-         if (android_env_exception(env, "hasSystemFeature"))
-            ret = JNI_FALSE;
-         (*env)->DeleteLocalRef(env, name);
-      }
-   }
-   (*env)->DeleteLocalRef(env, pm);
-   return ret != JNI_FALSE;
+   supported = (*env)->CallBooleanMethod(env, activity, method);
+   return !android_env_exception(env, "hasVulkan11") && supported == JNI_TRUE;
 }
 #endif
 
@@ -4942,8 +4452,13 @@ static const char* frontend_unix_get_cpu_model_name(void)
 #ifdef ANDROID
    return NULL;
 #else
-   cpu_features_get_model_name(unix_cpu_model_name,
-         sizeof(unix_cpu_model_name));
+   /* The CPU does not change: read once, then lent to every caller */
+   if (!unix_cpu_model_read)
+   {
+      cpu_features_get_model_name(unix_cpu_model_name,
+            sizeof(unix_cpu_model_name));
+      unix_cpu_model_read = true;
+   }
    return unix_cpu_model_name;
 #endif
 }
@@ -4967,9 +4482,14 @@ enum retro_language frontend_unix_get_user_language(void)
       if (jstr)
       {
          const char *lang_str = (*env)->GetStringUTFChars(env, jstr, 0);
-         lang                 = retroarch_get_language_from_iso(lang_str);
-
-         (*env)->ReleaseStringUTFChars(env, jstr, lang_str);
+         if (lang_str)
+         {
+            lang = retroarch_get_language_from_iso(lang_str);
+            (*env)->ReleaseStringUTFChars(env, jstr, lang_str);
+         }
+         else
+            JNI_EXCEPTION(env);
+         (*env)->DeleteLocalRef(env, jstr);
       }
    }
 #else
@@ -5276,6 +4796,17 @@ static enum rarch_display_type frontend_unix_get_display_type(void)
    return RARCH_DISPLAY_NONE;
 }
 
+#ifndef HAVE_DYNAMIC
+static const char *frontend_unix_core_name(bool salamander)
+{
+#ifdef __linux__
+   return salamander ? NULL : "elf";
+#else
+   return NULL;
+#endif
+}
+#endif
+
 frontend_ctx_driver_t frontend_ctx_unix = {
    frontend_unix_get_env,       /* get_env */
    frontend_unix_init,          /* init */
@@ -5344,8 +4875,174 @@ frontend_ctx_driver_t frontend_ctx_unix = {
 #endif
    NULL,                         /* get_video_driver    */
 #ifdef HAVE_MENU
-   frontend_unix_root_in_drive_list /* root_in_drive_list */
+   frontend_unix_root_in_drive_list, /* root_in_drive_list */
 #else
-   NULL                          /* root_in_drive_list  */
+   NULL,                          /* root_in_drive_list  */
+#endif
+   NULL, /* set_power_plan */
+#ifndef HAVE_DYNAMIC
+   frontend_unix_core_name
 #endif
 };
+
+#ifdef ANDROID
+#include "../clipboard.h"
+
+/* Java supplies standard UTF-8 bytes without a terminator. Only synchronous
+ * readers lend a buffer. Owned results always get their own allocation. */
+static char *android_clipboard_string(struct android_app *app, jmethodID method,
+      char *buf, size_t capacity)
+{
+   JNIEnv *env;
+   jbyteArray bytes;
+   jsize len;
+   char *result;
+
+   if (!method || !app->activity || !(env = jni_thread_getenv()))
+      return NULL;
+   bytes = (jbyteArray)(*env)->CallObjectMethod(env, app->activity->clazz, method);
+   if ((*env)->ExceptionCheck(env))
+   {
+      (*env)->ExceptionClear(env);
+      return NULL;
+   }
+   if (!bytes)
+      return NULL;
+
+   len    = (*env)->GetArrayLength(env, bytes);
+   result = (size_t)len < capacity ? buf : (char*)malloc((size_t)len + 1);
+   if (result)
+   {
+      (*env)->GetByteArrayRegion(env, bytes, 0, len, (jbyte*)result);
+      if ((*env)->ExceptionCheck(env))
+      {
+         (*env)->ExceptionClear(env);
+         if (result != buf)
+            free(result);
+         result = NULL;
+      }
+      else
+         result[len] = '\0';
+   }
+   (*env)->DeleteLocalRef(env, bytes);
+   return result;
+}
+
+char *frontend_clipboard_get_text(void)
+{
+   struct android_app *app = g_android;
+   return app ? android_clipboard_string(app, app->readClipboardText, NULL, 0) : NULL;
+}
+
+bool frontend_clipboard_read_text(frontend_clipboard_reader_t reader, void *userdata)
+{
+   struct android_app *app = g_android;
+   char buf[512];
+   char *text;
+   bool ok;
+
+   if (!app || !reader)
+      return false;
+   text = android_clipboard_string(app, app->readClipboardText, buf, sizeof(buf));
+   if (!text)
+      return false;
+   ok = reader(text, strlen(text), userdata);
+   if (text != buf)
+      free(text);
+   return ok;
+}
+
+char *frontend_clipboard_get_files(void)
+{
+   struct android_app *app = g_android;
+   return app ? android_clipboard_string(app, app->readClipboardFiles, NULL, 0) : NULL;
+}
+
+char *frontend_clipboard_get_file(void)
+{
+   struct android_app *app = g_android;
+   return app ? android_clipboard_string(app, app->readClipboardFile, NULL, 0) : NULL;
+}
+
+bool frontend_clipboard_get_image(struct clipboard_image *image)
+{
+   struct android_app *app = g_android;
+   JNIEnv *env;
+   jintArray array;
+   jint dims[2];
+   jsize count;
+   uint32_t *pixels;
+
+   if (!image || !app || !app->activity || !app->readClipboardImage
+         || !(env = jni_thread_getenv()))
+      return false;
+   array = (jintArray)(*env)->CallObjectMethod(env, app->activity->clazz,
+         app->readClipboardImage);
+   if ((*env)->ExceptionCheck(env))
+   {
+      (*env)->ExceptionClear(env);
+      return false;
+   }
+   if (!array)
+      return false;
+
+   /* Java prefixes the pixels with width and height. Bound the payload
+    * before multiplying dimensions or allocating the caller's buffer. */
+   count = (*env)->GetArrayLength(env, array) - 2;
+   if (count <= 0 || (unsigned)count > CLIPBOARD_MAX_PIXELS)
+      goto fail;
+   (*env)->GetIntArrayRegion(env, array, 0, 2, dims);
+   if ((*env)->ExceptionCheck(env) || dims[0] <= 0 || dims[1] <= 0
+         || (uint64_t)dims[0] * dims[1] != (uint64_t)count)
+      goto fail;
+
+   pixels = (uint32_t*)malloc((size_t)count * sizeof(*pixels));
+   if (!pixels)
+      goto fail;
+   (*env)->GetIntArrayRegion(env, array, 2, count, (jint*)pixels);
+   if ((*env)->ExceptionCheck(env))
+   {
+      free(pixels);
+      goto fail;
+   }
+   (*env)->DeleteLocalRef(env, array);
+   image->pixels = pixels;
+   image->width  = dims[0];
+   image->height = dims[1];
+   return true;
+
+fail:
+   (*env)->DeleteLocalRef(env, array);
+   (*env)->ExceptionClear(env);
+   return false;
+}
+
+bool frontend_clipboard_set_text(const char *text)
+{
+   struct android_app *app = g_android;
+   JNIEnv *env;
+   jbyteArray bytes;
+   size_t len;
+
+   if (!text || !app || !app->activity || !app->writeClipboardText
+         || !(env = jni_thread_getenv()))
+      return false;
+   len = strlen(text);
+   if (len > INT32_MAX)
+      return false;
+   bytes = (*env)->NewByteArray(env, (jsize)len);
+   if (!bytes)
+      goto fail;
+   (*env)->SetByteArrayRegion(env, bytes, 0, (jsize)len, (const jbyte*)text);
+   if (!(*env)->ExceptionCheck(env))
+      (*env)->CallVoidMethod(env, app->activity->clazz,
+            app->writeClipboardText, bytes);
+   (*env)->DeleteLocalRef(env, bytes);
+   if (!(*env)->ExceptionCheck(env))
+      return true;
+
+fail:
+   (*env)->ExceptionClear(env);
+   return false;
+}
+#endif

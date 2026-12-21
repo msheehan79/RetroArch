@@ -76,9 +76,8 @@ void task_window_progress_cb(retro_task_t *task)
  * slow media still never stalls a frame.
  *
  * The byte budget above stays with the types whose decode completes
- * on a prefix - the video stills, and WEBP, which does not decode
- * against a growing buffer the way PNG and JPEG do but starts once
- * rwebp_still_ready() says its still chunk is wholly resident.  For
+ * on a prefix - the video stills and WebP (a first frame can finish
+ * before later chunks, and VP8L can consume a growing prefix). For
  * those a racing fill just reads past the point of use.  (PNG and
  * JPEG are avail-aware and decode against the partial buffer, but
  * they still need every byte to finish, so the time budget is theirs
@@ -193,14 +192,48 @@ static data_transfer_t *task_image_archive_open(const char *path)
    int64_t size = 0;
    file_archive_entry_source_t *source = file_archive_entry_source_open(path, &size);
    data_transfer_t *transfer = NULL;
-   if (!source) return NULL;
+   if (!source)
+   {
+      void *data = NULL;
+      /* ZIP supplies a streaming source. Other archive backends
+       * extract a whole member, which the decoder can use directly. */
+      if (file_archive_get_file_backend(path) == file_archive_get_zlib_file_backend())
+         return NULL;
+      if (file_archive_compressed_read(path, &data, NULL, &size)
+            && size > 0 && (uint64_t)size <= (size_t)-1)
+         transfer = data_transfer_from_owned_buffer((uint8_t*)data, (size_t)size);
+      if (!transfer)
+         free(data);
+      return transfer;
+   }
    if (size > 0 && (uint64_t)size <= (size_t)-1)
-      transfer = data_transfer_open_source((size_t)size, task_image_archive_read, source);
-   if (transfer) data_transfer_set_release(transfer, task_image_archive_close);
-   else file_archive_entry_source_close(source);
+   {
+      const uint8_t *view = file_archive_entry_source_view(source);
+      if (view)
+         transfer = data_transfer_from_view(view, (size_t)size, source,
+               task_image_archive_close);
+      else
+      {
+         transfer = data_transfer_open_source((size_t)size,
+               task_image_archive_read, source);
+         if (transfer)
+            data_transfer_set_release(transfer, task_image_archive_close);
+      }
+   }
+   if (!transfer)
+      file_archive_entry_source_close(source);
    return transfer;
 }
 #endif
+
+data_transfer_t *task_image_transfer_open(const char *path)
+{
+#ifdef HAVE_COMPRESSION
+   if (path_contains_compressed_file(path))
+      return task_image_archive_open(path);
+#endif
+   return data_transfer_open_prefix(path, 0);
+}
 
 void task_file_load_handler(retro_task_t *task)
 {
@@ -248,13 +281,9 @@ void task_file_load_handler(retro_task_t *task)
                {
                   nbio_budget_t b;
                   task_nbio_slice_open(&b);
-#ifdef HAVE_COMPRESSION
-                  if (BIT32_GET(nbio->status_flags, NBIO_FLAG_IMAGE_TASK)
-                        && path_contains_compressed_file(nbio->path))
-                     nbio->xfer = task_image_archive_open(nbio->path);
-                  else
-#endif
-                     nbio->xfer = data_transfer_open_prefix(nbio->path, 0);
+                  nbio->xfer = BIT32_GET(nbio->status_flags, NBIO_FLAG_IMAGE_TASK)
+                        ? task_image_transfer_open(nbio->path)
+                        : data_transfer_open_prefix(nbio->path, 0);
                   task_nbio_slice_close(&b);
                }
                if (nbio->xfer)
@@ -404,6 +433,7 @@ do_transfer:
           * ran.  The sound loaded and then silently did not play. */
          case NBIO_TYPE_M4A:
          case NBIO_TYPE_AC3:
+         case NBIO_TYPE_DTS:
          case NBIO_TYPE_LPCM:
          case NBIO_TYPE_OPUS:
 #ifdef HAVE_AUDIOMIXER

@@ -42,6 +42,12 @@ int font_renderer_create_default(const font_renderer_driver_t **drv,
       void **handle, const char *font_path, unsigned font_size,
       enum font_atlas_format fmt)
 { (void)drv; (void)handle; (void)font_path; (void)font_size; (void)fmt; return 0; }
+const char *menu_driver_ident(void) { return "null"; }
+int font_renderer_create_with_preload(const font_renderer_driver_t **drv,
+      void **handle, const char *font_path, unsigned font_size,
+      enum font_atlas_format fmt, bool preload_ascii)
+{ (void)drv; (void)handle; (void)font_path; (void)font_size; (void)fmt;
+  (void)preload_ascii; return 0; }
 int font_renderer_get_message_width(const font_renderer_driver_t *renderer,
       void *renderer_data, const char *msg, size_t msg_len, float scale)
 { (void)renderer; (void)renderer_data; (void)msg; (void)msg_len; (void)scale; return 0; }
@@ -94,18 +100,33 @@ bool video_driver_thread_wrapper_active(void) { return false; }
 void video_driver_update_viewport(struct video_viewport *vp, bool force_full,
       bool keep_aspect, bool y_down)
 { (void)vp; (void)force_full; (void)keep_aspect; (void)y_down; }
+void video_driver_views_publish_caps(unsigned caps) { (void)caps; }
+void video_driver_views_without_blends(video_frame_info_t *info, unsigned dims)
+{ (void)info; (void)dims; }
 unsigned video_driver_window_generation(void) { return 0; }
 void video_driver_window_layout_screens(const video_windows_frame_t *frame,
-      unsigned screens, unsigned dims, video_views_layout_t *out)
-{ (void)frame; (void)screens; (void)dims; (void)out; }
+      const video_views_layout_settings_t *settings, unsigned screens,
+      unsigned dims, video_views_layout_t *out)
+{ (void)frame; (void)settings; (void)screens; (void)dims; (void)out; }
 video_views_layout_t *video_driver_window_layout_lent(
-      const video_windows_frame_t *frame, unsigned window, unsigned screens,
-      unsigned dims)
+      const video_windows_frame_t *frame,
+      const video_views_layout_settings_t *settings, unsigned window,
+      unsigned screens, unsigned dims)
 {
    video_views_layout_t *out = video_driver_lend_window_layout(window);
    if (out)
-      video_driver_window_layout_screens(frame, screens, dims, out);
+      video_driver_window_layout_screens(frame, settings, screens, dims,
+            out);
    return out;
+}
+video_views_layout_t *video_driver_window_layout_lent_caps(
+      const video_windows_frame_t *frame,
+      const video_views_layout_settings_t *settings, unsigned window,
+      unsigned screens, unsigned dims, unsigned caps)
+{
+   (void)caps;
+   return video_driver_window_layout_lent(frame, settings, window, screens,
+         dims);
 }
 video_views_layout_t *video_driver_window_layout_blank(unsigned window,
       unsigned dims)
@@ -148,6 +169,16 @@ void gl_glsl_in_place_begin(void *shader_data, bool flipped,
       unsigned tex_dims)
 { (void)shader_data; (void)flipped; (void)view_pos; (void)view_dims; (void)frame_h; (void)tex_dims; }
 void gl_glsl_in_place_end(void *shader_data) { (void)shader_data; }
+void *gl_glsl_init_lent(const struct video_shader *lent)
+{ (void)lent; return NULL; }
+void *gl_glsl_init_lent_begin(const struct video_shader *lent)
+{ (void)lent; return NULL; }
+int gl_glsl_init_lent_step(void *data)
+{ (void)data; return -1; }
+void gl_glsl_init_lent_cancel(void *data)
+{ (void)data; }
+void gl_glsl_set_media_aspect(void *data, float aspect)
+{ (void)data; (void)aspect; }
 void gl_glsl_set_viewer_hdr(bool enabled) { (void)enabled; }
 
 struct gl_planar_sample;

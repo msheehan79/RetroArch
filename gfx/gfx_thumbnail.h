@@ -96,6 +96,13 @@ void gfx_thumbnail_path_reset(gfx_thumbnail_path_data_t *path_data);
 
 /* Utility Functions */
 
+/* Playlist modes include an extra entry for inheriting the global type. */
+static INLINE unsigned gfx_thumbnail_resolve_type(
+      enum playlist_thumbnail_mode mode, unsigned global_type)
+{
+   return mode == PLAYLIST_THUMBNAIL_MODE_DEFAULT ? global_type : (unsigned)mode - 1;
+}
+
 /* Returns true if specified thumbnail is enabled
  * (i.e. if 'type' is not equal to MENU_ENUM_LABEL_VALUE_OFF) */
 bool gfx_thumbnail_is_enabled(gfx_thumbnail_path_data_t *path_data, enum gfx_thumbnail_id thumbnail_id);
@@ -134,13 +141,8 @@ bool gfx_thumbnail_set_content_playlist(gfx_thumbnail_path_data_t *path_data, pl
 
 /* Updaters */
 
-/* Updates path for specified thumbnail identifier (right, left).
- * Must be called after:
- * - gfx_thumbnail_set_system()
- * - gfx_thumbnail_set_content*()
- * ...and before:
- * - gfx_thumbnail_get_path()
- * Returns true if generated path is valid */
+/* After setting system and content, update the right, left or icon path.
+ * A generated path may refer to a missing file awaiting download. */
 bool gfx_thumbnail_update_path(gfx_thumbnail_path_data_t *path_data, enum gfx_thumbnail_id thumbnail_id);
 
 /* The settings gfx_thumbnail_update_path() consults, as a value: a
@@ -266,7 +268,14 @@ typedef struct
    /* The playback (gfx_surface_player_t*): its clock and loops, and
     * the decode, a frame ahead on a worker where there is one. */
    void *anim_player;
+   struct rpdf *document;
+   unsigned document_page;
+   bool spread;
+   bool clipboard_image;
+   struct gfx_spread_reader *reader;
+   struct gfx_spread_job *spread_job;
    void *music_player; /* explicit fullscreen music only; never a preview */
+   void *dvd_player; /* explicit fullscreen DVD viewer */
    void *music_gpu; /* main-owned hold on the displayed scene */
    void *anim_lifetime;
    /* The GPU surface (gfx_surface_t*) the still goes to, and the
@@ -293,6 +302,7 @@ typedef struct
    float alpha;
    float delay_timer;
    retro_atomic_int_t status;
+   retro_atomic_int_t display_aspect; /* Q16 display ratio; zero: square pixels. */
    uint8_t flags;
    uint8_t anim_type;      /* enum image_type_enum of 'anim' */
    uint8_t anim_read_pending; /* adopted nbio read still in flight;
@@ -332,12 +342,21 @@ static INLINE void gfx_thumbnail_init_blank(gfx_thumbnail_t *t)
    t->anim_dt         = NULL;
    t->anim_sess       = NULL;
    t->anim_player     = NULL;
+   t->document = NULL;
+   t->document_page = 0;
+   t->spread = false;
+   t->clipboard_image = false;
+   t->reader = NULL;
+   t->spread_job = NULL;
    t->music_player    = NULL;
+   t->dvd_player      = NULL;
+   retro_atomic_int_init(&t->display_aspect, 0);
    t->music_gpu       = NULL;
    t->anim_lifetime   = NULL;
    t->anim_surface    = NULL;
    t->anim_buf_len    = 0;
    t->list_id         = 0;
+   t->file_hash       = 0;
    t->dims            = 0;
    t->alpha           = 0.0f;
    t->delay_timer     = 0.0f;
@@ -470,6 +489,29 @@ bool gfx_thumbnail_reset_if_orphaned(gfx_thumbnail_t *thumbnail);
  * while neither is known. */
 unsigned gfx_thumbnail_downscale_cap(void);
 
+#ifdef HAVE_OZONE
+/* One update of a playlist cover range. Paths and playlist are borrowed
+ * for this update only. Include prefetched rows with visible = false. */
+typedef struct gfx_thumbnail_cover_batch
+{
+   gfx_thumbnail_path_data_t *paths;
+   playlist_t *playlist;
+   gfx_animation_t *anim;
+   retro_time_t frame_time;
+   unsigned upscale_threshold;
+   unsigned downscale_cap;
+   bool network_on_demand;
+   bool initial;
+   bool load_now;
+} gfx_thumbnail_cover_batch_t;
+
+void gfx_thumbnail_cover_batch_init(gfx_thumbnail_cover_batch_t *batch,
+      gfx_thumbnail_path_data_t *paths, playlist_t *playlist,
+      retro_time_t frame_time, bool initial);
+void gfx_thumbnail_process_cover(gfx_thumbnail_cover_batch_t *batch,
+      size_t idx, gfx_thumbnail_t *thumbnail, bool visible);
+#endif
+
 void gfx_thumbnail_request(
       gfx_thumbnail_path_data_t *path_data, enum gfx_thumbnail_id thumbnail_id,
       playlist_t *playlist, size_t idx, gfx_thumbnail_t *thumbnail,
@@ -492,9 +534,56 @@ bool gfx_thumbnail_request_music_file(const char *path, gfx_thumbnail_t *thumbna
  * that is not there - reset, status missing - without asking the disk */
 void gfx_thumbnail_set_missing(gfx_thumbnail_t *thumbnail);
 
+/* Transfer a matching live poster to the viewer without seeking. */
+bool gfx_thumbnail_take_preview(gfx_thumbnail_t *dest, gfx_thumbnail_t *source,
+      const char *path);
+
+/* Start playback over a ready browser still. Unsupported formats and
+ * failed opens keep the poster. Reset the thumbnail to retire the player. */
+void gfx_thumbnail_play_poster(gfx_thumbnail_t *thumbnail, const char *path,
+      bool silent);
+
+/* Stop a focused preview and restore its still without a reload.
+ * False leaves the thumbnail untouched for the caller to reset. */
+bool gfx_thumbnail_stop_poster(gfx_thumbnail_t *thumbnail);
+
+/* A bounded still for a persistent browser slot. Never starts playback.
+ * Pass NULL for both metadata outputs to preview a directory. */
+void gfx_thumbnail_request_poster(const char *path, gfx_thumbnail_t *thumbnail,
+      unsigned image_cap, int64_t *duration_us, uint64_t *bytes);
+
+struct texture_image;
+bool gfx_thumbnail_read_view(struct texture_image *image,struct rpdf *document,
+      unsigned page,const char *path,const char *next_path,bool spread);
+struct gfx_spread_reader *gfx_spread_open(struct rpdf *pdf,unsigned page,const char *path,bool rgba);
+void gfx_spread_close(struct gfx_spread_reader *reader);
+typedef bool (*gfx_spread_present_t)(void *owner,struct texture_image *image,
+      unsigned page,bool spread);
+void gfx_thumbnail_leave_spread(gfx_thumbnail_t *thumbnail);
+void gfx_spread_cancel(struct gfx_spread_job **slot);
+bool gfx_spread_request(struct gfx_spread_job **slot,struct gfx_spread_reader **current,
+      void *owner,gfx_spread_present_t present,const char *path,bool spread,
+      bool rgba,float rows);
+bool gfx_spread_animate(struct gfx_spread_reader *reader,int64_t now);
+const struct texture_image *gfx_spread_view(const struct gfx_spread_reader *reader);
+bool gfx_spread_move(struct gfx_spread_reader *reader,float rows,struct texture_image *view,unsigned *page);
+bool gfx_thumbnail_scroll_spread(void *user,float rows);
+bool gfx_thumbnail_toggle_spread(void *user,const char *path);
+bool gfx_thumbnail_document_chapter(void *thumbnail, bool next);
+void gfx_thumbnail_document_boundary(void *thumbnail, bool last);
+bool gfx_thumbnail_document_step(void *thumbnail, bool next);
+
+#if defined(HAVE_NETWORKING) && !defined(__EMSCRIPTEN__)
+bool gfx_thumbnail_request_http_movie(const char *url, gfx_thumbnail_t *thumbnail);
+#endif
+
 void gfx_thumbnail_request_file(
       const char *file_path, gfx_thumbnail_t *thumbnail,
       unsigned gfx_thumbnail_upscale_threshold);
+
+void gfx_thumbnail_request_file_ex(
+      const char *file_path, gfx_thumbnail_t *thumbnail,
+      unsigned gfx_thumbnail_upscale_threshold, bool allow_music);
 
 /* Sends the stills asked for since the last call to the task queue,
  * in sets decoded across the cores at once. Called by a menu driver
@@ -505,6 +594,12 @@ void gfx_thumbnail_flush_requests(void);
 /* Resets (and free()s the current texture of) the
  * specified thumbnail */
 void gfx_thumbnail_reset(gfx_thumbnail_t *thumbnail);
+
+/* Synchronously upload a writable ARGB still. The caller retains the image. */
+bool gfx_thumbnail_show_image(gfx_thumbnail_t *thumbnail, struct texture_image *image);
+
+/* Move a ready still into a display-only slot. Pending sources leave it intact. */
+void gfx_thumbnail_take_still(gfx_thumbnail_t *dest, gfx_thumbnail_t *source);
 
 /* A thumbnail fed frames by a live source - the camera preview - one
  * thumbnail at a time. _begin resets @thumbnail (and any thumbnail
@@ -542,6 +637,17 @@ unsigned gfx_thumbnail_anim_threads_wanted(void);
 
 /* Main-thread identity check for an installed preview session. */
 bool gfx_thumbnail_has_file(const gfx_thumbnail_t *thumbnail, const char *path);
+
+/* Continue a main-thread batch after animate or animate_group has
+ * collected retired players for the first visible entry. */
+void gfx_thumbnail_advance(gfx_thumbnail_t *thumbnail,
+      retro_time_t current_time);
+
+/* Advance related slots in order with one retirement pass. The second
+ * and third slots are optional. */
+void gfx_thumbnail_animate_group(gfx_thumbnail_t *first,
+      gfx_thumbnail_t *second, gfx_thumbnail_t *third,
+      retro_time_t current_time);
 
 void gfx_thumbnail_animate(gfx_thumbnail_t *thumbnail,
       retro_time_t current_time);
@@ -709,6 +815,10 @@ void gfx_thumbnail_draw(
       float alpha, float scale_factor,
       gfx_thumbnail_shadow_t *shadow);
 
+/* Centre a thumbnail with rounded corners on strip-capable drivers. */
+void gfx_thumbnail_draw_rounded(void *userdata, unsigned video_dims,
+      gfx_thumbnail_t *thumbnail, float x, float y, unsigned dims, unsigned radius);
+
 void gfx_thumbnail_draw_shader(
       void *userdata,
       unsigned video_dims,
@@ -717,6 +827,11 @@ void gfx_thumbnail_draw_shader(
       enum gfx_thumbnail_alignment alignment,
       float alpha, float scale_factor,
       gfx_thumbnail_shadow_t *shadow);
+
+/* Draw independently of the thumbnail fade animation. */
+void gfx_thumbnail_draw_shader_opaque(void *userdata, unsigned video_dims,
+      gfx_thumbnail_t *thumbnail, float x, float y, unsigned dims,
+      enum gfx_thumbnail_alignment alignment, float scale_factor);
 
 gfx_thumbnail_state_t *gfx_thumb_get_ptr(void);
 

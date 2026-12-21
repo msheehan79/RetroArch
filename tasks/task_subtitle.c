@@ -72,7 +72,10 @@ struct subtitle_webm
    size_t length, avail, need_hi, feed_from;
    size_t used, capacity, count, span_capacity;
    size_t header_size, header_done;
-   bool vtt;
+   size_t attachment_cursor, font_offset, font_left;
+   unsigned attachment_count;
+   uint8_t *font_dst;
+   bool vtt, ass;
 };
 #endif
 
@@ -109,6 +112,12 @@ static const char *subtitle_iso639(const char *code)
    return NULL;
 }
 #endif
+
+static bool subtitle_ass_extension(const char *extension)
+{
+   return extension && (string_is_equal_noncase(extension, ".ass")
+         || string_is_equal_noncase(extension, ".ssa"));
+}
 
 #ifdef HAVE_RWEBM
 static void subtitle_webm_free(struct subtitle_webm *webm)
@@ -160,6 +169,12 @@ static int subtitle_webm_open(struct subtitle_webm *webm, const char *path)
    if (!data_transfer_window_extend(webm->window, end)) return -1;
    webm->avail = end;
    return 0;
+}
+
+static bool subtitle_webm_ass(const char *id)
+{
+   return !strcmp(id, "S_TEXT/ASS") || !strcmp(id, "S_TEXT/SSA")
+      || !strcmp(id, "S_ASS") || !strcmp(id, "S_SSA");
 }
 
 static int subtitle_webm_vtt_metadata(const rwebm_packet *packet,
@@ -220,6 +235,51 @@ static int subtitle_webm_language(struct subtitle_webm *webm, int index)
    return 1;
 }
 
+static bool subtitle_webm_peek(void *user, size_t offset, void *dst, size_t size)
+{
+   return data_transfer_window_peek((data_transfer_t*)user, offset, dst, size);
+}
+
+/* Read directly into the track's final font storage. Each worker step
+ * walks one attachment or transfers at most 64 KiB. */
+static int subtitle_webm_fonts(task_subtitle_request_t *request)
+{
+   struct subtitle_webm *webm = request->webm;
+   rwebm_attachment_t file;
+   const char *name, *ext;
+   int result;
+   if (webm->font_left)
+   {
+      size_t n = webm->font_left > 65536 ? 65536 : webm->font_left;
+      if (!data_transfer_window_peek(webm->window, webm->font_offset,
+               webm->font_dst, n)) return -1;
+      webm->font_offset += n;
+      webm->font_dst += n;
+      webm->font_left -= n;
+      return 0;
+   }
+   if (webm->attachment_count++ >= 256) return 1;
+   result = rwebm_next_attachment(webm->demux, &webm->attachment_cursor,
+         subtitle_webm_peek, webm->window, &file);
+   /* Missing or malformed optional metadata leaves fallback fonts usable. */
+   if (result <= 0) return 1;
+   if (result == RWEBM_READ_YIELD) return 0;
+   name = strrchr(file.name, '/');
+   name = name ? name + 1 : file.name;
+   ext = strrchr(name, '\\');
+   if (ext) name = ext + 1;
+   ext = strrchr(name, '.');
+   if (!ext || (!string_is_equal_noncase(ext, ".ttf")
+            && !string_is_equal_noncase(ext, ".otf"))) return 0;
+   webm->font_dst = rsubtitle_ass_reserve_font(request->track, name, file.size);
+   if (webm->font_dst)
+   {
+      webm->font_left = file.size;
+      webm->font_offset = file.offset;
+   }
+   return 0;
+}
+
 static int subtitle_webm_step(task_subtitle_request_t *request)
 {
    struct subtitle_webm *webm = request->webm;
@@ -243,16 +303,18 @@ static int subtitle_webm_step(task_subtitle_request_t *request)
       track = rwebm_get_track(webm->demux, request->embedded_track);
       if (!track || track->type != RWEBM_TRACK_OTHER
             || (strcmp(track->codec_id, "S_TEXT/UTF8")
+               && !subtitle_webm_ass(track->codec_id)
                && strcmp(track->codec_id, "S_TEXT/WEBVTT")))
          return -1;
       if (!subtitle_webm_language(webm, request->embedded_track)) return -1;
+      webm->ass = subtitle_webm_ass(track->codec_id);
       webm->vtt = !strcmp(track->codec_id, "S_TEXT/WEBVTT");
-      if (webm->vtt)
+      if (webm->vtt || (webm->ass && track->codec_private_size))
       {
          webm->header_size = track->codec_private_size;
          if (!webm->header_size || webm->header_size >= RSUBTITLE_SRT_MAX_INPUT)
             return -1;
-         webm->header = (char*)malloc(webm->header_size);
+         webm->header = (char*)malloc(webm->header_size + (webm->ass ? 1 : 0));
          if (!webm->header) return -1;
       }
       return 0;
@@ -312,14 +374,27 @@ static int subtitle_webm_step(task_subtitle_request_t *request)
          request->track = rsubtitle_vtt_begin_cues(text, webm->used, spans,
                webm->count, metadata, header, webm->header_size);
       }
+      else if (webm->ass)
+      {
+         request->track = rsubtitle_ass_begin_cues(text, webm->used, spans, webm->count);
+         if (request->track && webm->header)
+         {
+            char *header = webm->header;
+            webm->header = NULL;
+            header[webm->header_size] = 0;
+            if (!rsubtitle_ass_take_header(request->track, header, webm->header_size + 1))
+               return -1;
+         }
+      }
       else
          request->track = rsubtitle_srt_begin_cues(text, webm->used, spans, webm->count);
       if (request->track)
       {
          char *language = webm->language;
          webm->language = NULL;
-         return rsubtitle_vtt_take_language(request->track, language,
-               webm->language_size) ? 1 : -1;
+         if (!rsubtitle_vtt_take_language(request->track, language,
+                  webm->language_size)) return -1;
+         return webm->ass ? 0 : 1;
       }
       return -1;
    }
@@ -721,6 +796,15 @@ static void subtitle_task_handler(retro_task_t *task)
       subtitle_task_finish(task, -1);
       return;
    }
+#ifdef HAVE_RWEBM
+   if (request->track && request->webm)
+   {
+      int status = subtitle_webm_fonts(request);
+      if (status < 0) subtitle_task_finish(task, -1);
+      else if (status > 0) subtitle_task_close(request);
+      return;
+   }
+#endif
    if (request->track)
    {
       nbio_budget_t budget;
@@ -795,7 +879,9 @@ static void subtitle_task_handler(retro_task_t *task)
          const char *extension = strrchr(request->path, '.');
          request->input = NULL;
          subtitle_task_close(request);
-         request->track = extension && string_is_equal_noncase(extension, ".vtt")
+         request->track = subtitle_ass_extension(extension)
+            ? rsubtitle_ass_begin(input, request->size)
+            : extension && string_is_equal_noncase(extension, ".vtt")
             ? rsubtitle_vtt_begin(input, request->size)
             : rsubtitle_srt_begin(input, request->size);
          if (!request->track)
@@ -972,6 +1058,7 @@ static bool subtitle_catalog_add(task_subtitle_catalog_t *catalog,
 #endif
          || name[catalog->stem_length] != '.'
          || (!string_is_equal_noncase(name + length - 4, ".srt")
+            && !subtitle_ass_extension(name + length - 4)
             && !string_is_equal_noncase(name + length - 4, ".vtt")))
       return true;
    if (retro_dirent_is_dir(catalog->directory, NULL))
@@ -1023,6 +1110,7 @@ static int subtitle_catalog_webm(task_subtitle_catalog_t *catalog)
    track = rwebm_get_track(catalog->webm->demux, catalog->embedded_cursor);
    if (track && track->type == RWEBM_TRACK_OTHER
          && (!strcmp(track->codec_id, "S_TEXT/UTF8")
+            || subtitle_webm_ass(track->codec_id)
             || !strcmp(track->codec_id, "S_TEXT/WEBVTT")))
    {
       length = strlen(catalog->movie);

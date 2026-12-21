@@ -163,6 +163,19 @@ void gfx_display_draw_quad(gfx_display_t *p_disp, void *data,
   (void)x; (void)y; (void)w; (void)h; (void)width; (void)height;
   (void)color; (void)texture; }
 
+void gfx_display_draw_text_len(
+      const font_data_t *font, const char *text, size_t len,
+      float x, float y, unsigned dims,
+      uint32_t color, enum text_alignment text_align,
+      float scale, bool shadows_enable, float shadow_offset,
+      bool draw_outside)
+{
+   if (len != strlen(text))
+      abort();
+   gfx_display_draw_text(font, text, x, y, dims, color, text_align,
+         scale, shadows_enable, shadow_offset, draw_outside);
+}
+
 void gfx_display_draw_text(const font_data_t *font, const char *text,
       float x, float y, unsigned dims, uint32_t color,
       enum text_alignment text_align, float scale,
@@ -182,6 +195,8 @@ void gfx_display_draw_text(const font_data_t *font, const char *text,
  * itself is what gets checked. */
 unsigned stub_draw_dims;
 unsigned stub_draw_count;
+bool stub_borrowed_mvp;
+bool stub_zero_mvp;
 
 void gfx_display_draw(gfx_display_ctx_driver_t *dispctx,
       gfx_display_ctx_draw_t *draw, void *data,
@@ -191,6 +206,10 @@ void gfx_display_draw(gfx_display_ctx_driver_t *dispctx,
    unsigned video_height = VIDEO_SCALE_H(video_dims);
    if (draw)
    {
+      static const math_matrix_4x4 zero = {0};
+      stub_borrowed_mvp = data && draw->matrix_data == data;
+      stub_zero_mvp = draw->matrix_data &&
+            !memcmp(draw->matrix_data, &zero, sizeof(zero));
       stub_draw_dims = draw->dims;
       stub_draw_count++;
    }
@@ -248,6 +267,9 @@ gfx_surface_t *gfx_surface_still(gfx_surface_t **slot,
 bool gfx_surface_submit_path(gfx_surface_t *s, const char *path,
       bool supports_rgba)
 { (void)s; (void)path; (void)supports_rgba; return false; }
+bool gfx_surface_submit_image_now_borrowed(gfx_surface_t *s,
+      struct texture_image *img)
+{ (void)s; (void)img; return false; }
 bool gfx_surface_submit_buffer(gfx_surface_t *s,
       enum image_type_enum type, const void *buf, size_t len,
       bool supports_rgba)
@@ -255,7 +277,7 @@ bool gfx_surface_submit_buffer(gfx_surface_t *s,
   return false; }
 void gfx_surface_free(gfx_surface_t *s) { (void)s; }
 
-font_data_t *gfx_display_font_file(gfx_display_t *p_disp, char *fontpath,
+font_data_t *gfx_display_font_file(gfx_display_t *p_disp, const char *fontpath,
       float font_size, bool is_threaded)
 { (void)p_disp; (void)fontpath; (void)font_size; (void)is_threaded;
   return NULL; }
@@ -286,7 +308,8 @@ retro_time_t cpu_features_get_time_usec(void)
    stub_clock_reads++;
    return 0;
 }
-void video_thread_status_text(const char *s) { (void)s; }
+void video_thread_status_text(const char *s, size_t len)
+{ (void)s; (void)len; }
 bool video_driver_thread_wrapper_active(void) { return false; }
 bool video_thread_run_queued(custom_command_method_t func, void *data)
 { (void)func; (void)data; return false; }

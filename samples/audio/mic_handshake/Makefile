@@ -13,6 +13,8 @@ flags   += -std=gnu99
 
 SOURCES_C := \
 	mic_handshake_test.c \
+	../../../audio/drivers_resampler/cc_resampler.c \
+	../../../audio/drivers_resampler/cc_resampler_int16.c \
 	../../../audio/audio_upmix.c \
 	../../../audio/audio_stretch.c \
 	../../../audio/audio_speed_lpf.c \
@@ -26,6 +28,7 @@ SOURCES_C := \
 	$(LIBRETRO_COMM_DIR)/rthreads/rthreads.c \
 	$(LIBRETRO_COMM_DIR)/rthreads/retro_eventcount.c \
 	$(LIBRETRO_COMM_DIR)/queues/retro_spsc.c \
+	$(LIBRETRO_COMM_DIR)/audio/audio_mix.c \
 	$(LIBRETRO_COMM_DIR)/audio/conversion/float_to_s16.c \
 	$(LIBRETRO_COMM_DIR)/audio/conversion/mono_to_stereo_float.c \
 	$(LIBRETRO_COMM_DIR)/audio/conversion/stereo_to_mono_float.c \
@@ -50,7 +53,7 @@ SOURCES_C := \
 	$(LIBRETRO_COMM_DIR)/encodings/encoding_utf.c
 
 CFLAGS += -Wall $(INCDIRS)
-CFLAGS += -DRARCH_INTERNAL -DHAVE_THREADS -DHAVE_AUDIOMIXER -DHAVE_MENU \
+CFLAGS += -DHAVE_CC_RESAMPLER -DHAVE_NEAREST_RESAMPLER -DRARCH_INTERNAL -DHAVE_THREADS -DHAVE_AUDIOMIXER -DHAVE_MENU \
 	-DHAVE_CONFIGFILE -DHAVE_MICROPHONE -D_GNU_SOURCE
 LDFLAGS += -lm -lpthread
 

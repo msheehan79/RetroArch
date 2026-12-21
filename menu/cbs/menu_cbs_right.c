@@ -766,50 +766,8 @@ static int scan_method_right(
       unsigned type, const char *label,
       bool wraparound)
 {
-   struct string_list *scan_method_list                            =
-      manual_content_scan_get_menu_scan_method_list();
-
-   const char *current_scan_method                                 = NULL;
-   unsigned current_index                                          = 0;
-   unsigned next_index                                             = 0;
-   unsigned i;
-   struct menu_state *menu_st = menu_state_get_ptr();
-
-   if (!scan_method_list)
-      return -1;
-
-   if (manual_content_scan_get_menu_scan_method(&current_scan_method))
-   {
-      /* Get index of currently selected system name */
-      for (i = 0; i < scan_method_list->size; i++)
-      {
-         const char *scan_method = scan_method_list->elems[i].data;
-
-         if (string_is_equal(current_scan_method, scan_method))
-         {
-            current_index = i;
-            break;
-         }
-      }
-
-      /* Increment index */
-      next_index = current_index + 1;
-      if (next_index >= scan_method_list->size)
-      {
-         next_index = 0;
-         if (!wraparound && scan_method_list->size > 0)
-            next_index = (unsigned)(scan_method_list->size - 1);
-      }
-
-   }
-
-   /* Set system name */
-   manual_content_scan_set_menu_scan_method(
-      (enum manual_content_scan_method)next_index);
-   menu_st->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
-   /* Clean up */
-   string_list_free(scan_method_list);
-
+   manual_content_scan_step_choice(false, true, wraparound);
+   menu_state_get_ptr()->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
    return 0;
 }
 
@@ -817,253 +775,31 @@ static int scan_use_db_right(
       unsigned type, const char *label,
       bool wraparound)
 {
-   struct string_list *scan_use_db_list                            =
-      manual_content_scan_get_menu_scan_use_db_list();
-
-   const char *current_scan_use_db                                 = NULL;
-   unsigned current_index                                          = 0;
-   unsigned next_index                                             = 0;
-   unsigned i;
-   struct menu_state *menu_st = menu_state_get_ptr();
-
-   if (!scan_use_db_list)
-      return -1;
-
-   if (manual_content_scan_get_menu_scan_use_db(&current_scan_use_db))
-   {
-      /* Get index of currently selected system name */
-      for (i = 0; i < scan_use_db_list->size; i++)
-      {
-         const char *scan_use_db = scan_use_db_list->elems[i].data;
-
-         if (string_is_equal(current_scan_use_db, scan_use_db))
-         {
-            current_index = i;
-            break;
-         }
-      }
-
-      next_index = current_index + 1;
-      if (next_index >= scan_use_db_list->size)
-      {
-         next_index = 0;
-         if (!wraparound && scan_use_db_list->size > 0)
-            next_index = (unsigned)(scan_use_db_list->size - 1);
-      }
-   }
-
-   /* Set system name */
-   manual_content_scan_set_menu_scan_use_db(
-      (enum manual_content_scan_db_usage)next_index);
-   menu_st->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
-   /* Clean up */
-   string_list_free(scan_use_db_list);
-
+   manual_content_scan_step_choice(true, true, wraparound);
+   menu_state_get_ptr()->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
    return 0;
 }
 
 static int manual_content_scan_db_select_right(unsigned type, const char *label,
       bool wraparound)
 {
-   settings_t            *settings   = config_get_ptr();
-   bool            show_hidden_files = settings->bools.show_hidden_files;
-#ifdef HAVE_LIBRETRODB
-   const char *path_content_database = settings->paths.path_content_database;
-   struct string_list *system_name_list                            =
-      manual_content_scan_get_menu_scan_db_select_list(
-            path_content_database,
-            show_hidden_files);
-#else
-   struct string_list *system_name_list                            =
-      manual_content_scan_get_menu_scan_db_select_list(NULL,
-            show_hidden_files);
-#endif
-   const char *current_system_name                                 = NULL;
-   enum manual_content_scan_db_selection next_db_select =
-         MANUAL_CONTENT_SCAN_SELECT_DB_AUTO;
-   const char *next_system_name                                    = NULL;
-   unsigned current_index                                          = 0;
-   unsigned next_index                                             = 0;
-   unsigned i;
-   struct menu_state *menu_st = menu_state_get_ptr();
-
-   if (!system_name_list)
-      return -1;
-
-   /* Get currently selected system name */
-   if (manual_content_scan_get_menu_scan_db_select(&current_system_name))
-   {
-      /* Get index of currently selected system name */
-      for (i = 0; i < system_name_list->size; i++)
-      {
-         const char *system_name = system_name_list->elems[i].data;
-
-         if (string_is_equal(current_system_name, system_name))
-         {
-            current_index = i;
-            break;
-         }
-      }
-
-      /* Increment index */
-      next_index = current_index + 1;
-      if (next_index >= system_name_list->size)
-      {
-         next_index = 0;
-         if (!wraparound && system_name_list->size > 0)
-            next_index = (unsigned)(system_name_list->size - 1);
-      }
-   }
-
-   /* Get new system name parameters */
-   if (next_index == (unsigned)MANUAL_CONTENT_SCAN_SELECT_DB_AUTO)
-      next_db_select = MANUAL_CONTENT_SCAN_SELECT_DB_AUTO;
-   else if (next_index == (unsigned)MANUAL_CONTENT_SCAN_SELECT_DB_AUTO_FIRST_MATCH)
-      next_db_select = MANUAL_CONTENT_SCAN_SELECT_DB_AUTO_FIRST_MATCH;
-   else
-      next_db_select = MANUAL_CONTENT_SCAN_SELECT_DB_SPECIFIC;
-
-   next_system_name = system_name_list->elems[next_index].data;
-
-   /* Set system name */
-   manual_content_scan_set_menu_scan_db_select(
-         next_db_select, next_system_name);
-   menu_st->flags             |=  MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
-
-   /* Clean up */
-   string_list_free(system_name_list);
-
+   manual_content_scan_step_name(true, true, wraparound);
+   menu_state_get_ptr()->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
    return 0;
 }
 
 static int manual_content_scan_system_name_right(unsigned type, const char *label,
       bool wraparound)
 {
-   settings_t            *settings   = config_get_ptr();
-   bool            show_hidden_files = settings->bools.show_hidden_files;
-#ifdef HAVE_LIBRETRODB
-   const char *path_content_database = settings->paths.path_content_database;
-   struct string_list *system_name_list                            =
-      manual_content_scan_get_menu_system_name_list(
-            path_content_database,
-            show_hidden_files);
-#else
-   struct string_list *system_name_list                            =
-      manual_content_scan_get_menu_system_name_list(NULL,
-            show_hidden_files);
-#endif
-   const char *current_system_name                                 = NULL;
-   enum manual_content_scan_system_name_type next_system_name_type =
-         MANUAL_CONTENT_SCAN_SYSTEM_NAME_DATABASE;
-   const char *next_system_name                                    = NULL;
-   unsigned current_index                                          = 0;
-   unsigned next_index                                             = 0;
-   unsigned i;
-   struct menu_state *menu_st = menu_state_get_ptr();
-
-   if (!system_name_list)
-      return -1;
-
-   /* Get currently selected system name */
-   if (manual_content_scan_get_menu_system_name(&current_system_name))
-   {
-      /* Get index of currently selected system name */
-      for (i = 0; i < system_name_list->size; i++)
-      {
-         const char *system_name = system_name_list->elems[i].data;
-
-         if (string_is_equal(current_system_name, system_name))
-         {
-            current_index = i;
-            break;
-         }
-      }
-
-      /* Increment index */
-      next_index = current_index + 1;
-      if (next_index >= system_name_list->size)
-      {
-         next_index = 0;
-         if (!wraparound && system_name_list->size > 0)
-            next_index = (unsigned)(system_name_list->size - 1);
-      }
-   }
-
-   /* Get new system name parameters */
-   if (next_index == (unsigned)MANUAL_CONTENT_SCAN_SYSTEM_NAME_CONTENT_DIR)
-      next_system_name_type = MANUAL_CONTENT_SCAN_SYSTEM_NAME_CONTENT_DIR;
-   else if (next_index == (unsigned)MANUAL_CONTENT_SCAN_SYSTEM_NAME_CUSTOM)
-      next_system_name_type = MANUAL_CONTENT_SCAN_SYSTEM_NAME_CUSTOM;
-   else if (next_index == (unsigned)MANUAL_CONTENT_SCAN_SYSTEM_NAME_AUTO)
-      next_system_name_type = MANUAL_CONTENT_SCAN_SYSTEM_NAME_AUTO;
-
-   next_system_name = system_name_list->elems[next_index].data;
-
-   /* Set system name */
-   manual_content_scan_set_menu_system_name(
-         next_system_name_type, next_system_name);
-   menu_st->flags             |=  MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
-
-   /* Clean up */
-   string_list_free(system_name_list);
-
+   manual_content_scan_step_name(false, true, wraparound);
+   menu_state_get_ptr()->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
    return 0;
 }
 
 static int manual_content_scan_core_name_right(unsigned type, const char *label,
       bool wraparound)
 {
-   struct string_list *core_name_list                =
-         manual_content_scan_get_menu_core_name_list();
-   const char *current_core_name                     = NULL;
-   enum manual_content_scan_core_type next_core_type =
-         MANUAL_CONTENT_SCAN_CORE_SET;
-   const char *next_core_name                        = NULL;
-   unsigned current_index                            = 0;
-   unsigned next_index                               = 0;
-   unsigned i;
-
-   if (!core_name_list)
-      return -1;
-
-   /* Get currently selected core name */
-   if (manual_content_scan_get_menu_core_name(&current_core_name))
-   {
-      /* Get index of currently selected core name */
-      for (i = 0; i < core_name_list->size; i++)
-      {
-         const char *core_name = core_name_list->elems[i].data;
-
-         if (string_is_equal(current_core_name, core_name))
-         {
-            current_index = i;
-            break;
-         }
-      }
-
-      /* Increment index */
-      next_index = current_index + 1;
-      if (next_index >= core_name_list->size)
-      {
-         next_index = 0;
-         if (!wraparound && core_name_list->size > 0)
-            next_index = (unsigned)(core_name_list->size - 1);
-      }
-   }
-
-   /* Get new core name parameters */
-   if (next_index == (unsigned)MANUAL_CONTENT_SCAN_CORE_DETECT)
-      next_core_type = MANUAL_CONTENT_SCAN_CORE_DETECT;
-
-   next_core_name = core_name_list->elems[next_index].data;
-
-   /* Set core name */
-   manual_content_scan_set_menu_core_name(
-         next_core_type, next_core_name);
-
-   /* Clean up */
-   string_list_free(core_name_list);
-
+   manual_content_scan_step_core(true, wraparound);
    return 0;
 }
 
@@ -1280,7 +1016,7 @@ static int bind_right_generic(unsigned type, const char *label,
 }
 
 static int menu_cbs_init_bind_right_compare_type(menu_file_list_cbs_t *cbs,
-      unsigned type, const char *menu_lbl, size_t menu_lbl_len)
+      unsigned type, enum menu_cbs_parent parent)
 {
 #ifdef HAVE_CHEATS
    if (     (type >= MENU_SETTINGS_CHEAT_BEGIN)
@@ -1373,9 +1109,8 @@ static int menu_cbs_init_bind_right_compare_type(menu_file_list_cbs_t *cbs,
          case FILE_TYPE_VIDEO_FONT:
          case MENU_SETTING_GROUP:
          case MENU_SETTINGS_CORE_INFO_NONE:
-            if (     string_ends_with_size(menu_lbl, "_tab", menu_lbl_len, STRLEN_CONST("_tab"))
-                  || string_is_equal(menu_lbl, MENU_ENUM_LABEL_HORIZONTAL_MENU_STR)
-               )
+            if (parent == MENU_CBS_PARENT_TAB
+                  || parent == MENU_CBS_PARENT_PLAYLISTS)
             {
                BIND_ACTION_RIGHT(cbs, action_right_mainmenu);
                break;
@@ -1429,24 +1164,15 @@ static int menu_cbs_init_bind_right_compare_type(menu_file_list_cbs_t *cbs,
 }
 
 static int menu_cbs_init_bind_right_compare_label(menu_file_list_cbs_t *cbs,
-      const char *label, size_t label_len, const char *menu_lbl, size_t menu_lbl_len)
+      enum menu_cbs_navigation nav, enum menu_cbs_parent parent)
 {
-   if (string_is_equal(menu_lbl, MENU_ENUM_LABEL_PLAYLISTS_TAB_STR))
+   if (nav == MENU_CBS_NAV_MAIN)
    {
       BIND_ACTION_RIGHT(cbs, action_right_mainmenu);
       return 0;
    }
 
-   if (     string_is_equal(menu_lbl, MENU_ENUM_LABEL_DEFERRED_CORE_INFORMATION_LIST_STR)
-         || string_is_equal(menu_lbl, MENU_ENUM_LABEL_DEFERRED_CORE_OPTION_OVERRIDE_LIST_STR)
-         || string_is_equal(menu_lbl, MENU_ENUM_LABEL_DEFERRED_REMAP_FILE_MANAGER_LIST_STR)
-         || string_is_equal(menu_lbl, MENU_ENUM_LABEL_CORE_INPUT_REMAPPING_OPTIONS_STR)
-      )
-   {
-      BIND_ACTION_RIGHT(cbs, action_right_scroll);
-   }
-   else if (string_starts_with_size(label, MENU_ENUM_LABEL_RDB_ENTRY_STR, STRLEN_CONST(MENU_ENUM_LABEL_RDB_ENTRY_STR))
-         || string_starts_with_size(label, MENU_ENUM_LABEL_CONTENT_INFO_STR, STRLEN_CONST(MENU_ENUM_LABEL_CONTENT_INFO_STR)))
+   if (nav == MENU_CBS_NAV_SCROLL || nav == MENU_CBS_NAV_GROUP)
    {
       BIND_ACTION_RIGHT(cbs, action_right_scroll);
    }
@@ -1458,6 +1184,10 @@ static int menu_cbs_init_bind_right_compare_label(menu_file_list_cbs_t *cbs,
          {
             case MENU_ENUM_LABEL_SUBSYSTEM_ADD:
             case MENU_ENUM_LABEL_SUBSYSTEM_LOAD:
+            case MENU_ENUM_LABEL_SESSION_CORE:
+            case MENU_ENUM_LABEL_SESSION_ADD_ROM:
+            case MENU_ENUM_LABEL_SESSION_CLEAR:
+            case MENU_ENUM_LABEL_SESSION_START:
             case MENU_ENUM_LABEL_CONNECT_NETPLAY_ROOM:
             case MENU_ENUM_LABEL_EXPLORE_ITEM:
             case MENU_ENUM_LABEL_CONTENTLESS_CORE:
@@ -1500,10 +1230,9 @@ static int menu_cbs_init_bind_right_compare_label(menu_file_list_cbs_t *cbs,
             case MENU_ENUM_LABEL_NO_PLAYLIST_ENTRIES_AVAILABLE:
             case MENU_ENUM_LABEL_NO_CORES_AVAILABLE:
             case MENU_ENUM_LABEL_EXPLORE_INITIALISING_LIST:
-               if (     string_ends_with_size(menu_lbl, "_tab", menu_lbl_len, STRLEN_CONST("_tab"))
-                     || string_is_equal(menu_lbl, MENU_ENUM_LABEL_MAIN_MENU_STR)
-                     || string_is_equal(menu_lbl, MENU_ENUM_LABEL_HORIZONTAL_MENU_STR)
-                  )
+               if (parent == MENU_CBS_PARENT_TAB
+                     || parent == MENU_CBS_PARENT_PLAYLISTS
+                     || parent == MENU_CBS_PARENT_MAIN)
                {
                   BIND_ACTION_RIGHT(cbs, action_right_mainmenu);
                }
@@ -1583,41 +1312,17 @@ static int menu_cbs_init_bind_right_compare_label(menu_file_list_cbs_t *cbs,
 }
 
 int menu_cbs_init_bind_right(menu_file_list_cbs_t *cbs,
-      const char *path,
-      const char *label,    size_t label_len,
-      unsigned type, size_t idx,
-      const char *menu_lbl, size_t menu_lbl_len)
+      unsigned type, enum menu_cbs_parent parent, enum menu_cbs_navigation nav)
 {
    if (!cbs)
       return -1;
 
    BIND_ACTION_RIGHT(cbs, bind_right_generic);
 
-   if (type == MENU_SETTING_NO_ITEM)
-   {
-      if (     string_ends_with_size(menu_lbl, "_tab", menu_lbl_len, STRLEN_CONST("_tab"))
-            || string_is_equal(menu_lbl, MENU_ENUM_LABEL_MAIN_MENU_STR)
-            || string_is_equal(menu_lbl, MENU_ENUM_LABEL_HORIZONTAL_MENU_STR)
-         )
-      {
-            BIND_ACTION_RIGHT(cbs, action_right_mainmenu);
-            return 0;
-      }
-   }
-
-   if (cbs->setting)
-   {
-      if (cbs->setting->free_flags & SD_FREE_FLAG_MAIN_MENU_GROUP)
-      {
-         BIND_ACTION_RIGHT(cbs, action_right_scroll);
-         return 0;
-      }
-   }
-
-   if (menu_cbs_init_bind_right_compare_label(cbs, label, label_len, menu_lbl, menu_lbl_len) == 0)
+   if (menu_cbs_init_bind_right_compare_label(cbs, nav, parent) == 0)
       return 0;
 
-   if (menu_cbs_init_bind_right_compare_type(cbs, type, menu_lbl, menu_lbl_len) == 0)
+   if (menu_cbs_init_bind_right_compare_type(cbs, type, parent) == 0)
       return 0;
 
    return -1;

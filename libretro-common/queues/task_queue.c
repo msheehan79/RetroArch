@@ -21,14 +21,15 @@
  */
 
 #include <stdio.h>
+#include <limits.h>
 #include <stdlib.h>
-#include <stdarg.h>
 #include <string.h>
 
 #include <queues/task_queue.h>
 
 #include <features/features_cpu.h>
 #include <retro_atomic.h>
+#include <retro_inline.h>
 
 #if defined(HAVE_GCD) && !defined(HAVE_THREADS)
 #error "gcd uses threads, what are you doing"
@@ -272,6 +273,11 @@ struct task_cancel_node
 {
    struct task_cancel_node *next;
    uint32_t                 ident;
+#if defined(TASK_QUEUE_LF) && (defined(__LP64__) || defined(_WIN64))
+   /* Use the padding after ident for inline nodes. Heap nodes never
+    * access this field. Keep 32-bit heap nodes at two words. */
+   retro_atomic_int_t       busy;
+#endif
 };
 #endif
 #endif
@@ -321,13 +327,51 @@ static void task_flags_clear(retro_task_t *task, int flags)
    TASK_FLAGS_RMW_UNLOCK();
 }
 
-static void task_queue_msg_format(char *s, size_t len, const char *fmt, ...)
-{
-   va_list ap;
+#define TASK_PROGRESS_MSG_SIZE 1024
 
-   va_start(ap, fmt);
-   vsnprintf(s, len, fmt, ap);
-   va_end(ap);
+/* Copy only the visible part of a title while its storage is pinned.
+ * The longest prefix is "Task failed: ". */
+static bool task_queue_msg_format(char *buf, const char *title,
+      int progress, bool failed)
+{
+   char *out = buf;
+   char *end = buf + TASK_PROGRESS_MSG_SIZE - 1;
+   bool percent = progress >= 0 && progress <= 100;
+   size_t len = strlen(title);
+
+   if (failed)
+   {
+      memcpy(out, "Task failed: ", sizeof("Task failed: ") - 1);
+      out += sizeof("Task failed: ") - 1;
+   }
+   else if (percent)
+   {
+      if (progress == 100)
+         *out++ = '1';
+      if (progress >= 10)
+         *out++ = (char)('0' + progress / 10 % 10);
+      *out++ = (char)('0' + progress % 10);
+      *out++ = '%';
+      *out++ = ':';
+      *out++ = ' ';
+   }
+   if (len > (size_t)(end - out))
+      len = (size_t)(end - out);
+   else if (failed || percent)
+   {
+      memcpy(out, title, len + 1);
+      return percent;
+   }
+   memcpy(out, title, len);
+   out += len;
+   if (!failed && !percent)
+   {
+      unsigned i;
+      for (i = 0; i < 3 && out < end; i++)
+         *out++ = '.';
+   }
+   *out = '\0';
+   return percent;
 }
 
 /* Builds this frame's message from the task's properties and hands it to
@@ -343,62 +387,48 @@ static void task_queue_msg_format(char *s, size_t len, const char *fmt, ...)
  * carries the formatted string and nothing the epoch guards, so
  * msg_push() must not read the task's title or error; see
  * runloop_task_msg_queue_push(). */
-static void task_queue_push_progress(retro_task_t *task)
+static void task_queue_report_progress(retro_task_t *task, int flg)
 {
-   char buf[1024];
-   const char *title;
-   const char *error;
+   char buf[TASK_PROGRESS_MSG_SIZE];
    bool have_msg = false;
    bool flush    = false;
-   int flg       = retro_atomic_load_acquire_int(&task->flags);
    bool finished = (flg & RETRO_TASK_FLG_FINISHED) != 0;
    bool mute     = (flg & RETRO_TASK_FLG_MUTE) != 0;
-#ifdef TASK_QUEUE_LF
-   int e         = task_ep_enter();
-   title         = TASK_SHOWN(task, title_shown);
-   error         = TASK_SHOWN(task, error_shown);
-#else
-#ifdef HAVE_THREADS
-   slock_lock(property_lock);
-#endif
-   title         = task->title;
-   error         = task->error;
-#endif
+   bool report   = !mute && impl_current->msg_push;
+
+   if (mute && !finished)
+      return;
 
    buf[0] = '\0';
-
-   if (title && !mute)
-   {
-      have_msg = true;
-
-      if (finished)
-      {
-         if (error)
-         {
-            flush = true;
-            task_queue_msg_format(buf, sizeof(buf), "%s: %s",
-                  "Task failed", title);
-         }
-         else
-            task_queue_msg_format(buf, sizeof(buf), "100%%: %s", title);
-      }
-      else
-      {
-         int progress = retro_atomic_load_acquire_int(&task->progress);
-         if (progress >= 0 && progress <= 100)
-         {
-            flush = true;
-            task_queue_msg_format(buf, sizeof(buf), "%i%%: %s",
-                  progress, title);
-         }
-         else
-            task_queue_msg_format(buf, sizeof(buf), "%s...", title);
-      }
-   }
-
 #ifdef TASK_QUEUE_LF
-   task_ep_leave(e);
+   /* A null publication needs no reader epoch. Reload inside the
+    * epoch before dereferencing a non-null publication. */
+   report = report && TASK_SHOWN(task, title_shown);
+#elif defined(HAVE_THREADS)
+   slock_lock(property_lock);
 #endif
+   if (report)
+   {
+#ifdef TASK_QUEUE_LF
+      int e             = task_ep_enter();
+      const char *title = TASK_SHOWN(task, title_shown);
+      bool failed       = finished && TASK_SHOWN(task, error_shown);
+#else
+      const char *title = task->title;
+      bool failed       = finished && task->error;
+#endif
+      if (title)
+      {
+         int progress = finished ? 100 :
+               retro_atomic_load_acquire_int(&task->progress);
+         bool percent = task_queue_msg_format(buf, title, progress, failed);
+         flush        = finished ? failed : percent;
+         have_msg     = true;
+      }
+#ifdef TASK_QUEUE_LF
+      task_ep_leave(e);
+#endif
+   }
 
    /* Messages are gated on the title above; the callback is for
     * code, so it needs only the mute opt-out. It reads the task's
@@ -419,6 +449,11 @@ static void task_queue_push_progress(retro_task_t *task)
     * message with nothing attached. */
    if (impl_current->msg_push && (have_msg || finished))
       impl_current->msg_push(task, buf, 1, 60, flush);
+}
+
+static void task_queue_push_progress(retro_task_t *task)
+{
+   task_queue_report_progress(task, retro_atomic_load_acquire_int(&task->flags));
 }
 
 static void task_queue_put(task_queue_t *queue, retro_task_t *task)
@@ -467,6 +502,42 @@ static retro_task_t *task_queue_get(task_queue_t *queue)
    }
 
    return task;
+}
+
+/* Both lists are sorted by when. Preserve the earlier batch first on
+ * ties, just as repeated task_queue_put() would. Usually all times are
+ * zero and the whole batch can be linked without a walk. */
+static void task_queue_merge_sorted(task_queue_t *dst, task_queue_t *src)
+{
+   if (!src->front)
+      return;
+   if (!dst->front)
+      *dst = *src;
+   else if (dst->back->when <= src->front->when)
+   {
+      dst->back->next = src->front;
+      dst->back       = src->back;
+   }
+   else
+   {
+      retro_task_t **link = &dst->front;
+      while (*link && src->front)
+      {
+         if ((*link)->when > src->front->when)
+         {
+            retro_task_t *task = task_queue_get(src);
+            task->next = *link;
+            *link = task;
+         }
+         link = &(*link)->next;
+      }
+      if (src->front)
+      {
+         *link     = src->front;
+         dst->back = src->back;
+      }
+   }
+   src->front = src->back = NULL;
 }
 
 /* Split in two so the threaded gather can run the callback while the
@@ -614,50 +685,39 @@ static void task_queue_cancel_deferred(void);
 
 static void retro_task_regular_gather(void)
 {
-   retro_task_t *task     = NULL;
-   retro_task_t *queue    = NULL;
-   retro_task_t *tail     = NULL;
-   retro_task_t *next     = NULL;
-   retro_task_t *ran      = NULL;
-   retro_task_t *ran_tail = NULL;
+   task_queue_t pass;
+   task_queue_t ran = {NULL, NULL};
+   retro_task_t *task;
    retro_time_t  started  = 0;
    unsigned      n_ran    = 0;
-   bool          over     = false;
 
    task_queue_push_deferred();
    task_queue_cancel_deferred();
 
-   /* Detach the running list, in order. */
-   while ((task = task_queue_get(&tasks_running)))
-   {
-      if (tail)
-         tail->next = task;
-      else
-         queue      = task;
-      tail = task;
-   }
+   if (!tasks_running.front && !tasks_finished.front)
+      return;
 
-   if (task_handler_budget_usec)
+   /* Detach the entire pass. Handler pushes go to the next check. */
+   pass = tasks_running;
+   tasks_running.front = tasks_running.back = NULL;
+
+   /* The first due handler always runs. Only a second task can
+    * require an elapsed-time check on this detached pass. */
+   if (task_handler_budget_usec && pass.front != pass.back)
       started = cpu_features_get_time_usec();
 
-   for (task = queue; task; task = next)
+   while (pass.front)
    {
-      next = task->next;
-
-      /* Past the budget, the rest of the list waits for the next
-       * check. At least one due handler always runs, so a budget too
-       * small for any single handler still makes progress. */
-      if (   !over && n_ran && task_handler_budget_usec
+      /* Always run at least one due handler. Merge the untouched
+       * suffix after any new pushes on ties, before yielding tasks.
+       * With no pushes this just transfers the two queue pointers. */
+      if (   n_ran && task_handler_budget_usec
           && cpu_features_get_time_usec() - started >= task_handler_budget_usec)
-         over = true;
-
-      if (over)
       {
-         /* Unrun tasks stay at the front, so a busy queue rotates
-          * through them rather than starving the tail. */
-         task_queue_put(&tasks_running, task);
-         continue;
+         task_queue_merge_sorted(&tasks_running, &pass);
+         break;
       }
+      task = task_queue_get(&pass);
 
       if (!task->when || task->when < cpu_features_get_time_usec())
       {
@@ -687,23 +747,16 @@ static void retro_task_regular_gather(void)
       else
       {
          task_queue_push_progress(task);
-         task->next = NULL;
-         if (ran_tail)
-            ran_tail->next = task;
-         else
-            ran            = task;
-         ran_tail = task;
+         task_queue_put(&ran, task);
       }
    }
 
-   /* The tasks that ran go behind the ones that did not. */
-   for (task = ran; task; task = next)
-   {
-      next = task->next;
-      task_queue_put(&tasks_running, task);
-   }
+   /* A handler may have changed its deadline. Merge the sorted
+    * survivors after new pushes and unvisited tasks on ties. */
+   task_queue_merge_sorted(&tasks_running, &ran);
 
-   retro_task_internal_gather();
+   if (tasks_finished.front)
+      retro_task_internal_gather();
 }
 
 static void retro_task_regular_wait(retro_task_condition_fn_t cond, void* data)
@@ -1059,7 +1112,7 @@ static unsigned retro_task_threaded_due_main(retro_task_t *task,
 /* The running tasks gather() reports on after dropping running_lock;
  * main thread only, grown as needed and freed at deinit. */
 static retro_task_t **task_report    = NULL;
-static unsigned       task_report_cap = 0;
+static size_t         task_report_cap = 0;
 
 static void retro_task_threaded_gather(void)
 {
@@ -1088,17 +1141,22 @@ static void retro_task_threaded_gather(void)
       retro_time_t now     = 0;
       unsigned     due     = 0;
       unsigned     reports = 0;
-      unsigned     want    = (unsigned)retro_atomic_load_acquire_int(
-            &tasks_running_count) + 8;
+      size_t       want    = (size_t)retro_atomic_load_acquire_int(
+            &tasks_running_count);
       unsigned     i;
-      if (want > task_report_cap)
+      if (want > task_report_cap && want <= (size_t)-1 / sizeof(*task_report))
       {
-         retro_task_t **grown = (retro_task_t**)realloc(task_report,
-               want * sizeof(*grown));
+         retro_task_t **grown;
+         size_t cap = task_report_cap ? task_report_cap : 8;
+         if (task_report_cap && cap <= (size_t)-1 / sizeof(*grown) / 2)
+            cap *= 2;
+         if (cap < want)
+            cap = want;
+         grown = (retro_task_t**)realloc(task_report, cap * sizeof(*grown));
          if (grown)
          {
             task_report     = grown;
-            task_report_cap = want;
+            task_report_cap = cap;
          }
       }
       slock_lock(running_lock);
@@ -1149,10 +1207,15 @@ static void retro_task_threaded_gather(void)
        * thread for the whole span between 'finished' and 'fully
        * retired' */
       slock_lock(finished_lock);
-      while ((task = task_queue_get(&tasks_finished)))
-         task_queue_put(&tasks_retiring, task);
+      task_queue_merge_sorted(&tasks_retiring, &tasks_finished);
       retro_atomic_store_release_int(&tasks_finished_count, 0);
+      task = tasks_retiring.front;
       slock_unlock(finished_lock);
+      if (!task)
+      {
+         in_gather = false;
+         return;
+      }
 
       /* Retire outside the lock (callbacks may push tasks, taking
        * running_lock; see the deadlock note above), pruning each
@@ -1163,8 +1226,9 @@ static void retro_task_threaded_gather(void)
       unsigned     done    = 0;
       retro_time_t started = (task_retire_budget_usec)
          ? cpu_features_get_time_usec() : 0;
-      for (;;)
+      while (task)
       {
+         retro_task_t *retired = task;
          if (!task_retire_budget_allows(done, started))
          {
             /* Leftovers: keep the early-out at the top of this
@@ -1173,27 +1237,23 @@ static void retro_task_threaded_gather(void)
             break;
          }
 
-         slock_lock(finished_lock);
-         task = tasks_retiring.front;
-         slock_unlock(finished_lock);
-
-         if (!task)
-            break;
-
          /* Callback first, while the task is still findable: it may
           * push follow-up tasks (taking running_lock), so it cannot
           * run under finished_lock. */
          retro_task_internal_retire_callback(task);
 
          slock_lock(finished_lock);
-         task_queue_remove(&tasks_retiring, task);
+         task_queue_remove(&tasks_retiring, retired);
+         /* Only this gather removes tasks. Take the next head under
+          * the same lock instead of reacquiring it each iteration. */
+         task = tasks_retiring.front;
          slock_unlock(finished_lock);
 
          /* Only now is the task unreachable from find(), so this is
           * the first point at which releasing task->state is safe. */
-         retro_task_internal_retire_cleanup(task);
+         retro_task_internal_retire_cleanup(retired);
 
-         free(task);
+         free(retired);
          done++;
       }
       }
@@ -1450,7 +1510,7 @@ static void retro_task_threaded_run_main(unsigned due)
       return;
    in_run_main = true;
 
-   if (task_handler_budget_usec)
+   if (task_handler_budget_usec && due > 1)
       started = cpu_features_get_time_usec();
 
    while (due--)
@@ -1965,7 +2025,10 @@ static retro_atomic_int_t task_ep_epoch      = RETRO_ATOMIC_INT_INITIALIZER(0);
 static retro_atomic_int_t task_ep_readers[2] = {
    RETRO_ATOMIC_INT_INITIALIZER(0), RETRO_ATOMIC_INT_INITIALIZER(0) };
 /* Unlinked while a reader may still hold them; the checking thread's. */
-static retro_task_t *task_ep_limbo[2]        = { NULL, NULL };
+static task_queue_t task_ep_limbo[2];
+/* Eligible batches in grace-period order, separate from both epochs so
+ * spreading expensive cleanup across frames never holds back readers. */
+static task_queue_t task_ep_ready;
 
 static int task_ep_enter(void)
 {
@@ -2050,19 +2113,22 @@ static void task_ep_retire(retro_task_t *task)
       return;
    }
    {
-      int e                = retro_atomic_load_relaxed_int(&task_ep_epoch);
-      task->next           = task_ep_limbo[e & 1];
-      task_ep_limbo[e & 1] = task;
+      int e = retro_atomic_load_relaxed_int(&task_ep_epoch);
+      task_queue_t *batch = &task_ep_limbo[e & 1];
+      if (!batch->front)
+         batch->back = task;
+      task->next   = batch->front;
+      batch->front = task;
    }
 }
 
-/* Frees what the readers of the last epoch have let go of, and opens
- * the next one.  Checking thread only. */
-static void task_ep_reclaim(void)
+/* Checking thread only. Move the entire eligible batch in constant
+ * time, retaining the existing order within each epoch. */
+static void task_ep_advance(void)
 {
    int e   = retro_atomic_load_relaxed_int(&task_ep_epoch);
    int old = (e + 1) & 1;
-   retro_task_t *task;
+   task_queue_t *batch = &task_ep_limbo[old];
    if (retro_atomic_load_acquire_ptr(&task_str_retired))
    {
       struct task_str_node *node = (struct task_str_node*)
@@ -2075,22 +2141,41 @@ static void task_ep_reclaim(void)
          node                = next;
       }
    }
-   if (     !task_ep_limbo[0]    && !task_ep_limbo[1]
+   if (     !task_ep_limbo[0].front && !task_ep_limbo[1].front
          && !task_str_limbo[0]   && !task_str_limbo[1])
       return;
    if (retro_atomic_load_seq_cst_int(&task_ep_readers[old]))
       return;
-   task               = task_ep_limbo[old];
-   task_ep_limbo[old] = NULL;
-   while (task)
+   if (batch->front)
    {
-      retro_task_t *next = task->next;
-      task_retired_free(task);
-      task = next;
+      if (task_ep_ready.front)
+         task_ep_ready.back->next = batch->front;
+      else
+         task_ep_ready.front = batch->front;
+      task_ep_ready.back = batch->back;
+      batch->front = batch->back = NULL;
    }
    task_str_free_list(task_str_limbo[old]);
    task_str_limbo[old] = NULL;
    retro_atomic_fetch_add_seq_cst_int(&task_ep_epoch, 1);
+}
+
+/* A frame gets a separate retirement allowance for deferred cleanup.
+ * Blocking waits and shutdown drain eligible tasks in full. */
+static void task_ep_drain(bool bounded)
+{
+   unsigned done = 0;
+   retro_time_t started = bounded && task_retire_budget_usec
+         ? cpu_features_get_time_usec() : 0;
+   while (task_ep_ready.front
+         && (!bounded || task_retire_budget_allows(done, started)))
+   {
+      retro_task_t *task = task_queue_get(&task_ep_ready);
+      if (!task_ep_ready.front)
+         task_ep_ready.back = NULL;
+      task_retired_free(task);
+      done++;
+   }
 }
 
 /* --- the live list --- */
@@ -2102,6 +2187,7 @@ static retro_atomic_ptr_t task_live;
 static void task_live_insert(retro_task_t *task)
 {
    void *head;
+   task->live_prev = NULL;
    retro_atomic_store_relaxed_int(&task->qstate, TASK_Q_LIVE);
    do
    {
@@ -2110,17 +2196,32 @@ static void task_live_insert(retro_task_t *task)
    } while (!retro_atomic_cas_ptr(&task_live, head, task));
 }
 
-/* Checking thread only: pushes only ever change the head. */
+/* Pushes only prepend, so an established predecessor stays valid until
+ * this thread removes it. Cache the links crossed by a search: retiring
+ * a batch oldest first then walks the list once. Readers only follow
+ * live_next, which must stay intact on an unlinked task. */
 static void task_live_unlink(retro_task_t *task)
 {
-   retro_task_t *prev;
-   if (retro_atomic_cas_ptr(&task_live, task, TASK_LIVE_NEXT(task)))
-      return;
-   prev = (retro_task_t*)retro_atomic_load_acquire_ptr(&task_live);
-   while (prev && TASK_LIVE_NEXT(prev) != task)
-      prev = TASK_LIVE_NEXT(prev);
+   retro_task_t *prev = task->live_prev;
+   retro_task_t *next = TASK_LIVE_NEXT(task);
+   if (!prev && !retro_atomic_cas_ptr(&task_live, task, next))
+   {
+      retro_task_t *cur = (retro_task_t*)
+         retro_atomic_load_acquire_ptr(&task_live);
+      while (cur && cur != task)
+      {
+         if (prev)
+            cur->live_prev = prev;
+         prev = cur;
+         cur  = TASK_LIVE_NEXT(cur);
+      }
+      if (!cur)
+         return;
+   }
    if (prev)
-      retro_atomic_store_release_ptr(&prev->live_next, TASK_LIVE_NEXT(task));
+      retro_atomic_store_release_ptr(&prev->live_next, next);
+   if (next)
+      next->live_prev = prev;
 }
 
 /* --- lock-free stacks, linked through task->next --- */
@@ -2134,14 +2235,18 @@ static void task_stack_push(retro_atomic_ptr_t *stack, retro_task_t *task)
    } while (!retro_atomic_cas_ptr(stack, head, task));
 }
 
+static retro_task_t *task_stack_detach(retro_atomic_ptr_t *stack)
+{
+   if (!retro_atomic_load_acquire_ptr(stack))
+      return NULL;
+   return (retro_task_t*)retro_atomic_exchange_ptr(stack, NULL);
+}
+
 /* The whole stack, oldest first. */
 static retro_task_t *task_stack_take(retro_atomic_ptr_t *stack)
 {
-   retro_task_t *task;
+   retro_task_t *task = task_stack_detach(stack);
    retro_task_t *fifo = NULL;
-   if (!retro_atomic_load_acquire_ptr(stack))
-      return NULL;
-   task = (retro_task_t*)retro_atomic_exchange_ptr(stack, NULL);
    while (task)
    {
       retro_task_t *next = task->next;
@@ -2310,16 +2415,25 @@ static retro_task_t      *task_timed     = NULL;
 #ifndef HAVE_GCD
 static retro_atomic_int_t task_timer_token = RETRO_ATOMIC_INT_INITIALIZER(0);
 #endif
-/* Bumped by every wake; a keeper or the checking thread that sees it
- * move looks for woken tasks among those it holds. */
-static retro_atomic_int_t task_timer_wakes = RETRO_ATOMIC_INT_INITIALIZER(0);
-static int                task_keeper_wakes_seen = 0;
+/* A task's main-thread flag is fixed before publication. Only its
+ * timer list needs a wake scan. Each consumer owns its seen value. */
+struct task_timer_wakes
+{
+   retro_atomic_int_t sequence;
+   int seen;
+};
+
+static struct task_timer_wakes task_keeper_wakes =
+   { RETRO_ATOMIC_INT_INITIALIZER(0), 0 };
+static struct task_timer_wakes task_main_wakes =
+   { RETRO_ATOMIC_INT_INITIALIZER(0), 0 };
 
 /* The checking thread's: main-thread tasks due, main-thread tasks
  * waiting, and finished tasks to retire, each in order. */
 static task_queue_t       task_main_ready = {NULL, NULL};
 static retro_task_t      *task_main_timed = NULL;
-static int                task_main_wakes_seen = 0;
+/* Checking thread only, valid within one handler pass. */
+static retro_task_t      *task_main_inserted = NULL;
 static task_queue_t       task_retire     = {NULL, NULL};
 
 /* Tasks waiting on a 'when' their pusher set rather than a park:
@@ -2408,12 +2522,13 @@ static void task_place(retro_task_t *task)
 /* Moves what has come in into @list, and from it whatever is due or
  * woken, counting those in @released; returns the earliest 'when'
  * left, or 0. */
-static retro_time_t task_timers_run(retro_atomic_ptr_t *inbox,
-      retro_task_t **list, int *wakes_seen, unsigned *released)
+static retro_time_t task_timers_run(retro_task_t *task,
+      retro_task_t **list, struct task_timer_wakes *wakes, unsigned *released)
 {
    retro_time_t  now  = 0;
-   retro_task_t *task = task_stack_take(inbox);
-   int wakes          = retro_atomic_load_acquire_int(&task_timer_wakes);
+   retro_task_t *prev = NULL;
+   retro_task_t **immediate = list;
+   int sequence       = retro_atomic_load_acquire_int(&wakes->sequence);
 
    while (task)
    {
@@ -2423,15 +2538,33 @@ static retro_time_t task_timers_run(retro_atomic_ptr_t *inbox,
          task_release(task);
          (*released)++;
       }
+      else if (!task->when)
+      {
+         /* Immediate arrivals share a deadline. Keep their place
+          * separately so alternating them with timed tasks does not
+          * restart either search at the head. Nothing is removed
+          * from this list until the inbox pass ends. */
+         task_timed_insert(immediate, task);
+         immediate = &task->next;
+      }
       else
-         task_timed_insert(list, task);
+      {
+         /* Only this consumer changes the timed list. For increasing
+          * or equal deadlines continue the search past the previous
+          * insertion, keeping older tasks first on ties. A woken task
+          * goes straight to the ready queue and is never retained. */
+         retro_task_t **start = prev && prev->when <= task->when
+               ? &prev->next : list;
+         task_timed_insert(start, task);
+         prev = task;
+      }
       task = next;
    }
 
-   if (wakes != *wakes_seen)
+   if (sequence != wakes->seen)
    {
       retro_task_t **link = list;
-      *wakes_seen = wakes;
+      wakes->seen = sequence;
       while (*link)
       {
          task = *link;
@@ -2461,18 +2594,66 @@ static retro_time_t task_timers_run(retro_atomic_ptr_t *inbox,
    return 0;
 }
 
+/* Only the checking thread consumes this inbox. With no older timers,
+ * an immediate batch can join the ready queue as a whole. A wake has
+ * priority over ordinary arrivals, so leave mixed batches to the
+ * timer pass with their original FIFO order intact. */
+static void task_main_timers_run(void)
+{
+   retro_task_t *task = task_stack_detach(&task_main_inbox);
+   task_queue_t batch;
+   bool immediate = !task_main_timed;
+   unsigned released = 0;
+
+   /* A handler may gather recursively. A wake or expiry below can
+    * take the outer pass's last insertion off the timed list. */
+   task_main_inserted = NULL;
+
+   /* Check eligibility while restoring FIFO order. Both push and
+    * runner handoff clear parked before publishing to this inbox. */
+   batch.front = NULL;
+   batch.back  = task;
+   while (task)
+   {
+      retro_task_t *next = task->next;
+      if (immediate && (task->when
+            || retro_atomic_load_acquire_int(&task->wake)))
+         immediate = false;
+      task->next  = batch.front;
+      batch.front = task;
+      task        = next;
+   }
+   if (immediate)
+      task_queue_merge_sorted(&task_main_ready, &batch);
+   else
+      task_timers_run(batch.front, &task_main_timed, &task_main_wakes, &released);
+}
+
+/* Publish the wake flags before telling each affected timer consumer
+ * to scan its list. One notification also covers all completion waiters. */
+static void task_notify_wakes(bool main_thread, bool worker)
+{
+   if (main_thread)
+      retro_atomic_fetch_add_seq_cst_int(&task_main_wakes.sequence, 1);
+   if (worker)
+   {
+      retro_atomic_fetch_add_seq_cst_int(&task_keeper_wakes.sequence, 1);
+#ifdef HAVE_GCD
+      task_gcd_poke_keeper();
+#else
+      retro_eventcount_notify(&task_work_ec);
+#endif
+   }
+   retro_eventcount_notify(&task_done_ec);
+}
+
 /* Makes @task due now, whether it is parked, waiting for its start or
  * in its handler, from any thread. */
 static void task_wake_task(retro_task_t *task)
 {
+   bool main_thread = task_is_main_thread_task(task);
    retro_atomic_store_release_int(&task->wake, 1);
-   retro_atomic_fetch_add_seq_cst_int(&task_timer_wakes, 1);
-#ifdef HAVE_GCD
-   task_gcd_poke_keeper();
-#else
-   retro_eventcount_notify(&task_work_ec);
-#endif
-   retro_eventcount_notify(&task_done_ec);
+   task_notify_wakes(main_thread, !main_thread);
 }
 
 /* --- push, wake, cancel, reset, find, retrieve --- */
@@ -2558,18 +2739,32 @@ static bool retro_task_threaded_cancel_ident(uint32_t ident)
    return task_live_each(false, task_match_cancel_ident, &ident);
 }
 
+struct task_cancel_wakes
+{
+   bool main_thread;
+   bool worker;
+};
+
 static bool task_match_reset(retro_task_t *task, void *data)
 {
-   (void)data;
+   struct task_cancel_wakes *wakes = (struct task_cancel_wakes*)data;
    task_flags_set(task, RETRO_TASK_FLG_CANCELLED);
-   task_wake_task(task);
+   retro_atomic_store_release_int(&task->wake, 1);
+   if (task_is_main_thread_task(task))
+      wakes->main_thread = true;
+   else
+      wakes->worker = true;
    return false;
 }
 
-/* Every task is cancelled and due now. */
+/* Every task is cancelled and due now. Keep only the destinations
+ * across the epoch boundary, never a pointer to a visited task. */
 static void retro_task_threaded_reset(void)
 {
-   task_live_each(false, task_match_reset, NULL);
+   struct task_cancel_wakes wakes = {false, false};
+   task_live_each(false, task_match_reset, &wakes);
+   if (wakes.main_thread || wakes.worker)
+      task_notify_wakes(wakes.main_thread, wakes.worker);
 }
 
 struct task_find_args
@@ -2669,11 +2864,23 @@ static void retro_task_threaded_settle(retro_task_t *task)
       task->when   = cpu_features_get_time_usec() + task->park;
       task->parked = true;
    }
+   else if (task->when) /* its handler's own start time */
+      retro_atomic_fetch_add_int(&tasks_scheduled_count, 1);
    task->park = 0;
    task_place(task);
 }
 
 /* --- the checking thread's main-thread tasks --- */
+/* Equal or increasing deadlines can resume at the previous insertion.
+ * A nested timer pass invalidates that position before removing tasks. */
+static void task_main_reschedule(retro_task_t *task)
+{
+   retro_task_t *prev = task_main_inserted;
+   task_timed_insert(prev && prev->when <= task->when
+         ? &prev->next : &task_main_timed, task);
+   task_main_inserted = task;
+}
+
 /* Runs each main-thread task due at the start of the pass once,
  * within the handler budget; unfinished ones go back behind it. */
 static void retro_task_threaded_run_main(void)
@@ -2685,16 +2892,18 @@ static void retro_task_threaded_run_main(void)
    retro_time_t started = 0;
    unsigned     n_ran   = 0;
    retro_task_t *pass;
+   retro_task_t *tail;
 
    if (in_run_main || !task_main_ready.front)
       return;
    in_run_main = true;
 
    pass                  = task_main_ready.front;
+   tail                  = task_main_ready.back;
    task_main_ready.front = NULL;
    task_main_ready.back  = NULL;
 
-   if (task_handler_budget_usec)
+   if (task_handler_budget_usec && pass != tail)
       started = cpu_features_get_time_usec();
 
    while (pass)
@@ -2704,14 +2913,13 @@ static void retro_task_threaded_run_main(void)
       if (   n_ran && task_handler_budget_usec
           && cpu_features_get_time_usec() - started >= task_handler_budget_usec)
       {
-         /* The rest go first next time. */
-         retro_task_t *rest = pass;
-         while (rest)
-         {
-            retro_task_t *next = rest->next;
-            task_queue_put(&task_main_ready, rest);
-            rest = next;
-         }
+         /* The untouched suffix still ends at the original tail.
+          * Put it before handlers that yielded and tasks made ready
+          * by a nested gather. All ready tasks have when == 0. */
+         tail->next = task_main_ready.front;
+         if (!task_main_ready.front)
+            task_main_ready.back = tail;
+         task_main_ready.front = pass;
          break;
       }
       pass = task->next;
@@ -2740,7 +2948,13 @@ static void retro_task_threaded_run_main(void)
             task->when   = cpu_features_get_time_usec() + task->park;
             task->parked = true;
             task->park   = 0;
-            task_timed_insert(&task_main_timed, task);
+            task_main_reschedule(task);
+         }
+         else if (task->when)
+         {
+            task->park = 0;
+            retro_atomic_fetch_add_int(&tasks_scheduled_count, 1);
+            task_main_reschedule(task);
          }
          else
          {
@@ -2750,40 +2964,159 @@ static void retro_task_threaded_run_main(void)
       }
    }
 
+   task_main_inserted = NULL;
    in_run_main = false;
+}
+
+/* Order only the detached batch, then walk any retirement backlog
+ * once. The set bits of n mark sorted runs of 1, 2, 4, ... groups.
+ * Merge older runs on the left so equal times stay in finish order.
+ * Each group costs at least one of the int-counted finishes, so one
+ * slot per unsigned bit suffices. No recursion or heap storage. */
+#define TASK_FINISH_GROUP 8
+/* Keep the run array off the ordinary gather stack. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
+static task_queue_t task_sort_finished(task_queue_t batch)
+{
+   task_queue_t runs[sizeof(unsigned) * CHAR_BIT];
+   unsigned n = 0;
+   unsigned i;
+   while (batch.front)
+   {
+      task_queue_t run = { NULL, NULL };
+      unsigned j;
+      /* Limit insertion walks to short groups. Keep extending a run
+       * while each new item fits directly at either end. */
+      for (j = 0; j < TASK_FINISH_GROUP && batch.front; j++)
+         task_queue_put(&run, task_queue_get(&batch));
+      while (batch.front && (batch.front->when < run.front->when
+            || batch.front->when >= run.back->when))
+         task_queue_put(&run, task_queue_get(&batch));
+
+      for (i = 0; n & (1u << i); i++)
+      {
+         task_queue_merge_sorted(&runs[i], &run);
+         run = runs[i];
+      }
+      runs[i] = run;
+      n++;
+   }
+   /* The lowest occupied slot holds the newest run. */
+   for (i = 0; n; n >>= 1, i++)
+      if (n & 1)
+      {
+         task_queue_merge_sorted(&runs[i], &batch);
+         batch = runs[i];
+      }
+   return batch;
+}
+
+/* Reverse and count in one pass. A worker can already have counted a
+ * finish it has not pushed yet, so subtract only the detached batch. */
+static void task_collect_finished(void)
+{
+   retro_task_t *task = task_stack_detach(&task_finished_stack);
+   int count = 1;
+   if (!task)
+      return;
+   if (!task->next)
+      task_queue_put(&task_retire, task);
+   else
+   {
+      task_queue_t batch;
+      bool sorted = true;
+      batch.back  = task;
+      batch.front = task;
+      task        = task->next;
+      batch.back->next = NULL;
+      do
+      {
+         retro_task_t *next = task->next;
+         if (task->when > batch.front->when)
+            sorted = false;
+         task->next  = batch.front;
+         batch.front = task;
+         task        = next;
+         count++;
+      } while (task);
+      if (!sorted && count <= TASK_FINISH_GROUP && !task_retire.front)
+      {
+         while ((task = task_queue_get(&batch)))
+            task_queue_put(&task_retire, task);
+      }
+      else
+      {
+         if (!sorted)
+            batch = task_sort_finished(batch);
+         task_queue_merge_sorted(&task_retire, &batch);
+      }
+   }
+   retro_atomic_fetch_sub_int(&tasks_finished_count, count);
 }
 
 /* --- the gather --- */
 static void retro_task_threaded_gather(void)
 {
+   int running;
+
    task_queue_push_deferred();
    task_queue_cancel_deferred();
    if (retro_atomic_load_acquire_ptr(&task_orphans))
       task_orphans_reclaim();
-   task_ep_reclaim();
+   task_ep_advance();
+   if (task_ep_ready.front)
+      task_ep_drain(true);
 
    /* Nothing running and nothing finished, as on nearly every frame. */
-   if (   !retro_atomic_load_acquire_int(&tasks_running_count)
+   running = retro_atomic_load_acquire_int(&tasks_running_count);
+   if (   !running
        && !retro_atomic_load_acquire_int(&tasks_finished_count)
        && !task_retire.front)
       return;
 
    retro_atomic_fetch_add_int(&task_gather_seq, 1);
 
+   /* A retirement backlog stays on the live list for finders. When
+    * no handlers remain, skip walking it on every budgeted check.
+    * Retirement itself publishes each final progress update. */
+   if (running)
    {
       retro_task_t *task = (retro_task_t*)
          retro_atomic_load_acquire_ptr(&task_live);
       for (; task; task = TASK_LIVE_NEXT(task))
          if (retro_atomic_load_acquire_int(&task->qstate) == TASK_Q_LIVE)
-            task_queue_push_progress(task);
+         {
+            int flg = retro_atomic_load_acquire_int(&task->flags);
+            /* Skip the 1 KiB formatting frame for live tasks without
+             * text. A non-null title is only a hint here. The reporter
+             * reloads it under the reader epoch. Finished tasks still
+             * need the frontend notification even without a title. */
+            if (!(flg & RETRO_TASK_FLG_FINISHED))
+            {
+               if (flg & RETRO_TASK_FLG_MUTE)
+                  continue;
+               if (!impl_current->msg_push || !TASK_SHOWN(task, title_shown))
+               {
+                  if (task->progress_cb)
+                     task->progress_cb(task);
+                  continue;
+               }
+            }
+            task_queue_report_progress(task, flg);
+         }
    }
 
-   {
-      unsigned released = 0;
-      task_timers_run(&task_main_inbox, &task_main_timed,
-            &task_main_wakes_seen, &released);
-   }
+   task_main_timers_run();
    retro_task_threaded_run_main();
+
+   /* Main-thread handlers can finish during this check. Test after
+    * their pass, before starting the retirement clock. */
+   if (!task_retire.front && !retro_atomic_load_acquire_ptr(&task_finished_stack))
+      return;
 
    {
       /* Task callbacks can re-enter this function; the nested call
@@ -2798,18 +3131,14 @@ static void retro_task_threaded_gather(void)
          return;
       in_gather = true;
 
-      task = task_stack_take(&task_finished_stack);
-      while (task)
-      {
-         retro_task_t *next = task->next;
-         task_queue_put(&task_retire, task);
-         retro_atomic_fetch_sub_int(&tasks_finished_count, 1);
-         task = next;
-      }
+      task_collect_finished();
 
       while (task_retire.front)
       {
-         if (!task_retire_budget_allows(done, started))
+         /* While catching up, admit at most one more retirement per
+          * check. Cleanup always releases at least one, too. */
+         if ((done && task_ep_ready.front)
+               || !task_retire_budget_allows(done, started))
             break;
          task = task_queue_get(&task_retire);
          if (!task_retire.front)
@@ -2848,6 +3177,8 @@ static void retro_task_threaded_wait(retro_task_condition_fn_t cond, void* data)
    do
    {
       retro_task_threaded_gather();
+      if (task_ep_ready.front)
+         task_ep_drain(false);
 
       if ((wait = task_threaded_busy()))
       {
@@ -2928,8 +3259,8 @@ static void threaded_worker(void *userdata)
       if (keeper)
       {
          unsigned released = 0;
-         next = task_timers_run(&task_timed_inbox, &task_timed,
-               &task_keeper_wakes_seen, &released);
+         next = task_timers_run(task_stack_take(&task_timed_inbox),
+               &task_timed, &task_keeper_wakes, &released);
          /* The one worker may be waiting for a plain task. */
          if (released)
             retro_eventcount_notify(&task_work_ec);
@@ -2942,8 +3273,8 @@ static void threaded_worker(void *userdata)
                || task_worker_has_work(self)
                || (keeper
                   && (retro_atomic_load_acquire_ptr(&task_timed_inbox)
-                     ||    retro_atomic_load_acquire_int(&task_timer_wakes)
-                        != task_keeper_wakes_seen))
+                     ||    retro_atomic_load_acquire_int(&task_keeper_wakes.sequence)
+                        != task_keeper_wakes.seen))
                || (!keeper
                   && !retro_atomic_load_acquire_int(&task_timer_token)))
             retro_eventcount_cancel_wait(&task_work_ec);
@@ -3125,6 +3456,7 @@ static void retro_task_threaded_give_lists(void)
       TASK_GIVE(task);
    }
    task_main_timed = NULL;
+   task_main_inserted = NULL;
    for (task = task_stack_take(&task_main_inbox); task; task = list)
    {
       list = task->next;
@@ -3374,8 +3706,9 @@ static void retro_task_threaded_deinit(void)
    retro_task_threaded_give_lists();
    task_orphans_reclaim();
    /* Both epochs' worth, with no finder left inside. */
-   task_ep_reclaim();
-   task_ep_reclaim();
+   task_ep_advance();
+   task_ep_advance();
+   task_ep_drain(false);
    task_lf_structures_free();
    if (retro_atomic_fetch_sub_int(&gen->refs, 1) == 1)
       free(gen);
@@ -3548,8 +3881,8 @@ static void task_gcd_keep(void *data)
       retro_time_t    next;
       dispatch_time_t start    = DISPATCH_TIME_FOREVER;
 
-      if ((next = task_timers_run(&task_timed_inbox, &task_timed,
-               &task_keeper_wakes_seen, &released)))
+      if ((next = task_timers_run(task_stack_take(&task_timed_inbox),
+               &task_timed, &task_keeper_wakes, &released)))
       {
          retro_time_t delay = next - 500 - cpu_features_get_time_usec();
          start              = DISPATCH_TIME_NOW;
@@ -3713,8 +4046,9 @@ static void retro_task_threaded_deinit(void)
    retro_task_threaded_give_lists();
    task_orphans_reclaim();
    /* Both epochs' worth, with no finder left inside. */
-   task_ep_reclaim();
-   task_ep_reclaim();
+   task_ep_advance();
+   task_ep_advance();
+   task_ep_drain(false);
    task_lf_structures_free();
    task_gcd = NULL;
    task_gcd_unref(g);
@@ -4232,11 +4566,78 @@ static bool task_queue_cancel_ident_now(uint32_t ident)
 }
 
 #ifdef TASK_PUSH_DEFER
+#ifdef TASK_QUEUE_LF
+/* Fold four nibbles to spread strided IDs across the primary slots.
+ * On collision, use the larger overflow pool directly. Only
+ * attempt one reservation; contention falls back to malloc.
+ * A producer owns its slot until publication, then the consumer owns
+ * it through its last read. A switch must not reset these flags. */
+#define TASK_CANCEL_SLOTS 16
+#define TASK_CANCEL_OVERFLOW 64
+#define TASK_CANCEL_PROBES 5
+static struct task_cancel_node task_cancel_inline[TASK_CANCEL_SLOTS + TASK_CANCEL_OVERFLOW];
+#if defined(__LP64__) || defined(_WIN64)
+#define TASK_CANCEL_BUSY(i) (&task_cancel_inline[i].busy)
+#else
+static retro_atomic_int_t task_cancel_busy[TASK_CANCEL_SLOTS + TASK_CANCEL_OVERFLOW];
+#define TASK_CANCEL_BUSY(i) (&task_cancel_busy[i])
+#endif
+
+static void task_cancel_free(struct task_cancel_node *node)
+{
+   /* A detached node is either a whole slot or a heap allocation.
+    * Test the unsigned byte offset once instead of replaying the
+    * producer's probes. Do not touch the slot after releasing it. */
+   uintptr_t offset = (uintptr_t)node - (uintptr_t)task_cancel_inline;
+   if (offset >= sizeof(task_cancel_inline))
+   {
+      free(node);
+      return;
+   }
+#if defined(__LP64__) || defined(_WIN64)
+   retro_atomic_store_release_int(&node->busy, 0);
+#else
+   retro_atomic_store_release_int(TASK_CANCEL_BUSY(offset / sizeof(*node)), 0);
+#endif
+}
+#else
+#define task_cancel_free(node) free(node)
+#endif
+
 static bool task_queue_defer_cancel(uint32_t ident)
 {
-   void                    *head;
-   struct task_cancel_node *node = (struct task_cancel_node*)
-      malloc(sizeof(*node));
+   void *head;
+   struct task_cancel_node *node;
+#ifdef TASK_QUEUE_LF
+   /* Keep IDs 1 through 16 in distinct slots. Zero wraps unsigned. */
+   uint32_t key = ident - 1u;
+   uint32_t folded = key ^ (key >> 8);
+   unsigned i = (folded ^ (folded >> 4)) % TASK_CANCEL_SLOTS;
+   bool available = !retro_atomic_load_relaxed_int(TASK_CANCEL_BUSY(i));
+   if (!available)
+   {
+      /* Fold the upper half before selecting the six-bit slot index.
+       * An odd step visits distinct slots in the power-of-two
+       * pool. IDs sharing a first probe need not compete for
+       * the same four fallback slots. */
+      uint32_t mixed = ident ^ (ident >> 16);
+      uint32_t base = mixed ^ (mixed >> 6) ^ (mixed >> 12);
+      uint32_t step = ident | 1u;
+      unsigned probe;
+      for (probe = 0; probe < TASK_CANCEL_PROBES; probe++)
+      {
+         i = TASK_CANCEL_SLOTS + (base % TASK_CANCEL_OVERFLOW);
+         available = !retro_atomic_load_relaxed_int(TASK_CANCEL_BUSY(i));
+         if (available)
+            break;
+         base += step;
+      }
+   }
+   if (available && retro_atomic_cas_int(TASK_CANCEL_BUSY(i), 0, 1))
+      node = &task_cancel_inline[i];
+   else
+#endif
+      node = (struct task_cancel_node*)malloc(sizeof(*node));
 
    if (!node)
       return false;
@@ -4247,6 +4648,144 @@ static bool task_queue_defer_cancel(uint32_t ident)
       node->next = (struct task_cancel_node*)head;
    } while (!retro_atomic_cas_ptr(&task_cancels, head, node));
    return true;
+}
+#endif
+
+#ifdef TASK_QUEUE_LF
+/* Reuse the detached nodes as chains. Only the checking thread owns
+ * them, and no task pointer has to survive the live-list epoch. */
+#define TASK_CANCEL_BUCKET_BITS 6
+#define TASK_CANCEL_BUCKETS (1u << TASK_CANCEL_BUCKET_BITS)
+#define TASK_CANCEL_ASCENDING  1
+#define TASK_CANCEL_DESCENDING 2
+#define TASK_CANCEL_MIXED      (TASK_CANCEL_ASCENDING | TASK_CANCEL_DESCENDING)
+struct task_cancel_batch
+{
+   struct task_cancel_node *bucket[TASK_CANCEL_BUCKETS];
+   struct task_cancel_node *done;
+   struct task_cancel_wakes wakes;
+   unsigned order;
+   size_t pending;
+};
+
+/* Take the high bits of a 32-bit Fibonacci hash. The low bits alone
+ * put requests spaced 64 IDs apart into one chain. */
+static INLINE unsigned task_cancel_bucket(uint32_t ident)
+{
+   return (uint32_t)(ident * 0x9e3779b9u) >> (32 - TASK_CANCEL_BUCKET_BITS);
+}
+
+static INLINE void task_cancel_consume(struct task_cancel_batch *batch,
+      struct task_cancel_node **link, struct task_cancel_node *node)
+{
+   *link = node->next;
+   node->next = batch->done;
+   batch->done = node;
+   batch->pending--;
+}
+
+static INLINE bool task_cancel_take(struct task_cancel_batch *batch, uint32_t ident)
+{
+   struct task_cancel_node **link = &batch->bucket[task_cancel_bucket(ident)];
+   struct task_cancel_node *node = *link;
+   if (batch->order == TASK_CANCEL_MIXED)
+   {
+      /* Consume every duplicate without testing direction on each miss. */
+      bool found = false;
+      while (node)
+      {
+         struct task_cancel_node *next = node->next;
+         if (node->ident == ident)
+         {
+            task_cancel_consume(batch, link, node);
+            found = true;
+         }
+         else
+            link = &node->next;
+         node = next;
+      }
+      return found;
+   }
+
+   /* A strictly ordered chain can match once at most. */
+   while (node)
+   {
+      if (node->ident == ident)
+      {
+         task_cancel_consume(batch, link, node);
+         return true;
+      }
+      if ((node->ident < ident) == (batch->order == TASK_CANCEL_DESCENDING))
+         break;
+      link = &node->next;
+      node = *link;
+   }
+   return false;
+}
+
+static bool task_cancel_visit(retro_task_t *task, void *data)
+{
+   struct task_cancel_batch *batch = (struct task_cancel_batch*)data;
+   if (task_cancel_take(batch, task->ident))
+      task_match_reset(task, &batch->wakes);
+   return !batch->pending;
+}
+
+static void task_cancel_many(struct task_cancel_node *node)
+{
+   struct task_cancel_batch batch;
+   retro_task_t *task;
+   unsigned i;
+   memset(&batch, 0, sizeof(batch));
+   while (node)
+   {
+      struct task_cancel_node *next = node->next;
+      i = task_cancel_bucket(node->ident);
+      /* Only collisions contribute a direction. A tie sets both bits,
+       * so duplicates and mixed chains always get a full scan. */
+      if (batch.bucket[i])
+      {
+         if (node->ident <= batch.bucket[i]->ident)
+            batch.order |= TASK_CANCEL_ASCENDING;
+         if (node->ident >= batch.bucket[i]->ident)
+            batch.order |= TASK_CANCEL_DESCENDING;
+      }
+      node->next = batch.bucket[i];
+      batch.bucket[i] = node;
+      batch.pending++;
+      node = next;
+   }
+   if (impl_current == &impl_threaded)
+   {
+      task_live_each(false, task_cancel_visit, &batch);
+      if (batch.wakes.main_thread || batch.wakes.worker)
+         task_notify_wakes(batch.wakes.main_thread, batch.wakes.worker);
+   }
+   else
+      for (task = tasks_running.front; task && batch.pending; task = task->next)
+         if (task_cancel_take(&batch, task->ident))
+            task_flags_set(task, RETRO_TASK_FLG_CANCELLED);
+
+   /* As with a single cancel, check pushes held across a switch last. */
+   if (batch.pending)
+      for (task = (retro_task_t*)retro_atomic_load_acquire_ptr(&task_deferred);
+            task && batch.pending; task = task->next)
+         if (task_cancel_take(&batch, task->ident))
+            task_flags_set(task, RETRO_TASK_FLG_CANCELLED);
+
+   /* Release the request nodes outside the reader epoch. */
+   while ((node = batch.done) != NULL)
+   {
+      batch.done = node->next;
+      task_cancel_free(node);
+   }
+   for (i = 0; batch.pending && i < TASK_CANCEL_BUCKETS; i++)
+      while ((node = batch.bucket[i]) != NULL)
+      {
+         batch.bucket[i] = node->next;
+         task_cancel_free(node);
+         batch.pending--;
+      }
 }
 #endif
 
@@ -4261,11 +4800,18 @@ static void task_queue_cancel_deferred(void)
       return;
    node = (struct task_cancel_node*)
       retro_atomic_exchange_ptr(&task_cancels, NULL);
+#ifdef TASK_QUEUE_LF
+   if (impl_current && node && node->next && node->next->next)
+   {
+      task_cancel_many(node);
+      return;
+   }
+#endif
    while (node)
    {
       struct task_cancel_node *next = node->next;
       task_queue_cancel_ident_now(node->ident);
-      free(node);
+      task_cancel_free(node);
       node = next;
    }
 #endif
@@ -4383,8 +4929,9 @@ bool task_get_progress_snapshot(const retro_task_t *task,
 
    retro_task_t *t = (retro_task_t*)task;
 
-   snapshot->title    = NULL;
-   snapshot->error    = NULL;
+   snapshot->title     = NULL;
+   snapshot->error     = NULL;
+   snapshot->title_len = 0;
    /* before the strings: see the header */
    snapshot->flags    = (uint8_t)retro_atomic_load_acquire_int(&t->flags);
    snapshot->progress = (int8_t)retro_atomic_load_acquire_int(&t->progress);
@@ -4403,7 +4950,10 @@ bool task_get_progress_snapshot(const retro_task_t *task,
    {
       len = strlen(title) + 1;
       if ((snapshot->title = (char*)malloc(len)))
+      {
          memcpy(snapshot->title, title, len);
+         snapshot->title_len = len > UINT16_MAX ? UINT16_MAX : (uint16_t)(len - 1);
+      }
       else
          success = false;
    }
@@ -4424,8 +4974,9 @@ bool task_get_progress_snapshot(const retro_task_t *task,
    {
       free(snapshot->title);
       free(snapshot->error);
-      snapshot->title = NULL;
-      snapshot->error = NULL;
+      snapshot->title     = NULL;
+      snapshot->error     = NULL;
+      snapshot->title_len = 0;
    }
    return success;
 }

@@ -23,7 +23,7 @@
 #include <formats/data_transfer.h>
 #include <streams/data_transfer_file.h>
 #include <formats/audio.h>
-#if defined(HAVE_RWEBM) && (defined(HAVE_RVORBIS) || defined(HAVE_ROPUS))
+#if defined(HAVE_RWEBM) && (defined(HAVE_RVORBIS) || defined(HAVE_ROPUS) || defined(HAVE_RDTS_DECODER))
 #include <formats/rwebm.h>
 #endif
 #include <formats/rwav.h>
@@ -495,6 +495,46 @@ static void task_audio_mixer_handle_upload_m4a(retro_task_t *task,
    task_audio_mixer_user_free(task, user_data);
 }
 
+#if defined(HAVE_RAAC) && defined(HAVE_RMP4)
+/* The full-load MOV path owns a complete, seekable buffer. Prepare
+ * the replacement voice before handing it to the mixer, as for FLAC. */
+static void task_audio_mixer_seek_movie(audio_mixer_stream_params_t *params,
+      struct audio_mixer_userdata *user)
+{
+   task_audio_mixer_viewer_t *v = &user->viewer;
+   unsigned rate = 0;
+   uint64_t frame;
+   audio_mixer_sound_t *sound;
+   void *decoder = audio_transfer_new(AUDIO_TYPE_AAC);
+   if (!decoder) goto fail;
+   audio_transfer_set_buffer_ptr(decoder, AUDIO_TYPE_AAC, params->buf, params->bufsize);
+   audio_transfer_set_output_rate(decoder, AUDIO_TYPE_AAC, v->seek_rate);
+   if (!audio_transfer_start(decoder, AUDIO_TYPE_AAC)
+         || !audio_transfer_info(decoder, AUDIO_TYPE_AAC, NULL, &rate, NULL)
+         || !rate) goto fail;
+   frame = (uint64_t)(v->seek_us / 1000000) * rate
+         + (uint64_t)(v->seek_us % 1000000) * rate / 1000000;
+   if (!audio_transfer_seek(decoder, AUDIO_TYPE_AAC, frame)) goto fail;
+   sound = audio_mixer_load_m4a_track_avail(params->buf, params->bufsize,
+         params->bufsize, -1);
+   if (!sound) goto fail;
+   audio_mixer_sound_set_data_owner(sound, params->buf_owner, params->buf_owner_free);
+   if (!audio_mixer_sound_set_prepared_transfer(sound, decoder, v->seek_rate, v->seek_s16))
+   {
+      audio_transfer_free(decoder, AUDIO_TYPE_AAC);
+      audio_mixer_destroy(sound);
+      return;
+   }
+   audio_mixer_sound_set_initial_paused(sound, true);
+   task_audio_mixer_add_prepared(params, user, sound);
+   return;
+
+fail:
+   if (decoder) audio_transfer_free(decoder, AUDIO_TYPE_AAC);
+   params->buf_owner_free(params->buf_owner);
+}
+#endif
+
 static void task_audio_mixer_handle_upload_m4a_and_play(retro_task_t *task,
       void *task_data,
       void *user_data, const char *err)
@@ -533,7 +573,12 @@ static void task_audio_mixer_handle_upload_m4a_and_play(retro_task_t *task,
    params.end_granule          = 0;
    params.basename             = (img->b.path && *img->b.path) ? (char*)path_basename_nocompression(img->b.path) : NULL;
 
-   task_audio_mixer_add_stream(&params, user);
+#if defined(HAVE_RAAC) && defined(HAVE_RMP4)
+   if (user->viewer.seek)
+      task_audio_mixer_seek_movie(&params, user);
+   else
+#endif
+      task_audio_mixer_add_stream(&params, user);
 
    if (img->b.path)
       free(img->b.path);
@@ -541,7 +586,7 @@ static void task_audio_mixer_handle_upload_m4a_and_play(retro_task_t *task,
    task_audio_mixer_user_free(task, user_data);
 }
 
-static void task_audio_mixer_handle_upload_ac3(retro_task_t *task,
+static void task_audio_mixer_handle_upload_framed(retro_task_t *task,
       void *task_data,
       void *user_data, const char *err)
 {
@@ -569,6 +614,10 @@ static void task_audio_mixer_handle_upload_ac3(retro_task_t *task,
    params.slot_selection_idx   = user->slot_selection_idx;
    params.stream_type          = user->stream_type;
    params.type                 = AUDIO_MIXER_TYPE_AC3;
+#ifdef HAVE_RDTS_DECODER
+   if (img->b.path && audio_decode_get_type(img->b.path) == AUDIO_TYPE_DTS)
+      params.type = AUDIO_MIXER_TYPE_DTS;
+#endif
    params.state                = AUDIO_STREAM_STATE_STOPPED;
    params.buf                  = img->b.buf;
    params.bufsize              = img->b.bufsize;
@@ -633,7 +682,7 @@ static void task_audio_mixer_handle_upload_lpcm(retro_task_t *task,
    task_audio_mixer_user_free(task, user_data);
 }
 
-static void task_audio_mixer_handle_upload_ac3_and_play(retro_task_t *task,
+static void task_audio_mixer_handle_upload_framed_and_play(retro_task_t *task,
       void *task_data,
       void *user_data, const char *err)
 {
@@ -661,6 +710,10 @@ static void task_audio_mixer_handle_upload_ac3_and_play(retro_task_t *task,
    params.slot_selection_idx   = user->slot_selection_idx;
    params.stream_type          = user->stream_type;
    params.type                 = AUDIO_MIXER_TYPE_AC3;
+#ifdef HAVE_RDTS_DECODER
+   if (img->b.path && audio_decode_get_type(img->b.path) == AUDIO_TYPE_DTS)
+      params.type = AUDIO_MIXER_TYPE_DTS;
+#endif
    params.state                = AUDIO_STREAM_STATE_PLAYING;
    params.buf                  = img->b.buf;
    params.bufsize              = img->b.bufsize;
@@ -1196,29 +1249,37 @@ struct audio_mixer_wfeed
 };
 
 #ifdef HAVE_RFLAC
-/* Walk the FLAC metadata block headers (peeking 4 bytes per block,
- * never reading block bodies) to learn where the first audio frame
- * begins - PICTURE blocks can push it megabytes in - and where any
- * large inert span sits.  Returns 0 on anything unexpected; the
- * caller then falls back to the classic full load. */
+/* Walk the FLAC metadata headers before the first window punch.
+ * Borrow resident bytes and peek only beyond the head. The first frame
+ * can follow megabytes of PICTURE data. Record the largest such span.
+ * Return 0 to request a full load on unexpected input. */
 static size_t task_audio_mixer_flac_first_frame(struct data_transfer *dt,
-      size_t flen, size_t *inert_lo, size_t *inert_hi)
+      const uint8_t *base, size_t flen, size_t *inert_lo, size_t *inert_hi)
 {
-   uint8_t h[4];
+   size_t keep = data_transfer_window_is_reserved(dt)
+         ? AMIX_WINDOW_KEEP : flen;
    size_t  off  = 4;             /* past the fLaC magic */
    unsigned i;
    *inert_lo = 0;
    *inert_hi = 0;
-   if (!data_transfer_window_peek(dt, 0, h, 4))
-      return 0;
-   if (memcmp(h, "fLaC", 4) != 0)
+   if (flen < 4 || memcmp(base, "fLaC", 4) != 0)
       return 0;
    for (i = 0; i < 64; i++)
    {
       size_t  blen;
       uint8_t last;
-      if (off + 4 > flen || !data_transfer_window_peek(dt, off, h, 4))
+      uint8_t tmp[4];
+      const uint8_t *h;
+      if (off > flen || flen - off < 4)
          return 0;
+      if (off + 4 <= keep)
+         h = base + off;
+      else
+      {
+         if (!data_transfer_window_peek(dt, off, tmp, 4))
+            return 0;
+         h = tmp;
+      }
       last = h[0] >> 7;
       blen = ((size_t)h[1] << 16) | ((size_t)h[2] << 8) | (size_t)h[3];
       if ((h[0] & 0x7f) == 6 && blen > *inert_hi - *inert_lo)
@@ -1277,13 +1338,21 @@ static int64_t task_audio_mixer_opus_end_granule(struct data_transfer *dt,
    size_t   i;
    long     last = -1;
    int64_t  ret  = -1;
-   uint8_t *buf;
+   uint8_t *scratch = NULL;
+   const uint8_t *buf;
    if (n < 27)
       return -1;
-   if (!(buf = (uint8_t*)malloc(win)))
-      return -1;
-   if (!data_transfer_window_peek(dt, base, buf, n))
-      goto done;
+   /* At open the entire fallback buffer and the initial head are live. */
+   if (!data_transfer_window_is_reserved(dt) || flen <= AMIX_WINDOW_KEEP)
+      buf = data_transfer_window_base(dt, NULL) + base;
+   else
+   {
+      if (!(scratch = (uint8_t*)malloc(n)))
+         return -1;
+      if (!data_transfer_window_peek(dt, base, scratch, n))
+         goto done;
+      buf = scratch;
+   }
    for (i = 0; i + 27 <= n; i++)
       if (buf[i] == 'O' && buf[i + 1] == 'g' && buf[i + 2] == 'g'
             && buf[i + 3] == 'S' && buf[i + 4] == 0
@@ -1300,7 +1369,7 @@ static int64_t task_audio_mixer_opus_end_granule(struct data_transfer *dt,
          ret = (int64_t)g;
    }
 done:
-   free(buf);
+   free(scratch);
    return ret;
 }
 #endif
@@ -1468,13 +1537,14 @@ static void task_audio_mixer_handle_wfeed(retro_task_t *task)
 #ifdef HAVE_RAAC
       if (w->mtype == AUDIO_MIXER_TYPE_M4A)
       {
-         /* Confirm a raw ADTS syncword (0xFFF*) at the head: only the
-          * ADTS buffer path exposes a windowable cursor.  A file that
-          * reached here as .aac but is really an MP4 (or anything
+         /* Confirm ADTS or LOAS at the head: both buffer paths expose
+          * a windowable cursor. A file that reached here as raw AAC
+          * but is really an MP4 (or anything
           * without the syncword) falls back to the classic load. */
-         uint8_t sync[2];
-         if (!data_transfer_window_peek(w->dt, 0, sync, 2)
-               || sync[0] != 0xFF || (sync[1] & 0xF6) != 0xF0)
+         const uint8_t *sync = base;
+         if (flen < 2
+               || !((sync[0] == 0xFF && (sync[1] & 0xF6) == 0xF0)
+                  || (sync[0] == 0x56 && (sync[1] & 0xE0) == 0xE0)))
             goto bail;
       }
 #endif
@@ -1524,18 +1594,23 @@ static void task_audio_mixer_handle_wfeed(retro_task_t *task)
           * the block headers, grow the head to cover the frame, and
           * remember the largest inert block to punch back out once
           * the decoder has skipped it. */
-         size_t ff = task_audio_mixer_flac_first_frame(w->dt, flen,
+         size_t ff = task_audio_mixer_flac_first_frame(w->dt, base, flen,
                &w->punch_lo, &w->punch_hi);
          if (!ff)
             goto bail;
-         if (ff + (512 * 1024) > AMIX_WINDOW_KEEP
-               && !data_transfer_window_grow_keep(w->dt,
-                     ff + AMIX_WINDOW_MARGIN))
-            goto bail;
+         w->avail = AMIX_WINDOW_KEEP;
+         if (ff + (512 * 1024) > AMIX_WINDOW_KEEP)
+         {
+            w->avail = ff + AMIX_WINDOW_MARGIN;
+            if (!data_transfer_window_grow_keep(w->dt, w->avail))
+               goto bail;
+         }
+         if (w->avail > (size_t)flen)
+            w->avail = (size_t)flen;
       }
 #endif
 
-#if defined(HAVE_RWEBM) && (defined(HAVE_RVORBIS) || defined(HAVE_ROPUS))
+#if defined(HAVE_RWEBM) && (defined(HAVE_RVORBIS) || defined(HAVE_ROPUS) || defined(HAVE_RDTS_DECODER))
       if (w->mtype == AUDIO_MIXER_TYPE_WEBA)
       {
          /* Parse the container header bounded by the head, the way the
@@ -1560,9 +1635,13 @@ static void task_audio_mixer_handle_wfeed(retro_task_t *task)
             for (i = 0; i < rwebm_num_tracks(probe); i++)
             {
                const rwebm_track *tr = rwebm_get_track(probe, i);
-               if (!tr || tr->type != RWEBM_TRACK_AUDIO
-                     || !tr->codec_private_size)
+               if (!tr || tr->type != RWEBM_TRACK_AUDIO)
                   continue;
+#ifdef HAVE_RDTS_DECODER
+               if (tr->codec == RWEBM_CODEC_DTS && !tr->codec_private_size)
+                  ok = true;
+#endif
+               if (!tr->codec_private_size && !ok) continue;
 #ifdef HAVE_RVORBIS
                if (tr->codec == RWEBM_CODEC_VORBIS)
                   ok = true;
@@ -1667,7 +1746,8 @@ static void task_audio_mixer_handle_wfeed(retro_task_t *task)
           * feed just committed is the right figure.  Monotonic: the
           * decoder clamps a value below the one it holds. */
          size_t hi = (size_t)tell + AMIX_WINDOW_LOOKAHEAD;
-         if (hi < w->avail)
+         /* Native FLAC loops restart with only the head resident. */
+         if (w->mtype != AUDIO_MIXER_TYPE_FLAC && hi < w->avail)
             hi = w->avail;
          w->avail = hi;
          audio_driver_mixer_stream_set_avail((unsigned)w->slot, hi);
@@ -1787,14 +1867,16 @@ static bool task_audio_mixer_try_windowed(const char *fullpath,
       mtype = AUDIO_MIXER_TYPE_FLAC;
 #endif
 #ifdef HAVE_RAAC
-   /* Only a raw ADTS .aac stream is window-eligible: its decoder open
-    * reads just the first frame header, reads run monotonically
-    * forward (adts_pos), and the loop seek returns to the head.  An
+   /* Raw ADTS/LOAS streams are window-eligible: decoder open reads
+    * the initial configuration, reads run monotonically forward, and
+    * the loop seek returns to the head. An
     * .m4a/MP4 is excluded here - its moov can be trailing and the
     * demuxer seeks - so it keeps the classic full load.  The actual
-    * ADTS syncword is still verified from the head below, the way OGG
+    * ADTS/LOAS syncword is still verified from the head below, the way OGG
     * confirms Vorbis rather than Opus. */
-   if (string_is_equal_noncase(ext, "aac"))
+   if (string_is_equal_noncase(ext, "aac")
+         || string_is_equal_noncase(ext, "loas")
+         || string_is_equal_noncase(ext, "latm"))
       mtype = AUDIO_MIXER_TYPE_M4A;
 #endif
 #ifdef HAVE_RWAV
@@ -1815,15 +1897,15 @@ static bool task_audio_mixer_try_windowed(const char *fullpath,
    if (string_is_equal_noncase(ext, "opus"))
       mtype = AUDIO_MIXER_TYPE_OPUS;
 #endif
-#if defined(HAVE_RWEBM) && (defined(HAVE_RVORBIS) || defined(HAVE_ROPUS))
-   /* A .weba holding Vorbis or Opus streams.  rwebm's header parse is bounded
+#if defined(HAVE_RWEBM) && (defined(HAVE_RVORBIS) || defined(HAVE_ROPUS) || defined(HAVE_RDTS_DECODER))
+   /* Matroska/WebM holding Vorbis, Opus or optional DTS core streams.  rwebm's header parse is bounded
     * by whatever prefix it is told is resident, the packet walk runs
     * monotonically forward through the clusters, and a loop seek
     * rewinds it to the first one.  The arm's own whole-file dependency
     * went when it stopped pre-walking the packets to find the end.
-    * The codec is confirmed from the head below - both are windowable
-    * now, but a track in neither is not. */
-   if (string_is_equal_noncase(ext, "weba"))
+    * The codec is confirmed from the head below; unsupported codecs use the full-load fallback. */
+   if (string_is_equal_noncase(ext, "weba") || string_is_equal_noncase(ext, "mka")
+         || string_is_equal_noncase(ext, "mkv"))
       mtype = AUDIO_MIXER_TYPE_WEBA;
 #endif
    if (mtype == AUDIO_MIXER_TYPE_NONE)
@@ -1962,19 +2044,31 @@ static bool task_audio_mixer_load_and_play(
       t->callback     = task_audio_mixer_handle_upload_mp3_and_play;
    }
    else if (string_is_equal(ext_lower, "m4a")
-         || string_is_equal(ext_lower, "aac"))
+         || (viewer && (string_is_equal(ext_lower, "mov")
+                     || string_is_equal(ext_lower, "mp4")))
+         || string_is_equal(ext_lower, "aac")
+         || string_is_equal(ext_lower, "loas")
+         || string_is_equal(ext_lower, "latm"))
    {
       mixer->type     = AUDIO_MIXER_TYPE_M4A;
       nbio->type      = NBIO_TYPE_M4A;
       t->callback     = task_audio_mixer_handle_upload_m4a_and_play;
    }
+#ifdef HAVE_RDTS_DECODER
+   else if (string_is_equal(ext_lower, "dts"))
+   {
+      mixer->type = AUDIO_MIXER_TYPE_DTS;
+      nbio->type = NBIO_TYPE_DTS;
+      t->callback = task_audio_mixer_handle_upload_framed_and_play;
+   }
+#endif
    else if (string_is_equal(ext_lower, "ac3")
          || string_is_equal(ext_lower, "eac3")
          || string_is_equal(ext_lower, "ec3"))
    {
       mixer->type     = AUDIO_MIXER_TYPE_AC3;
       nbio->type      = NBIO_TYPE_AC3;
-      t->callback     = task_audio_mixer_handle_upload_ac3_and_play;
+      t->callback     = task_audio_mixer_handle_upload_framed_and_play;
    }
    else if (string_is_equal(ext_lower, "lpcm")
          || string_is_equal(ext_lower, "pcm"))
@@ -2156,19 +2250,29 @@ bool task_push_audio_mixer_load(
       t->callback     = task_audio_mixer_handle_upload_mp3;
    }
    else if (string_is_equal(ext_lower, "m4a")
-         || string_is_equal(ext_lower, "aac"))
+         || string_is_equal(ext_lower, "aac")
+         || string_is_equal(ext_lower, "loas")
+         || string_is_equal(ext_lower, "latm"))
    {
       mixer->type     = AUDIO_MIXER_TYPE_M4A;
       nbio->type      = NBIO_TYPE_M4A;
       t->callback     = task_audio_mixer_handle_upload_m4a;
    }
+#ifdef HAVE_RDTS_DECODER
+   else if (string_is_equal(ext_lower, "dts"))
+   {
+      mixer->type = AUDIO_MIXER_TYPE_DTS;
+      nbio->type = NBIO_TYPE_DTS;
+      t->callback = task_audio_mixer_handle_upload_framed;
+   }
+#endif
    else if (string_is_equal(ext_lower, "ac3")
          || string_is_equal(ext_lower, "eac3")
          || string_is_equal(ext_lower, "ec3"))
    {
       mixer->type     = AUDIO_MIXER_TYPE_AC3;
       nbio->type      = NBIO_TYPE_AC3;
-      t->callback     = task_audio_mixer_handle_upload_ac3;
+      t->callback     = task_audio_mixer_handle_upload_framed;
    }
    else if (string_is_equal(ext_lower, "lpcm")
          || string_is_equal(ext_lower, "pcm"))

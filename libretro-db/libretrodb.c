@@ -38,7 +38,6 @@
 #include "libretrodb.h"
 #include "rmsgpack_dom.h"
 #include "rmsgpack.h"
-#include "bintree.h"
 #include "query.h"
 #include "libretrodb.h"
 
@@ -54,23 +53,6 @@
 #ifndef LIBRETRODB_WINDOW_SIZE
 #define LIBRETRODB_WINDOW_SIZE (64 * 1024)
 #endif
-
-/* MsgPack type bytes — needed by the fast cursor read path */
-#define _MPF_FIXMAP   0x80
-#define _MPF_FIXARRAY 0x90
-#define _MPF_FIXSTR   0xa0
-#define _MPF_NIL      0xc0
-#define _MPF_STR8     0xd9
-#define _MPF_STR16    0xda
-#define _MPF_STR32    0xdb
-#define _MPF_MAP16    0xde
-#define _MPF_MAP32    0xdf
-
-struct node_iter_ctx
-{
-   libretrodb_t *db;
-   libretrodb_index_t *idx;
-};
 
 struct libretrodb
 {
@@ -167,24 +149,41 @@ static int libretrodb_validate_document(const struct rmsgpack_dom_value *doc)
    return 0;
 }
 
+static bool libretrodb_write_all(intfstream_t *fd, const void *data, size_t len)
+{
+   const uint8_t *p = (const uint8_t*)data;
+   while (len)
+   {
+      int64_t n = intfstream_write(fd, p, len);
+      if (n <= 0 || (uint64_t)n > len)
+         return false;
+      p += n;
+      len -= (size_t)n;
+   }
+   return true;
+}
+
 int libretrodb_create(intfstream_t *fd, libretrodb_value_provider value_provider,
       void *ctx)
 {
    int rv;
-   libretrodb_metadata_t md;
-   static struct rmsgpack_dom_value sentinal;
+   /* MessagePack nil terminates the records. The metadata starts
+    * one byte later with a one-entry map and the fixstr "count". */
+   static const uint8_t trailer[] = {0xc0, 0x81, 0xa5, 'c','o','u','n','t'};
+   int64_t end;
    struct rmsgpack_dom_value item;
    uint64_t item_count        = 0;
    libretrodb_header_t header = {{0}};
-   ssize_t root               = intfstream_tell(fd);
+   int64_t root               = intfstream_tell(fd);
 
    memcpy(header.magic_number, MAGIC_NUMBER, sizeof(MAGIC_NUMBER)-1);
 
    /* We write the header in the end because we need to know the size of
     * the db first */
 
-   intfstream_seek(fd, sizeof(libretrodb_header_t),
-         RETRO_VFS_SEEK_POSITION_CURRENT);
+   if (root < 0 || intfstream_seek(fd, sizeof(header),
+            RETRO_VFS_SEEK_POSITION_CURRENT) < 0)
+      return -1;
 
    item.type = RDT_NULL;
    while ((rv = value_provider(ctx, &item)) == 0)
@@ -203,16 +202,16 @@ int libretrodb_create(intfstream_t *fd, libretrodb_value_provider value_provider
    if (rv < 0)
       goto clean;
 
-   if ((rv = rmsgpack_dom_write(fd, &sentinal)) < 0)
+   rv = -1;
+   if ((end = intfstream_tell(fd)) < 0 ||
+         !libretrodb_write_all(fd, trailer, sizeof(trailer)) ||
+         rmsgpack_write_uint(fd, item_count) < 0 ||
+         intfstream_seek(fd, root, RETRO_VFS_SEEK_POSITION_START) < 0)
       goto clean;
 
-   header.metadata_offset = swap_if_little64(intfstream_tell(fd));
-   md.count               = item_count;
-   rmsgpack_write_map_header(fd, 1);
-   rmsgpack_write_string(fd, "count", STRLEN_CONST("count"));
-   rmsgpack_write_uint(fd, md.count);
-   intfstream_seek(fd, root, RETRO_VFS_SEEK_POSITION_START);
-   intfstream_write(fd, &header, sizeof(header));
+   header.metadata_offset = swap_if_little64((uint64_t)end + 1);
+   if (libretrodb_write_all(fd, &header, sizeof(header)))
+      rv = 1;
 clean:
    rmsgpack_dom_value_free(&item);
    return rv;
@@ -340,6 +339,7 @@ error:
    return -1;
 }
 
+/* A missing index (-1) may be appended. A failed walk (-2) may not. */
 static int libretrodb_find_index(libretrodb_t *db, const char *index_name,
       libretrodb_index_t *idx)
 {
@@ -348,9 +348,10 @@ static int libretrodb_find_index(libretrodb_t *db, const char *index_name,
    if (db->first_index_offset == 0)
       return -1;
 
-   intfstream_seek(db->fd,
-                   (ssize_t)db->first_index_offset,
-                   RETRO_VFS_SEEK_POSITION_START);
+   if (db->first_index_offset > INT64_MAX ||
+         intfstream_seek(db->fd, (int64_t)db->first_index_offset,
+               RETRO_VFS_SEEK_POSITION_START) < 0)
+      return -2;
 
    while (!intfstream_eof(db->fd))
    {
@@ -363,11 +364,10 @@ static int libretrodb_find_index(libretrodb_t *db, const char *index_name,
             "count",    RDF_UINT,   &idx->count,
                                     NULL) < 0)
       {
-        printf("Invalid index header\n");
-        break;
+         return -2;
       }
 
-      if (strncmp(index_name, idx->name, strlen(idx->name)) == 0)
+      if (strcmp(index_name, idx->name) == 0)
          return 0;
 
       /* idx->next is a file-supplied relative seek.  Zero re-reads
@@ -375,11 +375,11 @@ static int libretrodb_find_index(libretrodb_t *db, const char *index_name,
        * seeks backwards, so intfstream_eof() is never reached and
        * the lookup hangs.  Require forward progress. */
       if (idx->next == 0 || idx->next > (uint64_t)INT64_MAX)
-         break;
+         return -2;
 
-      if (intfstream_seek(db->fd, (ssize_t)idx->next,
+      if (intfstream_seek(db->fd, (int64_t)idx->next,
             RETRO_VFS_SEEK_POSITION_CURRENT) < 0)
-         break;
+         return -2;
    }
 
    return -1;
@@ -442,64 +442,132 @@ static int binsearch(const void *buff, const void *item,
    return -1;
 }
 
+/* Keep positional probes out of the sequential read-ahead buffer.
+ * Without positional I/O, seek at most once per block. */
+static bool index_read(intfstream_t *fd, uint8_t *dst, size_t len,
+      int64_t pos, bool positioned)
+{
+   bool direct = true;
+   while (len)
+   {
+      int64_t n = direct ? intfstream_read_at_direct(fd, dst, len, pos)
+                         : intfstream_read(fd, dst, len);
+      if (direct && n < 0)
+      {
+         if (!positioned &&
+               intfstream_seek(fd, pos, RETRO_VFS_SEEK_POSITION_START) < 0)
+            return false;
+         direct = false;
+         continue;
+      }
+      positioned = false;
+      if (n <= 0 || (uint64_t)n > len)
+         return false;
+      dst += n;
+      pos += n;
+      len -= (size_t)n;
+   }
+   return true;
+}
+
+static int index_search(intfstream_t *fd, const libretrodb_index_t *idx,
+      const void *key, uint64_t *offset)
+{
+   const uint8_t *loan = NULL;
+   uint64_t width = idx->key_size;
+   uint64_t stride = width + sizeof(uint64_t);
+   uint64_t count = idx->count;
+   uint64_t bytes;
+   int64_t start, size, got;
+   uint8_t *buf;
+   int rv = -1;
+   bool positioned = true;
+
+   if (!width || width > LIBRETRODB_MAX_KEY_SIZE || !count ||
+         count > idx->next / stride)
+      return -1;
+   start = intfstream_tell(fd);
+   size  = intfstream_get_size(fd);
+   if (start < 0 || size < start || idx->next > (uint64_t)(size - start))
+      return -1;
+
+   bytes = count * stride;
+   got = bytes <= SIZE_MAX ? intfstream_view(fd, bytes, &loan) : -1;
+   if (!got || (got > 0 && (!loan || (uint64_t)got > bytes)))
+      return -1;
+   if (got > 0)
+   {
+      uint64_t full = (uint64_t)got / stride;
+      size_t used = (size_t)(full * stride);
+      if (full == count || (full &&
+            memcmp(loan + used - stride, key, (size_t)width) >= 0))
+         return binsearch(loan, key, full, width, offset);
+      /* Only a split entry can still matter. */
+      count -= full;
+      bytes -= used;
+      start += (int64_t)used;
+      loan  += used;
+      got   -= (int64_t)used;
+   }
+   else
+      got = 0;
+
+   /* Narrow a large index before allocating scratch. Each probe
+    * excludes the tested entry, including on an unsuccessful search. */
+   if (bytes > 64 * 1024)
+   {
+      uint8_t entry[LIBRETRODB_MAX_KEY_SIZE + sizeof(uint64_t)];
+      uint64_t lo = 0, hi = count;
+      while ((hi - lo) * stride > 32 * 1024)
+      {
+         uint64_t mid = lo + (hi - lo) / 2;
+         int cmp;
+         if (!index_read(fd, entry, (size_t)stride,
+                  start + (int64_t)(mid * stride), false))
+            return -1;
+         cmp = memcmp(entry, key, (size_t)width);
+         if (!cmp)
+         {
+            memcpy(offset, entry + width, sizeof(*offset));
+            return 0;
+         }
+         if (cmp < 0)
+            lo = mid + 1;
+         else
+            hi = mid;
+      }
+      start += (int64_t)(lo * stride);
+      positioned = false;
+      count = hi - lo;
+      bytes = count * stride;
+      got = 0;
+      loan = NULL;
+   }
+   if (!(buf = (uint8_t*)malloc((size_t)bytes)))
+      return -1;
+   if (got)
+      memcpy(buf, loan, (size_t)got);
+   if (index_read(fd, buf + got, (size_t)bytes - (size_t)got,
+            start + got, positioned))
+      rv = binsearch(buf, key, count, width, offset);
+   free(buf);
+   return rv;
+}
+
 int libretrodb_find_entry(libretrodb_t *db, const char *index_name,
       const void *key, struct rmsgpack_dom_value *out)
 {
    libretrodb_index_t idx;
-   int rv;
-   uint8_t *buff;
    uint64_t offset;
-   uint64_t item_size;
-   uint64_t bufflen;
-   int64_t  nread = 0;
-
-   if (libretrodb_find_index(db, index_name, &idx) < 0)
+   if (!db || !index_name || !key || !out ||
+         libretrodb_find_index(db, index_name, &idx) < 0 ||
+         index_search(db->fd, &idx, key, &offset) < 0 ||
+         offset < db->root + sizeof(libretrodb_header_t) ||
+         offset >= db->first_index_offset ||
+         intfstream_seek(db->fd, (int64_t)offset,
+            RETRO_VFS_SEEK_POSITION_START) < 0)
       return -1;
-
-   /* idx.next, idx.count and idx.key_size all come from the file
-    * with no relationship enforced between them.  binsearch() walks
-    * idx.count entries of (key_size + 8) bytes, so without this
-    * check a small "next" and a large "count" send it off the end of
-    * the allocation.  Require the payload the header describes to
-    * actually fit in the payload the header reserved, and reject
-    * degenerate key sizes outright. */
-   if (idx.key_size == 0 || idx.key_size > LIBRETRODB_MAX_KEY_SIZE)
-      return -1;
-
-   item_size = idx.key_size + sizeof(uint64_t);
-   if (idx.count > idx.next / item_size)
-      return -1;
-
-   bufflen        = idx.next;
-   if (bufflen == 0 || bufflen > (uint64_t)INT64_MAX)
-      return -1;
-   if (!(buff = (uint8_t*)malloc((size_t)bufflen)))
-      return -1;
-
-   while (nread < (int64_t)bufflen)
-   {
-      void *buff_ = (buff + nread);
-      rv          = (int)intfstream_read(db->fd, buff_,
-            (uint64_t)((int64_t)bufflen - nread));
-
-      if (rv <= 0)
-      {
-         free(buff);
-         return -1;
-      }
-      nread += rv;
-   }
-
-   rv = binsearch(buff, key, idx.count, idx.key_size, &offset);
-   free(buff);
-
-   if (rv == 0)
-   {
-      intfstream_seek(db->fd, (ssize_t)offset, RETRO_VFS_SEEK_POSITION_START);
-      rmsgpack_dom_read(db->fd, out);
-      return 0;
-   }
-   return -1;
+   return rmsgpack_dom_read(db->fd, out);
 }
 
 /**
@@ -518,225 +586,9 @@ int libretrodb_cursor_reset(libretrodb_cursor_t *cursor)
          RETRO_VFS_SEEK_POSITION_START);
 }
 
-/**
- * rmsgpack_read_map_header:
- *
- * Read a MsgPack map header from the stream and return the number
- * of key-value pairs. Returns -1 on error or if the value is not
- * a map. If the value is nil, returns -2 to signal end-of-records.
- */
-static int32_t rmsgpack_read_map_header(intfstream_t *fd)
-{
-   uint8_t  type = 0;
-   uint64_t len  = 0;
-
-   if (intfstream_read(fd, &type, 1) != 1)
-      return -1;
-
-   if (type == _MPF_NIL)
-      return -2;
-
-   if (type >= _MPF_FIXMAP && type < _MPF_FIXARRAY)
-      return (int32_t)(type - _MPF_FIXMAP);
-
-   if (type == _MPF_MAP16)
-   {
-      if (rmsgpack_read_uint(fd, &len, 2) == -1)
-         return -1;
-      return (int32_t)len;
-   }
-   if (type == _MPF_MAP32)
-   {
-      if (rmsgpack_read_uint(fd, &len, 4) == -1)
-         return -1;
-      return (int32_t)len;
-   }
-
-   return -1;
-}
-
-/**
- * rmsgpack_read_key_string:
- *
- * Read a MsgPack string value into a caller-supplied buffer without
- * allocating. Returns the string length, or -1 on error / not a string.
- * The output is NOT null-terminated if the buffer is exactly filled.
- */
-static int32_t rmsgpack_read_key_string(intfstream_t *fd,
-      char *buf, size_t buf_size)
-{
-   uint8_t  type = 0;
-   uint64_t len  = 0;
-
-   if (intfstream_read(fd, &type, 1) != 1)
-      return -1;
-
-   /* fixstr: length embedded in type byte */
-   if (type >= _MPF_FIXSTR && type < _MPF_NIL)
-   {
-      len = type - _MPF_FIXSTR;
-   }
-   else if (type == _MPF_STR8)
-   {
-      if (rmsgpack_read_uint(fd, &len, 1) == -1)
-         return -1;
-   }
-   else if (type == _MPF_STR16)
-   {
-      if (rmsgpack_read_uint(fd, &len, 2) == -1)
-         return -1;
-   }
-   else if (type == _MPF_STR32)
-   {
-      if (rmsgpack_read_uint(fd, &len, 4) == -1)
-         return -1;
-   }
-   else
-      return -1;
-
-   if (len >= buf_size)
-   {
-      /* Key too long for buffer — skip it */
-      intfstream_seek(fd, (int64_t)len, RETRO_VFS_SEEK_POSITION_CURRENT);
-      return -1;
-   }
-
-   if (intfstream_read(fd, buf, (size_t)len) != (int64_t)len)
-      return -1;
-
-   buf[len] = '\0';
-   return (int32_t)len;
-}
-
 /* Maximum number of map fields in a single record for the
  * fast path. Typical .rdb records have 10-15 fields. */
 #define CURSOR_MAX_MAP_FIELDS    24
-
-/**
- * rmsgpack_read_bin_inplace:
- *
- * Read a MsgPack binary value into a caller buffer.  Returns -1 and
- * leaves the stream positioned after the value when it is not binary
- * or does not fit, so the caller can carry on scanning.
- */
-static int rmsgpack_read_bin_inplace(intfstream_t *fd, uint8_t *buf,
-      size_t buf_size, uint64_t *len)
-{
-   uint8_t  type = 0;
-   uint64_t n    = 0;
-
-   if (intfstream_read(fd, &type, 1) != 1)
-      return -1;
-
-   switch (type)
-   {
-      case 0xc4:
-         if (rmsgpack_read_uint(fd, &n, 1) == -1)
-            return -1;
-         break;
-      case 0xc5:
-         if (rmsgpack_read_uint(fd, &n, 2) == -1)
-            return -1;
-         break;
-      case 0xc6:
-         if (rmsgpack_read_uint(fd, &n, 4) == -1)
-            return -1;
-         break;
-      default:
-         /* Not binary: step back over the type byte and let the
-          * generic skip deal with the whole value. */
-         if (intfstream_seek(fd, -1, RETRO_VFS_SEEK_POSITION_CURRENT) < 0)
-            return -1;
-         if (rmsgpack_skip_value(fd) < 0)
-            return -1;
-         return -1;
-   }
-
-   if (n > buf_size)
-   {
-      if (intfstream_seek(fd, (int64_t)n,
-               RETRO_VFS_SEEK_POSITION_CURRENT) < 0)
-         return -1;
-      return -1;
-   }
-
-   if (n && intfstream_read(fd, buf, n) != (int64_t)n)
-      return -1;
-
-   *len = n;
-   return 0;
-}
-
-/**
- * rmsgpack_read_uint_inplace:
- *
- * Read a MsgPack unsigned (or non-negative signed) value.  Returns -1
- * and leaves the stream positioned after the value for anything else,
- * so the caller can carry on scanning.
- */
-static int rmsgpack_read_uint_inplace(intfstream_t *fd, uint64_t *out)
-{
-   uint8_t  type = 0;
-   uint64_t n    = 0;
-
-   if (intfstream_read(fd, &type, 1) != 1)
-      return -1;
-
-   /* positive fixint */
-   if (type < 0x80)
-   {
-      *out = type;
-      return 0;
-   }
-
-   switch (type)
-   {
-      case 0xcc: case 0xcd: case 0xce: case 0xcf:
-         if (rmsgpack_read_uint(fd, &n, (size_t)(1 << (type - 0xcc))) == -1)
-            return -1;
-         *out = n;
-         return 0;
-      default:
-         break;
-   }
-
-   if (intfstream_seek(fd, -1, RETRO_VFS_SEEK_POSITION_CURRENT) < 0)
-      return -1;
-   if (rmsgpack_skip_value(fd) < 0)
-      return -1;
-   return -1;
-}
-
-/**
- * rmsgpack_read_str_inplace:
- *
- * Read a MsgPack string value into a caller buffer, NUL-terminated.
- * Returns -1 and leaves the stream positioned after the value when it
- * is not a string or does not fit, so the caller can carry on
- * scanning.
- */
-static int rmsgpack_read_str_inplace(intfstream_t *fd, char *buf,
-      size_t buf_size, uint64_t *len)
-{
-   uint8_t type = 0;
-   int32_t n;
-
-   if (intfstream_read(fd, &type, 1) != 1)
-      return -1;
-   if (intfstream_seek(fd, -1, RETRO_VFS_SEEK_POSITION_CURRENT) < 0)
-      return -1;
-   if (   (type < _MPF_FIXSTR || type >= _MPF_NIL)
-       && type != _MPF_STR8 && type != _MPF_STR16 && type != _MPF_STR32)
-   {
-      rmsgpack_skip_value(fd);
-      return -1;
-   }
-   /* One too long is stepped over by the reader. */
-   if ((n = rmsgpack_read_key_string(fd, buf, buf_size)) < 0)
-      return -1;
-   *len = (uint64_t)n;
-   return 0;
-}
 
 struct libretrodb_scan
 {
@@ -813,138 +665,124 @@ void libretrodb_scan_end(libretrodb_scan_t *scan)
    free(scan);
 }
 
+/* One record of the index walk: the fields it reports, first of each */
+typedef struct libretrodb_scan_record
+{
+   const libretrodb_scan_t *scan;
+   uint8_t  key_val[LIBRETRODB_MAX_KEY_SIZE];
+   uint8_t  key2_val[LIBRETRODB_MAX_KEY_SIZE];
+   char     name_val[LIBRETRODB_MAX_KEY_SIZE];
+   uint64_t key_val_len;
+   uint64_t key2_val_len;
+   uint64_t name_val_len;
+   uint64_t aux_val;
+   int      want;   /* which field the key just asked about names */
+   int      have_key;
+   int      have_key2;
+   int      have_name;
+   int      have_aux;
+} libretrodb_scan_record_t;
+
+enum
+{
+   LIBRETRODB_SCAN_KEY = 1,
+   LIBRETRODB_SCAN_KEY2,
+   LIBRETRODB_SCAN_NAME,
+   LIBRETRODB_SCAN_AUX
+};
+
+static int libretrodb_scan_want(void *ud, const char *key, size_t key_len)
+{
+   libretrodb_scan_record_t *r = (libretrodb_scan_record_t*)ud;
+   const libretrodb_scan_t *sc = r->scan;
+   if (     sc->field_len && !r->have_key && key_len == sc->field_len
+         && !memcmp(key, sc->field, key_len))
+      r->want = LIBRETRODB_SCAN_KEY;
+   else if (sc->field2_len && !r->have_key2 && key_len == sc->field2_len
+         && !memcmp(key, sc->field2, key_len))
+      r->want = LIBRETRODB_SCAN_KEY2;
+   else if (sc->name_len && !r->have_name && key_len == sc->name_len
+         && !memcmp(key, sc->name_field, key_len))
+      r->want = LIBRETRODB_SCAN_NAME;
+   else if (sc->aux_len && !r->have_aux && key_len == sc->aux_len
+         && !memcmp(key, sc->aux_field, key_len))
+      r->want = LIBRETRODB_SCAN_AUX;
+   else
+      return 0;
+   return 1;
+}
+
+/* A field the walk reports: read in place. Not binary (or not a
+ * string, or not unsigned), or wider than any key indexed: stepped
+ * over, as if the record lacked it */
+static int libretrodb_scan_take(void *ud, const char *key, size_t key_len,
+      rmsgpack_reader_t *rd)
+{
+   libretrodb_scan_record_t *r = (libretrodb_scan_record_t*)ud;
+   int rv;
+   (void)key;
+   (void)key_len;
+   switch (r->want)
+   {
+      case LIBRETRODB_SCAN_KEY:
+         if ((rv = rmsgpack_reader_bin(rd, r->key_val, sizeof(r->key_val),
+                  &r->key_val_len)) == 0)
+            r->have_key = 1;
+         break;
+      case LIBRETRODB_SCAN_KEY2:
+         if ((rv = rmsgpack_reader_bin(rd, r->key2_val,
+                  sizeof(r->key2_val), &r->key2_val_len)) == 0)
+            r->have_key2 = 1;
+         break;
+      case LIBRETRODB_SCAN_NAME:
+         if ((rv = rmsgpack_reader_str(rd, r->name_val,
+                  sizeof(r->name_val), &r->name_val_len)) == 0)
+            r->have_name = 1;
+         break;
+      default:
+         if ((rv = rmsgpack_reader_uint(rd, &r->aux_val)) == 0)
+            r->have_aux = 1;
+         break;
+   }
+   return rv < 0 ? -1 : 0;
+}
+
 int libretrodb_scan_step(libretrodb_scan_t *scan, unsigned max_records,
       libretrodb_scan2_cb cb, void *ctx)
 {
-   intfstream_t *fd;
-   const char   *field;
-   const char   *field2;
-   const char   *aux_field;
-   const char   *name_field;
-   size_t        field_len;
-   size_t        field2_len;
-   size_t        aux_len;
-   size_t        name_len;
-   unsigned      n;
-   int           rv = -1;
+   unsigned n;
 
    if (!scan || !cb)
       return -1;
 
-   fd         = scan->fd;
-   field      = scan->field;
-   field2     = scan->field2;
-   aux_field  = scan->aux_field;
-   field_len  = scan->field_len;
-   field2_len = scan->field2_len;
-   aux_len    = scan->aux_len;
-   name_field = scan->name_field;
-   name_len   = scan->name_len;
-
-   /* Every record is read from its start to its end, so the stream's
-    * position is all that carries over to the next call. */
+   /* Every record is read from its start to its end, over the window
+    * the stream lends, so the stream's position is all that carries
+    * over to the next call. */
    for (n = 0; n < max_records; n++)
    {
-      int64_t record_start = intfstream_tell(fd);
-      int32_t  map_len;
-      int32_t  i;
-      int      stop        = 0;
-      int      have_key     = 0;
-      int      have_key2    = 0;
-      int      have_aux     = 0;
-      int      have_name    = 0;
-      uint8_t  key_val[LIBRETRODB_MAX_KEY_SIZE];
-      uint8_t  key2_val[LIBRETRODB_MAX_KEY_SIZE];
-      char     name_val[LIBRETRODB_MAX_KEY_SIZE];
-      uint64_t key_val_len  = 0;
-      uint64_t key2_val_len = 0;
-      uint64_t name_val_len = 0;
-      uint64_t aux_val      = 0;
+      libretrodb_scan_record_t r;
+      int64_t record_start = intfstream_tell(scan->fd);
+      int     stop         = 0;
 
       if (record_start < 0)
-         goto end;
+         return -1;
 
-      map_len = rmsgpack_read_map_header(fd);
-
-      if (map_len == -2)   /* nil sentinel: end of records */
+      r.scan      = scan;
+      r.have_key  = 0;
+      r.have_key2 = 0;
+      r.have_name = 0;
+      r.have_aux  = 0;
+      switch (rmsgpack_read_map_select(scan->fd, ~(uint64_t)0,
+               libretrodb_scan_want, libretrodb_scan_take, &r))
       {
-         rv = 0;
-         goto end;
+         case 0:
+            break;
+         case 1:   /* nil sentinel: end of records */
+            return 0;
+         default:  /* not a map, or a read error */
+            return -1;
       }
-      if (map_len < 0)
-         goto end;
       scan->records++;
-
-      /* The field and its companion can sit either way round in the
-       * map, so both are collected before the record is reported. */
-      have_key  = 0;
-      have_key2 = 0;
-      have_aux  = 0;
-      have_name = 0;
-
-      for (i = 0; i < map_len; i++)
-      {
-         char    key_buf[64];
-         int32_t key_len = rmsgpack_read_key_string(fd, key_buf,
-               sizeof(key_buf));
-
-         if (key_len < 0)
-         {
-            /* Key was unreadable or too long for the buffer; its
-             * value still has to be stepped over. */
-            if (rmsgpack_skip_value(fd) < 0)
-               goto end;
-            continue;
-         }
-
-         if (     field_len
-               && !have_key
-               && (size_t)key_len == field_len
-               && memcmp(key_buf, field, field_len) == 0)
-         {
-            /* Not binary, or wider than any key we index: the reader
-             * has already stepped past the value. */
-            if (rmsgpack_read_bin_inplace(fd, key_val, sizeof(key_val),
-                     &key_val_len) == 0)
-               have_key = 1;
-            continue;
-         }
-
-         if (     field2_len
-               && !have_key2
-               && (size_t)key_len == field2_len
-               && memcmp(key_buf, field2, field2_len) == 0)
-         {
-            if (rmsgpack_read_bin_inplace(fd, key2_val, sizeof(key2_val),
-                     &key2_val_len) == 0)
-               have_key2 = 1;
-            continue;
-         }
-
-         if (     name_len
-               && !have_name
-               && (size_t)key_len == name_len
-               && memcmp(key_buf, name_field, name_len) == 0)
-         {
-            if (rmsgpack_read_str_inplace(fd, name_val, sizeof(name_val),
-                     &name_val_len) == 0)
-               have_name = 1;
-            continue;
-         }
-
-         if (     aux_len
-               && !have_aux
-               && (size_t)key_len == aux_len
-               && memcmp(key_buf, aux_field, aux_len) == 0)
-         {
-            if (rmsgpack_read_uint_inplace(fd, &aux_val) == 0)
-               have_aux = 1;
-            continue;
-         }
-
-         if (rmsgpack_skip_value(fd) < 0)
-            goto end;
-      }
 
       /* A record carrying the companion field but not the key is still
        * reported, with a zero-length key, so a caller accumulating
@@ -952,34 +790,28 @@ int libretrodb_scan_step(libretrodb_scan_t *scan, unsigned max_records,
        * record rather than only the ones it can index.  Reporting only
        * on the key gave a range narrower than the data, which is the
        * wrong direction for a range used to decide what to skip. */
-      if (have_key || have_key2 || have_name || have_aux)
+      if (r.have_key || r.have_key2 || r.have_name || r.have_aux)
       {
-         int64_t resume = intfstream_tell(fd);
+         int64_t resume = intfstream_tell(scan->fd);
 
-         if (cb(ctx, have_key ? key_val : NULL,
-                  have_key ? (size_t)key_val_len : 0,
-                  have_key2 ? key2_val : NULL,
-                  have_key2 ? (size_t)key2_val_len : 0,
-                  have_name ? name_val : NULL,
-                  have_name ? (size_t)name_val_len : 0,
-                  (uint64_t)record_start, have_aux ? &aux_val : NULL))
+         if (cb(ctx, r.have_key ? r.key_val : NULL,
+                  r.have_key ? (size_t)r.key_val_len : 0,
+                  r.have_key2 ? r.key2_val : NULL,
+                  r.have_key2 ? (size_t)r.key2_val_len : 0,
+                  r.have_name ? r.name_val : NULL,
+                  r.have_name ? (size_t)r.name_val_len : 0,
+                  (uint64_t)record_start, r.have_aux ? &r.aux_val : NULL))
             stop = 1;
 
          if (resume < 0
-               || intfstream_seek(fd, resume,
+               || intfstream_seek(scan->fd, resume,
                   RETRO_VFS_SEEK_POSITION_START) < 0)
-            goto end;
+            return -1;
          if (stop)
-         {
-            rv = 0;
-            goto end;
-         }
+            return 0;
       }
    }
    return 1;
-
-end:
-   return rv;
 }
 
 bool libretrodb_scan_complete(const libretrodb_scan_t *scan)
@@ -1018,6 +850,129 @@ int libretrodb_read_at(libretrodb_t *db, uint64_t offset,
    return rv;
 }
 
+int libretrodb_cursor_read_string_field(libretrodb_cursor_t *cursor,
+      const char *field, char **out)
+{
+   return libretrodb_cursor_read_string_field_len(cursor, field, strlen(field), out);
+}
+
+int libretrodb_cursor_read_string_field_len(libretrodb_cursor_t *cursor,
+      const char *field, size_t field_len, char **out)
+{
+   *out = NULL;
+   if (cursor->eof)
+      return EOF;
+
+   /* A query reads the record whole */
+   if (cursor->query)
+   {
+      struct rmsgpack_dom_value item;
+      uint32_t i;
+      int rv = libretrodb_cursor_read_item(cursor, &item);
+      if (rv != 0)
+         return rv;
+      if (item.type == RDT_MAP)
+         for (i = 0; i < item.val.map.len; i++)
+         {
+            struct rmsgpack_dom_value *k = &item.val.map.items[i].key;
+            struct rmsgpack_dom_value *v = &item.val.map.items[i].value;
+            if (     k->type == RDT_STRING
+                  && k->val.string.len == field_len
+                  && !memcmp(k->val.string.buff, field, field_len)
+                  && v->type == RDT_STRING
+                  && v->val.string.buff
+                  && *v->val.string.buff)
+            {
+               *out = strdup(v->val.string.buff);
+               break;
+            }
+         }
+      rmsgpack_dom_value_free(&item);
+      return 0;
+   }
+
+   return libretrodb_cursor_read_string_field_pool(cursor, field, field_len,
+         out, NULL);
+}
+
+int libretrodb_cursor_read_string_field_pool(libretrodb_cursor_t *cursor,
+      const char *field, size_t field_len, char **out,
+      struct rmsgpack_string_pool **pool)
+{
+   *out = NULL;
+   if (cursor->eof)
+      return EOF;
+   if (cursor->query)
+      return -1;
+   switch (rmsgpack_read_string_field_pool(cursor->fd, field, field_len, out, pool))
+   {
+      case 1:
+         cursor->eof = 1;
+         return EOF;
+      case -1:
+         return -1;
+      default:
+         break;
+   }
+   return 0;
+}
+
+/* The query's fields, for the record walk: up to this many by name
+ * here, past it by asking the query */
+#define LIBRETRODB_SELECT_MAX_FIELDS 8
+
+typedef struct libretrodb_cursor_select
+{
+   libretrodb_query_t *query;
+   const char *names[LIBRETRODB_SELECT_MAX_FIELDS];
+   uint32_t lens[LIBRETRODB_SELECT_MAX_FIELDS];
+   int num_qfields;
+   int conditions_met;
+   int rejected;
+} libretrodb_cursor_select_t;
+
+/* Whether the query names @key: what libretrodb_query_eval_field()
+ * says with no value, without a call per key */
+static int libretrodb_select_want(void *ud, const char *key, size_t key_len)
+{
+   libretrodb_cursor_select_t *sel = (libretrodb_cursor_select_t*)ud;
+   int i;
+   if (sel->num_qfields > LIBRETRODB_SELECT_MAX_FIELDS)
+      return libretrodb_query_eval_field(sel->query, key,
+            (uint32_t)key_len, NULL) == 1;
+   for (i = 0; i < sel->num_qfields; i++)
+      if (     sel->lens[i] == key_len
+            && !memcmp(sel->names[i], key, key_len))
+         return 1;
+   return 0;
+}
+
+/* A field the query names: its value evaluated. 1 once the record is
+ * decided either way, so the rest of it is stepped over */
+static int libretrodb_select_take(void *ud, const char *key, size_t key_len,
+      rmsgpack_reader_t *rd)
+{
+   libretrodb_cursor_select_t *sel = (libretrodb_cursor_select_t*)ud;
+   struct rmsgpack_dom_value field_val;
+   int eval_result;
+   if (rmsgpack_dom_read_from(rd, &field_val) < 0)
+      return -1;
+   eval_result = libretrodb_query_eval_field(sel->query, key,
+         (uint32_t)key_len, &field_val);
+   rmsgpack_dom_value_free(&field_val);
+   if (eval_result == 0)
+   {
+      /* Condition failed - reject this record */
+      sel->rejected = 1;
+      return 1;
+   }
+   /* All conditions satisfied: the remaining fields are not
+    * query-relevant */
+   if (eval_result == 1 && ++sel->conditions_met >= sel->num_qfields)
+      return 1;
+   return 0;
+}
+
 int libretrodb_cursor_read_item(libretrodb_cursor_t *cursor,
       struct rmsgpack_dom_value *out)
 {
@@ -1039,140 +994,55 @@ int libretrodb_cursor_read_item(libretrodb_cursor_t *cursor,
       return 0;
    }
 
-   /* --- Fast path: folded field-level scan + inline evaluation --- */
+   /* --- Fast path: field-level scan + inline evaluation --- */
    {
-      int num_qfields;
+      libretrodb_cursor_select_t sel;
 
-      num_qfields = libretrodb_query_get_filter_fields(
-            cursor->query, NULL, NULL, 0);
+      sel.query       = cursor->query;
+      sel.num_qfields = libretrodb_query_get_filter_fields(
+            cursor->query, sel.names, sel.lens,
+            LIBRETRODB_SELECT_MAX_FIELDS);
 
       /* If we can't extract field names (non-table query),
        * fall back to the full DOM path */
-      if (num_qfields <= 0)
+      if (sel.num_qfields <= 0)
          goto slow_path;
 
       for (;;)
       {
-         int32_t  map_len;
-         int32_t  i;
-         int64_t  record_start;
-         int      conditions_met   = 0;
-         int      rejected         = 0;
-         int      skip_rest        = 0;
-         int      error            = 0;
-
          /* Remember where this record starts so we can rewind
           * if the query matches */
-         record_start = intfstream_tell(cursor->fd);
+         int64_t record_start = intfstream_tell(cursor->fd);
          if (record_start < 0)
             return -1;
 
-         /* Read the map header */
-         map_len = rmsgpack_read_map_header(cursor->fd);
-
-         if (map_len == -2)
+         /* Each field is read over the stream's window: the keys
+          * the query names have their values parsed and evaluated
+          * inline, the rest are stepped over */
+         sel.conditions_met = 0;
+         sel.rejected       = 0;
+         switch (rmsgpack_read_map_select(cursor->fd,
+                  CURSOR_MAX_MAP_FIELDS, libretrodb_select_want,
+                  libretrodb_select_take, &sel))
          {
-            /* nil sentinel — end of records */
-            cursor->eof = 1;
-            return EOF;
+            case 1:
+               /* nil sentinel - end of records */
+               cursor->eof = 1;
+               return EOF;
+            case 2:
+               /* Not a map, or too many fields for the fast path:
+                * this one record the slow way, then on as before */
+               intfstream_seek(cursor->fd, record_start,
+                     RETRO_VFS_SEEK_POSITION_START);
+               goto slow_path_single;
+            case 0:
+               break;
+            default:
+               return -1;
          }
-
-         if (map_len < 0 || map_len > CURSOR_MAX_MAP_FIELDS)
-         {
-            /* Not a map, or too many fields for fast path.
-             * Rewind and fall through to slow path for this
-             * one record, then continue with fast path. */
-            intfstream_seek(cursor->fd, record_start,
-                  RETRO_VFS_SEEK_POSITION_START);
-            goto slow_path_single;
-         }
-
-         /* Scan fields: for each key-value pair, read the key into
-          * a stack buffer, check if the query cares, and either skip
-          * the value or parse + evaluate it immediately inline. */
-         for (i = 0; i < map_len; i++)
-         {
-            char     key_buf[64];
-            int32_t  key_len;
-
-            if (skip_rest)
-            {
-               /* Already decided — skip both key and value */
-               if (  rmsgpack_skip_value(cursor->fd) < 0
-                  || rmsgpack_skip_value(cursor->fd) < 0)
-               { error = 1; break; }
-               continue;
-            }
-
-            /* Read the key string into stack buffer */
-            key_len = rmsgpack_read_key_string(
-                  cursor->fd, key_buf, sizeof(key_buf));
-
-            if (key_len < 0)
-            {
-               /* Key read failed — skip value and continue */
-               if (rmsgpack_skip_value(cursor->fd) < 0)
-               { error = 1; break; }
-               continue;
-            }
-
-            /* Evaluate this field against the query inline.
-             * eval_field returns:
-             *   -1 = field not in query (skip it)
-             *    0 = condition failed (reject record)
-             *    1 = condition passed */
-            {
-               struct rmsgpack_dom_value field_val;
-               int eval_result;
-
-               /* Peek: is this field in the query at all?
-                * Check before parsing the value to avoid
-                * unnecessary DOM allocation */
-               eval_result = libretrodb_query_eval_field(
-                     cursor->query, key_buf, (uint32_t)key_len,
-                     NULL);
-
-               if (eval_result == -1)
-               {
-                  /* Field not in query — skip value entirely */
-                  if (rmsgpack_skip_value(cursor->fd) < 0)
-                  { error = 1; break; }
-                  continue;
-               }
-
-               /* Field IS in query — parse value and evaluate */
-               if (rmsgpack_dom_read(cursor->fd, &field_val) < 0)
-               { error = 1; break; }
-
-               eval_result = libretrodb_query_eval_field(
-                     cursor->query, key_buf, (uint32_t)key_len,
-                     &field_val);
-
-               rmsgpack_dom_value_free(&field_val);
-
-               if (eval_result == 0)
-               {
-                  /* Condition failed — reject this record.
-                   * Skip remaining fields to advance to next record. */
-                  rejected  = 1;
-                  skip_rest = 1;
-               }
-               else if (eval_result == 1)
-               {
-                  conditions_met++;
-                  /* If all conditions satisfied, we can also skip
-                   * remaining fields (they're not query-relevant) */
-                  if (conditions_met >= num_qfields)
-                     skip_rest = 1;
-               }
-            }
-         }
-
-         if (error)
-            return -1;
 
          /* Reject: all conditions not met, or explicit mismatch */
-         if (rejected || conditions_met < num_qfields)
+         if (sel.rejected || sel.conditions_met < sel.num_qfields)
          {
             /* A sparse query passes over most of the database: a
              * caller with a budget gets the call back between them */
@@ -1304,153 +1174,125 @@ int libretrodb_cursor_open(libretrodb_t *db,
    return 0;
 }
 
-/* bintree stores values by pointer and does not own them, so the
- * key buffers handed to bintree_insert() have to be released here.
- * They were not, leaking (key_size + 8) bytes per indexed record -
- * 240 KB for a 20000-record index. */
-static int node_free_iter(void *value, void *ctx)
+/* Each temporary entry carries key_size - 1 so qsort needs no global
+ * comparator state. Strip that byte before writing the index. */
+static int index_compare(const void *a, const void *b)
 {
-   (void)ctx;
-   free(value);
-   return 0;
-}
-
-static int node_iter(void *value, void *ctx)
-{
-   struct node_iter_ctx *nictx = (struct node_iter_ctx*)ctx;
-
-   if (intfstream_write(nictx->db->fd, value,
-                        (ssize_t)(nictx->idx->key_size + sizeof(uint64_t))) > 0)
-      return 0;
-
-   return -1;
-}
-
-static int node_compare(const void *a, const void *b, void *ctx)
-{
-   return memcmp(a, b, *(uint8_t *)ctx);
+   const uint8_t *key = (const uint8_t*)a;
+   return memcmp(key + 1, (const uint8_t*)b + 1, key[0] + 1);
 }
 
 int libretrodb_create_index(libretrodb_t *db,
       const char *name, const char *field_name)
 {
-   struct node_iter_ctx nictx;
-   struct rmsgpack_dom_value key;
+   struct rmsgpack_dom_value key, item;
+   libretrodb_cursor_t cur = {0};
+   uint8_t *entries = NULL;
+   size_t count = 0, capacity = 0, width = 0, stride = 0, i;
+   int64_t start;
+   int rval = -1;
+   bool sorted = true;
    libretrodb_index_t idx;
-   struct rmsgpack_dom_value item;
-   libretrodb_cursor_t cur          = {0};
-   struct rmsgpack_dom_value *field = NULL;
-   void *buff                       = NULL;
-   uint64_t *buff_u64               = NULL;
-   uint8_t field_size               = 0;
-   uint64_t item_loc                = intfstream_tell(db->fd);
-   bintree_t *tree;
-   uint64_t item_count              = 0;
-   int rval                         = -1;
 
-   if (libretrodb_find_index(db, name, &idx) >= 0)
-     return 1;
-   if (!db->can_write)
-     return -1;
-
-   tree = bintree_new(node_compare, &field_size);
-
-   item.type                        = RDT_NULL;
-
-   if (!tree || (libretrodb_cursor_open(db, &cur, NULL) != 0))
-      goto clean;
-
-   key.type                         = RDT_STRING;
-   key.val.string.len               = (uint32_t)strlen(field_name);
-   key.val.string.buff              = (char *)field_name;   /* We know we aren't going to change it */
-
-   while (libretrodb_cursor_read_item(&cur, &item) == 0)
+   if (!name || !*name || strlen(name) >= sizeof(idx.name) || !field_name)
+      return -1;
+   switch (libretrodb_find_index(db, name, &idx))
    {
-      /* Only map keys are supported */
+      case 0:
+         return 1;
+      case -1:
+         break;
+      default:
+         return -1;
+   }
+   if (!db->can_write || !db->first_index_offset ||
+         libretrodb_cursor_open(db, &cur, NULL) != 0)
+      return -1;
+
+   key.type            = RDT_STRING;
+   key.val.string.len  = (uint32_t)strlen(field_name);
+   key.val.string.buff = (char*)field_name;
+   item.type           = RDT_NULL;
+
+   for (;;)
+   {
+      struct rmsgpack_dom_value *field;
+      uint8_t *entry;
+      int64_t pos = intfstream_tell(cur.fd);
+      if (pos < 0)
+         goto clean;
+      if (libretrodb_cursor_read_item(&cur, &item) != 0)
+         break;
       if (item.type != RDT_MAP)
          goto clean;
-
-      /* Field not found in item?  The free at the end of the loop is
-       * skipped by this continue, so do it here. */
-      if (!(field = rmsgpack_dom_value_map_value(&item, &key)))
+      field = rmsgpack_dom_value_map_value(&item, &key);
+      if (field)
       {
-         rmsgpack_dom_value_free(&item);
-         item.type = RDT_NULL;
-         item_loc  = intfstream_tell(cur.fd);
-         continue;
+         if (field->type != RDT_BINARY || !field->val.binary.len ||
+               field->val.binary.len > LIBRETRODB_MAX_KEY_SIZE ||
+               (width && width != field->val.binary.len))
+            goto clean;
+         width  = field->val.binary.len;
+         stride = 1 + width + sizeof(uint64_t);
+         if (count == capacity)
+         {
+            size_t next = capacity ? capacity * 2 : 32;
+            uint8_t *grown;
+            if (next <= capacity || next > SIZE_MAX / stride ||
+                  !(grown = (uint8_t*)realloc(entries, next * stride)))
+               goto clean;
+            entries = grown;
+            capacity = next;
+         }
+         entry = entries + count * stride;
+         entry[0] = (uint8_t)(width - 1);
+         memcpy(entry + 1, field->val.binary.buff, width);
+         memcpy(entry + 1 + width, &pos, sizeof(pos));
+         if (sorted && count && index_compare(entry - stride, entry) >= 0)
+            sorted = false;
+         count++;
       }
-
-      /* Field is not binary? */
-      if (field->type != RDT_BINARY)
-         goto clean;
-
-      /* Field is empty? */
-      if (field->val.binary.len == 0)
-         goto clean;
-
-      if (field_size == 0)
-         field_size = field->val.binary.len;
-      /* Field is not of correct size */
-      else if (field->val.binary.len != field_size)
-         goto clean;
-
-      if (!(buff = malloc(field_size + sizeof(uint64_t))))
-         goto clean;
-
-      memcpy(buff, field->val.binary.buff, field_size);
-
-      buff_u64 = (uint64_t *)((uint8_t *)buff + field_size);
-
-      memcpy(buff_u64, &item_loc, sizeof(uint64_t));
-
-      /* Value is not unique? */
-      if (bintree_insert(tree, tree->root, buff) != 0)
-      {
-         rmsgpack_dom_value_print(field);
-         goto clean;
-      }
-      item_count++;
-      buff     = NULL;
       rmsgpack_dom_value_free(&item);
-      item_loc = intfstream_tell(cur.fd);
+   }
+   if (!cur.eof || !count)
+      goto clean;
+
+   if (!sorted)
+      qsort(entries, count, stride, index_compare);
+   for (i = 0; i < count; i++)
+   {
+      uint8_t *entry = entries + i * stride;
+      uint8_t *dst   = entries + i * (stride - 1);
+      if (!sorted && i && !memcmp(dst - (stride - 1), entry + 1, width))
+         goto clean;
+      memmove(dst, entry + 1, stride - 1);
+   }
+
+   if (intfstream_seek(db->fd, 0, RETRO_VFS_SEEK_POSITION_END) < 0 ||
+         (start = intfstream_tell(db->fd)) < 0)
+      goto clean;
+   idx.next = count * (stride - 1);
+   if (rmsgpack_write_map_header(db->fd, 4) < 0 ||
+         rmsgpack_write_string(db->fd, "name", 4) < 0 ||
+         rmsgpack_write_string(db->fd, name, (uint32_t)strlen(name)) < 0 ||
+         rmsgpack_write_string(db->fd, "key_size", 8) < 0 ||
+         rmsgpack_write_uint(db->fd, width) < 0 ||
+         rmsgpack_write_string(db->fd, "next", 4) < 0 ||
+         rmsgpack_write_uint(db->fd, idx.next) < 0 ||
+         rmsgpack_write_string(db->fd, "count", 5) < 0 ||
+         rmsgpack_write_uint(db->fd, count) < 0 ||
+         !libretrodb_write_all(db->fd, entries, (size_t)idx.next) ||
+         intfstream_flush(db->fd) != 0)
+   {
+      /* Best effort on filesystems that support truncation. */
+      intfstream_truncate(db->fd, (uint64_t)start);
+      goto clean;
    }
    rval = 0;
-
-   intfstream_seek(db->fd, 0, RETRO_VFS_SEEK_POSITION_END);
-
-   strlcpy(idx.name, name, sizeof(idx.name));
-
-   idx.key_size = field_size;
-   idx.next     = item_count * (field_size + sizeof(uint64_t));
-   idx.count    = item_count;
-   /* Write index header */
-   rmsgpack_write_map_header(db->fd, 4);
-   rmsgpack_write_string(db->fd, "name", STRLEN_CONST("name"));
-   rmsgpack_write_string(db->fd, idx.name, (uint32_t)strlen(idx.name));
-   rmsgpack_write_string(db->fd, "key_size", (uint32_t)STRLEN_CONST("key_size"));
-   rmsgpack_write_uint  (db->fd, idx.key_size);
-   rmsgpack_write_string(db->fd, "next", STRLEN_CONST("next"));
-   rmsgpack_write_uint  (db->fd, idx.next);
-   rmsgpack_write_string(db->fd, "count", STRLEN_CONST("count"));
-   rmsgpack_write_uint  (db->fd, idx.count);
-
-   nictx.db     = db;
-   nictx.idx    = &idx;
-   bintree_iterate(tree->root, node_iter, &nictx);
-
-   intfstream_flush(db->fd);
 clean:
    rmsgpack_dom_value_free(&item);
-   if (buff)
-      free(buff);
-   if (cur.is_valid)
-      libretrodb_cursor_close(&cur);
-   if (tree && tree->root)
-   {
-      bintree_iterate(tree->root, node_free_iter, NULL);
-      bintree_free(tree->root);
-   }
-   free(tree);
+   free(entries);
+   libretrodb_cursor_close(&cur);
    return rval;
 }
 
@@ -1467,6 +1309,10 @@ libretrodb_cursor_t *libretrodb_cursor_new(void)
    dbc->eof                 = 0;
    dbc->query               = NULL;
    dbc->db                  = NULL;
+   /* No budget until one is set: a query read before
+    * libretrodb_cursor_set_budget() called whatever was here */
+   dbc->budget_cb           = NULL;
+   dbc->budget_ud           = NULL;
 
    return dbc;
 }

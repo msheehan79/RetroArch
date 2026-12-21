@@ -126,6 +126,13 @@ id<ApplePlatform> apple_platform;
 
 static CocoaView* g_instance;
 
+#if TARGET_OS_IPHONE
+/* The window's screen, published by the main thread: on iPhone Duo
+ * mainScreen stays the outer display. 0 until the first layout. */
+static retro_atomic_int_t cocoa_window_screen_points; /* VIDEO_SCALE_PACK */
+static retro_atomic_int_t cocoa_window_screen_native; /* VIDEO_SCALE_PACK */
+#endif
+
 #ifdef HAVE_COCOATOUCH
 void *glkitview_init(void);
 void cocoa_file_load_with_detect_core(const char *filename);
@@ -233,6 +240,14 @@ void rarch_stop_draw_observer(void)
     CFRelease(iterate_observer);
     iterate_observer = NULL;
 }
+
+#if TARGET_OS_OSX
+static NSArray *cocoa_drop_image_types(void)
+{
+   return [NSArray arrayWithObjects:@"public.png", @"public.jpeg",
+         @"com.compuserve.gif", @"org.webmproject.webp", NSTIFFPboardType, nil];
+}
+#endif
 
 @implementation CocoaView
 
@@ -415,7 +430,8 @@ retro_time_t cocoa_last_vblank_time(void)
 
 #if TARGET_OS_OSX
    [self setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
-   NSArray *array = [NSArray arrayWithObjects:RARCH_PBOARD_TYPE_COLOR, RARCH_PBOARD_TYPE_FILENAMES, nil];
+   NSArray *array = [cocoa_drop_image_types() arrayByAddingObjectsFromArray:
+         [NSArray arrayWithObjects:RARCH_PBOARD_TYPE_FILENAMES, @"public.url", NSStringPboardType, nil]];
    [self registerForDraggedTypes:array];
 
    video_driver_display_type_set(RARCH_DISPLAY_OSX);
@@ -739,7 +755,7 @@ retro_time_t cocoa_last_vblank_time(void)
     NSDragOperation sourceDragMask = [sender draggingSourceOperationMask];
     NSPasteboard           *pboard = [sender draggingPasteboard];
 
-    if ( [[pboard types] containsObject:RARCH_PBOARD_TYPE_FILENAMES] )
+    if ([pboard availableTypeFromArray:[self registeredDraggedTypes]])
     {
         if (sourceDragMask & NSDragOperationCopy)
             return NSDragOperationCopy;
@@ -751,14 +767,16 @@ retro_time_t cocoa_last_vblank_time(void)
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender
 {
 #ifdef HAVE_MENU
-    id files = [[sender draggingPasteboard]
-          propertyListForType:RARCH_PBOARD_TYPE_FILENAMES];
+    NSPasteboard *board = [sender draggingPasteboard];
+    NSPoint p = [self convertPoint:[sender draggingLocation] fromView:nil];
+    p = [self convertPointToBacking:p];
+    id files = [board propertyListForType:RARCH_PBOARD_TYPE_FILENAMES];
 
     if ([files isKindOfClass:[NSArray class]])
     {
         NSUInteger i;
         union string_list_elem_attr attr;
-        struct string_list *list = string_list_new();
+        struct string_list *list = menu_driver_drop_new((int)p.x, (int)p.y);
         attr.i                   = 0;
 
         for (i = 0; list && i < [files count]; i++)
@@ -773,6 +791,24 @@ retro_time_t cocoa_last_vblank_time(void)
         }
         if (list && menu_driver_drop(list))
             return YES;
+    }
+    else
+    {
+        NSString *type = [board availableTypeFromArray:cocoa_drop_image_types()];
+        NSData *bytes = type ? [board dataForType:type] : nil;
+        if ([type isEqual:NSTIFFPboardType] && [bytes length] <= 64u * 1024u * 1024u)
+        {
+            NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:bytes];
+            bytes = [rep representationUsingType:NSPNGFileType properties:[NSDictionary dictionary]];
+        }
+        if (bytes)
+            return menu_driver_drop_image([bytes bytes], [bytes length], (int)p.x, (int)p.y);
+        NSString *text = [board stringForType:@"public.url"];
+        if (!text)
+            text = [board stringForType:NSStringPboardType];
+        if (text)
+            return menu_driver_drop_text([text UTF8String],
+                  [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding], (int)p.x, (int)p.y);
     }
 #endif
     return NO;
@@ -877,9 +913,78 @@ retro_time_t cocoa_last_vblank_time(void)
 }
 #endif
 
+- (void)publishWindowScreen
+{
+   CGRect points, native;
+   int native_dims;
+   UIScreen *screen = self.view.window.screen;
+   /* nativeBounds is iOS 8 / tvOS 9; a CGRect is returned in memory
+    * everywhere but arm64 */
+   if (!screen || !apple_runtime_available(0, APPLE_RUNTIME_VER(8, 0, 0),
+            APPLE_RUNTIME_VER(9, 0, 0)))
+      return;
+   points      = [screen bounds];
+   native      = apple_rt_get_large_struct(CGRect, screen,
+         sel_registerName("nativeBounds"));
+   native_dims = (int)VIDEO_SCALE_PACK((unsigned)native.size.width,
+         (unsigned)native.size.height);
+   retro_atomic_store_release_int(&cocoa_window_screen_points,
+         (int)VIDEO_SCALE_PACK((unsigned)points.size.width,
+            (unsigned)points.size.height));
+   if (native_dims != retro_atomic_load_acquire_int(&cocoa_window_screen_native))
+   {
+      retro_atomic_store_release_int(&cocoa_window_screen_native, native_dims);
+      video_driver_window_output_changed();
+   }
+}
+
+/* Where the display folds across its width (iPhone Duo half open and
+ * held like a laptop); nothing when it folds like a book or lies flat */
+- (void)updateDisplayFold
+{
+#if defined(RARCH_MOBILE)
+   unsigned top = 0, bottom = 0;
+   UIView *render = [apple_platform renderView];
+   /* Reserved regions are iOS / tvOS 27.1; only active ones are listed,
+    * and a division is active only while half open */
+   if (render && apple_runtime_available(0, APPLE_RUNTIME_VER(27, 1, 0),
+            APPLE_RUNTIME_VER(27, 1, 0)))
+   {
+      id region;
+      float scale = [render contentScaleFactor];
+      id kind     = apple_rt_get_id(apple_rt_class("UIViewReservedRegionKind"),
+            sel_registerName("divisionRegionKind"));
+      NSArray *all = ((id (*)(id, SEL, id, NSUInteger))objc_msgSend)(
+            self.view, sel_registerName("reservedRegionsOfKind:options:"),
+            kind, (NSUInteger)0);
+      for (region in all)
+      {
+         /* A CGRect is returned in memory everywhere but arm64 */
+         CGRect frame = [self.view convertRect:apple_rt_get_large_struct(
+               CGRect, region, sel_registerName("frame")) toView:render];
+         if (frame.size.width > frame.size.height && frame.origin.y > 0)
+         {
+            top    = (unsigned)(frame.origin.y * scale);
+            bottom = (unsigned)((frame.origin.y + frame.size.height) * scale);
+         }
+      }
+   }
+   video_driver_set_display_fold(top, bottom);
+#endif
+}
+
+/* UIKit runs this again when a region read here changes */
+- (void)updateViewConstraints
+{
+   [self updateDisplayFold];
+   [super updateViewConstraints];
+}
+
 - (void)viewDidLayoutSubviews
 {
    [super viewDidLayoutSubviews];
+   [self publishWindowScreen];
+   [self updateDisplayFold];
    [[RetroArch_iOS get] layoutRenderView];
 #if defined(HAVE_OPENGL)
    /* Runs on the main thread; refresh the published backing size so a
@@ -1623,7 +1728,11 @@ void cocoa_get_video_output_size(unsigned *dims,
 {
 #if TARGET_OS_IPHONE
    UIScreen *screen = [UIScreen mainScreen];
-   if (apple_runtime_available(0, APPLE_RUNTIME_VER(8, 0, 0), APPLE_RUNTIME_VER(9, 0, 0)))
+   unsigned native  = (unsigned)retro_atomic_load_acquire_int(
+         &cocoa_window_screen_native);
+   if (native)
+      *dims = native;
+   else if (apple_runtime_available(0, APPLE_RUNTIME_VER(8, 0, 0), APPLE_RUNTIME_VER(9, 0, 0)))
    {
       /* nativeBounds (iOS 8) is physical pixels, orientation-independent;
        * a CGRect is returned in memory everywhere but arm64. */
@@ -1761,9 +1870,13 @@ bool cocoa_get_metrics(
 {
    RAScreen *screen              = (BRIDGE RAScreen*)cocoa_screen_get_chosen();
    float   scale                 = cocoa_screen_get_native_scale();
+   unsigned points               = (unsigned)retro_atomic_load_acquire_int(
+         &cocoa_window_screen_points);
    CGRect  screen_rect           = [screen bounds];
-   float   physical_width        = screen_rect.size.width  * scale;
-   float   physical_height       = screen_rect.size.height * scale;
+   float   physical_width        = (points ? VIDEO_SCALE_W(points)
+         : screen_rect.size.width)  * scale;
+   float   physical_height       = (points ? VIDEO_SCALE_H(points)
+         : screen_rect.size.height) * scale;
    float   dpi                   = 160                     * scale;
    NSInteger idiom_type          = [[UIDevice currentDevice] userInterfaceIdiom];
 
@@ -1778,8 +1891,10 @@ bool cocoa_get_metrics(
       case UIUserInterfaceIdiomPhone:
          {
             CGFloat maxSize = fmaxf(physical_width, physical_height);
-            /* Larger iPhones: iPhone Plus, X, XR, XS, XS Max, 11, 11 Pro Max */
-            if (maxSize >= 2208.0)
+            CGFloat minSize = fminf(physical_width, physical_height);
+            /* Larger iPhones: iPhone Plus, X, XR, XS, XS Max, 11, 11 Pro Max;
+             * iPhone Duo's outer display is wide rather than tall */
+            if (maxSize >= 2208.0 || minSize >= 1242.0)
                dpi = 81 * scale;
             else
                dpi = 163 * scale;
@@ -2376,6 +2491,9 @@ bool cocoa_launch_game_by_filename(NSString *filename)
    if (task_content_warning_waits(full_path))
       return NO;
 #endif
+   if (task_content_session_load_pending())
+      return NO;
+
    path_set(RARCH_PATH_CONTENT, full_path);
 
    /* Strategy 2a: Check if current core supports this content */

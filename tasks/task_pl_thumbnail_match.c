@@ -13,7 +13,6 @@
  *  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -102,9 +101,16 @@ typedef struct pl_thumb_match_anchor
 /* An rdb record's name for an anchor of the playlist */
 typedef struct pl_thumb_match_hit
 {
-   pl_thumb_match_anchor_t anchor; /* a serial follows the name */
-   char *name;
+   const pl_thumb_match_anchor_t *anchor; /* Borrowed from fixed playlist entries. */
+   const char *name;
 } pl_thumb_match_hit_t;
+
+typedef struct pl_thumb_title_block
+{
+   struct pl_thumb_title_block *prev;
+   size_t used;
+   char data[4096];
+} pl_thumb_title_block_t;
 #endif
 
 /* Pointers borrow from the task's own playlist. */
@@ -125,7 +131,7 @@ typedef struct pl_thumb_match_entry
 typedef struct pl_thumb_match_core
 {
    char *core_path;    /* "" for an entry without one */
-   char *db_name;      /* NULL: none; the content's folder stands in */
+   const char *db_name; /* After core_path in the same allocation, or NULL */
 } pl_thumb_match_core_t;
 
 typedef struct pl_thumb_match
@@ -137,11 +143,17 @@ typedef struct pl_thumb_match
    char path[PATH_MAX_LENGTH];
    char name[NAME_MAX_LENGTH];
    char stem[NAME_MAX_LENGTH];
-   char scrub[NAME_MAX_LENGTH];
    RFILE *file;
    char *buf;
    const char *out;
-   const char *item[4]; /* a cache record's keys, kept in the table */
+   /* Cache parsing finishes before playlist anchor collection begins. */
+   union
+   {
+      const char *item[4];
+#ifdef HAVE_LIBRETRODB
+      const pl_thumb_match_anchor_t *anchors[4];
+#endif
+   } pending;
    rjson_t *json;
    rjsonwriter_t *writer;
    playlist_parse_t *parse;
@@ -150,6 +162,14 @@ typedef struct pl_thumb_match
    playlist_lend_t *lend;
    pl_thumb_match_entry_t *entries;
    char **systems;
+   char *first_system;
+   const char *collection_db; /* Borrowed from playlist_config.path once resolved */
+   const char *explicit_db;   /* Borrowed from the held playlist rows */
+   unsigned collection_system;
+   unsigned explicit_system;
+   unsigned core_system; /* Task-local index, never transferred with cores */
+   const pl_thumb_match_core_t *resolved_core;
+   const pl_thumb_match_core_t *folder_core; /* Cache the core, never its folder */
    pl_thumb_match_core_t *cores;
    struct RDIR *dir;
    gfx_thumbnail_match_index_t *index;
@@ -159,12 +179,23 @@ typedef struct pl_thumb_match
 #ifdef HAVE_LIBRETRODB
    const pl_thumb_match_anchor_t **want; /* the entries' anchors */
    pl_thumb_match_hit_t *hits;
+   pl_thumb_title_block_t *titles;
+   size_t title_offset; /* Next free byte after the terminated database path. */
+   pl_thumb_title_block_t *rdb_titles;
+   size_t rdb_used;
    char **rdbs;
-   bool *system_art;   /* the system has a thumbnail folder */
+   char *first_rdb;
+   const char *last_db_name; /* Borrowed during the key pass */
+   unsigned last_db_index;
+   uint8_t *system_art; /* PL_THUMB_ART_* during the key pass */
+   uint8_t first_art;
    void *scratch;
    libretrodb_scan_t *scan;
    gfx_thumbnail_match_sort_t sort;
    size_t want_count;
+   size_t want_begin;
+   size_t want_crc; /* First CRC after the current database's serials. */
+   size_t want_end;
    size_t hit_count;
    size_t hit_cap;
    size_t rdb_count;
@@ -183,6 +214,7 @@ typedef struct pl_thumb_match
    uint32_t out_crc;
    unsigned cur_system;
    unsigned cur_type;
+   unsigned folder_offset;
    unsigned depth;
    int member;
    enum pl_thumb_match_status status;
@@ -192,6 +224,23 @@ typedef struct pl_thumb_match
    bool regions_ok;
    bool listed;        /* a record is serialized */
 } pl_thumb_match_t;
+
+/* Both the availability check and directory listing visit types from
+ * zero in order. Only the type suffix changes within each pass. */
+static void pl_thumb_match_folder_path(pl_thumb_match_t *m,
+      const char *system_name, unsigned type)
+{
+   if (!type)
+   {
+      fill_pathname_join_special(m->path, m->dir_thumbnails, system_name,
+            sizeof(m->path));
+      /* Use the actual prefix length even if the join truncated it. */
+      m->folder_offset = *m->path
+            ? (unsigned)fill_pathname_slash(m->path, sizeof(m->path)) : 0;
+   }
+   strlcpy(m->path + m->folder_offset, gfx_thumbnail_result_type_dir(type),
+         sizeof(m->path) - m->folder_offset);
+}
 
 static const char *const pl_thumb_match_keys[4] =
 {
@@ -211,24 +260,8 @@ static void pl_thumb_match_cores_free(pl_thumb_match_core_t *cores,
 {
    size_t i;
    for (i = 0; i < count; i++)
-   {
       free(cores[i].core_path);
-      free(cores[i].db_name);
-   }
    free(cores);
-}
-
-/* The push's lookup for @core_path, or NULL: it made none. */
-static const pl_thumb_match_core_t *pl_thumb_match_core(
-      const pl_thumb_match_t *m, const char *core_path)
-{
-   size_t i;
-   if (!core_path)
-      core_path = "";
-   for (i = 0; i < m->core_count; i++)
-      if (string_is_equal(m->cores[i].core_path, core_path))
-         return &m->cores[i];
-   return NULL;
 }
 
 static bool pl_thumb_match_within(void *ud)
@@ -256,22 +289,38 @@ static void pl_thumb_match_drop_rdbs(pl_thumb_match_t *m)
    libretrodb_scan_end(m->scan);
    m->scan       = NULL;
    for (i = 0; i < m->rdb_count; i++)
-      free(m->rdbs[i]);
-   free(m->rdbs);
+      if (m->rdbs[i] != m->stem)
+         free(m->rdbs[i]);
+   if (m->rdbs != &m->first_rdb)
+      free(m->rdbs);
+   m->first_rdb  = NULL;
    m->rdbs       = NULL;
+   m->last_db_name = NULL;
    m->rdb_count  = 0;
-   free(m->want);
+   if (m->want != m->pending.anchors)
+      free((void*)m->want);
    m->want       = NULL;
    m->want_count = 0;
-   free(m->system_art);
+   m->want_begin = m->want_crc = m->want_end = 0;
+   if (m->system_art != &m->first_art)
+      free(m->system_art);
    m->system_art = NULL;
 }
 
-/* The hits from @first on */
-static void pl_thumb_match_drop_hits(pl_thumb_match_t *m, size_t first)
+/* Roll back a partial scan or release all titles, even mid-merge. */
+static void pl_thumb_match_drop_titles(pl_thumb_match_t *m,
+      pl_thumb_title_block_t *keep, size_t used)
 {
-   while (m->hit_count > first)
-      free(m->hits[--m->hit_count].name);
+   while (m->titles != keep)
+   {
+      pl_thumb_title_block_t *block = m->titles;
+      m->titles = block->prev;
+      free(block);
+   }
+   if (keep)
+      keep->used = used;
+   else
+      m->title_offset = used;
 }
 #endif
 
@@ -280,7 +329,9 @@ static void pl_thumb_match_drop_playlist(pl_thumb_match_t *m)
 {
 #ifdef HAVE_LIBRETRODB
    pl_thumb_match_drop_rdbs(m);
-   pl_thumb_match_drop_hits(m, 0);
+   pl_thumb_match_drop_titles(m, NULL, 0);
+   m->hit_count = 0;
+   m->rdb_titles = NULL;
    free(m->hits);
    m->hits      = NULL;
    m->hit_cap   = 0;
@@ -353,6 +404,7 @@ static void pl_thumb_match_cache_open(pl_thumb_match_t *m)
    if (     size <= 0
          || size > PL_THUMB_MATCH_MAX_CACHE
          || !(m->buf = (char*)malloc((m->flags & PL_THUMB_MATCH_FLAG_RESOLVE)
+               && size > PL_THUMB_MATCH_CHUNK
                ? PL_THUMB_MATCH_CHUNK : (size_t)size)))
    {
       pl_thumb_match_cache_done(m);
@@ -383,10 +435,11 @@ static void pl_thumb_match_cache_read(pl_thumb_match_t *m)
    }
    filestream_close(m->file);
    m->file = NULL;
-   /* A resolve wants only the crc */
+   /* A resolve wants only the CRC. A load can now lend the entire
+    * writable cache to the parser, including across task slices. */
    if (     m->buf_pos < m->buf_len
          || (m->flags & PL_THUMB_MATCH_FLAG_RESOLVE)
-         || !(m->json = rjson_open_buffer(m->buf, m->buf_len)))
+         || !(m->json = rjson_open_lent(m->buf, m->buf_len)))
    {
       pl_thumb_match_cache_done(m);
       return;
@@ -469,11 +522,11 @@ static int pl_thumb_match_cache_token(pl_thumb_match_t *m)
    {
       unsigned k = (unsigned)m->member - 1;
       /* Into the table as read: the record takes them as they are */
-      if (!(m->item[k] = gfx_thumbnail_results_keep(m->results, k, str)))
+      if (!(m->pending.item[k] = gfx_thumbnail_results_keep(m->results, k, str)))
          return 0;
       m->item_keys |= (uint8_t)(1 << k);
       if (m->item_keys == 0xF && m->item_rec == PL_THUMB_MATCH_NONE)
-         m->item_rec = gfx_thumbnail_results_add_kept(m->results, m->item);
+         m->item_rec = gfx_thumbnail_results_add_kept(m->results, m->pending.item);
    }
    else if (m->member >= 5 && m->item_rec != PL_THUMB_MATCH_NONE)
       gfx_thumbnail_results_set(m->results, m->item_rec,
@@ -488,6 +541,10 @@ static void pl_thumb_match_cache_parse(pl_thumb_match_t *m)
       return;
    rjson_free(m->json);
    m->json = NULL;
+   /* The results table owns the strings. Drop the cache before sort
+    * scratch is allocated. */
+   free(m->buf);
+   m->buf = NULL;
    if (r < 0)
    {
       gfx_thumbnail_results_free(m->results);
@@ -535,21 +592,61 @@ static void pl_thumb_match_playlist(pl_thumb_match_t *m, nbio_budget_t *b)
    m->status = PL_THUMB_MATCH_KEYS;
 }
 
+/* Each list starts with a slot in the task. Growth may be retried
+ * before the caller has committed its next string. */
+static char **pl_thumb_match_grow_names(char **items, char **first,
+      size_t count)
+{
+   char **grown;
+   bool promote = items == first;
+   if (!count)
+      return first;
+   grown = (char**)realloc(promote ? NULL : items,
+         (count + 1) * sizeof(*grown));
+   if (grown && promote)
+      grown[0] = *first;
+   return grown;
+}
+
 #ifdef HAVE_LIBRETRODB
+static int pl_thumb_match_serial_cmp(const pl_thumb_match_anchor_t *a,
+      const void *serial, size_t len)
+{
+   size_t n = a->serial_len < len ? a->serial_len : len;
+   int r = n ? memcmp(a->serial, serial, n) : 0;
+   return r ? r : (a->serial_len > len) - (a->serial_len < len);
+}
+
 /* (rdb, crc, serial) order */
 static int pl_thumb_match_anchor_cmp(const pl_thumb_match_anchor_t *a,
       const pl_thumb_match_anchor_t *b)
 {
-   int r;
-   size_t _len = (a->serial_len < b->serial_len)
-      ? a->serial_len : b->serial_len;
    if (a->rdb != b->rdb)
       return (a->rdb < b->rdb) ? -1 : 1;
    if (a->crc != b->crc)
       return (a->crc < b->crc) ? -1 : 1;
-   if (_len && (r = memcmp(a->serial, b->serial, _len)))
-      return r;
-   return (a->serial_len > b->serial_len) - (a->serial_len < b->serial_len);
+   return pl_thumb_match_serial_cmp(a, b->serial, b->serial_len);
+}
+
+/* At most four borrowed pointers. Shift only strictly larger keys so
+ * equal anchors retain playlist order without a merge buffer. */
+static void pl_thumb_match_sort_inline(pl_thumb_match_t *m)
+{
+   size_t i;
+   for (i = 1; i < m->want_count; i++)
+   {
+      const pl_thumb_match_anchor_t *anchor = m->want[i];
+      size_t j = i;
+      while (j && pl_thumb_match_anchor_cmp(m->want[j - 1], anchor) > 0)
+      {
+         m->want[j] = m->want[j - 1];
+         j--;
+      }
+      if (j != i)
+         m->want[j] = anchor;
+   }
+   m->cur_rdb = 0;
+   m->status  = PL_THUMB_MATCH_RDB;
 }
 
 static int pl_thumb_match_want_cmp(const void *a, const void *b)
@@ -564,22 +661,21 @@ static int pl_thumb_match_hit_cmp(const void *a, const void *b)
 {
    const pl_thumb_match_hit_t *x = (const pl_thumb_match_hit_t*)a;
    const pl_thumb_match_hit_t *y = (const pl_thumb_match_hit_t*)b;
-   int r = pl_thumb_match_anchor_cmp(&x->anchor, &y->anchor);
+   int r = pl_thumb_match_anchor_cmp(x->anchor, y->anchor);
    return r ? r : strcmp(x->name, y->name);
 }
 
 /* Sorts @base in steps under @status. Out of memory fails the resolve,
  * as the engine's does. */
 static void pl_thumb_match_sort_begin(pl_thumb_match_t *m, void *base,
-      size_t count, size_t size, int (*cmp)(const void *a, const void *b),
+      size_t count, size_t capacity, size_t size,
+      int (*cmp)(const void *a, const void *b),
       enum pl_thumb_match_status status)
 {
-   if (count > 1 && !(m->scratch = malloc(count * size)))
-   {
-      pl_thumb_match_fail(m);
-      return;
-   }
-   gfx_thumbnail_match_sort_begin(&m->sort, base, m->scratch, count, size,
+   /* Neither array grows during its sort. Only separately allocated
+    * storage belongs in m->scratch. */
+   void *tail = count <= capacity / 2 ? (char*)base + count * size : NULL;
+   gfx_thumbnail_match_sort_begin(&m->sort, base, tail, count, size,
          cmp);
    m->status = status;
 }
@@ -587,6 +683,16 @@ static void pl_thumb_match_sort_begin(pl_thumb_match_t *m, void *base,
 /* One step; true once sorted, with the scratch freed */
 static bool pl_thumb_match_sort_done(pl_thumb_match_t *m)
 {
+   /* Ordered CRC lists can complete the scan without a merge buffer. */
+   if (m->sort.width == 1 && m->sort.count > 1 && !m->sort.dst)
+   {
+      if (!(m->scratch = malloc(m->sort.count * m->sort.size)))
+      {
+         pl_thumb_match_fail(m);
+         return false;
+      }
+      m->sort.dst = (char*)m->scratch;
+   }
    if (gfx_thumbnail_match_sort_step(&m->sort))
       return false;
    free(m->scratch);
@@ -594,21 +700,43 @@ static bool pl_thumb_match_sort_done(pl_thumb_match_t *m)
    return true;
 }
 
-/* Whether a thumbnail folder of the system in m->name exists; the rdb
- * of one without any is not read. */
-static bool pl_thumb_match_has_art(pl_thumb_match_t *m)
+enum { PL_THUMB_ART_UNKNOWN, PL_THUMB_ART_MISSING, PL_THUMB_ART_PRESENT };
+
+/* A cached system hit may leave m->name pointing at another system. */
+static bool pl_thumb_match_has_art(pl_thumb_match_t *m, const char *name)
 {
    unsigned t;
    for (t = 0; t < GFX_THUMBNAIL_RESULT_TYPES; t++)
    {
-      fill_pathname_join_special(m->path, m->dir_thumbnails, m->name,
-            sizeof(m->path));
-      fill_pathname_join_special(m->path, m->path,
-            gfx_thumbnail_result_type_dir(t), sizeof(m->path));
+      pl_thumb_match_folder_path(m, name, t);
       if (path_is_directory(m->path))
          return true;
    }
    return false;
+}
+
+/* Validate and decode the eight digits together. Zero also denotes
+ * the placeholder written by a manual scan. */
+static uint32_t pl_thumb_match_crc(const char *s, size_t len)
+{
+   uint32_t crc = 0;
+   size_t i;
+   if (len != 8)
+      return 0;
+   for (i = 0; i < 8; i++)
+   {
+      unsigned c = (unsigned char)s[i];
+      unsigned digit = c - '0';
+      if (digit > 9)
+      {
+         digit = (c | 0x20u) - 'a';
+         if (digit > 5)
+            return 0;
+         digit += 10;
+      }
+      crc = (crc << 4) | digit;
+   }
+   return crc;
 }
 
 /* The entry's crc or serial, kept for the rdb named after its database.
@@ -617,19 +745,19 @@ static bool pl_thumb_match_anchor(pl_thumb_match_t *m,
       pl_thumb_match_entry_t *e, const char *db_name)
 {
    unsigned i;
-   const char *bar = strchr(e->crc32, '|');
+   const char *bar;
+   char *ext;
+   size_t path_len;
 
-   if (     !bar || !db_name || !*m->dir_database || strchr(db_name, '|')
-         || !m->system_art[e->system])
+   if (!db_name || !*m->dir_database
+         || m->system_art[e->system] == PL_THUMB_ART_MISSING)
+      return true;
+   bar = strchr(e->crc32, '|');
+   /* The cached name already passed the single-database check. */
+   if (!bar || (db_name != m->last_db_name && strchr(db_name, '|')))
       return true;
    if (string_is_equal(bar + 1, "crc"))
-   {
-      i = 0;
-      while (i < 8 && isxdigit((unsigned char)e->crc32[i]))
-         i++;
-      if (i == 8 && bar == e->crc32 + 8)
-         e->anchor.crc = (uint32_t)strtoul(e->crc32, NULL, 16);
-   }
+      e->anchor.crc = pl_thumb_match_crc(e->crc32, (size_t)(bar - e->crc32));
    else if (string_is_equal(bar + 1, "serial") && bar > e->crc32)
    {
       e->anchor.serial     = e->crc32;
@@ -638,29 +766,81 @@ static bool pl_thumb_match_anchor(pl_thumb_match_t *m,
    /* A manual scan writes 00000000 */
    if (!e->anchor.crc && !e->anchor.serial)
       return true;
-   fill_pathname_join_special(m->path, m->dir_database, db_name,
+   /* Only probe folders on the first usable anchor for this system. */
+   if (m->system_art[e->system] == PL_THUMB_ART_UNKNOWN)
+   {
+      if (!pl_thumb_match_has_art(m, m->systems[e->system]))
+      {
+         m->system_art[e->system] = PL_THUMB_ART_MISSING;
+         memset(&e->anchor, 0, sizeof(e->anchor));
+         return true;
+      }
+      m->system_art[e->system] = PL_THUMB_ART_PRESENT;
+   }
+   /* Compare the raw database name, since multiple databases can
+    * share a normalized thumbnail system (e.g. MAME). */
+   if (m->last_db_name && string_is_equal(db_name, m->last_db_name))
+   {
+      i = m->last_db_index;
+      goto rdb_ready;
+   }
+   path_len = fill_pathname_join_special(m->path, m->dir_database, db_name,
          sizeof(m->path));
-   path_remove_extension(m->path);
-   strlcat(m->path, ".rdb", sizeof(m->path));
+   /* Replace in place and keep the stored length for the copy.
+    * Both the join and strlcpy can report more than fits. */
+   ext = path_get_extension_mutable(m->path);
+   if (ext)
+      path_len = ext - m->path;
+   if (path_len < sizeof(m->path))
+      path_len += strlcpy(m->path + path_len, ".rdb",
+            sizeof(m->path) - path_len);
+   if (path_len >= sizeof(m->path))
+      path_len = sizeof(m->path) - 1;
    for (i = 0; i < m->rdb_count; i++)
       if (string_is_equal(m->rdbs[i], m->path))
          break;
    if (i == m->rdb_count)
    {
       char *copy;
-      char **rdbs = (char**)realloc(m->rdbs,
-            (m->rdb_count + 1) * sizeof(*rdbs));
+      char **rdbs = pl_thumb_match_grow_names(m->rdbs, &m->first_rdb,
+            m->rdb_count);
       if (!rdbs)
          return false;
       m->rdbs = rdbs;
-      if (!(copy = strdup(m->path)))
+      /* Resolution only starts using stem after the database pass. */
+      if (!m->rdb_count && path_len < sizeof(m->stem))
+         copy = m->stem;
+      else if (!(copy = (char*)malloc(path_len + 1)))
          return false;
+      memcpy(copy, m->path, path_len + 1);
       m->rdbs[m->rdb_count++] = copy;
    }
-   if (!m->want && !(m->want = (const pl_thumb_match_anchor_t**)malloc(
-         m->lend->count * sizeof(*m->want))))
-      return false;
-   e->anchor.rdb            = i;
+   m->last_db_name  = db_name;
+   m->last_db_index = i;
+rdb_ready:
+   e->anchor.rdb = i;
+   /* Only the lookup list needs unique keys. Keep each row's own
+    * anchor for title resolution and bound the scan to four slots. */
+   if (m->want == m->pending.anchors)
+   {
+      size_t j;
+      for (j = 0; j < m->want_count; j++)
+         if (!pl_thumb_match_anchor_cmp(m->want[j], &e->anchor))
+            return true;
+   }
+   if (!m->want)
+      m->want = m->pending.anchors;
+   else if (m->want_count == ARRAY_SIZE(m->pending.anchors))
+   {
+      const pl_thumb_match_anchor_t **want =
+            (const pl_thumb_match_anchor_t**)malloc(
+                  m->lend->count * sizeof(*m->want));
+      if (!want)
+         return false;
+      memcpy((void*)want, (const void*)m->pending.anchors,
+            sizeof(m->pending.anchors));
+      m->want = want;
+   }
    m->want[m->want_count++] = &e->anchor;
    return true;
 }
@@ -673,33 +853,88 @@ static void pl_thumb_match_want_sort(pl_thumb_match_t *m)
    m->status  = PL_THUMB_MATCH_RDB;
 }
 
-static bool pl_thumb_match_wants(const pl_thumb_match_t *m,
-      const pl_thumb_match_anchor_t *a)
+/* Both the sorted keys and the scan advance in database order.
+ * Select the next range even if opening its database later fails. */
+static void pl_thumb_match_select_rdb(pl_thumb_match_t *m)
 {
-   size_t lo = 0;
+   size_t lo = m->cur_rdb ? m->want_end : 0;
    size_t hi = m->want_count;
+   m->want_begin = lo;
+   if (m->cur_rdb + 1 < m->rdb_count)
+      while (lo < hi)
+      {
+         size_t mid = lo + (hi - lo) / 2;
+         if (m->want[mid]->rdb <= m->cur_rdb)
+            lo = mid + 1;
+         else
+            hi = mid;
+      }
+   m->want_end = hi;
+
+   /* Serials have CRC zero. Only mixed databases need a second search. */
+   lo = m->want_begin;
+   if (lo < hi && !m->want[lo]->crc)
+   {
+      if (!m->want[hi - 1]->crc)
+         lo = hi;
+      else
+         while (lo < hi)
+         {
+            size_t mid = lo + (hi - lo) / 2;
+            if (m->want[mid]->crc)
+               hi = mid;
+            else
+               lo = mid + 1;
+         }
+   }
+   m->want_crc = lo;
+}
+
+static const pl_thumb_match_anchor_t *pl_thumb_match_find_crc(
+      const pl_thumb_match_t *m, uint32_t crc)
+{
+   size_t lo = m->want_crc;
+   size_t hi = m->want_end;
    while (lo < hi)
    {
       size_t mid = lo + (hi - lo) / 2;
-      int r      = pl_thumb_match_anchor_cmp(m->want[mid], a);
+      uint32_t value = m->want[mid]->crc;
+      if (value == crc)
+         return m->want[mid];
+      if (value < crc)
+         lo = mid + 1;
+      else
+         hi = mid;
+   }
+   return NULL;
+}
+
+static const pl_thumb_match_anchor_t *pl_thumb_match_find_serial(
+      const pl_thumb_match_t *m, const uint8_t *serial, size_t len)
+{
+   size_t lo = m->want_begin;
+   size_t hi = m->want_crc;
+   while (lo < hi)
+   {
+      size_t mid = lo + (hi - lo) / 2;
+      int r      = pl_thumb_match_serial_cmp(m->want[mid], serial, len);
       if (!r)
-         return true;
+         return m->want[mid];
       if (r < 0)
          lo = mid + 1;
       else
          hi = mid;
    }
-   return false;
+   return NULL;
 }
 
-/* @name for @a, if an entry has @a. false on OOM. */
+/* Both keys of one scan record share a single stable title. */
 static bool pl_thumb_match_add_hit(pl_thumb_match_t *m, const char *name,
-      const pl_thumb_match_anchor_t *a)
+      size_t len, const char **title, const pl_thumb_match_anchor_t *anchor)
 {
-   size_t _len;
    pl_thumb_match_hit_t *h;
 
-   if (!pl_thumb_match_wants(m, a))
+   if (!anchor)
       return true;
    if (m->hit_count == m->hit_cap)
    {
@@ -711,17 +946,40 @@ static bool pl_thumb_match_add_hit(pl_thumb_match_t *m, const char *name,
       m->hits    = hits;
       m->hit_cap = cap;
    }
-   h    = &m->hits[m->hit_count];
-   _len = strlen(name) + 1;
-   if (!(h->name = (char*)malloc(_len + a->serial_len)))
-      return false;
-   memcpy(h->name, name, _len);
-   h->anchor = *a;
-   if (a->serial_len)
+   if (!*title)
    {
-      memcpy(h->name + _len, a->serial, a->serial_len);
-      h->anchor.serial = h->name + _len;
+      pl_thumb_title_block_t *block = m->titles;
+      char *dst;
+      if (len >= sizeof(block->data))
+         return false;
+      /* Database paths are fixed before scanning. Keep the directory
+       * intact for rematches and lend only the bytes past its NUL. */
+      if (!block && !m->title_offset)
+         m->title_offset = strlen(m->dir_database) + 1;
+      if (!block && len < sizeof(m->dir_database) - m->title_offset)
+      {
+         dst = m->dir_database + m->title_offset;
+         m->title_offset += len + 1;
+      }
+      else
+      {
+         if (!block || len >= sizeof(block->data) - block->used)
+         {
+            if (!(block = (pl_thumb_title_block_t*)malloc(sizeof(*block))))
+               return false;
+            block->prev = m->titles;
+            block->used = 0;
+            m->titles = block;
+         }
+         dst = block->data + block->used;
+         block->used += len + 1;
+      }
+      memcpy(dst, name, len + 1);
+      *title = dst;
    }
+   h = &m->hits[m->hit_count];
+   h->name = *title;
+   h->anchor = anchor;
    m->hit_count++;
    return true;
 }
@@ -738,24 +996,19 @@ static int pl_thumb_match_rdb_record(void *ctx, const uint8_t *key,
       const char *name, size_t name_len, uint64_t offset,
       const uint64_t *aux)
 {
-   pl_thumb_match_anchor_t crc;
-   pl_thumb_match_anchor_t serial;
+   uint32_t crc = 0;
    pl_thumb_match_rdb_ctx_t *c = (pl_thumb_match_rdb_ctx_t*)ctx;
+   pl_thumb_match_t *m = c->m;
+   /* Absent or too long to read: "" leaves the anchor's names unknown. */
+   const char *title = name && name_len ? NULL : "";
 
-   /* Absent or too long to read: "" leaves the anchor's names unknown */
-   if (!name)
-      name = "";
-   memset(&crc, 0, sizeof(crc));
-   memset(&serial, 0, sizeof(serial));
-   crc.rdb    = c->m->cur_rdb;
-   serial.rdb = c->m->cur_rdb;
    if (key_len == 4)
-      crc.crc = ((uint32_t)key[0] << 24) | ((uint32_t)key[1] << 16)
-              | ((uint32_t)key[2] << 8)  |  (uint32_t)key[3];
-   serial.serial     = (const char*)key2;
-   serial.serial_len = key2_len;
-   if (     (crc.crc && !pl_thumb_match_add_hit(c->m, name, &crc))
-         || (key2_len && !pl_thumb_match_add_hit(c->m, name, &serial)))
+      crc = ((uint32_t)key[0] << 24) | ((uint32_t)key[1] << 16)
+          | ((uint32_t)key[2] << 8)  |  (uint32_t)key[3];
+   if (     (crc && !pl_thumb_match_add_hit(m, name, name_len, &title,
+                  pl_thumb_match_find_crc(m, crc)))
+         || (key2_len && !pl_thumb_match_add_hit(m, name, name_len, &title,
+                  pl_thumb_match_find_serial(m, key2, key2_len))))
       c->oom = true;
    return c->oom;
 }
@@ -774,21 +1027,32 @@ static void pl_thumb_match_rdb(pl_thumb_match_t *m)
       m->status = PL_THUMB_MATCH_LIST;
       if (m->hit_count)
          pl_thumb_match_sort_begin(m, m->hits, m->hit_count,
-               sizeof(*m->hits), pl_thumb_match_hit_cmp,
+               m->hit_cap, sizeof(*m->hits), pl_thumb_match_hit_cmp,
                PL_THUMB_MATCH_HIT_SORT);
       return;
    }
    if (!m->scan)
    {
-      libretrodb_t *db = libretrodb_new();
+      libretrodb_t *db;
+      pl_thumb_match_select_rdb(m);
+      if (m->want_begin == m->want_end)
+      {
+         m->cur_rdb++;
+         return;
+      }
+      db = libretrodb_new();
       /* The scan reads through a stream of its own */
       if (db && libretrodb_open(m->rdbs[m->cur_rdb], db, false) == 0)
       {
-         m->scan = libretrodb_scan_begin(db, "crc", "serial", NULL, "name");
+         m->scan = libretrodb_scan_begin(db,
+               m->want_crc < m->want_end ? "crc" : NULL,
+               m->want_begin < m->want_crc ? "serial" : NULL, NULL, "name");
          libretrodb_close(db);
       }
       libretrodb_free(db);
       m->rdb_first = m->hit_count;
+      m->rdb_titles = m->titles;
+      m->rdb_used = m->titles ? m->titles->used : m->title_offset;
       if (!m->scan)
          m->cur_rdb++;
       return;
@@ -805,7 +1069,10 @@ static void pl_thumb_match_rdb(pl_thumb_match_t *m)
    if (r > 0)
       return;
    if (r < 0 || !libretrodb_scan_complete(m->scan))
-      pl_thumb_match_drop_hits(m, m->rdb_first);
+   {
+      m->hit_count = m->rdb_first;
+      pl_thumb_match_drop_titles(m, m->rdb_titles, m->rdb_used);
+   }
    libretrodb_scan_end(m->scan);
    m->scan = NULL;
    m->cur_rdb++;
@@ -817,48 +1084,60 @@ static void pl_thumb_match_hit_sort(pl_thumb_match_t *m)
       m->status = PL_THUMB_MATCH_LIST;
 }
 
-/* The first hit not before @a (and @name, when given); with @after,
- * the first hit after @a. */
-static size_t pl_thumb_match_hit_find(const pl_thumb_match_t *m,
-      const pl_thumb_match_anchor_t *a, const char *name, bool after)
-{
-   size_t lo = 0;
-   size_t hi = m->hit_count;
-   while (lo < hi)
-   {
-      size_t mid = lo + (hi - lo) / 2;
-      int r      = pl_thumb_match_anchor_cmp(&m->hits[mid].anchor, a);
-      if (!r && name)
-         r = strcmp(m->hits[mid].name, name);
-      if (r < 0 || (after && !r))
-         lo = mid + 1;
-      else
-         hi = mid;
-   }
-   return lo;
-}
-
 /* The one name the rdb gives the entry's anchor, or the one equal to
  * its label */
 static const char *pl_thumb_match_t1(const pl_thumb_match_t *m,
       const pl_thumb_match_entry_t *e)
 {
-   size_t lo, hi, k;
+   size_t lo = 0;
+   size_t hi = m->hit_count;
+   size_t first;
    if (!e->anchor.crc && !e->anchor.serial)
       return NULL;
-   lo = pl_thumb_match_hit_find(m, &e->anchor, NULL, false);
-   hi = pl_thumb_match_hit_find(m, &e->anchor, NULL, true);
+   while (lo < hi)
+   {
+      size_t mid = lo + (hi - lo) / 2;
+      if (pl_thumb_match_anchor_cmp(m->hits[mid].anchor, &e->anchor) < 0)
+         lo = mid + 1;
+      else
+         hi = mid;
+   }
    /* An unknown name, "", sorts first */
-   if (lo == hi || !*m->hits[lo].name)
+   if (lo == m->hit_count || !*m->hits[lo].name
+         || pl_thumb_match_anchor_cmp(m->hits[lo].anchor, &e->anchor))
       return NULL;
+   first = lo++;
+   if (lo == m->hit_count
+         || pl_thumb_match_anchor_cmp(m->hits[lo].anchor, &e->anchor))
+      return m->hits[first].name;
+   /* Only duplicate keys need an upper bound. */
+   lo++;
+   hi = m->hit_count;
+   while (lo < hi)
+   {
+      size_t mid = lo + (hi - lo) / 2;
+      if (pl_thumb_match_anchor_cmp(m->hits[mid].anchor, &e->anchor))
+         hi = mid;
+      else
+         lo = mid + 1;
+   }
    /* In name order: one name when the first and last agree */
-   if (string_is_equal(m->hits[lo].name, m->hits[hi - 1].name))
-      return m->hits[lo].name;
+   if (string_is_equal(m->hits[first].name, m->hits[hi - 1].name))
+      return m->hits[first].name;
    if (!e->label)
       return NULL;
-   k = pl_thumb_match_hit_find(m, &e->anchor, e->label, false);
-   if (k < hi && string_is_equal(m->hits[k].name, e->label))
-      return m->hits[k].name;
+   lo = first;
+   while (lo < hi)
+   {
+      size_t mid = lo + (hi - lo) / 2;
+      int r = strcmp(m->hits[mid].name, e->label);
+      if (!r)
+         return m->hits[mid].name;
+      if (r < 0)
+         lo = mid + 1;
+      else
+         hi = mid;
+   }
    return NULL;
 }
 #endif
@@ -867,8 +1146,10 @@ static void pl_thumb_match_key(pl_thumb_match_t *m)
 {
    unsigned i;
    pl_thumb_match_entry_t *e;
-   const char *db_name             = NULL;
+   const char *db_name;
    const playlist_lend_row_t *entry;
+   const pl_thumb_match_core_t *core = NULL;
+   bool explicit_system;
 
    if (m->pos >= m->lend->count)
    {
@@ -876,8 +1157,12 @@ static void pl_thumb_match_key(pl_thumb_match_t *m)
       m->cur_type   = 0;
       m->status     = PL_THUMB_MATCH_LIST;
 #ifdef HAVE_LIBRETRODB
-      if (m->want_count)
-         pl_thumb_match_sort_begin(m, m->want, m->want_count,
+      if (m->want == m->pending.anchors && m->want_count)
+         pl_thumb_match_sort_inline(m);
+      else if (m->want_count)
+         /* The pointer array is mutable. Its borrowed anchors are const. */
+         pl_thumb_match_sort_begin(m, (void*)m->want, m->want_count,
+               m->lend->count,
                sizeof(*m->want), pl_thumb_match_want_cmp,
                PL_THUMB_MATCH_WANT_SORT);
       else
@@ -888,30 +1173,62 @@ static void pl_thumb_match_key(pl_thumb_match_t *m)
    entry = &m->lend->rows[m->pos++];
    if (string_is_empty(entry->path))
       return;
-   /* As in the menu (gfx_thumbnail_get_content_dir), a core that names
-    * no database leaves the content's folder name. */
-   if (     string_is_empty(entry->db_name)
-         && !(m->flags & PL_THUMB_MATCH_FLAG_COLLECTION))
+   db_name = entry->db_name;
+   explicit_system = !string_is_empty(db_name);
+   if (explicit_system)
    {
-      const pl_thumb_match_core_t *core =
-         pl_thumb_match_core(m, entry->core_path);
-      if (!core)
-         return;
-      db_name = core->db_name;
-      if (     !gfx_thumbnail_system_name(m->name, sizeof(m->name), db_name)
-            && !fill_pathname_parent_dir_name(m->name, entry->path,
-               sizeof(m->name)))
-         return;
+      if (m->explicit_db && string_is_equal(db_name, m->explicit_db))
+      {
+         db_name = m->explicit_db;
+         i = m->explicit_system;
+         goto system_ready;
+      }
+   }
+   else if (m->flags & PL_THUMB_MATCH_FLAG_COLLECTION)
+   {
+      if (m->collection_db)
+      {
+         db_name = m->collection_db;
+         i       = m->collection_system;
+         goto system_ready;
+      }
+      db_name = path_basename_nocompression(m->playlist_config.path);
    }
    else
    {
-      /* As playlist_get_db_name(): a collection's own name stands in;
-       * history and favourites took the cores' above */
-      db_name = string_is_empty(entry->db_name)
-         ? path_basename_nocompression(m->playlist_config.path)
-         : entry->db_name;
-      if (!gfx_thumbnail_system_name(m->name, sizeof(m->name), db_name))
+      const char *path = entry->core_path ? entry->core_path : "";
+      size_t j;
+      if (m->resolved_core && string_is_equal(m->resolved_core->core_path, path))
+      {
+         db_name = m->resolved_core->db_name;
+         i       = m->core_system;
+         goto system_ready;
+      }
+      if (m->folder_core && string_is_equal(m->folder_core->core_path, path))
+      {
+         db_name = m->folder_core->db_name;
+         goto resolve_folder;
+      }
+      for (j = 0; j < m->core_count; j++)
+         if (string_is_equal(m->cores[j].core_path, path))
+            break;
+      if (j == m->core_count)
          return;
+      core = &m->cores[j];
+      db_name = core->db_name;
+   }
+   /* Only history/favourites without an explicit database can fall
+    * back to the content folder. That result depends on the row. */
+   if (!gfx_thumbnail_system_name(m->name, sizeof(m->name), db_name))
+   {
+      if (!core)
+         return;
+      m->folder_core = core;
+resolve_folder:
+      if (!fill_pathname_parent_dir_name(m->name, entry->path,
+               sizeof(m->name)))
+         return;
+      core = NULL;
    }
    for (i = 0; i < m->system_count; i++)
       if (string_is_equal(m->systems[i], m->name))
@@ -919,26 +1236,50 @@ static void pl_thumb_match_key(pl_thumb_match_t *m)
    if (i == m->system_count)
    {
       char *copy;
-      char **systems = (char**)realloc(m->systems,
-            (m->system_count + 1) * sizeof(*systems));
+      char **systems = pl_thumb_match_grow_names(m->systems, &m->first_system,
+            m->system_count);
       if (!systems)
          return;
       m->systems = systems;
 #ifdef HAVE_LIBRETRODB
+      if (*m->dir_database)
       {
-         bool *art = (bool*)realloc(m->system_art,
-               (m->system_count + 1) * sizeof(*art));
-         if (!art)
-            return;
-         m->system_art                 = art;
-         m->system_art[m->system_count] = *m->dir_database
-               && pl_thumb_match_has_art(m);
+         if (!m->system_count)
+            m->system_art = &m->first_art;
+         else
+         {
+            bool first = m->system_art == &m->first_art;
+            uint8_t *art = (uint8_t*)realloc(first ? NULL : m->system_art,
+                  (m->system_count + 1) * sizeof(*art));
+            if (!art)
+               return;
+            if (first)
+               art[0] = m->first_art;
+            m->system_art = art;
+         }
+         m->system_art[m->system_count] = PL_THUMB_ART_UNKNOWN;
       }
 #endif
       if (!(copy = strdup(m->name)))
          return;
       m->systems[m->system_count++] = copy;
    }
+   if (explicit_system)
+   {
+      m->explicit_db     = db_name;
+      m->explicit_system = i;
+   }
+   else if (m->flags & PL_THUMB_MATCH_FLAG_COLLECTION)
+   {
+      m->collection_db     = db_name;
+      m->collection_system = i;
+   }
+   else if (core)
+   {
+      m->resolved_core = core;
+      m->core_system   = i;
+   }
+system_ready:
    e         = &m->entries[m->entry_count++];
    e->path   = entry->path;
    e->label  = string_is_empty(entry->label) ? NULL : entry->label;
@@ -994,10 +1335,7 @@ static void pl_thumb_match_list(pl_thumb_match_t *m)
    }
    if (!m->dir)
    {
-      fill_pathname_join_special(m->path, m->dir_thumbnails,
-            m->systems[m->cur_system], sizeof(m->path));
-      fill_pathname_join_special(m->path, m->path,
-            gfx_thumbnail_result_type_dir(m->cur_type), sizeof(m->path));
+      pl_thumb_match_folder_path(m, m->systems[m->cur_system], m->cur_type);
       if (     !(m->dir = retro_opendir(m->path))
             || retro_dirent_error(m->dir))
          pl_thumb_match_next_folder(m);
@@ -1033,22 +1371,31 @@ static void pl_thumb_match_finalize(pl_thumb_match_t *m)
    m->status = PL_THUMB_MATCH_RESOLVE;
 }
 
-/* Whether the menu finds @found by @name itself (label or file name). */
-static bool pl_thumb_match_is_exact(pl_thumb_match_t *m,
-      const char *found, const char *name)
-{
-   size_t _len = gfx_thumbnail_scrub_name(m->scrub, sizeof(m->scrub), name);
-   return    strncmp(found, m->scrub, _len) == 0
-          && found[_len] == '.'
-          && !strchr(found + _len + 1, '.');
-}
-
 /* @s, or its copy in @buf cut where the menu cuts its own */
 static const char *pl_thumb_match_cut(const char *s, char *buf, size_t len)
 {
    if (strlen(s) < len)
       return s;
-   strlcpy(buf, s, len);
+   /* The prefix is known to fit in the source. Avoid rescanning it. */
+   if (len)
+   {
+      memcpy(buf, s, len - 1);
+      buf[len - 1] = '\0';
+   }
+   return buf;
+}
+
+/* Match fill_pathname's truncation before extension removal. Borrow
+ * unmodified names and copy only the stem for ordinary files. */
+static const char *pl_thumb_match_stem(const char *path, char *buf, size_t len)
+{
+   const char *base = pl_thumb_match_cut(path_basename(path), buf, len);
+   const char *dot  = strrchr(path_basename(base), '.');
+   if (!dot)
+      return base;
+   if (base != buf)
+      memcpy(buf, base, dot - base);
+   buf[dot - base] = '\0';
    return buf;
 }
 
@@ -1058,6 +1405,10 @@ static void pl_thumb_match_resolve(pl_thumb_match_t *m)
 {
    const char *queries[3];
    const char *label;
+   const char *stem;
+   unsigned label_idx = 0;
+   unsigned stem_idx;
+   unsigned query_count;
    unsigned type;
    unsigned types;
    pl_thumb_match_entry_t *e;
@@ -1071,18 +1422,31 @@ static void pl_thumb_match_resolve(pl_thumb_match_t *m)
    if (e->system != m->cur_system)
       return;
    /* The file name without its extension, as the menu's label */
-   fill_pathname(m->stem, path_basename(e->path), "", sizeof(m->stem));
+   stem = pl_thumb_match_stem(e->path, m->stem, sizeof(m->stem));
    label      = e->label
-      ? pl_thumb_match_cut(e->label, m->name, sizeof(m->name)) : m->stem;
+      ? pl_thumb_match_cut(e->label, m->name, sizeof(m->name)) : stem;
+   /* Share equal queries while preserving the first occurrence and
+    * both exact artwork checks. */
+   if (label != stem && string_is_equal(label, stem))
+      label = stem;
 #ifdef HAVE_LIBRETRODB
    queries[0] = pl_thumb_match_t1(m, e);
-#else
-   queries[0] = NULL;
+   if (queries[0] && !string_is_equal(queries[0], label))
+      label_idx = 1;
 #endif
-   queries[1] = label;
-   queries[2] = m->stem;
+   queries[label_idx] = label;
+   query_count = label_idx + 1;
+   if (label == stem)
+      stem_idx = label_idx;
+   else if (label_idx && string_is_equal(queries[0], stem))
+      stem_idx = 0;
+   else
+   {
+      stem_idx = query_count;
+      queries[query_count++] = stem;
+   }
    if (     (!m->query && !(m->query = gfx_thumbnail_match_query_new()))
-         || !gfx_thumbnail_match_query_set(m->query, queries, 3,
+         || !gfx_thumbnail_match_query_set_unique(m->query, queries, query_count,
                (m->flags & PL_THUMB_MATCH_FLAG_OTHER_REGIONS) != 0))
    {
       pl_thumb_match_fail(m);
@@ -1096,8 +1460,9 @@ static void pl_thumb_match_resolve(pl_thumb_match_t *m)
             || gfx_thumbnail_match_query_find(m->index, m->query,
                   1u << type, &found) != GFX_THUMBNAIL_MATCH_FOUND
             || !found
-            || pl_thumb_match_is_exact(m, found, label)
-            || pl_thumb_match_is_exact(m, found, m->stem))
+            || gfx_thumbnail_match_query_is_exact(m->query, label_idx, found)
+            || (stem_idx != label_idx &&
+                gfx_thumbnail_match_query_is_exact(m->query, stem_idx, found)))
          continue;
       if (     e->rec == PL_THUMB_MATCH_NONE
             && (e->rec = gfx_thumbnail_results_add(m->results,
@@ -1387,7 +1752,8 @@ static void pl_thumb_match_free(pl_thumb_match_t *m)
    gfx_thumbnail_match_query_free(m->query);
    for (i = 0; i < m->system_count; i++)
       free(m->systems[i]);
-   free(m->systems);
+   if (m->systems != &m->first_system)
+      free(m->systems);
    pl_thumb_match_cores_free(m->cores, m->core_count);
    free(m->buf);
    gfx_thumbnail_results_free(m->results);
@@ -1428,7 +1794,7 @@ static void pl_thumb_match_refresh(const char *playlist_path)
          && menu_st->driver_ctx
          && menu_st->driver_ctx->refresh_thumbnail_image)
       menu_st->driver_ctx->refresh_thumbnail_image(menu_st->userdata,
-            menu_st->selection_ptr);
+            menu_st->selection_ptr, MENU_THUMBNAIL_REFRESH_CONTENT);
 #else
    (void)playlist_path;
 #endif
@@ -1660,14 +2026,17 @@ static size_t pl_thumb_match_cores(playlist_t *playlist,
       pl_thumb_match_core_t **out)
 {
    size_t i, j;
+   size_t last                  = 0;
+   size_t capacity              = 0;
    size_t count                 = 0;
    size_t size                  = playlist_size(playlist);
    pl_thumb_match_core_t *cores = NULL;
 
    for (i = 0; i < size; i++)
    {
-      pl_thumb_match_core_t *grown;
       const char *core_path;
+      size_t path_size, db_size;
+      char *copy;
       const char *db_name                = NULL;
       const struct playlist_entry *entry = NULL;
 
@@ -1675,20 +2044,62 @@ static size_t pl_thumb_match_cores(playlist_t *playlist,
       if (!entry || !string_is_empty(entry->db_name))
          continue;
       core_path = entry->core_path ? entry->core_path : "";
-      for (j = 0; j < count; j++)
+      /* Start with the previous core for runs of related content.
+       * Keep an index since growing cores can move the array. */
+      for (j = last; j < count; j++)
          if (string_is_equal(cores[j].core_path, core_path))
             break;
-      if (j < count)
+      if (j == count)
+      {
+         for (j = 0; j < last; j++)
+            if (string_is_equal(cores[j].core_path, core_path))
+               break;
+         if (j == last)
+            j = count;
+      }
+      last = j;
+      if (last < count)
          continue;
-      if (!(grown = (pl_thumb_match_core_t*)realloc(cores,
-            (count + 1) * sizeof(*cores))))
-         break;
-      cores = grown;
-      if (!(cores[count].core_path = strdup(core_path)))
-         break;
+      if (count == capacity)
+      {
+         /* Grow by distinct cores, capped by the remaining rows. */
+         size_t extra = count ? count : 1;
+         pl_thumb_match_core_t *grown = NULL;
+         if (extra > size - i)
+            extra = size - i;
+         if (extra > 1 && count + extra <= (size_t)-1 / sizeof(*cores))
+            grown = (pl_thumb_match_core_t*)realloc(cores,
+                  (count + extra) * sizeof(*cores));
+         if (!grown)
+         {
+            extra = 1;
+            if (count == (size_t)-1 / sizeof(*cores)
+                  || !(grown = (pl_thumb_match_core_t*)realloc(cores,
+                     (count + 1) * sizeof(*cores))))
+               break;
+         }
+         cores = grown;
+         capacity += extra;
+      }
+      /* A rematch can keep the cores beyond the playlist lend. Keep
+       * both strings together so they survive a move of the array. */
       playlist_get_db_name(playlist, i, &db_name);
-      cores[count].db_name = string_is_empty(db_name)
-         ? NULL : strdup(db_name);
+      path_size = strlen(core_path) + 1;
+      db_size   = string_is_empty(db_name) ? 0 : strlen(db_name) + 1;
+      copy = db_size <= (size_t)-1 - path_size
+         ? (char*)malloc(path_size + db_size) : NULL;
+      if (!copy)
+      {
+         /* Retain the folder fallback if only the path fits. */
+         if (!db_size || !(copy = (char*)malloc(path_size)))
+            break;
+         db_size = 0;
+      }
+      memcpy(copy, core_path, path_size);
+      if (db_size)
+         memcpy(copy + path_size, db_name, db_size);
+      cores[count].core_path = copy;
+      cores[count].db_name   = db_size ? copy + path_size : NULL;
       count++;
    }
    *out = cores;
@@ -1758,46 +2169,42 @@ bool task_push_pl_thumbnail_match(const playlist_config_t *playlist_config,
          dir_database, flags, 0, cores, core_count, lend, NULL);
 }
 
-/* An index of one name, so the whole finalize is a few tiny steps. */
-bool task_pl_thumbnail_match_note_download(const char *playlist_path,
+bool task_pl_thumbnail_match_note_downloads(const char *playlist_path,
       const char *content_path, const char *label, const char *system,
-      unsigned type, const char *file_name, bool allow_non_png,
+      unsigned types, const char *file_name, bool allow_non_png,
       bool other_regions)
 {
-   char stem[NAME_MAX_LENGTH];
+   char stem_buf[NAME_MAX_LENGTH];
    char cut[NAME_MAX_LENGTH];
+   const char *stem;
    const char *queries[2];
    const char *name;
-   const char *match;
-   const char *found = NULL;
-   bool noted        = false;
-   gfx_thumbnail_match_index_t *index;
+   unsigned type;
+   unsigned pending = 0;
 
    if (     string_is_empty(content_path)
          || other_regions != gfx_thumbnail_results_other_regions()
          || !gfx_thumbnail_name_allowed(file_name, allow_non_png))
       return false;
-   fill_pathname(stem, path_basename(content_path), "", sizeof(stem));
+   stem = pl_thumb_match_stem(content_path, stem_buf, sizeof(stem_buf));
    name = string_is_empty(label) ? stem
       : pl_thumb_match_cut(label, cut, sizeof(cut));
-   /* The folder match may have picked a closer name the menu shows */
-   match = gfx_thumbnail_results_lookup(content_path, name, system, type,
-         allow_non_png);
-   if (     (match && gfx_thumbnail_name_allowed(match, allow_non_png))
-         || !(index = gfx_thumbnail_match_index_new()))
-      return false;
    queries[0] = name;
    queries[1] = stem;
-   if (gfx_thumbnail_match_index_add(index, file_name))
+   for (type = 0; type < GFX_THUMBNAIL_RESULT_TYPES; type++)
    {
-      gfx_thumbnail_match_index_finalize(index);
-      if (     gfx_thumbnail_match_find_first(index, queries, 2,
-                  other_regions, &found)
-               == GFX_THUMBNAIL_MATCH_FOUND
-            && found)
-         noted = gfx_thumbnail_results_note(playlist_path, content_path,
-               name, system, type, found);
+      const char *match;
+      if (!(types & (1u << type)))
+         continue;
+      /* A closer folder match takes precedence only for this type. */
+      match = gfx_thumbnail_results_lookup(content_path, name, system, type,
+            allow_non_png);
+      if (match && gfx_thumbnail_name_allowed(match, allow_non_png))
+         continue;
+      pending |= 1u << type;
    }
-   gfx_thumbnail_match_index_free(index);
-   return noted;
+   return pending && gfx_thumbnail_match_single(file_name, queries,
+            name == stem ? 1 : 2, other_regions)
+         && gfx_thumbnail_results_note_types(playlist_path, content_path,
+               name, system, pending, file_name);
 }

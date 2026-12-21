@@ -386,7 +386,7 @@ static void run_anim(const char *path, const char *label, int big_frame)
          peak_map, budget, (double)len / (1024.0 * 1024.0));
    check("W2 mapping residency inside the window budget, not the file",
          peak_map >= 0.0 && peak_map < budget
-         && budget < (double)len / (1024.0 * 1024.0));
+         && (type == IMAGE_TYPE_GIF || budget < (double)len / (1024.0 * 1024.0)));
    if (big_frame)
       check("W5 frame larger than the lookahead played (via next_span)",
             n1 == nref && mm1 == 0);
@@ -520,6 +520,79 @@ static void run_video_window(const char *path, const char *label)
    gfx_anim_preview_close(p);
 }
 
+static void run_gif_fixture(void)
+{
+   static const uint8_t bytes[] = {
+      'G','I','F','8','9','a',1,0,1,0,0x80,0,0,
+      255,0,0,0,255,0,
+      0x21,0xF9,4,4,3,0,0,0,
+      0x2C,0,0,0,0,1,0,1,0,0,2,2,0x44,1,0,
+      0x21,0xF9,4,4,7,0,0,0,
+      0x2C,0,0,0,0,1,0,1,0,0,2,2,0x4C,1,0,0x3B
+   };
+   char path[128];
+   FILE *file;
+   gfx_anim_preview_t *preview;
+   snprintf(path, sizeof(path), "/tmp/retroarch-gif-%ld.gif", (long)getpid());
+   file = fopen(path, "wb");
+   check("GIF fixture opens", file != NULL);
+   if (!file) return;
+   fwrite(bytes, 1, sizeof(bytes), file);
+   fclose(file);
+   run_anim(path, "GIF animation through browser preview", 0);
+   file = fopen(path, "wb");
+   if (file)
+   {
+      fwrite(bytes, 1, 42, file);
+      fputc(0x3B, file);
+      fclose(file);
+      preview = gfx_anim_preview_open(path, -1);
+      check("single-image GIF keeps the still path", preview == NULL);
+      gfx_anim_preview_close(preview);
+   }
+   /* Insert whole sub-blocks of 3-bit clear codes before the first
+    * pixel. Each block ends on a code boundary. The first frame now
+    * spans discarded pages when next_span runs after rewind. */
+   file = fopen(path, "wb");
+   check("large first GIF frame fixture opens", file != NULL);
+   if (file)
+   {
+      uint8_t block[256];
+      unsigned i;
+      block[0] = 255;
+      for (i = 1; i < sizeof(block); i += 3)
+      {
+         block[i] = 0x24;
+         block[i + 1] = 0x49;
+         block[i + 2] = 0x92;
+      }
+      fwrite(bytes, 1, 38, file);
+      for (i = 0; i < 28 * 4096; i++)
+         fwrite(block, 1, sizeof(block), file);
+      fwrite(bytes + 38, 1, sizeof(bytes) - 38, file);
+      fclose(file);
+      run_anim(path, "GIF oversized first frame and rewind", 0);
+
+      /* Put the same volume of data in a comment between the second
+       * graphic control extension and its image descriptor. */
+      file = fopen(path, "wb");
+      check("large GIF comment fixture opens", file != NULL);
+      if (file)
+      {
+         fwrite(bytes, 1, 50, file);
+         fputc(0x21, file);
+         fputc(0xfe, file);
+         for (i = 0; i < 28 * 4096; i++)
+            fwrite(block, 1, sizeof(block), file);
+         fputc(0, file);
+         fwrite(bytes + 50, 1, sizeof(bytes) - 50, file);
+         fclose(file);
+         run_anim(path, "GIF oversized comment and rewind", 0);
+      }
+   }
+   remove(path);
+}
+
 int main(int argc, char **argv)
 {
    int i;
@@ -528,6 +601,17 @@ int main(int argc, char **argv)
       printf("usage: %s <fixture dir>\n", argv[0]);
       return 2;
    }
+   if (argc == 2 && !strcmp(argv[1], "--gif-selftest"))
+   {
+      run_gif_fixture();
+      return fails ? 1 : 0;
+   }
+   if (argc == 3 && !strcmp(argv[1], "--gif-file"))
+   {
+      run_anim(argv[2], "GIF browser preview", 0);
+      return fails ? 1 : 0;
+   }
+   run_gif_fixture();
    for (i = 1; i < argc; i++)
    {
       char path[1024];

@@ -242,16 +242,19 @@ fi
 
 # Link sessions need a libco backend that builds and runs here
 link_backend='#if defined(__amd64__)
+#elif (defined(__powerpc64__) || defined(_ARCH_PPC64)) && defined(_CALL_ELF) && _CALL_ELF == 2
 #elif defined(__i386__) || defined(_ARCH_PPC)
 #if defined(__OpenBSD__) || defined(__NetBSD__)
 #error x86.c and ppc.c make their code writable and executable, which W^X refuses
-#elif defined(_CALL_ELF) && _CALL_ELF == 2
-#error ppc.c calls through function descriptors, which ELFv2 has none of
 #endif
-#elif defined(__arm__) && defined(__ARM_FP)
-#error armeabi.c keeps no VFP registers
-#elif defined(__aarch64__) || defined(__mips__) || defined(__arm__)
-#ifndef __APPLE__
+#elif defined(__riscv) && __riscv_xlen == 64
+#elif defined(__s390x__) || defined(__loongarch_lp64)
+#elif defined(__arm__) || defined(__ARM_EABI__)
+#if !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(__NetBSD__) && !defined(__OpenBSD__)
+#include <malloc.h>
+#endif
+#elif defined(__aarch64__) || defined(__mips__)
+#if !defined(__APPLE__) && !defined(__OpenBSD__)
 #include <malloc.h>
 #endif
 #else

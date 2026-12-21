@@ -32,6 +32,7 @@
  * or buttons. */
 
 #include <boolean.h>
+#include <string.h>
 
 #ifdef HAVE_CONFIG_H
 #include "../config.h"
@@ -60,6 +61,7 @@ void input_overlay_alpha_forget(input_overlay_t *ol)
    size_t i;
    if (!ol || !ol->alpha_sent)
       return;
+   ol->flags &= ~INPUT_OVERLAY_ALPHA_UNIFORM;
    /* No alpha is negative: every image is set at the next pass. */
    for (i = 0; i < ol->alpha_cap; i++)
       ol->alpha_sent[i] = -1.0f;
@@ -80,7 +82,7 @@ bool input_overlay_image_hidden(const input_overlay_t *ol,
          const struct overlay_desc *desc = &ol->active->descs[i];
          if (     desc->led
                && desc->image_index == image
-               && OVERLAY_HAS_IMAGE(&desc->image)
+               && (desc->flags & OVERLAY_DESC_HAS_IMAGE)
                && !(lit & (1u << (desc->led - 1))))
             return true;
       }
@@ -93,13 +95,23 @@ bool input_overlay_image_hidden(const input_overlay_t *ol,
    return false;
 }
 
-void input_overlay_hide_leds(input_overlay_t *ol,
-      uint32_t lit, const unsigned *led_map)
+/* Apply LED visibility last so a press cannot reveal an unlit image.
+ * Outside the alpha pass the LED driver needs the change immediately. */
+static void input_overlay_hide_image(input_overlay_t *ol, float *want,
+      unsigned image)
+{
+   if (image >= ol->active->load_images_size)
+      return;
+   if (want)
+      want[image] = 0.0f;
+   else
+      input_overlay_set_image_alpha(ol, image, 0.0f);
+}
+
+static void input_overlay_apply_leds(input_overlay_t *ol,
+      uint32_t lit, const unsigned *led_map, float *want)
 {
    size_t i;
-
-   if (!led_map || !ol || !ol->active || !ol->iface->set_alpha)
-      return;
 
    if (ol->flags & INPUT_OVERLAY_HAS_LEDS)
    {
@@ -107,9 +119,9 @@ void input_overlay_hide_leds(input_overlay_t *ol,
       {
          const struct overlay_desc *desc = &ol->active->descs[i];
          if (     desc->led
-               && OVERLAY_HAS_IMAGE(&desc->image)
+               && (desc->flags & OVERLAY_DESC_HAS_IMAGE)
                && !(lit & (1u << (desc->led - 1))))
-            input_overlay_set_image_alpha(ol, desc->image_index, 0.0f);
+            input_overlay_hide_image(ol, want, desc->image_index);
       }
       return;
    }
@@ -117,9 +129,18 @@ void input_overlay_hide_leds(input_overlay_t *ol,
    /* A map entry is read from the config with no range of its own
     * (unmapped is (unsigned)-1): only a slot the page has is touched. */
    for (i = 0; i < MAX_LEDS; i++)
-      if (     led_map[i] < ol->active->load_images_size
-            && !(lit & (1u << i)))
-         input_overlay_set_image_alpha(ol, led_map[i], 0.0f);
+      if (!(lit & (1u << i)))
+         input_overlay_hide_image(ol, want, led_map[i]);
+}
+
+void input_overlay_hide_leds(input_overlay_t *ol,
+      uint32_t lit, const unsigned *led_map)
+{
+   if (led_map && ol && ol->active && ol->iface->set_alpha)
+   {
+      ol->flags &= ~INPUT_OVERLAY_ALPHA_UNIFORM;
+      input_overlay_apply_leds(ol, lit, led_map, NULL);
+   }
 }
 
 void input_overlay_alpha_pass(input_overlay_t *ol, float mod,
@@ -137,18 +158,35 @@ void input_overlay_alpha_pass(input_overlay_t *ol, float mod,
                   | INPUT_OVERLAY_STYLUS_HIDDEN))
       mod  = 0.0f;
    n       = ol->active->load_images_size;
-   want    = (ol->alpha_want && n <= ol->alpha_cap) ? ol->alpha_want : NULL;
+   want    = (ol->alpha_sent && n <= ol->alpha_cap) ? ol->alpha_want : NULL;
 
-   /* Without the scratch, every image is set as it is worked out, and
-    * a pressed one twice. */
-   for (i = 0; i < n; i++)
+   if (want)
    {
-      float a = (led_map && input_overlay_image_hidden(ol,
-                  (unsigned)i, lit, led_map)) ? 0.0f : mod;
-      if (want)
-         want[i] = a;
-      else
+      if (!show_input && !led_map)
+      {
+         if (     (ol->flags & INPUT_OVERLAY_ALPHA_UNIFORM)
+               && ol->alpha_sent[0] == mod)
+            return;
+         for (i = 0; i < n; i++)
+            input_overlay_set_image_alpha(ol, (unsigned)i, mod);
+         if (n)
+            ol->flags |= INPUT_OVERLAY_ALPHA_UNIFORM;
+         return;
+      }
+      ol->flags &= ~INPUT_OVERLAY_ALPHA_UNIFORM;
+      for (i = 0; i < n; i++)
+         want[i] = mod;
+   }
+   else
+   {
+      ol->flags &= ~INPUT_OVERLAY_ALPHA_UNIFORM;
+      /* Without scratch, send each image directly. */
+      for (i = 0; i < n; i++)
+      {
+         float a = (led_map && input_overlay_image_hidden(ol,
+                     (unsigned)i, lit, led_map)) ? 0.0f : mod;
          ol->iface->set_alpha(ol->iface_data, (unsigned)i, a);
+      }
    }
 
    /* A pressed desc is lit, unless the LED driver has hidden its
@@ -159,9 +197,9 @@ void input_overlay_alpha_pass(input_overlay_t *ol, float mod,
       {
          const struct overlay_desc *desc = &ol->active->descs[i];
          if (     !desc->touch_mask
-               || !OVERLAY_HAS_IMAGE(&desc->image)
+               || !(desc->flags & OVERLAY_DESC_HAS_IMAGE)
                || desc->image_index >= n
-               || (led_map && input_overlay_image_hidden(ol,
+               || (!want && led_map && input_overlay_image_hidden(ol,
                      desc->image_index, lit, led_map)))
             continue;
          if (want)
@@ -173,8 +211,21 @@ void input_overlay_alpha_pass(input_overlay_t *ol, float mod,
    }
 
    if (want)
+   {
+      if (led_map)
+         input_overlay_apply_leds(ol, lit, led_map, want);
+      /* Both arrays cover the page. Skip individual comparisons when
+       * all LEDs and highlights stayed the same. */
+      if (!memcmp(ol->alpha_sent, want, n * sizeof(*want)))
+         return;
       for (i = 0; i < n; i++)
-         input_overlay_set_image_alpha(ol, (unsigned)i, want[i]);
+      {
+         if (ol->alpha_sent[i] == want[i])
+            continue;
+         ol->alpha_sent[i] = want[i];
+         ol->iface->set_alpha(ol->iface_data, (unsigned)i, want[i]);
+      }
+   }
 }
 
 #endif

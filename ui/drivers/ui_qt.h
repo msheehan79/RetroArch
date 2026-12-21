@@ -196,7 +196,8 @@ public:
    void abandonPending();
    bool isSupportedImage(const QString path) const;
    QString getPlaylistThumbnailsDir(const QString playlistName, const QString type) const;
-   QString getThumbnailPath(const PlaylistEntry &entry, QString type) const;
+   void getThumbnailPaths(const PlaylistEntry &entry, const char *const *types,
+         QString *paths, size_t count) const;
    /* Where an image dropped for @entry is saved. */
    QString getThumbnailSavePath(const PlaylistEntry &entry, const QString type) const;
 
@@ -231,14 +232,14 @@ private:
    bool m_loadingPlaylists = false;
    void appendEntriesFromCore();
    void startNextPendingPlaylist(bool append);
-   mutable QCache<QString, QPixmap> m_cache; /* filled lazily from data() */
+   typedef QPair<QString, unsigned> ThumbnailKey;
+   mutable QCache<ThumbnailKey, QPixmap> m_cache; /* filled lazily from data() */
    /* stages of imageAt()/data(): one conversion per (path, dims) */
    QPixmap *pixmapFor(const QString &path, unsigned dims) const;
    ThumbnailType m_thumbnailType = THUMBNAIL_TYPE_BOXART;
    /* Per row, at m_thumbnailType: a lookup stats up to about twenty
     * files, too many for every paint. */
    mutable QHash<int, QString> m_thumbnailPaths;
-   QString getThumbnailPath(const QModelIndex &index, QString type) const;
    QString getCurrentTypeThumbnailPath(const QModelIndex &index) const;
 };
 
@@ -269,18 +270,13 @@ class ThumbnailLabel : public QWidget
    Q_OBJECT
 public:
    ThumbnailLabel(QWidget *parent = 0);
-   ~ThumbnailLabel();
    QSize sizeHint() const;
 public slots:
    void setPixmap(const QPixmap &pixmap);
 protected:
    void paintEvent(QPaintEvent *event);
 private:
-   void updateMargins();
-
-   QPixmap *m_pixmap;
-   int m_pixmapWidth;
-   int m_pixmapHeight;
+   QPixmap m_pixmap;
 };
 
 class TreeView : public QTreeView
@@ -512,6 +508,7 @@ public:
 
    MainWindow(QWidget *parent = NULL);
    ~MainWindow();
+   void buildThumbnailDocks();
    TreeView* dirTreeView();
    PlaylistModel* playlistModel();
    ListWidget* playlistListWidget();
@@ -664,6 +661,7 @@ public slots:
    /* companion core download results (see ui_companion_qt_core_callbacks) */
    void onCoreThumbnailDownloaded(QString system, QString title, QString path, bool success);
    void onBrowseChanged();
+   void cheatsChanged(unsigned what);
    /* The stored thumbnail matches changed. */
    void onThumbnailsChanged(const QString &playlistPath);
    void onSingleThumbnailDownloadFinishedInternal(QString system, QString title, QString path, bool success);
@@ -711,6 +709,7 @@ private slots:
    void onShaderParamsClicked();
    void onCoreOptionsClicked();
    void onControlsClicked();
+   void onCheatsClicked();
    void onViewMenuAboutToShow();
    void onShowErrorMessage(QString msg);
    void onShowInfoMessage(QString msg);
@@ -811,6 +810,7 @@ private:
    bool m_pendingRun;
    /* Sidebar (four thumbnail widgets) and file-browser preview: the
     * path each widget is waiting on from the model's engine. */
+   QPointer<ThumbnailWidget> m_sidebarWidgets[4];
    QString m_sidebarPending[4];
    bool m_sidebarAcceptDrop = false;
    ViewOptionsDialog *m_viewOptionsDialog;
@@ -845,6 +845,7 @@ private:
    QPointer<ShaderParamsDialog> m_shaderParamsDialog;
    QPointer<CoreOptionsDialog> m_coreOptionsDialog;
    QPointer<ControlsDialog> m_controlsDialog;
+   QPointer<CheatsDialog> m_cheatsDialog;
    bool m_downloadingPlaylistThumbnails;
 
 

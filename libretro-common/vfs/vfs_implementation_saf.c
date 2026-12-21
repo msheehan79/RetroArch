@@ -38,6 +38,7 @@ static jclass vfs_saf_saf_directory_class;
 static jmethodID vfs_saf_saf_directory_init_method;
 static jmethodID vfs_saf_saf_directory_close_method;
 static jmethodID vfs_saf_saf_directory_readdir_batch_method;
+static jfieldID vfs_saf_directory_scratch;
 
 bool retro_vfs_init_saf(JNIEnv *(*get_jni_env)(void), jobject activity_object)
 {
@@ -129,8 +130,25 @@ bool retro_vfs_init_saf(JNIEnv *(*get_jni_env)(void), jobject activity_object)
    vfs_saf_saf_directory_close_method = (*env)->GetMethodID(env, vfs_saf_saf_directory_class, "close", "()V");
    if ((*env)->ExceptionOccurred(env)) goto error;
 
-   vfs_saf_saf_directory_readdir_batch_method = (*env)->GetMethodID(env, vfs_saf_saf_directory_class, "readdirBatch", "(I)[B");
-   if ((*env)->ExceptionOccurred(env)) goto error;
+   /* Older Java classes return an exact-sized copy from readdirBatch. */
+   vfs_saf_directory_scratch = NULL;
+   vfs_saf_saf_directory_readdir_batch_method = (*env)->GetMethodID(env,
+         vfs_saf_saf_directory_class, "fillBatch", "(I)I");
+   if ((*env)->ExceptionCheck(env))
+      (*env)->ExceptionClear(env);
+   else
+   {
+      vfs_saf_directory_scratch = (*env)->GetFieldID(env,
+            vfs_saf_saf_directory_class, "scratch", "[B");
+      if ((*env)->ExceptionCheck(env))
+         (*env)->ExceptionClear(env);
+   }
+   if (!vfs_saf_directory_scratch)
+   {
+      vfs_saf_saf_directory_readdir_batch_method = (*env)->GetMethodID(env,
+            vfs_saf_saf_directory_class, "readdirBatch", "(I)[B");
+      if ((*env)->ExceptionCheck(env)) goto error;
+   }
 
    /*
     * ContentResolver vfs_saf_content_resolver_object = activity_object.getContentResolver();
@@ -214,11 +232,12 @@ bool retro_vfs_deinit_saf(void)
    return true;
 }
 
-bool retro_vfs_path_split_saf(struct libretro_vfs_implementation_saf_path_split_result *out, const char *serialized_path)
+static bool vfs_saf_decode_path(struct retro_vfs_saf_path_view *out,
+      const char *serialized_path, char *local_tree, size_t capacity)
 {
    char *tree;
    char *tree_ptr;
-   char *path;
+   const char *end;
 
    out->tree = NULL;
    out->path = NULL;
@@ -227,12 +246,14 @@ bool retro_vfs_path_split_saf(struct libretro_vfs_implementation_saf_path_split_
       return false;
    serialized_path += sizeof "saf://" - 1;
 
-   tree = (char *)malloc(strlen(serialized_path) + 1);
+   end  = serialized_path + strcspn(serialized_path, "/");
+   tree = (size_t)(end - serialized_path) < capacity
+      ? local_tree : (char *)malloc((size_t)(end - serialized_path) + 1);
    if (tree == NULL)
       return false;
    tree_ptr = tree;
 
-   while (*serialized_path != '/' && *serialized_path != 0)
+   while (serialized_path < end)
    {
       if (
          *serialized_path == '%'
@@ -271,234 +292,215 @@ bool retro_vfs_path_split_saf(struct libretro_vfs_implementation_saf_path_split_
 
    *tree_ptr = 0;
 
-   if (*serialized_path != 0)
-      ++serialized_path;
+   out->tree = tree;
+   out->path = *end ? end + 1 : end;
+   return true;
+}
 
-   path = strdup(serialized_path);
-   if (path == NULL)
+bool retro_vfs_path_view_saf(struct retro_vfs_saf_path_view *out,
+      const char *serialized_path)
+{
+   return vfs_saf_decode_path(out, serialized_path, NULL, 0);
+}
+
+bool retro_vfs_path_buffer_saf(struct retro_vfs_saf_path_buffer *buffer,
+      const char *serialized_path)
+{
+   return vfs_saf_decode_path(&buffer->view, serialized_path,
+         buffer->local_tree, sizeof(buffer->local_tree));
+}
+
+void retro_vfs_path_buffer_free_saf(struct retro_vfs_saf_path_buffer *buffer)
+{
+   if (buffer->view.tree != buffer->local_tree)
+      free(buffer->view.tree);
+}
+
+bool retro_vfs_path_split_saf(struct libretro_vfs_implementation_saf_path_split_result *out, const char *serialized_path)
+{
+   struct retro_vfs_saf_path_view view;
+
+   out->tree = NULL;
+   out->path = NULL;
+   if (!retro_vfs_path_view_saf(&view, serialized_path))
+      return false;
+   if (!(out->path = strdup(view.path)))
    {
-      free(tree);
+      free(view.tree);
       return false;
    }
-
-   out->tree = tree;
-   out->path = path;
+   out->tree = view.tree;
    return true;
+}
+
+/* A zero escape stays literal because the result is a C string. */
+static int vfs_saf_hex_digit(char c)
+{
+   if (c >= '0' && c <= '9')
+      return c - '0';
+   if (c >= 'A' && c <= 'F')
+      return c - 'A' + 10;
+   if (c >= 'a' && c <= 'f')
+      return c - 'a' + 10;
+   return -1;
+}
+
+static char vfs_saf_uri_byte(const char **cursor)
+{
+   const char *p = *cursor;
+   if (*p == '%')
+   {
+      int hi = vfs_saf_hex_digit(p[1]);
+      if (hi >= 0)
+      {
+         int lo = vfs_saf_hex_digit(p[2]);
+         if (lo >= 0 && (hi || lo))
+         {
+            *cursor = p + 3;
+            return (char)((hi << 4) | lo);
+         }
+      }
+   }
+   *cursor = p + 1;
+   return *p;
+}
+
+/* Return the encoded document suffix after the tree ID. Standalone
+ * documents and tree roots use the whole URI and an empty suffix. */
+static const char *vfs_saf_content_suffix(const char *uri, size_t *tree_length)
+{
+   const char *id;
+   const char *end;
+   const char *doc;
+   if (strncmp(uri, "content://", sizeof("content://") - 1))
+      return NULL;
+   id = strchr(uri + sizeof("content://") - 1, '/');
+   if (!id)
+      return NULL;
+   if (!strncmp(id, "/tree/", sizeof("/tree/") - 1))
+   {
+      id += sizeof("/tree/") - 1;
+      end = strchr(id, '/');
+      if (end && !strncmp(end, "/document/", sizeof("/document/") - 1))
+      {
+         *tree_length = (size_t)(end - uri);
+         doc = end + sizeof("/document/") - 1;
+         /* Skip one decoded document byte per decoded tree byte. */
+         while (id < end && *doc && *doc != '/')
+         {
+            vfs_saf_uri_byte(&id);
+            vfs_saf_uri_byte(&doc);
+         }
+         return doc;
+      }
+   }
+   *tree_length = strlen(uri);
+   return "";
+}
+
+static void vfs_saf_write_suffix(char *out, const char *suffix)
+{
+   if (strncmp(suffix, "%2F", 3) && strncmp(suffix, "%2f", 3))
+      *out++ = '/';
+   while (*suffix && *suffix != '/')
+      *out++ = vfs_saf_uri_byte(&suffix);
+   *out = 0;
+}
+
+/* Escape the tree and reserve space for the path in the same allocation. */
+static char *vfs_saf_serialize(const char *tree, size_t tree_length,
+      const char *path, bool encoded)
+{
+   size_t i;
+   size_t path_length = encoded ? strcspn(path, "/") : strlen(path);
+   size_t overhead = sizeof("saf://") + 1 + (encoded ? 1 : 0);
+   size_t size;
+   char *result;
+   char *out;
+   if (path_length > SIZE_MAX - overhead ||
+       tree_length > SIZE_MAX - overhead - path_length)
+      return NULL;
+   size = overhead + tree_length + path_length;
+   for (i = 0; i < tree_length; ++i)
+      if (tree[i] == '%' || tree[i] == '/')
+      {
+         if (size > SIZE_MAX - 2)
+            return NULL;
+         size += 2;
+      }
+   result = (char *)malloc(size);
+   if (!result)
+      return NULL;
+   memcpy(result, "saf://", sizeof("saf://") - 1);
+   out = result + sizeof("saf://") - 1;
+   for (i = 0; i < tree_length; ++i)
+   {
+      if (tree[i] == '%' || tree[i] == '/')
+      {
+         memcpy(out, tree[i] == '%' ? "%25" : "%2F", 3);
+         out += 3;
+      }
+      else
+         *out++ = tree[i];
+   }
+   if (encoded || path_length)
+      *out++ = '/';
+   if (encoded)
+      vfs_saf_write_suffix(out, path);
+   else
+      memcpy(out, path, path_length + 1);
+   return result;
 }
 
 char *retro_vfs_path_join_saf(const char *tree, const char *path)
 {
-   size_t tree_length = strlen(tree);
-   size_t path_length = strlen(path);
-   char *serialized_path;
-   char *serialized_path_ptr;
+   return vfs_saf_serialize(tree, strlen(tree), path, false);
+}
 
-   if (3 * tree_length < tree_length || 3 * tree_length + path_length < 3 * tree_length || 3 * tree_length + path_length + (sizeof "saf://" - 1) + 2 < 3 * tree_length + path_length)
-      return NULL;
-   serialized_path = (char *)malloc(3 * tree_length + path_length + (sizeof "saf://" - 1) + 2);
-   if (serialized_path == NULL)
-      return NULL;
-   serialized_path_ptr = serialized_path;
-
-   memcpy(serialized_path_ptr, "saf://", sizeof "saf://" - 1);
-   serialized_path_ptr += sizeof "saf://" - 1;
-
-   for (; *tree != 0; ++tree)
-      switch (*tree)
-      {
-         case '%':
-            memcpy(serialized_path_ptr, "%25", 3);
-            serialized_path_ptr += 3;
-            break;
-         case '/':
-            memcpy(serialized_path_ptr, "%2F", 3);
-            serialized_path_ptr += 3;
-            break;
-         default:
-            *serialized_path_ptr++ = *tree;
-            break;
-      }
-
-   if (*path != 0)
-   {
-      *serialized_path_ptr++ = '/';
-      *serialized_path_ptr = 0;
-      strcpy(serialized_path_ptr, path);
-   }
-   else
-      *serialized_path_ptr = 0;
-
-   return serialized_path;
+char *retro_vfs_path_from_content_saf(const char *uri)
+{
+   size_t tree_length;
+   const char *suffix = vfs_saf_content_suffix(uri, &tree_length);
+   return suffix ? vfs_saf_serialize(uri, tree_length, suffix, true) : NULL;
 }
 
 bool retro_vfs_path_split_content_saf(struct libretro_vfs_implementation_saf_path_split_result *out, const char *content_uri)
 {
-   const char *ptr;
+   size_t tree_length;
+   size_t length;
+   const char *suffix = vfs_saf_content_suffix(content_uri, &tree_length);
    char *tree;
    char *path;
-
-   if (strncmp(content_uri, "content://", sizeof "content://" - 1) != 0)
+   if (!suffix)
       return false;
-
-   /* Advance ptr to the first forward slash in the content URI after the content:// */
-   for (ptr = content_uri + (sizeof "content://" - 1); *ptr != 0 && *ptr != '/'; ++ptr);
-   if (*ptr == 0)
+   length = strcspn(suffix, "/");
+   if (length > SIZE_MAX - 2)
       return false;
-
-   /* If the content URI does not contain a tree component, consider the entire content URI to be the tree and the path to be the root */
-   if (strncmp(ptr, "/tree/", sizeof "/tree/" - 1) != 0)
+   tree = (char *)malloc(tree_length + 1);
+   if (!tree)
+      return false;
+   path = (char *)malloc(length + 2);
+   if (!path)
    {
-      if ((tree = strdup(content_uri)) == NULL)
-         return false;
-      if ((path = strdup("/")) == NULL)
-      {
-         free(tree);
-         return false;
-      }
+      free(tree);
+      return false;
    }
-   else
-   {
-      size_t tree_size;
-
-      /* Advance ptr to the next forward slash after /tree/ */
-      for (tree_size = 0, ptr += sizeof "/tree/" - 1; *ptr != 0 && *ptr != '/'; ++tree_size)
-      {
-         if (
-            *ptr == '%'
-               && (
-                  (ptr[1] >= '0' && ptr[1] <= '9')
-                     || (ptr[1] >= 'A' && ptr[1] <= 'F')
-                     || (ptr[1] >= 'a' && ptr[1] <= 'f')
-               ) && (
-                  (ptr[2] >= '0' && ptr[2] <= '9')
-                     || (ptr[2] >= 'A' && ptr[2] <= 'F')
-                     || (ptr[2] >= 'a' && ptr[2] <= 'f')
-               ) && (
-                  ptr[1] != '0'
-                     || ptr[2] != '0'
-               )
-         )
-            ptr += 3;
-         else
-            ++ptr;
-      }
-
-      /* If the content URI does not also contain a document component, consider the entire content URI to be the tree and the path to be the root */
-      if (*ptr == 0 || strncmp(ptr, "/document/", sizeof "/document/" - 1) != 0)
-      {
-         if ((tree = strdup(content_uri)) == NULL)
-            return false;
-         if ((path = strdup("/")) == NULL)
-         {
-            free(tree);
-            return false;
-         }
-      }
-      /* Otherwise, isolate the document component of the content URI as the path and use the rest of the content URI as the tree */
-      else
-      {
-         char *path_ptr;
-         size_t path_size;
-
-         if ((tree = (char *)malloc(ptr - content_uri + 1)) == NULL)
-            return false;
-         memcpy(tree, content_uri, ptr - content_uri);
-         tree[ptr - content_uri] = 0;
-
-         content_uri = ptr + (sizeof "/document/" - 1);
-         for (path_size = 0, ptr = content_uri; *ptr != 0 && *ptr != '/'; ++path_size)
-         {
-            if (
-               *ptr == '%'
-                  && (
-                     (ptr[1] >= '0' && ptr[1] <= '9')
-                        || (ptr[1] >= 'A' && ptr[1] <= 'F')
-                        || (ptr[1] >= 'a' && ptr[1] <= 'f')
-                  ) && (
-                     (ptr[2] >= '0' && ptr[2] <= '9')
-                        || (ptr[2] >= 'A' && ptr[2] <= 'F')
-                        || (ptr[2] >= 'a' && ptr[2] <= 'f')
-                  ) && (
-                     ptr[1] != '0'
-                        || ptr[2] != '0'
-                  )
-            )
-            {
-               ptr += 3;
-               if (path_size < tree_size)
-                  content_uri += 3;
-            }
-            else
-            {
-               ++ptr;
-               if (path_size < tree_size)
-                  ++content_uri;
-            }
-         }
-         if (path_size <= tree_size)
-            path_size = 0;
-         else
-            path_size -= tree_size;
-         if (*content_uri != '%' || content_uri[1] != '2' || (content_uri[2] != 'F' && content_uri[2] != 'f'))
-            ++path_size;
-         if ((path_ptr = path = (char *)malloc(path_size + 1)) == NULL)
-         {
-            free(tree);
-            return false;
-         }
-         if (*content_uri != '%' || content_uri[1] != '2' || (content_uri[2] != 'F' && content_uri[2] != 'f'))
-            *path_ptr++ = '/';
-         for (ptr = content_uri; *ptr != 0 && *ptr != '/';)
-         {
-            if (
-               *ptr == '%'
-                  && (
-                     (ptr[1] >= '0' && ptr[1] <= '9')
-                        || (ptr[1] >= 'A' && ptr[1] <= 'F')
-                        || (ptr[1] >= 'a' && ptr[1] <= 'f')
-                  ) && (
-                     (ptr[2] >= '0' && ptr[2] <= '9')
-                        || (ptr[2] >= 'A' && ptr[2] <= 'F')
-                        || (ptr[2] >= 'a' && ptr[2] <= 'f')
-                  ) && (
-                     ptr[1] != '0'
-                        || ptr[2] != '0'
-                  )
-            )
-            {
-               if (ptr[1] >= '0' && ptr[1] <= '9')
-                  *path_ptr = (ptr[1] - '0') << 4;
-               else if (ptr[1] >= 'A' && ptr[1] <= 'F')
-                  *path_ptr = (ptr[1] - ('A' - 10)) << 4;
-               else
-                  *path_ptr = (ptr[1] - ('a' - 10)) << 4;
-               if (ptr[2] >= '0' && ptr[2] <= '9')
-                  *path_ptr |= ptr[2] - '0';
-               else if (ptr[2] >= 'A' && ptr[2] <= 'F')
-                  *path_ptr |= ptr[2] - ('A' - 10);
-               else
-                  *path_ptr |= ptr[2] - ('a' - 10);
-               ++path_ptr;
-               ptr += 3;
-            }
-            else
-               *path_ptr++ = *ptr++;
-         }
-         *path_ptr = 0;
-      }
-   }
-
+   memcpy(tree, content_uri, tree_length);
+   tree[tree_length] = 0;
+   vfs_saf_write_suffix(path, suffix);
    out->tree = tree;
    out->path = path;
    return true;
 }
 
-int retro_vfs_file_open_saf(const char *tree, const char *path, unsigned mode)
+static int vfs_saf_open_internal(const char *tree, const char *path,
+      unsigned mode, const char *dst, int *out_fd)
 {
    JNIEnv *env;
    jstring tree_object;
    jstring path_object;
-   int fd;
+   int fd = -1;
+   int result;
 
    if (vfs_saf_get_jni_env == NULL)
       return -1;
@@ -506,8 +508,7 @@ int retro_vfs_file_open_saf(const char *tree, const char *path, unsigned mode)
    if (env == NULL)
       return -1;
 
-   (*env)->PushLocalFrame(env, 2);
-   if ((*env)->ExceptionOccurred(env))
+   if ((*env)->PushLocalFrame(env, dst ? 3 : 2) < 0)
    {
       (*env)->ExceptionDescribe(env);
       (*env)->ExceptionClear(env);
@@ -515,13 +516,34 @@ int retro_vfs_file_open_saf(const char *tree, const char *path, unsigned mode)
    }
 
    tree_object = (*env)->NewStringUTF(env, tree);
-   if ((*env)->ExceptionOccurred(env)) goto error;
+   if (!tree_object)
+      goto error;
 
    path_object = (*env)->NewStringUTF(env, path);
-   if ((*env)->ExceptionOccurred(env)) goto error;
+   if (!path_object)
+      goto error;
 
-   fd = (*env)->CallStaticIntMethod(env, vfs_saf_vfs_implementation_saf_class, vfs_saf_open_saf_file_method, vfs_saf_content_resolver_object, tree_object, path_object, !!(mode & RETRO_VFS_FILE_ACCESS_READ), !!(mode & RETRO_VFS_FILE_ACCESS_WRITE), !(mode & RETRO_VFS_FILE_ACCESS_UPDATE_EXISTING));
-   if ((*env)->ExceptionOccurred(env)) goto error;
+   result = (*env)->CallStaticIntMethod(env, vfs_saf_vfs_implementation_saf_class,
+         vfs_saf_open_saf_file_method, vfs_saf_content_resolver_object,
+         tree_object, path_object, !!(mode & RETRO_VFS_FILE_ACCESS_READ),
+         !!(mode & RETRO_VFS_FILE_ACCESS_WRITE),
+         !(mode & RETRO_VFS_FILE_ACCESS_UPDATE_EXISTING));
+   if ((*env)->ExceptionCheck(env))
+      goto error;
+   fd = result;
+
+   if (fd >= 0 && dst)
+   {
+      path_object = (*env)->NewStringUTF(env, dst);
+      if (!path_object)
+         goto error;
+      result = (*env)->CallStaticIntMethod(env, vfs_saf_vfs_implementation_saf_class,
+            vfs_saf_open_saf_file_method, vfs_saf_content_resolver_object,
+            tree_object, path_object, JNI_FALSE, JNI_TRUE, JNI_TRUE);
+      if ((*env)->ExceptionCheck(env))
+         goto error;
+      *out_fd = result;
+   }
 
    (*env)->PopLocalFrame(env, NULL);
    return fd;
@@ -530,7 +552,19 @@ error:
    (*env)->ExceptionDescribe(env);
    (*env)->ExceptionClear(env);
    (*env)->PopLocalFrame(env, NULL);
-   return -1;
+   return fd;
+}
+
+int retro_vfs_file_open_saf(const char *tree, const char *path, unsigned mode)
+{
+   return vfs_saf_open_internal(tree, path, mode, NULL, NULL);
+}
+
+int retro_vfs_copy_open_saf(const char *tree, const char *src,
+      const char *dst, int *out_fd)
+{
+   *out_fd = -1;
+   return vfs_saf_open_internal(tree, src, RETRO_VFS_FILE_ACCESS_READ, dst, out_fd);
 }
 
 int retro_vfs_file_remove_saf(const char *tree, const char *path)
@@ -546,8 +580,7 @@ int retro_vfs_file_remove_saf(const char *tree, const char *path)
    if (env == NULL)
       return -1;
 
-   (*env)->PushLocalFrame(env, 2);
-   if ((*env)->ExceptionOccurred(env))
+   if ((*env)->PushLocalFrame(env, 2) < 0)
    {
       (*env)->ExceptionDescribe(env);
       (*env)->ExceptionClear(env);
@@ -555,13 +588,16 @@ int retro_vfs_file_remove_saf(const char *tree, const char *path)
    }
 
    tree_object = (*env)->NewStringUTF(env, tree);
-   if ((*env)->ExceptionOccurred(env)) goto error;
+   if (!tree_object)
+      goto error;
 
    path_object = (*env)->NewStringUTF(env, path);
-   if ((*env)->ExceptionOccurred(env)) goto error;
+   if (!path_object)
+      goto error;
 
    ret = (*env)->CallStaticBooleanMethod(env, vfs_saf_vfs_implementation_saf_class, vfs_saf_remove_saf_file_method, vfs_saf_content_resolver_object, tree_object, path_object);
-   if ((*env)->ExceptionOccurred(env)) goto error;
+   if ((*env)->ExceptionCheck(env))
+      goto error;
 
    (*env)->PopLocalFrame(env, NULL);
    return ret ? 0 : -1;
@@ -582,7 +618,7 @@ int retro_vfs_file_rename_saf(const char *old_tree, const char *old_path, const 
    bool ret;
 
    /* A document can only be renamed within the tree it was granted through */
-   if (strcmp(old_tree, new_tree) != 0)
+   if (old_tree != new_tree && strcmp(old_tree, new_tree) != 0)
       return -1;
 
    if (vfs_saf_get_jni_env == NULL)
@@ -591,8 +627,7 @@ int retro_vfs_file_rename_saf(const char *old_tree, const char *old_path, const 
    if (env == NULL)
       return -1;
 
-   (*env)->PushLocalFrame(env, 3);
-   if ((*env)->ExceptionOccurred(env))
+   if ((*env)->PushLocalFrame(env, 3) < 0)
    {
       (*env)->ExceptionDescribe(env);
       (*env)->ExceptionClear(env);
@@ -600,16 +635,20 @@ int retro_vfs_file_rename_saf(const char *old_tree, const char *old_path, const 
    }
 
    tree_object = (*env)->NewStringUTF(env, old_tree);
-   if ((*env)->ExceptionOccurred(env)) goto error;
+   if (!tree_object)
+      goto error;
 
    old_path_object = (*env)->NewStringUTF(env, old_path);
-   if ((*env)->ExceptionOccurred(env)) goto error;
+   if (!old_path_object)
+      goto error;
 
    new_path_object = (*env)->NewStringUTF(env, new_path);
-   if ((*env)->ExceptionOccurred(env)) goto error;
+   if (!new_path_object)
+      goto error;
 
    ret = (*env)->CallStaticBooleanMethod(env, vfs_saf_vfs_implementation_saf_class, vfs_saf_rename_saf_file_method, vfs_saf_content_resolver_object, tree_object, old_path_object, new_path_object);
-   if ((*env)->ExceptionOccurred(env)) goto error;
+   if ((*env)->ExceptionCheck(env))
+      goto error;
 
    (*env)->PopLocalFrame(env, NULL);
    return ret ? 0 : -1;
@@ -621,12 +660,21 @@ error:
    return -1;
 }
 
-int retro_vfs_stat_saf(const char *tree, const char *path, int64_t *size)
+static int vfs_saf_stat_flags(jlong packed)
+{
+   if (packed == (jlong)INT64_MIN)
+      return 0;
+   return RETRO_VFS_STAT_IS_VALID | ((packed & 1) ? RETRO_VFS_STAT_IS_DIRECTORY : 0);
+}
+
+int retro_vfs_copy_stat_saf(const char *tree, const char *path, int64_t *size,
+      const char *dst, int *dst_flags)
 {
    JNIEnv *env;
    jstring tree_object;
    jstring path_object;
    jlong packed;
+   int flags;
 
    if (vfs_saf_get_jni_env == NULL)
       return 0;
@@ -634,8 +682,7 @@ int retro_vfs_stat_saf(const char *tree, const char *path, int64_t *size)
    if (env == NULL)
       return 0;
 
-   (*env)->PushLocalFrame(env, 2);
-   if ((*env)->ExceptionOccurred(env))
+   if ((*env)->PushLocalFrame(env, dst ? 3 : 2) < 0)
    {
       (*env)->ExceptionDescribe(env);
       (*env)->ExceptionClear(env);
@@ -643,28 +690,50 @@ int retro_vfs_stat_saf(const char *tree, const char *path, int64_t *size)
    }
 
    tree_object = (*env)->NewStringUTF(env, tree);
-   if ((*env)->ExceptionOccurred(env)) goto error;
+   if (!tree_object)
+      goto error;
 
    path_object = (*env)->NewStringUTF(env, path);
-   if ((*env)->ExceptionOccurred(env)) goto error;
+   if (!path_object)
+      goto error;
 
    /* Size << 1 | is-directory, or INT64_MIN if it could not be queried */
-   packed = (*env)->CallStaticLongMethod(env, vfs_saf_vfs_implementation_saf_class, vfs_saf_stat_saf_method, vfs_saf_content_resolver_object, tree_object, path_object, size != NULL);
-   if ((*env)->ExceptionOccurred(env)) goto error;
+   packed = (*env)->CallStaticLongMethod(env, vfs_saf_vfs_implementation_saf_class,
+         vfs_saf_stat_saf_method, vfs_saf_content_resolver_object,
+         tree_object, path_object, size != NULL);
+   if ((*env)->ExceptionCheck(env))
+      goto error;
+
+   flags = vfs_saf_stat_flags(packed);
+   if (dst && flags == RETRO_VFS_STAT_IS_VALID)
+   {
+      jlong dst_packed;
+      path_object = (*env)->NewStringUTF(env, dst);
+      if (!path_object)
+         goto error;
+      dst_packed = (*env)->CallStaticLongMethod(env, vfs_saf_vfs_implementation_saf_class,
+            vfs_saf_stat_saf_method, vfs_saf_content_resolver_object,
+            tree_object, path_object, JNI_FALSE);
+      if ((*env)->ExceptionCheck(env))
+         goto error;
+      *dst_flags = vfs_saf_stat_flags(dst_packed);
+   }
 
    (*env)->PopLocalFrame(env, NULL);
-
-   if (packed == (jlong)INT64_MIN)
-      return 0;
-   if (size != NULL)
+   if (flags && size)
       *size = (int64_t)((uint64_t)packed >> 1);
-   return (packed & 1) ? RETRO_VFS_STAT_IS_VALID | RETRO_VFS_STAT_IS_DIRECTORY : RETRO_VFS_STAT_IS_VALID;
+   return flags;
 
 error:
    (*env)->ExceptionDescribe(env);
    (*env)->ExceptionClear(env);
    (*env)->PopLocalFrame(env, NULL);
    return 0;
+}
+
+int retro_vfs_stat_saf(const char *tree, const char *path, int64_t *size)
+{
+   return retro_vfs_copy_stat_saf(tree, path, size, NULL, NULL);
 }
 
 int retro_vfs_mkdir_saf(const char *tree, const char *dir)
@@ -680,8 +749,7 @@ int retro_vfs_mkdir_saf(const char *tree, const char *dir)
    if (env == NULL)
       return -1;
 
-   (*env)->PushLocalFrame(env, 2);
-   if ((*env)->ExceptionOccurred(env))
+   if ((*env)->PushLocalFrame(env, 2) < 0)
    {
       (*env)->ExceptionDescribe(env);
       (*env)->ExceptionClear(env);
@@ -689,13 +757,16 @@ int retro_vfs_mkdir_saf(const char *tree, const char *dir)
    }
 
    tree_object = (*env)->NewStringUTF(env, tree);
-   if ((*env)->ExceptionOccurred(env)) goto error;
+   if (!tree_object)
+      goto error;
 
    path_object = (*env)->NewStringUTF(env, dir);
-   if ((*env)->ExceptionOccurred(env)) goto error;
+   if (!path_object)
+      goto error;
 
    ret = (*env)->CallStaticIntMethod(env, vfs_saf_vfs_implementation_saf_class, vfs_saf_mkdir_saf_method, vfs_saf_content_resolver_object, tree_object, path_object);
-   if ((*env)->ExceptionOccurred(env)) goto error;
+   if ((*env)->ExceptionCheck(env))
+      goto error;
 
    (*env)->PopLocalFrame(env, NULL);
    return ret;
@@ -726,8 +797,7 @@ libretro_vfs_implementation_saf_dir *retro_vfs_opendir_saf(const char *tree, con
    if (dirstream == NULL)
       return NULL;
 
-   (*env)->PushLocalFrame(env, 2);
-   if ((*env)->ExceptionOccurred(env))
+   if ((*env)->PushLocalFrame(env, 3) < 0)
    {
       free(dirstream);
       (*env)->ExceptionDescribe(env);
@@ -736,16 +806,20 @@ libretro_vfs_implementation_saf_dir *retro_vfs_opendir_saf(const char *tree, con
    }
 
    tree_object = (*env)->NewStringUTF(env, tree);
-   if ((*env)->ExceptionOccurred(env)) goto error;
+   if (!tree_object)
+      goto error;
 
    path_object = (*env)->NewStringUTF(env, dir);
-   if ((*env)->ExceptionOccurred(env)) goto error;
+   if (!path_object)
+      goto error;
 
    dirstream->directory_object = (*env)->NewObject(env, vfs_saf_saf_directory_class, vfs_saf_saf_directory_init_method, vfs_saf_content_resolver_object, tree_object, path_object);
-   if ((*env)->ExceptionOccurred(env)) goto error;
+   if ((*env)->ExceptionCheck(env) || !dirstream->directory_object)
+      goto error;
 
    dirstream->directory_object = (*env)->NewGlobalRef(env, dirstream->directory_object);
-   if ((*env)->ExceptionOccurred(env)) goto error;
+   if (!dirstream->directory_object)
+      goto error;
 
    dirstream->batch_count   = 0;
    dirstream->batch_pos     = 0;
@@ -774,49 +848,56 @@ static bool saf_batch_fill(JNIEnv *env,
    jsize       length;
    const char *p;
    const char *end;
-   bool        ok = false;
 
    dirstream->batch_count = 0;
    dirstream->batch_pos   = 0;
 
-   if (dirstream->exhausted)
-      return false;
-
-   if ((*env)->PushLocalFrame(env, 1) < 0)
+   if (vfs_saf_directory_scratch)
    {
+      length = (*env)->CallIntMethod(env, dirstream->directory_object,
+            vfs_saf_saf_directory_readdir_batch_method,
+            (jint)RETRO_VFS_SAF_DIRENT_BATCH);
       if ((*env)->ExceptionCheck(env))
-      {
-         (*env)->ExceptionDescribe(env);
-         (*env)->ExceptionClear(env);
-      }
-      return false;
+         goto error;
+      if (length <= 0)
+         goto exhausted;
+      batch = (jbyteArray)(*env)->GetObjectField(env,
+            dirstream->directory_object, vfs_saf_directory_scratch);
+      if ((*env)->ExceptionCheck(env) || !batch)
+         goto error;
    }
-
-   batch = (jbyteArray)(*env)->CallObjectMethod(env,
-         dirstream->directory_object,
-         vfs_saf_saf_directory_readdir_batch_method,
-         (jint)RETRO_VFS_SAF_DIRENT_BATCH);
-   if ((*env)->ExceptionCheck(env) || !batch)
-      goto done;
-
-   if ((length = (*env)->GetArrayLength(env, batch)) <= 0)
+   else
    {
-      dirstream->exhausted = true;
-      goto done;
+      batch = (jbyteArray)(*env)->CallObjectMethod(env,
+            dirstream->directory_object,
+            vfs_saf_saf_directory_readdir_batch_method,
+            (jint)RETRO_VFS_SAF_DIRENT_BATCH);
+      if ((*env)->ExceptionCheck(env) || !batch)
+         goto error;
+      length = (*env)->GetArrayLength(env, batch);
+      if (length <= 0)
+      {
+         (*env)->DeleteLocalRef(env, batch);
+         goto exhausted;
+      }
    }
 
    if ((size_t)length > dirstream->arena_size)
    {
       char *arena = (char *)realloc(dirstream->arena, (size_t)length);
       if (!arena)
-         goto done;
+      {
+         (*env)->DeleteLocalRef(env, batch);
+         return false;
+      }
       dirstream->arena      = arena;
       dirstream->arena_size = (size_t)length;
    }
 
    (*env)->GetByteArrayRegion(env, batch, 0, length, (jbyte *)dirstream->arena);
+   (*env)->DeleteLocalRef(env, batch);
    if ((*env)->ExceptionCheck(env))
-      goto done;
+      goto error;
 
    /* Per entry: a directory flag, the name, its terminator */
    for (  p = dirstream->arena, end = p + length;
@@ -825,54 +906,51 @@ static bool saf_batch_fill(JNIEnv *env,
       const char *name = p + 1;
       const char *nul  = (const char *)memchr(name, 0, (size_t)(end - name));
       if (!nul)
-         break;
+      {
+         dirstream->exhausted = true;
+         return dirstream->batch_count > 0;
+      }
       dirstream->batch_name[dirstream->batch_count]   = name;
       dirstream->batch_is_dir[dirstream->batch_count] = (*p != 0);
       dirstream->batch_count++;
       p = nul + 1;
    }
 
-   /* A short batch means the cursor ran dry; do not ask again. */
-   if (dirstream->batch_count < RETRO_VFS_SAF_DIRENT_BATCH)
-      dirstream->exhausted = true;
+   if (dirstream->batch_count == RETRO_VFS_SAF_DIRENT_BATCH)
+      return true;
 
-   ok = (dirstream->batch_count > 0);
+exhausted:
+   /* Both Java readers close the cursor on a short batch. The remaining
+    * names live in the native arena, so release Java scratch now. */
+   dirstream->exhausted = true;
+   (*env)->DeleteGlobalRef(env, dirstream->directory_object);
+   dirstream->directory_object = NULL;
 
-done:
+   return dirstream->batch_count > 0;
+
+error:
    if ((*env)->ExceptionCheck(env))
    {
       (*env)->ExceptionDescribe(env);
       (*env)->ExceptionClear(env);
    }
-   (*env)->PopLocalFrame(env, NULL);
-   return ok;
+   return false;
 }
 
 bool retro_vfs_readdir_saf(libretro_vfs_implementation_saf_dir *dirstream)
 {
-   JNIEnv *env;
-
-   if (vfs_saf_get_jni_env == NULL)
+   if (!vfs_saf_get_jni_env)
       return false;
-   env = vfs_saf_get_jni_env();
-   if (env == NULL)
-      return false;
-
    if (dirstream->batch_pos >= dirstream->batch_count)
    {
-      if (!saf_batch_fill(env, dirstream))
+      JNIEnv *env;
+      if (dirstream->exhausted || !(env = vfs_saf_get_jni_env())
+            || !saf_batch_fill(env, dirstream))
       {
          dirstream->dirent_name   = NULL;
          dirstream->dirent_is_dir = false;
          return false;
       }
-   }
-
-   if (dirstream->batch_pos >= dirstream->batch_count)
-   {
-      dirstream->dirent_name   = NULL;
-      dirstream->dirent_is_dir = false;
-      return false;
    }
 
    dirstream->dirent_name   = dirstream->batch_name[dirstream->batch_pos];
@@ -894,33 +972,23 @@ bool retro_vfs_dirent_is_dir_saf(libretro_vfs_implementation_saf_dir *dirstream)
 
 int retro_vfs_closedir_saf(libretro_vfs_implementation_saf_dir *dirstream)
 {
-   JNIEnv *env;
-
-   if (dirstream == NULL)
+   if (!dirstream)
       return -1;
 
-   if (vfs_saf_get_jni_env == NULL)
-      return -1;
-   env = vfs_saf_get_jni_env();
-   if (env == NULL)
-      return -1;
-
-   dirstream->batch_count   = 0;
-   dirstream->dirent_name   = NULL;
-   dirstream->dirent_is_dir = false;
-
-   (*env)->CallVoidMethod(env, dirstream->directory_object, vfs_saf_saf_directory_close_method);
-   if ((*env)->ExceptionOccurred(env))
+   if (dirstream->directory_object)
    {
-      (*env)->ExceptionDescribe(env);
-      (*env)->ExceptionClear(env);
-   }
+      JNIEnv *env;
+      if (!vfs_saf_get_jni_env || !(env = vfs_saf_get_jni_env()))
+         return -1;
 
-   (*env)->DeleteGlobalRef(env, dirstream->directory_object);
-   if ((*env)->ExceptionOccurred(env))
-   {
-      (*env)->ExceptionDescribe(env);
-      (*env)->ExceptionClear(env);
+      (*env)->CallVoidMethod(env, dirstream->directory_object,
+            vfs_saf_saf_directory_close_method);
+      if ((*env)->ExceptionCheck(env))
+      {
+         (*env)->ExceptionDescribe(env);
+         (*env)->ExceptionClear(env);
+      }
+      (*env)->DeleteGlobalRef(env, dirstream->directory_object);
    }
 
    free(dirstream->arena);

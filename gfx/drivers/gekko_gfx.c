@@ -103,7 +103,8 @@ typedef struct gekko_video
    /* The size the frontend lays views out at: the EFB's lines, as wide
     * as the display's aspect makes them in square pixels */
    unsigned              out_dims;
-   /* For get_flags: the last frame with a map was drawn whole */
+   /* For get_flags: a map is drawn whole: the last frame's, or with
+    * none what one would get */
    retro_atomic_int_t    views_fallback;
    bool                  views_active;
    bool                  views_seen;
@@ -121,6 +122,7 @@ typedef struct gekko_video
    /* The page's textures are the pack's (load_textures) */
    bool                  overlay_borrowed;
 #endif
+   uint8_t font_rows[BITMAPFONT_ROWS];
 } gekko_video_t;
 
 /* The XFBs and the GPU's ring outlive driver instances: the VI keeps
@@ -463,12 +465,21 @@ static float views_sx(const gekko_video_t *gx)
    return (float)gx->mode.fb_width / (float)VIDEO_SCALE_W(gx->out_dims);
 }
 
+/* Without a map, whether one would be drawn whole: anaglyph and
+ * interlaced need a canvas */
+static bool gekko_views_whole(unsigned stereo)
+{
+   return stereo == VIDEO_STEREO_MODE_ANAGLYPH
+      || stereo == VIDEO_STEREO_MODE_INTERLACED;
+}
+
 /* Whether this frame draws its views: a map that fits the frame the
  * texture holds, laid out without a canvas - anaglyph and interlaced
  * draw the frame whole. */
 static bool views_setup(gekko_video_t *gx, const video_frame_info_t *info)
 {
    const video_views_layout_t *layout = &info->views_layout;
+   unsigned stereo = info->views_settings.stereo_mode;
    bool views = info->views.num_views && !layout->offscreen
       && gx->tex_w
       && video_views_fit_frame(&info->views,
@@ -478,8 +489,12 @@ static bool views_setup(gekko_video_t *gx, const video_frame_info_t *info)
       gx->views_active  = views;
       gx->should_resize = true;
    }
-   retro_atomic_store_release_int(&gx->views_fallback,
-         (info->views.num_views && !views) ? 1 : 0);
+   /* Without a map, what one would get; a map with no frame texture
+    * yet to fit it to keeps the last value */
+   if (!info->views.num_views || layout->offscreen || gx->tex_w)
+      retro_atomic_store_release_int(&gx->views_fallback,
+            (info->views.num_views ? !views : gekko_views_whole(stereo))
+            ? 1 : 0);
    if (views && !gx->views_seen)
    {
       gx->views_seen = true;
@@ -497,17 +512,30 @@ static void draw_views(gekko_video_t *gx, const video_frame_info_t *info)
    gk_gx_tex_load(&gx->frame_tex, 0, 0);
    for (i = 0; i < layout->num_placements; i++)
    {
-      float u[4], v[4];
+      float u[4] = { 0, 0, 0, 0 }, v[4] = { 0, 0, 0, 0 };
       const video_views_placement_t *p = &layout->placements[i];
       const struct retro_video_view *rv = &info->views.views[p->view];
-      corners(gx,
-            (float)rv->x / gx->tex_w, (float)rv->y / gx->tex_h,
-            (float)(rv->x + rv->width)  / gx->tex_w,
-            (float)(rv->y + rv->height) / gx->tex_h, u, v);
+      uint32_t a = (uint32_t)VIDEO_VIEWS_PLACEMENT_ALPHA(p->flags);
+      bool blank = (p->flags & VIDEO_VIEWS_PLACEMENT_BLANK) != 0;
+      if (blank)
+      {
+         if (!(p->flags & VIDEO_VIEWS_PLACEMENT_INSET))
+            continue;
+         /* A blank inset: black over its base, the colour alone */
+         gk_gx_tev(0, GK_GX_PASSCLR);
+      }
+      else
+         corners(gx,
+               (float)rv->x / gx->tex_w, (float)rv->y / gx->tex_h,
+               (float)(rv->x + rv->width)  / gx->tex_w,
+               (float)(rv->y + rv->height) / gx->tex_h, u, v);
       quad((float)VIDEO_POS_X(p->dst.pos) * sx,
             (float)VIDEO_POS_Y(p->dst.pos),
             (float)VIDEO_SCALE_W(p->dst.dims) * sx,
-            (float)VIDEO_SCALE_H(p->dst.dims), u, v, 0xffffffffu);
+            (float)VIDEO_SCALE_H(p->dst.dims), u, v,
+            (blank ? 0u : 0xffffff00u) | a);
+      if (blank)
+         gk_gx_tev(0, GK_GX_MODULATE);
    }
 }
 
@@ -610,9 +638,8 @@ static void blit_line(gekko_video_t *gx, unsigned x, unsigned y,
       for (j = 0; j < FONT_HEIGHT; j++)
          for (i = 0; i < FONT_WIDTH_STRIDE; i++)
          {
-            unsigned bit = i + j * FONT_WIDTH;
-            int on = i < FONT_WIDTH && (bitmap_bin[FONT_OFFSET(code)
-                  + (bit >> 3)] & (1u << (bit & 7)));
+            int on = i < FONT_WIDTH && (gx->font_rows[code * FONT_HEIGHT + j]
+                  & (1u << i));
             uint32_t c = on ? 0xffffffffu : 0x000000ffu;
             for (a = 0; a < sx; a++)
                for (b = 0; b < sy; b++)
@@ -631,6 +658,8 @@ static void *gekko_init(const video_info_t *video)
 
    if (!gx)
       return NULL;
+
+   bitmapfont_generate_builtin(gx->font_rows);
 
    /* no input driver of this driver's own: the frontend starts the
     * platform's */
@@ -673,6 +702,9 @@ static void *gekko_init(const video_info_t *video)
    gekko_set_video_mode(gx,
          gx_modes_dims(gx_display_server_current_id()), true);
    setup_gx(gx);
+   /* Read before the first frame */
+   retro_atomic_store_release_int(&gx->views_fallback,
+         gekko_views_whole(settings->uints.video_stereo_mode) ? 1 : 0);
    return gx;
 }
 

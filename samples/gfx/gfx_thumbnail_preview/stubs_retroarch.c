@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 
 #include <formats/image.h>
+#include <formats/rpdf.h>
 
 #include "../../../gfx/video_defines.h"
 
@@ -147,7 +148,7 @@ int task_image_png_probe(void *t) { (void)t; return -1; }
 bool task_push_image_load_set(const char *const *paths,
       void *const *item_uds, unsigned n, unsigned load_flags,
       unsigned upscale_threshold, unsigned downscale_cap,
-      void (*cb)(void *img, int png_probe, void *ud), uint64_t tag)
+      void (*cb)(struct texture_image *img, int png_probe, void *ud), uint64_t tag)
 {
    unsigned i;
    (void)paths; (void)load_flags; (void)upscale_threshold;
@@ -272,6 +273,11 @@ void sthread_join(sthread_t *t) { (void)t; }
  * wrapper is up before handing a load to it; the harness has no
  * video thread, so the surface takes its direct path. */
 bool video_driver_thread_wrapper_active(void) { return false; }
+uintptr_t video_thread_run_blocking(uintptr_t (*func)(void*), void *data)
+{
+   return func(data);
+}
+
 bool video_thread_async_post(void *n) { (void)n; return false; }
 bool video_thread_lend_ready(int idx) { (void)idx; return true; }
 #endif
@@ -296,13 +302,13 @@ int64_t path_get_size(const char *path)
       return -1;
    return (int64_t)st.st_size;
 }
-int path_is_media_type(const char *path)
+int path_is_media_type_ext(const char *path, const char *e)
 {
-   const char *e = strrchr(path ? path : "", '.');
+   (void)path;
    if (!e) return 0;
-   if (!strcasecmp(e, ".png") || !strcasecmp(e, ".jpg")
-    || !strcasecmp(e, ".jpeg") || !strcasecmp(e, ".bmp")
-    || !strcasecmp(e, ".tga") || !strcasecmp(e, ".webp"))
+   if (!strcasecmp(e, "png") || !strcasecmp(e, "jpg")
+    || !strcasecmp(e, "jpeg") || !strcasecmp(e, "bmp")
+    || !strcasecmp(e, "tga") || !strcasecmp(e, "webp"))
       return 3 /* RARCH_CONTENT_IMAGE */;
    return 0;
 }
@@ -551,3 +557,22 @@ bool video_thread_lend_get(int idx, void **mem, size_t *pitch)
 
 bool playlist_thumbnail_match_with_filename(void *playlist)
 { (void)playlist; return false; }
+
+/* The thumbnail's PDF and image-task paths, which the harness never
+ * reaches: no PDF opens, no task is made, and a task carries no image
+ * source, as the real functions report for each. */
+void RARCH_LOG(const char *fmt, ...) { (void)fmt; }
+rpdf_t *rpdf_open(const char *path) { (void)path; return NULL; }
+void rpdf_close(rpdf_t *pdf) { (void)pdf; }
+unsigned rpdf_pages(const rpdf_t *pdf) { (void)pdf; return 0; }
+unsigned rpdf_chapter_step(const rpdf_t *p, unsigned page, int next)
+{ (void)p; (void)next; return page; }
+uint32_t *rpdf_render(const rpdf_t *pdf, unsigned page, int *w, int *h)
+{ (void)pdf; (void)page; (void)w; (void)h; return NULL; }
+uint32_t *rpdf_render_view(const rpdf_t *pdf, unsigned page,
+      unsigned zoom, int *w, int *h)
+{ (void)pdf; (void)page; (void)zoom; (void)w; (void)h; return NULL; }
+void *task_init(void) { return NULL; }
+bool task_queue_push(void *t) { (void)t; return false; }
+uint8_t task_get_flags(void *t) { (void)t; return 0; }
+size_t task_image_source_size(void *t) { (void)t; return 0; }

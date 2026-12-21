@@ -3,6 +3,7 @@
 from pathlib import Path
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -95,6 +96,44 @@ def webvtt(data, mode):
     return output
 
 
+def ass_header(data, header):
+    output = bytearray()
+    for ident, body in ebml.elements(data):
+        if ident in (0xBF, 0x114D9B74, 0x1C53BB6B, 0x63A2):
+            continue
+        if ident in (0x18538067, 0x1654AE6B, 0xAE):
+            body = ass_header(body, header)
+            if ident == 0xAE and header:
+                body += ebml.element(0x63A2, header)
+        output += ebml.element(ident, body)
+    return output
+
+
+def with_fonts(data, tail):
+    fixture = Path(__file__).resolve().parents[3] / "libretro-common/samples/gfx/font/rtt_fonts.h"
+    table = fixture.read_text().split("rtt_test_ttf", 1)[1].split("}", 1)[0]
+    font = bytes(int(x, 16) for x in re.findall(r"0x([0-9a-fA-F]{2})", table))
+    cover = ebml.element(0x61A7, ebml.element(0x466E, b"cover.jpg")
+                         + ebml.element(0x465C, bytes(2 * 1024 * 1024)))
+    # FileData may precede the name. Padding forces a second worker slice.
+    face = ebml.element(0x61A7, ebml.element(0x465C, font + bytes(65536))
+                        + ebml.element(0x466E, b"TestFace_0.TTF"))
+    attachments = ebml.element(0x1941A469, cover + face)
+    output = bytearray()
+    for ident, body in ebml.elements(data):
+        if ident == 0x18538067:
+            children = bytearray()
+            for child, value in ebml.elements(body):
+                if child in (0xBF, 0x114D9B74, 0x1C53BB6B):
+                    continue
+                children += ebml.element(child, value)
+                if child == 0x1654AE6B and not tail:
+                    children += attachments
+            body = children + attachments if tail else children
+        output += ebml.element(ident, body)
+    return output
+
+
 def languages(data, fields):
     output = bytearray()
     first_track = True
@@ -119,6 +158,33 @@ with tempfile.TemporaryDirectory(prefix="subtitle-webm-") as temporary:
     movie = root / "captions.mkv"
     subprocess.run([os.environ.get("FFMPEG", "ffmpeg"), "-v", "error", "-y", "-i", str(source),
                     "-map", "0:0", "-map", "0:0", "-c:s", "srt", str(movie)], check=True)
+    for codec in (b"S_TEXT/ASS", b"S_TEXT/SSA"):
+        embedded = root / "styled.mkv"
+        subprocess.run([os.environ.get("FFMPEG", "ffmpeg"), "-v", "error", "-y", "-i", str(source),
+                        "-map", "0:0", "-map", "0:0", "-c:s", "ass", str(embedded)], check=True)
+        if codec == b"S_TEXT/SSA":
+            embedded.write_bytes(embedded.read_bytes().replace(b"S_TEXT/ASS", codec))
+        subprocess.run([str(binary), str(embedded)], check=True,
+                       env=dict(os.environ, SUBTITLE_EXPECT_WEBM="1"))
+        original_ass = embedded.read_bytes()
+        header = (b"\xef\xbb\xbf[V4+ Styles]\r\nFormat: Name, Alignment, PrimaryColour\r\n"
+                  b"Style: Default,7,&H00332211\r\n[Events]\r\nDialogue: ignored\0")
+        if codec == b"S_TEXT/SSA":
+            header = b"[V4 Styles]\rFormat: Name, Alignment, PrimaryColour\rStyle: Default,5,3351057"
+        embedded.write_bytes(ass_header(original_ass, header))
+        subprocess.run([str(binary), str(embedded)], check=True,
+                       env=dict(os.environ, SUBTITLE_EXPECT_WEBM="1", SUBTITLE_EXPECT_ASS="1"))
+        embedded.write_bytes(with_fonts(ass_header(original_ass, header), codec == b"S_TEXT/SSA"))
+        subprocess.run([str(binary), str(embedded)], check=True,
+                       env=dict(os.environ, SUBTITLE_EXPECT_WEBM="1", SUBTITLE_EXPECT_FONT="1"))
+        embedded.write_bytes(ass_header(original_ass, None))
+        subprocess.run([str(binary), str(embedded)], check=True,
+                       env=dict(os.environ, SUBTITLE_EXPECT_WEBM="1", SUBTITLE_EXPECT_ASS="0"))
+        if malformed:
+            embedded.write_bytes(ass_header(original_ass, b"[V4 Styles]\nStyle: \xff"))
+            subprocess.run([str(binary), str(embedded)], check=True,
+                           env=dict(os.environ, SUBTITLE_EXPECT_WEBM="1", SUBTITLE_EXPECT_FAILURE="1"))
+        print("PASS: embedded styles and headerless playback", codec, flush=True)
     source.unlink()
     env = dict(os.environ, SUBTITLE_EXPECT_WEBM="1")
     subprocess.run([str(binary), str(movie)], check=True, env=env)

@@ -5,6 +5,7 @@
  * the config path), and those rows were then compared with themselves,
  * so a user's value was never written and the session lost it. */
 #include "../../../configuration.c"
+#include "../../../gfx/video_screen_prefs.c"
 #include "../../../libretro-common/compat/compat_strl.c"
 #include "../../../gfx/video_views.c"
 
@@ -109,8 +110,8 @@ unsigned input_config_get_saved_joypad_index(unsigned port) { return port; }
 void input_entries_write(void *conf) { (void)conf; }
 void input_plays_as_lay_out(void) { }
 void input_plays_as_write(void *conf) { (void)conf; }
-void input_keymaps_translate_rk_to_str(enum retro_key key, char *s, size_t len)
-{ (void)key; if (len) *s = '\0'; }
+const char *input_keymaps_get_key_name(enum retro_key key)
+{ (void)key; return ""; }
 void input_config_reset_binds(void) { }
 void input_config_forget_controllers(void) { }
 void input_config_set_device(unsigned port, unsigned id) { (void)port; (void)id; }
@@ -154,6 +155,8 @@ static void key_putu(const char *key, unsigned long v)
 config_file_t *config_file_new_from_path_to_string(const char *path)
 { (void)path; return &conf_file; }
 config_file_t *config_file_new_alloc(void) { return &conf_file; }
+void config_file_reserve(config_file_t *conf, size_t entries)
+{ (void)conf; (void)entries; }
 void config_file_free(config_file_t *conf) { (void)conf; }
 bool config_file_write(config_file_t *conf, const char *path, bool val)
 { (void)conf; (void)path; (void)val; return true; }
@@ -165,6 +168,8 @@ void config_set_path(config_file_t *conf, const char *entry, const char *val)
 { (void)conf; key_put(entry, val); }
 size_t config_set_int(config_file_t *conf, const char *entry, int val)
 { (void)conf; key_putu(entry, (unsigned long)val); return 0; }
+size_t config_set_uint(config_file_t *conf, const char *entry, unsigned val)
+{ (void)conf; key_putu(entry, val); return 0; }
 size_t config_set_hex(config_file_t *conf, const char *entry, unsigned val)
 { (void)conf; key_putu(entry, val); return 0; }
 size_t config_set_uint64(config_file_t *conf, const char *entry, uint64_t val)

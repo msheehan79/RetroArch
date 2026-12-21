@@ -200,8 +200,91 @@ static void incremental(void)
    }
 }
 
+static void ass_events(void)
+{
+   static const char *cases[] = {
+      "[V4+ Styles]\nFormat: Alignment, Name, PrimaryColour\n"
+      "Style: 7,Sign,&H00332211\n"
+      "[events]\nFormat: Start, End, Style, Text\n"
+      "Dialogue: 0:00:02.00,0:00:04.00,Sign,second\n"
+      "Dialogue: 0:00:01.01,0:00:03.00,Sign,{\\an9\\1c&HFF0000&\\k40}first\n"
+      "Dialogue: 0:00:01.01,0:00:03.00,Sign,{\\p1}m 0 0 l 1 1 2 0",
+      "[Events]\nFormat: End,Text",
+      "[Events]\nFormat: Start,End,Text\nDialogue: 0:61:01.00,2:00:00.00,bad",
+      "[Events]\nDialogue: missing fields",
+      "[Events]\nComment: ignored"
+   };
+   size_t i;
+   for (i = 0; i < sizeof(cases) / sizeof(*cases); i++)
+   {
+      size_t size = strlen(cases[i]);
+      char *owned = (char*)malloc(size);
+      rsubtitle_srt_t *track;
+      int status;
+      assert(owned);
+      memcpy(owned, cases[i], size);
+      track = rsubtitle_ass_begin(owned, size);
+      assert(track);
+      do { status = rsubtitle_srt_iterate(track, 1); } while (!status);
+      assert(status == (i ? -1 : 1));
+      if (!i)
+      {
+         const rsubtitle_ass_style_t *first = rsubtitle_ass_style(track, 0);
+         const rsubtitle_ass_style_t *second = rsubtitle_ass_style(track, 2);
+         assert(first && first->alignment == 9 && first->argb == 0xff0000ffU);
+         assert(second && second->alignment == 7 && second->argb == 0xff112233U);
+         assert(!rsubtitle_srt_cue(track, 1)->length);
+         assert(rsubtitle_srt_count(track) == 3);
+         assert(!strcmp(rsubtitle_srt_cue(track, 0)->text, "first"));
+         assert(rsubtitle_srt_cue(track, 0)->start_us == 1010000);
+         assert(rsubtitle_srt_find(track, 2000000) == 0);
+         assert(rsubtitle_srt_find_from(track, 2000000, 1) == 1);
+         assert(rsubtitle_srt_find(track, 3000000) == 2);
+      }
+      rsubtitle_srt_free(track);
+   }
+   puts("PASS: SSA/ASS incremental events, overlap, drawings and invalid input");
+}
+
+static void ass_packets(void)
+{
+   static const char header[] = "[V4+ Styles]\nFormat: Name, Alignment, PrimaryColour\n"
+      "Style: Title,8,&H00332211\nStyle: Body,2,&H00FF0000";
+   static const char packet[] = "0,0,Title,,0,0,0,,{\\an3\\c&H00FF00&}title";
+   size_t cut;
+   for (cut = 0; cut < 256; cut++)
+   {
+      rsubtitle_srt_span_t *span = (rsubtitle_srt_span_t*)calloc(1, sizeof(*span));
+      char *text = (char*)malloc(sizeof(packet));
+      char *owned = (char*)malloc(sizeof(header));
+      rsubtitle_srt_t *track;
+      int status;
+      assert(span && text && owned);
+      span->end_us = 1000000;
+      span->length = sizeof(packet) - 1;
+      memcpy(text, packet, sizeof(packet));
+      memcpy(owned, header, sizeof(header));
+      track = rsubtitle_ass_begin_cues(text, sizeof(packet), span, 1);
+      assert(track && rsubtitle_ass_take_header(track, owned, sizeof(header)));
+      status = rsubtitle_srt_iterate(track, cut);
+      assert(status >= 0);
+      if (status)
+      {
+         const rsubtitle_ass_style_t *style = rsubtitle_ass_style(track, 0);
+         assert(style && style->alignment == 3 && style->argb == 0xff00ff00U);
+         assert(!strcmp(rsubtitle_srt_cue(track, 0)->text, "title"));
+      }
+      rsubtitle_srt_free(track);
+      if (status) break;
+   }
+   assert(cut < 256);
+   puts("PASS: SSA/ASS header cancellation and packet overrides");
+}
+
 int main(void)
 {
+   ass_packets();
+   ass_events();
    basic();
    malformed();
    lookup_oracle();

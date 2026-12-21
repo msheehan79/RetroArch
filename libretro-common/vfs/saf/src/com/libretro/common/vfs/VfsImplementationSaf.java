@@ -96,19 +96,21 @@ public final class VfsImplementationSaf
          return true;
       if (path.charAt(length - 1) == '/')
          return false;
-      for (int i = 0; i < length; ++i)
+      for (int start = 1; start < length;)
       {
-         if (path.charAt(i) != '/')
-            continue;
-         // A component that is empty, "." or ".."
-         final int end = path.indexOf('/', i + 1);
-         final int componentLength = (end < 0 ? length : end) - i - 1;
-         if (componentLength == 0
-               || (componentLength == 1 && path.charAt(i + 1) == '.')
-               || (componentLength == 2 && path.charAt(i + 1) == '.' && path.charAt(i + 2) == '.'))
+         int end = path.indexOf('/', start);
+         if (end < 0)
+            end = length;
+         if (start == end || isDotComponent(path, start, end))
             return false;
+         start = end + 1;
       }
       return true;
+   }
+
+   private static boolean isDotComponent(String path, int start, int end) {
+      return path.charAt(start) == '.' && (end - start == 1
+            || (end - start == 2 && path.charAt(start + 1) == '.'));
    }
 
    /**
@@ -118,26 +120,23 @@ public final class VfsImplementationSaf
    private static String normalizePath(String path) {
       if (isCanonical(path))
          return path;
-      final String[] components = path.split("/");
-      int count = 0;
-      for (String component : components)
-      {
-         if (component.isEmpty() || component.equals("."))
-            continue;
-         if (component.equals(".."))
-         {
-            if (count > 0)
-               --count;
-            continue;
-         }
-         components[count++] = component;
-      }
-      if (count == 0)
-         return "/";
+      // Append ranges directly. Each slash also marks where to undo a component.
       final StringBuilder builder = new StringBuilder(path.length() + 1);
-      for (int i = 0; i < count; ++i)
-         builder.append('/').append(components[i]);
-      return builder.toString();
+      for (int start = 0; start < path.length();)
+      {
+         int end = path.indexOf('/', start);
+         if (end < 0)
+            end = path.length();
+         if (start < end)
+         {
+            if (!isDotComponent(path, start, end))
+               builder.append('/').append(path, start, end);
+            else if (end - start == 2 && builder.length() > 0)
+               builder.setLength(builder.lastIndexOf("/"));
+         }
+         start = end + 1;
+      }
+      return builder.length() == 0 ? "/" : builder.toString();
    }
 
    /**
@@ -551,14 +550,17 @@ public final class VfsImplementationSaf
             return false;
 
          // The source may itself be called "<destination>.old", and must not be mistaken for a leftover
-         asideName = newPath.concat(".old").equals(oldPath) ? newName.concat(".old2") : newName.concat(".old");
+         final boolean sourceIsBackup = sameDirectory && oldName.length() - newName.length() == 4
+               && oldName.endsWith(".old") && oldName.startsWith(newName);
+         final String suffix = sourceIsBackup ? ".old2" : ".old";
+         asideName = newName.concat(suffix);
 
          asideUri = renameDocumentExact(content, newUri, asideName, newName);
          if (asideUri == null)
          {
             // Most likely a leftover from an earlier rename that could not clean up, which is rare enough to only look for now.
             // Deleting a directory would delete everything in it, so anything but a file stays where it is.
-            final Uri leftoverUri = t.documentUri(newPath.substring(0, newSlash + 1).concat(asideName));
+            final Uri leftoverUri = t.documentUri(newPath.concat(suffix));
             final String leftoverMimeType = queryMimeType(content, leftoverUri);
 
             if (leftoverMimeType == null || leftoverMimeType.equals(Document.MIME_TYPE_DIR))
@@ -695,7 +697,8 @@ public final class VfsImplementationSaf
 
       private int prefixLength;
       private Cursor cursor = null;
-      private byte[] scratch = new byte[0];
+      private static final byte[] EMPTY_BATCH = new byte[0];
+      private byte[] scratch = EMPTY_BATCH;
 
       /**
        * Open a Storage Access Framework directory to list its contents.
@@ -739,11 +742,19 @@ public final class VfsImplementationSaf
        */
       public byte[] readdirBatch(int max)
       {
+         // Older native libraries expect an independent, exact-sized array.
+         final int length = fillBatch(max);
+         return length == 0 ? EMPTY_BATCH : Arrays.copyOf(scratch, length);
+      }
+
+      // JNI reads this many bytes from scratch before the next fill.
+      private int fillBatch(int max)
+      {
          int length = 0;
          int n = 0;
 
          if (cursor == null)
-            return new byte[0];
+            return 0;
 
          while (n < max && cursor.moveToNext())
          {
@@ -751,6 +762,8 @@ public final class VfsImplementationSaf
             final String id = cursor.getString(0);
             int start = prefixLength;
             int end = id.length();
+            if (start > end)
+               start = end;
             while (start < end && id.charAt(start) == '/')
                ++start;
             while (end > start && id.charAt(end - 1) == '/')
@@ -759,7 +772,17 @@ public final class VfsImplementationSaf
             // Each UTF-16 unit takes at most three bytes, plus the flag and the terminator
             final int need = length + 3 * (end - start) + 2;
             if (need > scratch.length)
-               scratch = Arrays.copyOf(scratch, Math.max(need, 2 * scratch.length));
+            {
+               // Keep single entries small. Once more arrive, avoid growing
+               // every few names and copy only bytes from this batch.
+               int capacity = Math.max(need, 2 * scratch.length);
+               if (length > 0)
+                  capacity = Math.max(capacity, 512);
+               final byte[] grown = new byte[capacity];
+               if (length > 0)
+                  System.arraycopy(scratch, 0, grown, 0, length);
+               scratch = grown;
+            }
 
             scratch[length++] = (byte)(Document.MIME_TYPE_DIR.equals(cursor.getString(1)) ? 1 : 0);
             for (int i = start; i < end; ++i)
@@ -786,7 +809,7 @@ public final class VfsImplementationSaf
          if (n < max)
             close();
 
-         return Arrays.copyOf(scratch, length);
+         return length;
       }
    }
 }

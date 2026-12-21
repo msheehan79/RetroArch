@@ -127,6 +127,9 @@ struct vulkan_filter_chain_create_info
 vulkan_filter_chain_t *vulkan_filter_chain_new(
       const struct vulkan_filter_chain_create_info *info);
 void vulkan_filter_chain_free(vulkan_filter_chain_t *chain);
+/* @chain freed without waiting on the submissions, once no frame that
+ * drew with it is in flight. */
+void vulkan_filter_chain_free_retired(vulkan_filter_chain_t *chain);
 
 void vulkan_filter_chain_set_shader(vulkan_filter_chain_t *chain,
       unsigned pass,
@@ -212,6 +215,10 @@ void vulkan_filter_chain_set_frame_direction(vulkan_filter_chain_t *chain,
 bool vulkan_filter_chain_set_final_target(vulkan_filter_chain_t *chain,
       VkRenderPass render_pass);
 
+/* Select an already built target without creating a pipeline. */
+bool vulkan_filter_chain_use_final_target(vulkan_filter_chain_t *chain,
+      VkRenderPass render_pass);
+
 /* The final pass's pipelines for other targets destroyed, before their
  * render passes are: nothing in flight may still use them */
 void vulkan_filter_chain_forget_final_targets(vulkan_filter_chain_t *chain);
@@ -283,6 +290,11 @@ bool vulkan_filter_chain_replay_ready(const vulkan_filter_chain_t *chain);
 void vulkan_filter_chain_build_viewport_pass_replay(
       vulkan_filter_chain_t *chain,
       VkCommandBuffer cmd, const VkViewport *vp, const float *mvp);
+/* The replay again, into another viewport in the same frame, as
+ * build_viewport_pass_again is the frame's final pass again. */
+void vulkan_filter_chain_build_viewport_pass_replay_again(
+      vulkan_filter_chain_t *chain,
+      VkCommandBuffer cmd, const VkViewport *vp, const float *mvp);
 void vulkan_filter_chain_end_frame(vulkan_filter_chain_t *chain,
       VkCommandBuffer cmd);
 
@@ -315,6 +327,15 @@ vulkan_filter_chain_t *vulkan_filter_chain_create_deferred(
       enum glslang_filter_chain_filter filter,
       unsigned *out_num_passes);
 
+/* As vulkan_filter_chain_create_deferred, from @lent, which the chain
+ * only reads and never frees: a pass's parameter not in its list fails
+ * the build. */
+vulkan_filter_chain_t *vulkan_filter_chain_create_deferred_lent(
+      const struct vulkan_filter_chain_create_info *info,
+      const struct video_shader *lent,
+      enum glslang_filter_chain_filter filter,
+      unsigned *out_num_passes);
+
 /* Pass @pass_index compiled and readied for its pipeline, in pass
  * order, on one thread at a time. */
 bool vulkan_filter_chain_prepare_pass(
@@ -328,6 +349,10 @@ bool vulkan_filter_chain_prepare_pass(
 bool vulkan_filter_chain_build_pipeline(
       vulkan_filter_chain_t *chain,
       unsigned pass_index);
+
+/* A lent chain's LUT files its passes read, decoded once every pass is
+ * prepared, on the load's thread, so its finalize reads none. */
+bool vulkan_filter_chain_read_luts(vulkan_filter_chain_t *chain);
 
 bool vulkan_filter_chain_finalize(vulkan_filter_chain_t *chain);
 

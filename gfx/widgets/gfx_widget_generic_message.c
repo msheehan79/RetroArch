@@ -27,6 +27,33 @@
 
 #define GENERIC_MESSAGE_FADE_DURATION MSG_QUEUE_ANIMATION_DURATION
 
+/* A change from any thread, applied by the widgets' owner in
+ * iterate() */
+enum generic_message_cmd_kind
+{
+   GENERIC_MESSAGE_CMD_SET = 0,
+   GENERIC_MESSAGE_CMD_FIXED,
+   GENERIC_MESSAGE_CMD_PROGRESS
+};
+
+struct generic_message_cmd
+{
+   mpsc_stack_node_t link;  /* first: the stack's, from push to drain */
+   unsigned duration;
+   uint8_t  kind;           /* enum generic_message_cmd_kind */
+   size_t   len;
+};
+
+/* Only fixed messages carry decoration. The owned text (message,
+ * progress label or shader name) follows the appropriate header. */
+struct generic_message_fixed_cmd
+{
+   struct generic_message_cmd base;
+   char prefix[64];
+   char suffix[8];
+   char slot[32];
+};
+
 /* Widget state */
 
 enum gfx_widget_generic_message_status
@@ -69,11 +96,9 @@ struct gfx_widget_generic_message_state
 
    char message[512];
    char progress[32];
-   char slot[32];
-   char prefix[64];
-   char name[PATH_MAX_LENGTH];
-   char suffix[8];
-   bool fixed;
+   /* Own the last fixed command for progress updates and relayout. */
+   struct generic_message_fixed_cmd *fixed;
+   uint8_t progress_len;
    bool message_updated;
 };
 
@@ -110,11 +135,8 @@ static gfx_widget_generic_message_state_t p_w_generic_message_st = {
 
    {'\0'},                             /* message */
    {'\0'},                             /* progress */
-   {'\0'},                             /* slot */
-   {'\0'},                             /* prefix */
-   {'\0'},                             /* name */
-   {'\0'},                             /* suffix */
-   false,                              /* fixed */
+   NULL,                               /* fixed */
+   0,                                  /* progress_len */
    false                               /* message_updated */
 };
 
@@ -136,24 +158,24 @@ static void gfx_widget_generic_message_reset(bool cancel_pending)
       state->message_updated = false;
 }
 
-/* Builds the fixed message with @skip leading characters of the name
- * dropped, and returns how wide it comes out. */
-static int gfx_widget_generic_message_build_fixed(
+/* Keep the prefix in place while fitting the name. Truncate the
+ * name and then the suffix at the same byte boundary as strlcat. */
+static void gfx_widget_generic_message_build_fixed(
       gfx_widget_generic_message_state_t *state,
-      gfx_widget_font_data_t *font_msg_queue,
-      size_t skip)
+      size_t offset, const char *name, const char *end, size_t suffix_len)
 {
-   const char *name = utf8skip(state->name, skip);
-
-   strlcpy(state->message, state->prefix, sizeof(state->message));
-   if (skip)
-      strlcat(state->message, "...", sizeof(state->message));
-   strlcat(state->message, name,          sizeof(state->message));
-   strlcat(state->message, state->suffix, sizeof(state->message));
-   state->message_len = strlen(state->message);
-
-   return font_driver_get_message_width(font_msg_queue->font,
-         state->message, state->message_len, 1.0f);
+   size_t room = sizeof(state->message) - offset - 1;
+   size_t len  = end - name;
+   if (len > room)
+      len = room;
+   memcpy(state->message + offset, name, len);
+   offset += len;
+   room   -= len;
+   if (suffix_len > room)
+      suffix_len = room;
+   memcpy(state->message + offset, state->fixed->suffix, suffix_len);
+   state->message_len = offset + suffix_len;
+   state->message[state->message_len] = '\0';
 }
 
 /* Fixed layout: constant box, left-aligned message and a reserved
@@ -163,16 +185,20 @@ static void gfx_widget_generic_message_layout_fixed(
       gfx_widget_generic_message_state_t *state,
       dispgfx_widget_t *p_dispwidget)
 {
+   const char *name = (const char*)(state->fixed + 1);
+   const char *end = name + state->fixed->base.len;
+   size_t suffix_len = strlen(state->fixed->suffix);
+   size_t offset = strlen(state->fixed->prefix);
    unsigned area;
    int text_width;
    unsigned slot_width                    = 0;
    gfx_widget_font_data_t *font_msg_queue = &p_dispwidget->gfx_widget_fonts.msg_queue;
    unsigned last_video_width              = VIDEO_SCALE_W(p_dispwidget->last_video_dims);
 
-   if (*state->slot)
+   if (*state->fixed->slot)
    {
       int width = font_driver_get_message_width(font_msg_queue->font,
-            state->slot, strlen(state->slot), 1.0f);
+            state->fixed->slot, strlen(state->fixed->slot), 1.0f);
       if (width > 0)
          slot_width      = (unsigned)width + state->text_padding;
    }
@@ -187,29 +213,39 @@ static void gfx_widget_generic_message_layout_fixed(
    area                  = state->bg_width - (state->text_padding * 2);
    area                  = (area > slot_width) ? area - slot_width : 0;
 
-   text_width            = gfx_widget_generic_message_build_fixed(
-         state, font_msg_queue, 0);
+   memcpy(state->message, state->fixed->prefix, offset);
+   gfx_widget_generic_message_build_fixed(state, offset, name,
+         end, suffix_len);
+   text_width = font_driver_get_message_width(font_msg_queue->font,
+         state->message, state->message_len, 1.0f);
 
    /* Past the widest fit the leading characters go. Binary searched,
     * so a long path costs a handful of width measurements rather
     * than one per character of it. */
-   if (text_width > (int)area && *state->name)
+   if (text_width > (int)area && *name)
    {
       size_t lo = 1;
-      size_t hi = utf8len(state->name);
+      size_t hi = utf8len(name);
+      size_t built = 0;
 
+      /* The 64-byte prefix and ellipsis always fit the 512-byte line. */
+      memcpy(state->message + offset, "...", 3);
+      offset += 3;
       while (lo < hi)
       {
-         size_t mid = lo + ((hi - lo) >> 1);
-
-         if (gfx_widget_generic_message_build_fixed(
-                  state, font_msg_queue, mid) <= (int)area)
-            hi     = mid;
+         built = lo + ((hi - lo) >> 1);
+         gfx_widget_generic_message_build_fixed(state, offset,
+               utf8skip(name, built), end, suffix_len);
+         if (font_driver_get_message_width(font_msg_queue->font,
+                  state->message, state->message_len, 1.0f) <= (int)area)
+            hi = built;
          else
-            lo     = mid + 1;
+            lo = built + 1;
       }
 
-      gfx_widget_generic_message_build_fixed(state, font_msg_queue, lo);
+      if (built != lo)
+         gfx_widget_generic_message_build_fixed(state, offset,
+               utf8skip(name, lo), end, suffix_len);
    }
 }
 
@@ -257,7 +293,7 @@ static void gfx_widget_generic_message_slide_in_cb(void *userdata)
 
 /* Widget interface */
 static void gfx_widget_set_generic_message_state(
-      const char *msg, unsigned duration)
+      const char *msg, size_t len, unsigned duration)
 {
    dispgfx_widget_t *p_dispwidget            = dispwidget_get_ptr();
    gfx_widget_generic_message_state_t *state = &p_w_generic_message_st;
@@ -270,11 +306,13 @@ static void gfx_widget_set_generic_message_state(
       return;
 
    /* Cache message parameters */
-   state->message_len      = strlcpy(state->message,
-         msg, sizeof(state->message));
+   memcpy(state->message, msg, len + 1);
+   state->message_len      = len;
    state->message_duration = duration;
    state->progress[0]      = '\0';
-   state->fixed            = false;
+   state->progress_len     = 0;
+   free(state->fixed);
+   state->fixed            = NULL;
 
    /* Get background width */
    text_width         = font_driver_get_message_width(
@@ -326,43 +364,30 @@ static void gfx_widget_set_generic_message_state(
    state->message_updated = true;
 }
 
-/* A change from any thread, applied by the widgets' owner in
- * iterate() */
-enum generic_message_cmd_kind
-{
-   GENERIC_MESSAGE_CMD_SET = 0,
-   GENERIC_MESSAGE_CMD_FIXED,
-   GENERIC_MESSAGE_CMD_PROGRESS
-};
-
-struct generic_message_cmd
-{
-   mpsc_stack_node_t link;  /* first: the stack's, from push to drain */
-   unsigned duration;
-   uint8_t  kind;           /* enum generic_message_cmd_kind */
-   char     msg[512];       /* SET: the message; PROGRESS: the label */
-   char     prefix[64];
-   char     suffix[8];
-   char     slot[32];
-   char     name[PATH_MAX_LENGTH];
-};
-
 static mpsc_stack_t generic_message_pending;
 
 static struct generic_message_cmd *generic_message_cmd_new(uint8_t kind,
-      unsigned duration)
+      unsigned duration, const char *text, size_t capacity)
 {
-   struct generic_message_cmd *cmd = (struct generic_message_cmd*)
-      malloc(sizeof(*cmd));
+   size_t header = kind == GENERIC_MESSAGE_CMD_FIXED
+         ? sizeof(struct generic_message_fixed_cmd)
+         : sizeof(struct generic_message_cmd);
+   size_t len = text ? strlen(text) : 0;
+   struct generic_message_cmd *cmd;
+   char *dst;
+
+   if (len >= capacity)
+      len = capacity - 1;
+   cmd = (struct generic_message_cmd*)malloc(header + len + 1);
    if (!cmd)
       return NULL;
-   cmd->kind      = kind;
-   cmd->duration  = duration;
-   cmd->msg[0]    = '\0';
-   cmd->prefix[0] = '\0';
-   cmd->suffix[0] = '\0';
-   cmd->slot[0]   = '\0';
-   cmd->name[0]   = '\0';
+   cmd->kind     = kind;
+   cmd->duration = duration;
+   cmd->len      = len;
+   dst           = (char*)cmd + header;
+   if (len)
+      memcpy(dst, text, len);
+   dst[len] = '\0';
    return cmd;
 }
 
@@ -372,24 +397,22 @@ void gfx_widget_set_generic_message(
    struct generic_message_cmd *cmd;
    if (!msg || !*msg)
       return;
-   if (!(cmd = generic_message_cmd_new(GENERIC_MESSAGE_CMD_SET, duration)))
-      return;
-   strlcpy(cmd->msg, msg, sizeof(cmd->msg));
-   mpsc_stack_push(&generic_message_pending, &cmd->link);
+   cmd = generic_message_cmd_new(GENERIC_MESSAGE_CMD_SET, duration,
+         msg, sizeof(p_w_generic_message_st.message));
+   if (cmd)
+      mpsc_stack_push(&generic_message_pending, &cmd->link);
 }
 
 static void gfx_widget_set_generic_message_fixed_state(
-      const struct generic_message_cmd *cmd)
+      struct generic_message_fixed_cmd *cmd)
 {
    gfx_widget_generic_message_state_t *state = &p_w_generic_message_st;
 
-   strlcpy(state->prefix, cmd->prefix, sizeof(state->prefix));
-   strlcpy(state->name,   cmd->name,   sizeof(state->name));
-   strlcpy(state->suffix, cmd->suffix, sizeof(state->suffix));
-   strlcpy(state->slot,   cmd->slot,   sizeof(state->slot));
-   state->message_duration = cmd->duration;
+   free(state->fixed);
+   state->fixed            = cmd;
+   state->message_duration = cmd->base.duration;
    state->progress[0]      = '\0';
-   state->fixed            = true;
+   state->progress_len     = 0;
 
    gfx_widget_generic_message_layout_fixed(state, dispwidget_get_ptr());
 
@@ -402,31 +425,31 @@ void gfx_widget_set_generic_message_fixed(const char *prefix,
       const char *name, const char *suffix, const char *slot,
       unsigned duration)
 {
-   struct generic_message_cmd *cmd;
+   struct generic_message_fixed_cmd *cmd;
 
    if (!prefix || !*prefix)
       return;
-   if (!(cmd = generic_message_cmd_new(GENERIC_MESSAGE_CMD_FIXED,
-               duration)))
+   cmd = (struct generic_message_fixed_cmd*)generic_message_cmd_new(
+         GENERIC_MESSAGE_CMD_FIXED, duration, name,
+         PATH_MAX_LENGTH);
+   if (!cmd)
       return;
    strlcpy(cmd->prefix, prefix, sizeof(cmd->prefix));
-   if (name)
-      strlcpy(cmd->name,   name,   sizeof(cmd->name));
-   if (suffix)
-      strlcpy(cmd->suffix, suffix, sizeof(cmd->suffix));
-   if (slot)
-      strlcpy(cmd->slot,   slot,   sizeof(cmd->slot));
-   mpsc_stack_push(&generic_message_pending, &cmd->link);
+   strlcpy(cmd->suffix, suffix ? suffix : "", sizeof(cmd->suffix));
+   strlcpy(cmd->slot, slot ? slot : "", sizeof(cmd->slot));
+   mpsc_stack_push(&generic_message_pending, &cmd->base.link);
 }
 
-static void gfx_widget_set_generic_message_progress_state(const char *label)
+static void gfx_widget_set_generic_message_progress_state(
+      const char *label, size_t len)
 {
    gfx_widget_generic_message_state_t *state = &p_w_generic_message_st;
 
    /* Only a message that reserved a slot takes a label */
-   if (state->fixed && *state->slot)
+   if (state->fixed && *state->fixed->slot)
    {
-      strlcpy(state->progress, label, sizeof(state->progress));
+      memcpy(state->progress, label, len + 1);
+      state->progress_len = (uint8_t)len;
 
       /* Restart the wait timer so the box stays up while loading;
        * a pending slide-in picks up the change by itself */
@@ -438,12 +461,10 @@ static void gfx_widget_set_generic_message_progress_state(const char *label)
 void gfx_widget_set_generic_message_progress(const char *label)
 {
    struct generic_message_cmd *cmd = generic_message_cmd_new(
-         GENERIC_MESSAGE_CMD_PROGRESS, 0);
-   if (!cmd)
-      return;
-   if (label)
-      strlcpy(cmd->msg, label, sizeof(cmd->msg));
-   mpsc_stack_push(&generic_message_pending, &cmd->link);
+         GENERIC_MESSAGE_CMD_PROGRESS, 0, label,
+         sizeof(p_w_generic_message_st.progress));
+   if (cmd)
+      mpsc_stack_push(&generic_message_pending, &cmd->link);
 }
 
 static void gfx_widget_generic_message_apply_pending(void)
@@ -458,13 +479,16 @@ static void gfx_widget_generic_message_apply_pending(void)
       switch (cmd->kind)
       {
          case GENERIC_MESSAGE_CMD_SET:
-            gfx_widget_set_generic_message_state(cmd->msg, cmd->duration);
+            gfx_widget_set_generic_message_state((const char*)(cmd + 1),
+                  cmd->len, cmd->duration);
             break;
          case GENERIC_MESSAGE_CMD_FIXED:
-            gfx_widget_set_generic_message_fixed_state(cmd);
-            break;
+            gfx_widget_set_generic_message_fixed_state(
+                  (struct generic_message_fixed_cmd*)cmd);
+            continue; /* Ownership passed to the widget. */
          case GENERIC_MESSAGE_CMD_PROGRESS:
-            gfx_widget_set_generic_message_progress_state(cmd->msg);
+            gfx_widget_set_generic_message_progress_state(
+                  (const char*)(cmd + 1), cmd->len);
             break;
       }
       free(cmd);
@@ -764,9 +788,9 @@ static void gfx_widget_generic_message_frame(void *data, void *user_data)
                NULL);
 
          /* Message */
-         gfx_widgets_draw_text(
+         gfx_widgets_draw_text_len(
                font_msg_queue,
-               state->message,
+               state->message, state->message_len,
                state->text_x,
                text_y,
                VIDEO_SCALE_PACK(video_width, video_height),
@@ -774,10 +798,10 @@ static void gfx_widget_generic_message_frame(void *data, void *user_data)
                TEXT_ALIGN_LEFT,
                true);
 
-         if (*state->progress)
-            gfx_widgets_draw_text(
+         if (state->progress_len)
+            gfx_widgets_draw_text_len(
                   font_msg_queue,
-                  state->progress,
+                  state->progress, state->progress_len,
                   state->bg_x + (float)state->bg_width
                         - (float)state->text_padding,
                   text_y,
@@ -808,6 +832,8 @@ static void gfx_widget_generic_message_free(void)
       link                    = next;
    }
    gfx_widget_generic_message_reset(true);
+   free(p_w_generic_message_st.fixed);
+   p_w_generic_message_st.fixed = NULL;
 }
 
 /* Widget definition */

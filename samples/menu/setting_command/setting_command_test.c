@@ -1573,7 +1573,7 @@ static void lane_input_restart_scope(void)
    CHECK(before_core == after_core, "reservation reset must retain core metadata");
 
    memset(&cbs, 0, sizeof(cbs));
-   menu_cbs_init_bind_ok(&cbs, NULL, "", 0,
+   menu_cbs_init_bind_ok(&cbs, NULL, "",
          MENU_SETTING_DROPDOWN_ITEM_INPUT_SELECT_RESERVED_DEVICE, 0, "", 0);
    CHECK(menu_stack && cbs.action_ok, "reserved device dropdown must bind OK");
    if (menu_stack && cbs.action_ok)
@@ -2053,15 +2053,15 @@ static void lane_disc_insert(const char *dir)
    disc_ejected = false;
    disc_index = 0;
    memset(&cbs, 0, sizeof(cbs));
-   menu_cbs_init_bind_right(&cbs, "", "", 0,
-         MENU_SETTINGS_CORE_DISK_OPTIONS_DISK_INDEX, 0, "", 0);
+   menu_cbs_init_bind_right(&cbs,
+         MENU_SETTINGS_CORE_DISK_OPTIONS_DISK_INDEX, MENU_CBS_PARENT_OTHER, MENU_CBS_NAV_DEFAULT);
    CHECK(cbs.action_right && cbs.action_right(
             MENU_SETTINGS_CORE_DISK_OPTIONS_DISK_INDEX, "", false) == 0
          && disc_index == 1 && loop->pending_disk_control_insert,
          "right on Disc Index must select the next disc and schedule insertion");
    memset(&cbs, 0, sizeof(cbs));
-   menu_cbs_init_bind_left(&cbs, "", "", 0,
-         MENU_SETTINGS_CORE_DISK_OPTIONS_DISK_INDEX, 0, "", 0);
+   menu_cbs_init_bind_left(&cbs,
+         MENU_SETTINGS_CORE_DISK_OPTIONS_DISK_INDEX, MENU_CBS_PARENT_OTHER, MENU_CBS_NAV_DEFAULT);
    CHECK(cbs.action_left && cbs.action_left(
             MENU_SETTINGS_CORE_DISK_OPTIONS_DISK_INDEX, "", false) == 0
          && disc_index == 0 && loop->pending_disk_control_insert,
@@ -2081,13 +2081,13 @@ static void lane_disc_insert(const char *dir)
    index = 1;
    disc_eject_calls = disc_select_calls = 0;
    memset(&cbs, 0, sizeof(cbs));
-   menu_cbs_init_bind_ok(&cbs, NULL, "", 0,
+   menu_cbs_init_bind_ok(&cbs, NULL, "",
          MENU_SETTING_DROPDOWN_ITEM_DISK_INDEX, 0, "", 0);
    CHECK(cbs.action_ok && cbs.action_ok("", "", 0, index, 0) == 0,
          "a refused manual selection must keep the menu open");
    memset(&cbs, 0, sizeof(cbs));
-   menu_cbs_init_bind_right(&cbs, "", "", 0,
-         MENU_SETTINGS_CORE_DISK_OPTIONS_DISK_INDEX, 0, "", 0);
+   menu_cbs_init_bind_right(&cbs,
+         MENU_SETTINGS_CORE_DISK_OPTIONS_DISK_INDEX, MENU_CBS_PARENT_OTHER, MENU_CBS_NAV_DEFAULT);
    CHECK(cbs.action_right && cbs.action_right(
             MENU_SETTINGS_CORE_DISK_OPTIONS_DISK_INDEX, "", false) == 0,
          "a refused right press must be handled");
@@ -2097,7 +2097,7 @@ static void lane_disc_insert(const char *dir)
 
    disc_ejected = true;
    memset(&cbs, 0, sizeof(cbs));
-   menu_cbs_init_bind_ok(&cbs, NULL, "", 0,
+   menu_cbs_init_bind_ok(&cbs, NULL, "",
          MENU_SETTING_DROPDOWN_ITEM_DISK_INDEX, 0, "", 0);
    CHECK(cbs.action_ok && cbs.action_ok("", "", 0, index, 0) == 0
          && disc_index == 1 && disc_ejected
@@ -2109,7 +2109,7 @@ static void lane_disc_insert(const char *dir)
    disc_fail_eject = true;
    disc_eject_calls = disc_select_calls = 0;
    memset(&cbs, 0, sizeof(cbs));
-   menu_cbs_init_bind_ok(&cbs, NULL, "", 0,
+   menu_cbs_init_bind_ok(&cbs, NULL, "",
          MENU_SETTINGS_CORE_DISK_OPTIONS_DISK_CYCLE_TRAY_STATUS, 0, "", 0);
    CHECK(cbs.action_ok && cbs.action_ok("", "", 0, 0, 0) == 0,
          "a failed tray action must keep the menu open");
@@ -2122,7 +2122,7 @@ static void lane_disc_insert(const char *dir)
 
    disc_fail_select = true;
    memset(&cbs, 0, sizeof(cbs));
-   menu_cbs_init_bind_ok(&cbs, NULL, "", 0,
+   menu_cbs_init_bind_ok(&cbs, NULL, "",
          MENU_SETTING_DROPDOWN_ITEM_DISK_INDEX, 0, "", 0);
    CHECK(cbs.action_ok && cbs.action_ok("", "", 0, index, 0) == 0,
          "a failed dropdown selection must keep the menu open");
@@ -2178,11 +2178,8 @@ static void lane_disc_insert(const char *dir)
          CHECK(m && m->msg && m->msg_len == strlen(m->msg),
                "a labelled disc notification must report its own length");
          retro_atomic_store_release_int(&widgets->msg_queue_tail, tail);
-         if (m)
-         {
-            free(m->msg);
-            free(m);
-         }
+         /* This plain notification owns its text in the same block. */
+         free(m);
       }
       else
          CHECK(false, "a failed selection must be notified");
@@ -2318,6 +2315,177 @@ static void lane_media_statusbar_settings(void)
    settings->uints.media_player_statusbars = saved;
 }
 
+static void lane_setting_meter(void)
+{
+   menu_entry_t entry = {0};
+   rarch_setting_t *s = menu_setting_find_enum(MENU_ENUM_LABEL_INPUT_ANALOG_DEADZONE);
+   CHECK(s && s->type == ST_FLOAT && s->value.target.fraction, "deadzone fixture");
+   if (s && s->type == ST_FLOAT && s->value.target.fraction)
+   {
+      float saved = *s->value.target.fraction;
+      entry.setting_type = ST_FLOAT;
+      entry.enum_idx = MENU_ENUM_LABEL_INPUT_ANALOG_DEADZONE;
+      *s->value.target.fraction = 0.0f;
+      CHECK(menu_setting_meter_fraction(&entry) == 0.0f, "empty meter");
+      *s->value.target.fraction = 0.5f;
+      CHECK(menu_setting_meter_fraction(&entry) == 0.5f, "half meter");
+      *s->value.target.fraction = 1.0f;
+      CHECK(menu_setting_meter_fraction(&entry) == 1.0f, "full meter");
+      *s->value.target.fraction = -1.0f;
+      CHECK(menu_setting_meter_fraction(&entry) < 0.0f, "invalid meter suppressed");
+      *s->value.target.fraction = saved;
+      entry.enum_idx = MENU_ENUM_LABEL_VIDEO_ASPECT_RATIO;
+      CHECK(menu_setting_meter_fraction(&entry) < 0.0f, "ignore unrelated floats");
+   }
+}
+
+static void lane_settings_search(void)
+{
+   settings_t *settings = config_get_ptr();
+   menu_search_terms_t terms = {0};
+   file_list_t list = {0};
+   unsigned users = settings->uints.input_max_users;
+   bool show_video = settings->bools.settings_show_video;
+   bool show_audio = settings->bools.settings_show_audio;
+   size_t i;
+   terms.size = 1;
+   settings->bools.settings_show_video = true;
+   settings->bools.settings_show_audio = true;
+   menu_search_set_term(&terms, 0, "audio latency");
+   menu_settings_search_build(&list, settings, &terms);
+   {
+      size_t hits = 0;
+      for (i = 0; i < list.size; i++)
+      {
+         const menu_file_list_cbs_t *cbs = (const menu_file_list_cbs_t*)
+               list.list[i].actiondata;
+         if (cbs && cbs->enum_idx == MENU_ENUM_LABEL_AUDIO_LATENCY)
+            hits++;
+      }
+      CHECK(hits == 1,
+            "audio latency appears once across Output and Latency");
+   }
+   file_list_deinitialize(&list);
+   menu_search_set_term(&terms, 0, "scaling pixel edges");
+   menu_settings_search_build(&list, settings, &terms);
+   i = hdr_list_find(&list, MENU_ENUM_LABEL_VIDEO_SMOOTH);
+   CHECK(i < list.size && list.list[i].alt &&
+         strstr(list.list[i].alt, "Video / Scaling"),
+         "match category and static help, keep the full breadcrumb");
+   file_list_deinitialize(&list);
+   settings->uints.input_max_users = 2;
+   menu_search_set_term(&terms, 0, "hotkeys");
+   menu_settings_search_build(&list, settings, &terms);
+   CHECK(hdr_list_find(&list, MENU_ENUM_LABEL_INPUT_HOTKEY_BLOCK_DELAY) < list.size,
+         "hotkey controls are searchable");
+   for (i = 0; i < list.size; i++)
+   {
+      const menu_file_list_cbs_t *cbs = (const menu_file_list_cbs_t*)
+            list.list[i].actiondata;
+      if (cbs && cbs->setting && cbs->setting->type == ST_BIND && cbs->action_select)
+         break;
+   }
+   CHECK(i < list.size, "hotkey bindings retain the select callback");
+   file_list_deinitialize(&list);
+   terms.size = 2;
+   menu_search_set_term(&terms, 0, "  port   1 ");
+   menu_search_set_term(&terms, 1, " controls  ");
+   menu_settings_search_build(&list, settings, &terms);
+   for (i = 0; i < list.size; i++)
+   {
+      const menu_file_list_cbs_t *cbs = (const menu_file_list_cbs_t*)
+            list.list[i].actiondata;
+      if (cbs && cbs->setting && cbs->setting->type == ST_BIND &&
+            cbs->setting->index_offset == 0 && cbs->action_select)
+         break;
+   }
+   CHECK(i < list.size, "player one bindings resolve to the correct port");
+   file_list_deinitialize(&list);
+   terms.size = 1;
+   menu_search_set_term(&terms, 0, "port 2 controls");
+   menu_settings_search_build(&list, settings, &terms);
+   {
+      size_t binds = 0;
+      for (i = 0; i < list.size; i++)
+      {
+         const menu_file_list_cbs_t *cbs = (const menu_file_list_cbs_t*)
+               list.list[i].actiondata;
+         if (cbs && cbs->setting && cbs->setting->type == ST_BIND)
+         {
+            CHECK(cbs->setting->index_offset == 1, "port two search isolates bindings: %s %s", list.list[i].alt, cbs->setting->name);
+            binds++;
+         }
+      }
+      CHECK(binds > 0, "player two bindings are present");
+   }
+   settings->uints.input_max_users = users;
+   file_list_deinitialize(&list);
+   menu_search_set_term(&terms, 0, "video_smooth");
+   menu_settings_search_build(&list, settings, &terms);
+   i = hdr_list_find(&list, MENU_ENUM_LABEL_VIDEO_SMOOTH);
+   CHECK(i < list.size, "find nested setting by config key");
+   if (i < list.size)
+   {
+      menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)list.list[i].actiondata;
+      rarch_setting_t *s = menu_setting_find_enum(MENU_ENUM_LABEL_VIDEO_SMOOTH);
+      struct menu_state *menu = menu_state_get_ptr();
+      file_list_t *stack = MENU_LIST_GET(menu->entries.list, 0);
+      CHECK(cbs->setting == s && cbs->action_select, "search keeps setting callbacks");
+      if (menu_entries_append(stack, "Settings", "settings", MSG_UNKNOWN,
+               MENU_SETTING_ACTION, 0, 0, NULL))
+      {
+         menu_entry_t entry = {0};
+         menu_file_list_cbs_t *frame = (menu_file_list_cbs_t*)
+               stack->list[stack->size - 1].actiondata;
+         terms.settings_scope = true;
+         frame->data.search = &terms;
+         {
+            menu_displaylist_info_t info;
+            file_list_t results = {0};
+            menu_displaylist_info_init(&info);
+            info.list = &results;
+            info.path = strdup("1");
+            menu_displaylist_ctl(DISPLAYLIST_USER_BINDS_LIST, &info, settings);
+            CHECK(hdr_list_find(&results, MENU_ENUM_LABEL_VIDEO_SMOOTH) < results.size,
+                  "search from Port Controls reaches video settings");
+            frame->data.search = NULL;
+            menu_displaylist_ctl(DISPLAYLIST_USER_BINDS_LIST, &info, settings);
+            CHECK(results.size && hdr_list_find(&results, MENU_ENUM_LABEL_VIDEO_SMOOTH)
+                  == results.size, "leaving search restores the port list");
+            frame->data.search = &terms;
+            menu_displaylist_info_free(&info);
+            file_list_deinitialize(&results);
+         }
+         menu_entries_get_title(entry.label, sizeof(entry.label));
+         CHECK(strstr(entry.label, "Settings > video_smooth"),
+               "results title shows the active global query");
+         entry.flags = MENU_ENTRY_FLAG_SUBLABEL_ENABLED;
+         menu_entry_get(&entry, 0, i, &list, true);
+         CHECK(strstr(entry.sublabel, "Video / Scaling") &&
+               strstr(entry.sublabel, "pixel edges"), "breadcrumb preserves help");
+         frame->data.search = NULL;
+         file_list_pop(stack, NULL);
+      }
+      else
+         CHECK(false, "create a search frame");
+      if (s && s == cbs->setting)
+      {
+         bool before = *s->value.target.boolean;
+         menu_action_handle_setting(cbs->setting, 0, MENU_ACTION_OK, false);
+         CHECK(*s->value.target.boolean != before, "edit from search");
+         menu_action_handle_setting(cbs->setting, 0, MENU_ACTION_OK, false);
+      }
+   }
+   file_list_deinitialize(&list);
+   settings->bools.settings_show_video = false;
+   menu_settings_search_build(&list, settings, &terms);
+   CHECK(hdr_list_find(&list, MENU_ENUM_LABEL_NO_SETTINGS_FOUND) == 0,
+         "hidden Video category excluded");
+   file_list_deinitialize(&list);
+   settings->bools.settings_show_video = show_video;
+   settings->bools.settings_show_audio = show_audio;
+}
+
 int main(int argc, char *argv[])
 {
    char dir[512];
@@ -2383,6 +2551,10 @@ int main(int argc, char *argv[])
    retroarch_menu_running();
    CHECK(inits > 0, "fixture: the counting init never ran");
 
+   lane_setting_meter();
+   lane_settings_search();
+   if (argc > 1 && !strcmp(argv[1], "--settings-search"))
+      return failures ? 1 : 0;
    lane(MENU_ENUM_LABEL_VIDEO_SMOOTH, "video_smooth", false);
    lane(MENU_ENUM_LABEL_MENU_TEXTURE_MIPMAPPING,
          "menu_texture_mipmapping", true);

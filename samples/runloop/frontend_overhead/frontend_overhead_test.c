@@ -120,10 +120,22 @@
 #include "../../../input/input_remapping.h"
 #include "../../../tasks/tasks_internal.h"
 #include "../../../menu/menu_driver.h"
+#ifdef HAVE_MENU
+#include "../../../menu/menu_displaylist.h"
+#endif
 #include "../../../core_instance.h"
 #include "../../../core_session.h"
 #include "../../../core_session_bus.h"
 #include "../../../led/led_driver.h"
+#ifdef HAVE_CHEEVOS
+#include "../../../cheevos/cheevos.h"
+#include "../../../cheevos/cheevos_locals.h"
+#ifdef HAVE_MENU
+#include "../../../cheevos/cheevos_menu.h"
+#endif
+#include "../../../deps/rcheevos/include/rc_util.h"
+#include "../../../deps/rcheevos/include/rc_hash.h"
+#endif
 #include <retro_atomic.h>
 
 #include "harness_core_entries.h"
@@ -225,6 +237,43 @@ bool __wrap_rcheevos_hardcore_active(void)
       return __real_rcheevos_hardcore_active();
    return hardcore_forced != 0;
 }
+
+static unsigned cheevos_load_calls;
+static unsigned cheevos_test_calls;
+static unsigned cheevos_idle_calls;
+static bool     cheevos_load_was_up;
+static bool     cheevos_load_has_data;
+static char     cheevos_load_basename[64];
+
+bool __real_rcheevos_load(const void *data);
+bool __wrap_rcheevos_load(const void *data);
+bool __wrap_rcheevos_load(const void *data)
+{
+   const struct retro_game_info *info = (const struct retro_game_info*)data;
+   cheevos_load_calls++;
+   cheevos_load_was_up   = core_session_up();
+   cheevos_load_has_data = (info && info->data != NULL && info->size > 0);
+   strlcpy(cheevos_load_basename,
+         (info && info->path) ? path_basename(info->path) : "",
+         sizeof(cheevos_load_basename));
+   return __real_rcheevos_load(data);
+}
+
+void __real_rcheevos_test(void);
+void __wrap_rcheevos_test(void);
+void __wrap_rcheevos_test(void)
+{
+   cheevos_test_calls++;
+   __real_rcheevos_test();
+}
+
+void __real_rcheevos_idle(void);
+void __wrap_rcheevos_idle(void);
+void __wrap_rcheevos_idle(void)
+{
+   cheevos_idle_calls++;
+   __real_rcheevos_idle();
+}
 #endif
 
 /* Heap counting by glibc interposition, as the threaded-video harness
@@ -242,12 +291,26 @@ extern void *__libc_realloc(void*, size_t);
 
 static unsigned long heap_calls;
 static bool          heap_counting;
+/* core_session.c's link ring: its packet header, aligned, after the
+ * largest packet */
+struct harness_ring_packet { size_t len; unsigned from; };
+#define HARNESS_RING_SIZE (64 * 1024 \
+      + ((sizeof(struct harness_ring_packet) + 7) & ~(size_t)7))
+/* The link rings made, counted whatever else is */
+static unsigned long heap_ring_allocs;
 /* The input lanes count only while the core is inside input_poll or
  * input_state (the core's harness_core_in_input), not the whole loop. */
 static volatile int *heap_scope;
 #define HEAP_COUNTED() (heap_counting && (!heap_scope || *heap_scope))
 
-void *malloc(size_t n)            { if (HEAP_COUNTED()) heap_calls++; return __libc_malloc(n); }
+void *malloc(size_t n)
+{
+   if (n == HARNESS_RING_SIZE)
+      heap_ring_allocs++;
+   if (HEAP_COUNTED())
+      heap_calls++;
+   return __libc_malloc(n);
+}
 void  free(void *p)               { __libc_free(p); }
 void *calloc(size_t a, size_t b)  { if (HEAP_COUNTED()) heap_calls++; return __libc_calloc(a, b); }
 void *realloc(void *p, size_t n)  { if (HEAP_COUNTED()) heap_calls++; return __libc_realloc(p, n); }
@@ -7396,6 +7459,28 @@ static void lane_entries(void)
    saved[3]     = *input_autoconf_bind(0, RARCH_ENABLE_HOTKEY);
    saved_cfg_en = *input_config_bind(0, RARCH_ENABLE_HOTKEY);
 
+   /* Removing an earlier entry moves both menu and configuration-only
+    * numbers. Retargeting must keep the original sources and thresholds. */
+   input_entries_clear();
+   CHECK(   input_entry_set_from_pad(16, 1u << START, "pause")
+         && input_entry_add(255, "l3 : unpause")
+         && input_entry_add(3, "start+key_g held 1.5s pressed 25% : pause")
+         && input_entry_remove(16)
+         && !input_entry_target(16, spec, sizeof(spec))
+         && input_entry_target(255, spec, sizeof(spec)) == 7
+         && !strcmp(spec, "unpause"),
+         "entries: removing a row lost or misidentified its neighbours");
+   CHECK(   input_entry_set_target(3, "  macro_2\t")
+         && !input_entry_set_target(3, "macro_2 extra")
+         && !input_entry_set_target(3, "enable_hotkey")
+         && input_entry_target(3, spec, 4) == 7 && !strcmp(spec, "mac")
+         && input_entry_spec(3, spec, sizeof(spec))
+         && !strcmp(spec, "start+key_g held 1.5s pressed 25% : macro_2"),
+         "entries: changing a target changed sources or accepted invalid text");
+   input_entries_clear();
+   CHECK(!input_entry_set_target(3, "pause") && !input_entries_count(),
+         "entries: a cleared number still resolves");
+
    /* --- what reads as an entry --- */
    input_entries_clear();
    CHECK(input_entry_add(1, "start+select : pause"), "entries: two buttons and a command is not read");
@@ -7723,6 +7808,23 @@ static void lane_macros(void)
    CHECK(i == 9, "macros: six more of thirty-two steps did not all fit");
    CHECK(!input_macro_add(9, spec), "macros: a macro was taken with no room for its steps");
    CHECK(input_macro_add(9, "b 1"), "macros: a short one did not fit in what room was left");
+   /* Replacing a short macro needs more space than is available.
+    * A failed attempt must leave its steps and number intact. */
+   CHECK(   !input_macro_set(9, spec)
+         && input_macro_spec(9, spec, sizeof(spec)) == 3
+         && !strcmp(spec, "b 1"),
+         "macros: a failed replacement damaged the old steps");
+   CHECK(   input_macro_remove(2)
+         && input_macro_add(255, "- 65535")
+         && input_macro_set(16, "a 10000")
+         && input_macro_remove(1)
+         && input_macro_spec(9, spec, sizeof(spec)) == 3
+         && !strcmp(spec, "b 1")
+         && input_macro_spec(255, spec, 6) == 5
+         && !strcmp(spec, "- 655")
+         && input_macro_spec(16, spec, sizeof(spec)) == 7
+         && !strcmp(spec, "a 10000"),
+         "macros: shifted rows or truncated frame counts changed");
    input_macros_clear();
    CHECK(input_macros_count() == 0 && input_macro_add(1, "a 2, a+b 1, - 2, b 3"),
          "macros: cleared, the first is not read again");
@@ -8416,6 +8518,17 @@ static void lane_menu_entry_rows(void)
       return;
    input_entries_clear();
    input_macros_clear();
+
+   /* The final macro occupies the high bit of the combined row mask. */
+   CHECK(   input_entry_add(16, "start : pause")
+         && input_macro_add(16, "a 1")
+         && menu_setting_entries_refresh() == 0x80008000u,
+         "menu rows: the last combination and macro must both be present");
+   input_entries_clear();
+   input_macros_clear();
+   CHECK(   !menu_setting_entries_refresh() && c16 && m16
+         && !c16->value.target.string[0] && !m16->value.target.string[0],
+         "menu rows: clearing both lists must also clear their edit buffers");
 
    /* a row shows what there is */
    input_entry_add(3, "start + select : pause");
@@ -9543,6 +9656,423 @@ static void lane_hardcore_slow_fast_forward(void)
    if (failures == had)
       printf("[pass] hardcore fast-forward: a ratio below 1x is lifted"
             " while hardcore holds, from whenever it begins\n");
+#endif
+}
+
+#ifdef HAVE_CHEEVOS
+static uint32_t RC_CCONV lane_cheevos_read_mem(uint32_t address,
+      uint8_t *buffer, uint32_t num_bytes, rc_client_t *client)
+{
+   (void)address;
+   (void)client;
+   if (buffer && num_bytes)
+      memset(buffer, 0, num_bytes);
+   return num_bytes;
+}
+
+static void RC_CCONV lane_cheevos_server_call(const rc_api_request_t *request,
+      rc_client_server_callback_t callback, void *callback_data,
+      rc_client_t *client)
+{
+   rc_api_server_response_t resp;
+   const char *body   = "{\"Success\":true}";
+   const char *params = (request && request->post_data)
+      ? request->post_data
+      : ((request && request->url) ? request->url : "");
+   (void)client;
+
+   if (strstr(params, "r=login2"))
+      body = "{\"Success\":true,\"User\":\"test\",\"Token\":\"tok\"}";
+   else if (strstr(params, "r=gameid"))
+      body = "{\"Success\":true,\"GameID\":1}";
+   else if (strstr(params, "r=patch"))
+      body = "{\"Success\":true,\"PatchData\":{\"ID\":1,\"Title\":\"Test\","
+         "\"ConsoleID\":1,\"ImageIcon\":\"/Images/000001.png\","
+         "\"Achievements\":[],\"Leaderboards\":[]}}";
+   else if (strstr(params, "r=achievementsets")
+         && strstr(params, "m=0123456789abcdef0123456789abcdef"))
+      body = "{\"Success\":true,\"GameId\":1,\"Title\":\"Test\","
+         "\"ConsoleId\":1,\"ImageIconUrl\":\"/Images/000001.png\","
+         "\"Sets\":[{\"AchievementSetId\":1,\"GameId\":1,\"Title\":\"Test\","
+         "\"Type\":\"core\",\"ImageIconUrl\":\"/Images/000001.png\","
+         "\"Achievements\":[],\"Leaderboards\":[]}]}";
+
+   memset(&resp, 0, sizeof(resp));
+   resp.http_status_code = 200;
+   resp.body             = body;
+   resp.body_length      = strlen(body);
+   callback(&resp, callback_data);
+}
+
+#ifdef HAVE_MENU
+static void RC_CCONV lane_cheevos_noop_cb(int result,
+      const char *error_message, rc_client_t *client, void *userdata)
+{
+   (void)result;
+   (void)error_message;
+   (void)client;
+   (void)userdata;
+}
+
+static void lane_cheevos_touch_badge_stubs(void)
+{
+   settings_t *settings = config_get_ptr();
+   char path[512];
+   char name[32];
+   size_t base_len;
+   FILE *f;
+
+   if (!settings || !settings->paths.directory_thumbnails[0])
+      return;
+
+   base_len = fill_pathname_join_special(path,
+         settings->paths.directory_thumbnails, "cheevos/badges",
+         sizeof(path));
+   if (base_len >= sizeof(path))
+      return;
+   path_mkdir(path);
+
+   snprintf(name, sizeof(name), "/u%u.png", (unsigned)rc_djb2("test"));
+   strlcpy(path + base_len, name, sizeof(path) - base_len);
+   if ((f = fopen(path, "wb")))
+      fclose(f);
+
+   strlcpy(path + base_len, "/i000001.png", sizeof(path) - base_len);
+   if ((f = fopen(path, "wb")))
+      fclose(f);
+}
+
+static void lane_cheevos_load_offline_game(rc_client_t *client)
+{
+   lane_cheevos_touch_badge_stubs();
+   if (!rc_client_get_user_info(client))
+      rc_client_begin_login_with_token(client, "test", "tok",
+            lane_cheevos_noop_cb, NULL);
+   rc_client_begin_load_game(client, "0123456789abcdef0123456789abcdef",
+         lane_cheevos_noop_cb, NULL);
+}
+
+static void lane_cheevos_check_menu(bool expect_notice, bool expect_pause,
+      const char *tag)
+{
+   rcheevos_locals_t *locals = get_rcheevos_locals();
+   bool saved_badges_loaded  = locals->badges_loaded;
+   bool saved_badges_loading = locals->badges_loading;
+   menu_displaylist_info_t info;
+   bool has_notice           = false;
+   bool has_pause            = false;
+   size_t j;
+
+   menu_displaylist_info_init(&info);
+   info.list = (file_list_t*)calloc(1, sizeof(file_list_t));
+   CHECK(info.list != NULL, "cheevos menu: file_list allocation failed");
+   if (!info.list)
+      return;
+
+   locals->badges_loaded = true;
+   rcheevos_menu_populate(&info, true, true);
+
+   for (j = 0; j < info.list->size; j++)
+   {
+      const menu_file_list_cbs_t *cbs =
+         (const menu_file_list_cbs_t*)info.list->list[j].actiondata;
+      if (     cbs
+            && cbs->enum_idx == MSG_CHEEVOS_SESSION_CONSOLE1_NOTICE
+            && info.list->list[j].type == FILE_TYPE_NONE
+            && info.list->list[j].path
+            && !strcmp(info.list->list[j].path,
+               msg_hash_to_str(MSG_CHEEVOS_SESSION_CONSOLE1_NOTICE)))
+         has_notice = true;
+      if (info.list->list[j].type == MENU_SETTING_ACTION_PAUSE_ACHIEVEMENTS)
+         has_pause = true;
+   }
+
+   if (has_notice != expect_notice)
+   {
+      fprintf(stderr, "FAIL: %s: expected Console 1 notice=%d, got %d\n",
+            tag, expect_notice ? 1 : 0, has_notice ? 1 : 0);
+      failures++;
+   }
+   if (has_pause != expect_pause)
+   {
+      fprintf(stderr, "FAIL: %s: expected pause-hardcore entry=%d, got %d\n",
+            tag, expect_pause ? 1 : 0, has_pause ? 1 : 0);
+      failures++;
+   }
+
+   task_queue_wait(NULL, NULL);
+   rcheevos_menu_reset_badges();
+   rcheevos_badge_cache_service();
+   if (locals->menuitems)
+   {
+      free(locals->menuitems);
+      locals->menuitems         = NULL;
+      locals->menuitem_count    = 0;
+      locals->menuitem_capacity = 0;
+   }
+   file_list_free(info.list);
+   info.list = NULL;
+   menu_displaylist_info_free(&info);
+   locals->badges_loaded  = saved_badges_loaded;
+   locals->badges_loading = saved_badges_loading;
+}
+#endif
+#endif
+
+static void lane_single_cheevos_hardcore(void)
+{
+#ifdef HAVE_CHEEVOS
+   static const uint8_t single_rom[16] = { 0 };
+   settings_t *settings                = config_get_ptr();
+   runloop_state_t *runloop_st         = runloop_state_get_ptr();
+   rcheevos_locals_t *locals           = get_rcheevos_locals();
+   msg_queue_t *queue                  = &runloop_st->msg_queue;
+   bool queue_started                  = !queue->size
+         && msg_queue_initialize(queue, 8);
+   rc_client_t *saved_client           = locals->client;
+   bool saved_allowed                  = locals->hardcore_allowed;
+   bool saved_requires_reload          = locals->hardcore_requires_reload;
+   bool saved_being_enabled            = locals->hardcore_being_enabled;
+   bool saved_core_supports            = locals->core_supports;
+   const char *saved_hash_error        = locals->hash_error;
+   bool saved_cheevos_enable           = settings->bools.cheevos_enable;
+   bool saved_hardcore_enable          = settings->bools.cheevos_hardcore_mode_enable;
+   bool saved_rewind_enable            = settings->bools.rewind_enable;
+   char saved_username[32];
+   char saved_token[32];
+   char saved_password[NAME_MAX_LENGTH];
+   struct retro_game_info single_game_info;
+   unsigned had                        = failures;
+
+   strlcpy(saved_username, settings->arrays.cheevos_username,
+         sizeof(saved_username));
+   strlcpy(saved_token, settings->arrays.cheevos_token,
+         sizeof(saved_token));
+   strlcpy(saved_password, settings->arrays.cheevos_password,
+         sizeof(saved_password));
+
+   CHECK(cheevos_load_calls == 0,
+         "single cheevos: unexpected rcheevos_load on contentless launch");
+   CHECK((content_get_flags() & CONTENT_ST_FLAG_SESSION_CHEEVOS_PENDING) == 0,
+         "single cheevos: SESSION_CHEEVOS_PENDING set on single-console launch");
+
+   hardcore_forced                              = -1;
+   settings->bools.cheevos_hardcore_mode_enable = true;
+   settings->bools.rewind_enable                = false;
+   locals->client                               = rc_client_create(
+         lane_cheevos_read_mem, lane_cheevos_server_call);
+   locals->hardcore_allowed                     = true;
+   locals->hardcore_being_enabled               = false;
+   locals->core_supports                        = true;
+   rc_client_set_hardcore_enabled(locals->client, 1);
+
+   locals->hardcore_requires_reload = false;
+   rcheevos_validate_config_settings();
+   CHECK(core_session_pending() == 0, "single cheevos: session pending");
+   CHECK(rcheevos_hardcore_active(),
+         "single cheevos: validate paused single-console hardcore");
+   CHECK(!locals->hardcore_requires_reload,
+         "single cheevos: validate set hardcore_requires_reload");
+
+   memset(&single_game_info, 0, sizeof(single_game_info));
+   single_game_info.path            = "test.bin";
+   single_game_info.data            = single_rom;
+   single_game_info.size            = sizeof(single_rom);
+   locals->hardcore_requires_reload = true;
+   settings->bools.cheevos_enable   = true;
+   strlcpy(settings->arrays.cheevos_username, "test",
+         sizeof(settings->arrays.cheevos_username));
+   strlcpy(settings->arrays.cheevos_token, "tok",
+         sizeof(settings->arrays.cheevos_token));
+   rcheevos_load(&single_game_info);
+   CHECK(cheevos_load_calls == 1,
+         "single cheevos: reload rcheevos_load was not counted");
+   CHECK(!locals->hardcore_requires_reload,
+         "single cheevos: rcheevos_load did not reset hardcore_requires_reload");
+   CHECK(rcheevos_hardcore_active(),
+         "single cheevos: hardcore did not restore on single-console load");
+   rcheevos_unload();
+
+#ifdef HAVE_MENU
+   lane_cheevos_load_offline_game(locals->client);
+   CHECK(rc_client_get_game_info(locals->client) != NULL,
+         "single cheevos menu: offline game failed to load");
+   lane_cheevos_check_menu(false, true, "single cheevos menu (game loaded)");
+   rc_client_unload_game(locals->client);
+#endif
+
+   if (locals->client)
+      rc_client_destroy(locals->client);
+   locals->client                               = saved_client;
+   locals->hardcore_allowed                     = saved_allowed;
+   locals->hardcore_requires_reload             = saved_requires_reload;
+   locals->hardcore_being_enabled               = saved_being_enabled;
+   locals->core_supports                        = saved_core_supports;
+   locals->hash_error                           = saved_hash_error;
+   settings->bools.cheevos_enable               = saved_cheevos_enable;
+   settings->bools.cheevos_hardcore_mode_enable = saved_hardcore_enable;
+   settings->bools.rewind_enable                = saved_rewind_enable;
+   strlcpy(settings->arrays.cheevos_username, saved_username,
+         sizeof(settings->arrays.cheevos_username));
+   strlcpy(settings->arrays.cheevos_token, saved_token,
+         sizeof(settings->arrays.cheevos_token));
+   strlcpy(settings->arrays.cheevos_password, saved_password,
+         sizeof(settings->arrays.cheevos_password));
+   msg_queue_clear(queue);
+   if (queue_started)
+   {
+      msg_queue_deinitialize(queue);
+      runloop_st->msg_queue_size = 0;
+   }
+   if (failures == had)
+      printf("[pass] single cheevos: validate and reload keep hardcore active\n");
+#endif
+}
+
+#ifdef HAVE_CHEEVOS
+/* Identify requests held back, answered once rcheevos_load() returned */
+static rc_client_server_callback_t lane_hash_lend_cb[8];
+static void *lane_hash_lend_cb_data[8];
+static unsigned lane_hash_lend_held;
+static unsigned lane_hash_lend_identifies;
+static unsigned lane_hash_lend_tries;
+
+static void RC_CCONV lane_hash_lend_verbose(const char *message,
+      const struct rc_hash_iterator *iterator)
+{
+   (void)iterator;
+   if (!strncmp(message, "Trying console", 14))
+      lane_hash_lend_tries++;
+}
+
+static void RC_CCONV lane_hash_lend_server_call(const rc_api_request_t *request,
+      rc_client_server_callback_t callback, void *callback_data,
+      rc_client_t *client)
+{
+   const char *params = (request && request->post_data)
+      ? request->post_data
+      : ((request && request->url) ? request->url : "");
+   if (     strstr(params, "r=achievementsets")
+         && lane_hash_lend_held < ARRAY_SIZE(lane_hash_lend_cb))
+   {
+      lane_hash_lend_identifies++;
+      lane_hash_lend_cb[lane_hash_lend_held]      = callback;
+      lane_hash_lend_cb_data[lane_hash_lend_held] = callback_data;
+      lane_hash_lend_held++;
+      return;
+   }
+   lane_cheevos_server_call(request, callback, callback_data, client);
+}
+#endif
+
+/* Content data freed after the load (no run-ahead) is lent to the
+ * hasher, which hashes it again for the next console when the server
+ * does not know the first hash. ASan catches a read after the free. */
+static void lane_cheevos_hash_lend(void)
+{
+#ifdef HAVE_CHEEVOS
+   settings_t *settings         = config_get_ptr();
+   rcheevos_locals_t *locals    = get_rcheevos_locals();
+   rc_client_t *saved_client    = locals->client;
+   bool saved_core_supports     = locals->core_supports;
+   const char *saved_hash_error = locals->hash_error;
+   bool saved_cheevos_enable    = settings->bools.cheevos_enable;
+   bool saved_hardcore_enable   = settings->bools.cheevos_hardcore_mode_enable;
+   bool saved_work_cheevos      = (runloop_state_get_ptr()->frame_work
+         & RUNLOOP_WORK_CHEEVOS) != 0;
+   const char *unknown          =
+      "{\"Success\":false,\"Error\":\"Unknown game\",\"Code\":\"not_found\"}";
+   char saved_username[32];
+   char saved_token[32];
+   struct retro_game_info info;
+   rc_api_server_response_t resp;
+   rc_hash_callbacks_t hash_cbs;
+   unsigned had                 = failures;
+   unsigned tries_before_reply;
+   uint8_t *rom;
+
+   strlcpy(saved_username, settings->arrays.cheevos_username,
+         sizeof(saved_username));
+   strlcpy(saved_token, settings->arrays.cheevos_token,
+         sizeof(saved_token));
+   hardcore_forced                              = -1;
+   settings->bools.cheevos_hardcore_mode_enable = false;
+   strlcpy(settings->arrays.cheevos_username, "test",
+         sizeof(settings->arrays.cheevos_username));
+   strlcpy(settings->arrays.cheevos_token, "tok",
+         sizeof(settings->arrays.cheevos_token));
+   locals->client        = rc_client_create(lane_cheevos_read_mem,
+         lane_hash_lend_server_call);
+   locals->core_supports = true;
+   memset(&hash_cbs, 0, sizeof(hash_cbs));
+   hash_cbs.verbose_message = lane_hash_lend_verbose;
+   rc_client_set_hash_callbacks(locals->client, &hash_cbs);
+   lane_hash_lend_held       = 0;
+   lane_hash_lend_identifies = 0;
+   lane_hash_lend_tries      = 0;
+
+   memset(&info, 0, sizeof(info));
+   info.path = "test.dsk";
+   info.size = 64;
+
+   /* nothing hashing it: the lend is refused */
+   settings->bools.cheevos_enable = false;
+   rom       = (uint8_t*)calloc(1, info.size);
+   info.data = rom;
+   rcheevos_load(&info);
+   CHECK(!rcheevos_hash_data_take(rom),
+         "hash lend: taken with achievements off");
+   free(rom);
+
+   settings->bools.cheevos_enable = true;
+   rom       = (uint8_t*)calloc(1, info.size);
+   info.data = rom;
+   rcheevos_load(&info);
+   CHECK(lane_hash_lend_identifies == 1 && lane_hash_lend_held == 1,
+         "hash lend: no identify request held");
+   /* what content_file_load() does with its transient data */
+   if (!rcheevos_hash_data_take(rom))
+   {
+      CHECK(0, "hash lend: not taken while the hasher can read it");
+      free(rom);
+   }
+   rom                = NULL;
+   tries_before_reply = lane_hash_lend_tries;
+
+   memset(&resp, 0, sizeof(resp));
+   resp.http_status_code = 404;
+   resp.body             = unknown;
+   resp.body_length      = strlen(unknown);
+   while (lane_hash_lend_held)
+   {
+      lane_hash_lend_held--;
+      lane_hash_lend_cb[lane_hash_lend_held](&resp,
+            lane_hash_lend_cb_data[lane_hash_lend_held]);
+   }
+   CHECK(lane_hash_lend_tries > tries_before_reply,
+         "hash lend: no console was hashed after the server reply");
+   CHECK(locals->hash_data_owned,
+         "hash lend: freed before the next frame");
+   rcheevos_idle();
+   CHECK(!locals->hash_data && !locals->hash_data_owned,
+         "hash lend: kept after the load ended");
+
+   rcheevos_unload();
+   if (locals->client)
+      rc_client_destroy(locals->client);
+   locals->client                               = saved_client;
+   locals->core_supports                        = saved_core_supports;
+   locals->hash_error                           = saved_hash_error;
+   settings->bools.cheevos_enable               = saved_cheevos_enable;
+   settings->bools.cheevos_hardcore_mode_enable = saved_hardcore_enable;
+   strlcpy(settings->arrays.cheevos_username, saved_username,
+         sizeof(settings->arrays.cheevos_username));
+   strlcpy(settings->arrays.cheevos_token, saved_token,
+         sizeof(settings->arrays.cheevos_token));
+   runloop_frame_work_set(RUNLOOP_WORK_CHEEVOS, saved_work_cheevos);
+   if (failures == had)
+      printf("[pass] hash lend: transient content data outlives the"
+            " hasher's retries and is freed when the load ends\n");
 #endif
 }
 
@@ -12741,6 +13271,9 @@ static void lane_session_lifecycle(void)
          runloop_st->lib_handle, "harness_runs");
    unsigned runs0_before_up     = 0;
    bool rewind_pending_until_up = true;
+#ifdef HAVE_CHEEVOS
+   bool cheevos_deferred_until_up = true;
+#endif
    unsigned had                 = failures;
    unsigned i;
    void *lib1;
@@ -12758,15 +13291,32 @@ static void lane_session_lifecycle(void)
       CHECK(0, "session lifecycle: console 0's harness_runs not found");
       return;
    }
+#ifdef HAVE_CHEEVOS
+   CHECK(!core_session_up(),
+         "session lifecycle: session already up before bring-up loop");
+   CHECK(cheevos_load_calls == 0,
+         "session lifecycle: rcheevos_load fired before core_session_up");
+   CHECK((content_get_flags() & CONTENT_ST_FLAG_SESSION_CHEEVOS_PENDING) != 0,
+         "session lifecycle: SESSION_CHEEVOS_PENDING not set before bring-up");
+#endif
    for (i = 0; i < 600 && !core_session_up(); i++)
    {
       runs0_before_up = *runs0;
+#ifdef HAVE_CHEEVOS
+      if (cheevos_load_calls != 0 || cheevos_test_calls != 0)
+         cheevos_deferred_until_up = false;
+#endif
 #ifdef HAVE_REWIND
       if (!(runloop_st->rewind_st.flags
                & STATE_MGR_REWIND_ST_FLAG_INIT_PENDING))
          rewind_pending_until_up = false;
 #endif
       runloop_iterate();
+#ifdef HAVE_CHEEVOS
+      if (     !core_session_up()
+            && (cheevos_load_calls != 0 || cheevos_test_calls != 0))
+         cheevos_deferred_until_up = false;
+#endif
       task_queue_check();
    }
    CHECK(core_session_up(), "session lifecycle: three consoles did not come up");
@@ -12776,6 +13326,20 @@ static void lane_session_lifecycle(void)
          "session lifecycle: console 0 ran before every console was up");
    CHECK(rewind_pending_until_up,
          "session lifecycle: rewind was set up before every console was up");
+#ifdef HAVE_CHEEVOS
+   CHECK(cheevos_deferred_until_up,
+         "session lifecycle: rcheevos_load or rcheevos_test ran before core_session_up");
+   CHECK(cheevos_load_calls == 1,
+         "session lifecycle: deferred rcheevos_load did not fire once on core_session_up");
+   CHECK(cheevos_load_was_up,
+         "session lifecycle: rcheevos_load ran while core_session_up was false");
+   CHECK(!strcmp(cheevos_load_basename, "a.bin"),
+         "session lifecycle: deferred rcheevos_load was not console 0's a.bin");
+   CHECK(cheevos_load_has_data,
+         "session lifecycle: deferred rcheevos_load had no persistent ROM data");
+   CHECK((content_get_flags() & CONTENT_ST_FLAG_SESSION_CHEEVOS_PENDING) == 0,
+         "session lifecycle: SESSION_CHEEVOS_PENDING was not cleared after load");
+#endif
 
    lib1 = runloop_st->consoles[1].lib_handle;
    lib2 = runloop_st->consoles[2].lib_handle;
@@ -13024,6 +13588,70 @@ static void lane_session_start(void)
    CHECK(core_session_pending() == 3
          && !strcmp(path_basename(core_session_rom(1)), "b.bin"),
          "session start: a refused request changed the session");
+
+   {
+      unsigned saved_count                   = core_session_count;
+      enum msg_hash_enums refusal            = MSG_UNKNOWN;
+      static const char *const valid2[2]     = { "a.gb", "b.gb" };
+      static const char *const valid4[4]     = {
+         "a.gb", "b.gb", "c.gb", "d.gb" };
+      static const char *const empty_slot[2] = { "a.gb", "" };
+      static const char *const null_slot[2]  = { "a.gb", NULL };
+      static char overlong[PATH_MAX_LENGTH + 8];
+      const char *long_slot[2];
+
+      memset(overlong, 'x', sizeof(overlong) - 1);
+      overlong[sizeof(overlong) - 1] = '\0';
+      long_slot[0] = "a.gb";
+      long_slot[1] = overlong;
+
+      CHECK(!core_session_can_start(valid2, 0, false, &refusal)
+            && refusal == MSG_SESSION_ROM_COUNT, "can_start: count 0");
+      refusal = MSG_UNKNOWN;
+      CHECK(!core_session_can_start(valid2, 1, false, &refusal)
+            && refusal == MSG_SESSION_ROM_COUNT, "can_start: count 1");
+      refusal = MSG_UNKNOWN;
+      CHECK(!core_session_can_start(valid4, CORE_SESSION_MAX + 1, false, &refusal)
+            && refusal == MSG_SESSION_ROM_COUNT, "can_start: count > max");
+      refusal = MSG_UNKNOWN;
+      CHECK(!core_session_can_start(NULL, 2, false, &refusal)
+            && refusal == MSG_SESSION_ROM_COUNT, "can_start: NULL roms");
+      refusal = MSG_UNKNOWN;
+      CHECK(!core_session_can_start(valid2, 2, true, &refusal)
+            && refusal == MSG_SESSION_SUBSYSTEM, "can_start: subsystem");
+      refusal = MSG_UNKNOWN;
+      CHECK(!core_session_can_start(empty_slot, 2, false, &refusal)
+            && refusal == MSG_SESSION_INVALID_CONTENT, "can_start: empty rom");
+      refusal = MSG_UNKNOWN;
+      CHECK(!core_session_can_start(null_slot, 2, false, &refusal)
+            && refusal == MSG_SESSION_INVALID_CONTENT, "can_start: NULL rom entry");
+      refusal = MSG_UNKNOWN;
+      CHECK(!core_session_can_start(long_slot, 2, false, &refusal)
+            && refusal == MSG_SESSION_INVALID_CONTENT, "can_start: overlong rom");
+      overlong[PATH_MAX_LENGTH] = '\0';
+      refusal = MSG_UNKNOWN;
+      CHECK(!core_session_can_start(long_slot, 2, false, &refusal)
+            && refusal == MSG_SESSION_INVALID_CONTENT,
+            "can_start: exact PATH_MAX_LENGTH rom");
+      overlong[PATH_MAX_LENGTH - 1] = '\0';
+      CHECK(core_session_can_start(long_slot, 2, false, &refusal),
+            "can_start: PATH_MAX_LENGTH - 1 rom");
+#ifdef HAVE_NETWORKING
+      netplay_driver_ctl(RARCH_NETPLAY_CTL_ENABLE_SERVER, NULL);
+      refusal = MSG_UNKNOWN;
+      CHECK(!core_session_can_start(valid2, 2, false, &refusal)
+            && refusal == MSG_SESSION_NETPLAY, "can_start: netplay");
+      netplay_driver_ctl(RARCH_NETPLAY_CTL_DISABLE, NULL);
+#endif
+      CHECK(!core_session_can_start(valid2, 1, false, NULL),
+            "can_start: NULL refusal pointer");
+      CHECK(core_session_can_start(valid2, 2, false, &refusal),
+            "can_start: valid 2 roms");
+      CHECK(core_session_can_start(valid4, 4, false, &refusal),
+            "can_start: valid 4 roms");
+      CHECK(core_session_count == saved_count,
+            "can_start: mutated core_session_count");
+   }
 
    {
       struct retro_audio_callback audio_cb;
@@ -13492,7 +14120,9 @@ static void lane_session_threads(void)
          && !(audio_st->session_left_out & (1u << 2));
       if (mixed)
       {
-         memcpy(before, audio_st->session_mix + at * 2, sizeof(before));
+         for (i = 0; i < 4 * 2; i++)
+            before[i] = at + i / 2 < audio_st->session_mix_used
+                  ? audio_st->session_mix[at * 2 + i] : 0.0f;
          audio_driver_sample_batch_float_slot[CORE_INSTANCE_CONSOLE_SLOT(2)](
                half, 4);
          for (i = 0; mixed && i < 4 * 2; i++)
@@ -13779,6 +14409,13 @@ struct lane_link
    int *reply;
    int *poll_in_run;
    size_t *big_send;
+   int *wait_reply_in_run;
+   unsigned *wait_expect;
+   unsigned *wait_cap;
+   const unsigned *wait_polls;
+   const unsigned *wait_timed_out;
+   unsigned *empty_polls;
+   int *poll_in_recv;
 };
 
 static bool lane_link_find(struct lane_link *l, unsigned k)
@@ -13796,9 +14433,22 @@ static bool lane_link_find(struct lane_link *l, unsigned k)
    l->reply       = (int*)lane_session_sym(k, "harness_reply");
    l->poll_in_run = (int*)lane_session_sym(k, "harness_poll_in_run");
    l->big_send    = (size_t*)lane_session_sym(k, "harness_big_send");
+   l->wait_reply_in_run = (int*)lane_session_sym(k,
+         "harness_wait_reply_in_run");
+   l->wait_expect    = (unsigned*)lane_session_sym(k, "harness_wait_expect");
+   l->wait_cap       = (unsigned*)lane_session_sym(k, "harness_wait_cap");
+   l->wait_polls     = (const unsigned*)lane_session_sym(k,
+         "harness_wait_polls");
+   l->wait_timed_out = (const unsigned*)lane_session_sym(k,
+         "harness_wait_timed_out");
+   l->empty_polls    = (unsigned*)lane_session_sym(k, "harness_empty_polls");
+   l->poll_in_recv   = (int*)lane_session_sym(k, "harness_poll_in_recv");
    return l->client_id && l->recv_count && l->recv_from && l->reentered
       && l->recv_bad && l->recv_big && l->recv_big_len
-      && l->send_to && l->reply && l->poll_in_run && l->big_send;
+      && l->send_to && l->reply && l->poll_in_run && l->big_send
+      && l->wait_reply_in_run && l->wait_expect && l->wait_cap
+      && l->wait_polls && l->wait_timed_out && l->empty_polls
+      && l->poll_in_recv;
 }
 
 #ifdef HARNESS_INSTANCE_LANE
@@ -13841,6 +14491,9 @@ static bool lane_session_logged_by(const void *fmt,
  * dropped. Linked from the first packet, not from start(). */
 static void lane_session_link(void)
 {
+#ifdef HARNESS_COUNT_HEAP
+   unsigned long rings;
+#endif
 #if !defined(CORE_INSTANCE_HAVE_CONSOLES) || !defined(HAVE_DYNAMIC) || defined(_WIN32)
    printf("[skip] session link: no sessions in this build\n");
 #else
@@ -13868,12 +14521,21 @@ static void lane_session_link(void)
    CHECK(!core_session_linked(), "session link: linked by start() alone");
    CHECK(*l[0].client_id == 0 && *l[1].client_id == 1
          && *l[2].client_id == 2, "session link: client ids");
+#ifdef HARNESS_COUNT_HEAP
+   rings = heap_ring_allocs;
+#endif
 
    *l[0].send_to = 2;
    *l[2].reply   = 1;
    run_session_iterations(1);
    CHECK(*l[2].recv_count == 1 && *l[2].recv_from == 0,
          "session link: console 2 missed console 0's packet that iteration");
+#ifdef HARNESS_COUNT_HEAP
+   /* console 2's reply waited for console 0, inside its send */
+   CHECK(heap_ring_allocs == rings + 1,
+         "session link: a reply from inside receive did not make the"
+         " receiver's ring, and that one alone");
+#endif
    CHECK(core_session_linked(),
          "session link: not linked after the first packet");
    CHECK(*l[0].reentered == 0, "session link: a reply re-entered console 0");
@@ -13887,6 +14549,39 @@ static void lane_session_link(void)
             " console back");
    else
       printf("[skip] session link: the held rewind needs the test pad\n");
+#ifdef HAVE_REWIND
+   /* inits from inside the frontend refuse quietly once linked; only
+    * the user's toggle says why */
+   {
+      settings_t *settings = config_get_ptr();
+      msg_queue_t *queue   = &runloop_state_get_ptr()->msg_queue;
+      bool saved_rewind    = settings->bools.rewind_enable;
+      bool queue_started   = !queue->size && msg_queue_initialize(queue, 8);
+      const char *linked   = msg_hash_to_str(MSG_SESSION_LINKED);
+      unsigned toasts      = 0;
+      msg_queue_entry_t entry;
+
+      settings->bools.rewind_enable = true;
+      msg_queue_clear(queue);
+      CHECK(!command_event(CMD_EVENT_REWIND_INIT, NULL),
+            "session link: rewind initialised while linked");
+      while (msg_queue_extract(queue, &entry))
+         if (!strcmp(entry.msg, linked))
+            toasts++;
+      CHECK(toasts == 0,
+            "session link: an internal rewind init raised the linked toast");
+      CHECK(!command_event(CMD_EVENT_REWIND_TOGGLE, NULL),
+            "session link: rewind toggled on while linked");
+      while (msg_queue_extract(queue, &entry))
+         if (!strcmp(entry.msg, linked))
+            toasts++;
+      CHECK(toasts == 1,
+            "session link: the rewind toggle lost the linked toast");
+      settings->bools.rewind_enable = saved_rewind;
+      if (queue_started)
+         msg_queue_deinitialize(queue);
+   }
+#endif
    CHECK(*l[0].recv_count == 1 && *l[0].recv_from == 2,
          "session link: the queued reply was not delivered before console 0"
          " ran");
@@ -13982,12 +14677,262 @@ static void lane_session_link(void)
 #else
    printf("[skip] session link: the probe part needs DEBUG\n");
 #endif
+   /* reentrant poll_receive() inside receive() during drain must not promote */
+   c0 = *l[0].recv_count;
+   *l[0].send_to      = 2;
+   *l[2].reply        = 1;
+   *l[0].poll_in_recv = 1;
+   run_session_iterations(1);
+   *l[0].send_to      = -1;
+   *l[2].reply        = 0;
+   run_session_iterations(1);
+   CHECK(*l[0].recv_count == c0 + 1 && *l[0].recv_from == 2
+         && *l[0].recv_bad == 0 && *l[0].reentered == 0,
+         "session link: reentrant poll in next-frame drain failed");
+   c0 = *l[0].recv_count;
+   *l[0].send_to      = 2;
+   *l[2].reply        = 1;
+   *l[0].poll_in_run  = 1;
+   run_session_iterations(1);
+   *l[0].send_to      = -1;
+   *l[2].reply        = 0;
+   *l[0].poll_in_run  = 0;
+   *l[0].poll_in_recv = 0;
+   CHECK(*l[0].recv_count == c0 + 1,
+         "session link: reentrant poll in run-time drain did not receive in-frame");
+   run_session_iterations(1);
+   CHECK(*l[0].recv_count == c0 + 1 && *l[0].recv_from == 2
+         && *l[0].recv_bad == 0 && *l[0].reentered == 0,
+         "session link: reentrant poll in run-time drain failed");
+
+   CHECK(!core_session_netpacket_cothreads_active(),
+         "direct netpacket session stayed off cothreads");
    if (failures == had)
       printf("[pass] session link: client ids 0-2, a packet received at"
             " once and its reply queued for console 0's next run and never"
             " passed, broadcast, a poll in the run, none to the sender, 64 KiB"
             " queued, 80 KiB dropped alone, every stream in sequence, linked"
             " from the first packet\n");
+#endif
+}
+
+#if defined(CORE_INSTANCE_HAVE_CONSOLES) && defined(HAVE_DYNAMIC) && defined(HAVE_CHEEVOS) && !defined(_WIN32)
+static unsigned lane_cheevos_count_toast(msg_queue_t *queue,
+      const char *needle)
+{
+   msg_queue_entry_t entry;
+   unsigned count = 0;
+
+   while (msg_queue_extract(queue, &entry))
+      if (!strcmp(entry.msg, needle))
+         count++;
+   return count;
+}
+#endif
+
+static void lane_session_cheevos(void)
+{
+#if !defined(CORE_INSTANCE_HAVE_CONSOLES) || !defined(HAVE_DYNAMIC) || !defined(HAVE_CHEEVOS) || defined(_WIN32)
+   printf("[skip] session cheevos: requires sessions and cheevos\n");
+#else
+   settings_t *settings                = config_get_ptr();
+   runloop_state_t *runloop_st         = runloop_state_get_ptr();
+   rcheevos_locals_t *locals           = get_rcheevos_locals();
+   msg_queue_t *queue                  = &runloop_st->msg_queue;
+   bool queue_started                  = !queue->size
+         && msg_queue_initialize(queue, 8);
+   rc_client_t *saved_client           = locals->client;
+   bool saved_allowed                  = locals->hardcore_allowed;
+   bool saved_requires_reload          = locals->hardcore_requires_reload;
+   bool saved_being_enabled            = locals->hardcore_being_enabled;
+   bool saved_core_supports            = locals->core_supports;
+   const char *saved_hash_error        = locals->hash_error;
+#ifdef HAVE_THREADS
+   int saved_queued_command            = retro_atomic_load_acquire_int(
+         &locals->queued_command);
+#endif
+   bool saved_cheevos_enable           = settings->bools.cheevos_enable;
+   bool saved_hardcore_enable          = settings->bools.cheevos_hardcore_mode_enable;
+   bool saved_rewind_enable            = settings->bools.rewind_enable;
+   bool saved_work_cheevos             = (runloop_st->frame_work & RUNLOOP_WORK_CHEEVOS) != 0;
+   bool saved_content_closing          = runloop_st->content_closing;
+#ifdef HAVE_MENU
+   bool saved_menu_pause               = settings->bools.menu_pause_libretro;
+   bool was_menu_up                    = menu_is_up();
+#endif
+   unsigned seen_paused_toast          = 0;
+   unsigned seen_linked_toast          = 0;
+   unsigned had                        = failures;
+
+   hardcore_forced                              = -1;
+   settings->bools.cheevos_hardcore_mode_enable = true;
+   settings->bools.rewind_enable                = false;
+   locals->client                               = rc_client_create(
+         lane_cheevos_read_mem, lane_cheevos_server_call);
+   locals->hardcore_allowed                     = true;
+   locals->hardcore_requires_reload             = false;
+   locals->hardcore_being_enabled               = false;
+   locals->core_supports                        = true;
+   rc_client_set_hardcore_enabled(locals->client, 1);
+
+   msg_queue_clear(queue);
+   rcheevos_validate_config_settings();
+   CHECK(!rcheevos_hardcore_active(),
+         "session cheevos: validate did not pause hardcore");
+   CHECK(locals->hardcore_requires_reload,
+         "session cheevos: validate did not set hardcore_requires_reload");
+
+   seen_paused_toast = lane_cheevos_count_toast(queue,
+         msg_hash_to_str(MSG_CHEEVOS_HARDCORE_PAUSED_SESSION));
+   CHECK(seen_paused_toast == 1,
+         "session cheevos: missing MSG_CHEEVOS_HARDCORE_PAUSED_SESSION toast");
+
+   rcheevos_toggle_hardcore_paused();
+   CHECK(!rcheevos_hardcore_active(),
+         "session cheevos: toggle re-enabled hardcore mid-session");
+   CHECK(locals->hardcore_requires_reload,
+         "session cheevos: toggle cleared hardcore_requires_reload");
+
+   /* Direct main-thread hardcore pause while linked with rewind enabled */
+   CHECK(core_session_linked(), "session cheevos rewind: session not linked");
+   settings->bools.rewind_enable = true;
+   rc_client_set_hardcore_enabled(locals->client, 1);
+   msg_queue_clear(queue);
+   rcheevos_pause_hardcore();
+   CHECK(!rcheevos_hardcore_active(),
+         "session cheevos rewind: pause did not disable hardcore");
+   seen_linked_toast = lane_cheevos_count_toast(queue,
+         msg_hash_to_str(MSG_SESSION_LINKED));
+   CHECK(seen_linked_toast == 0,
+         "session cheevos rewind: spurious MSG_SESSION_LINKED on hardcore pause");
+
+#ifdef HAVE_THREADS
+   /* Worker-queued CMD_EVENT_REWIND_INIT drained after link */
+   msg_queue_clear(queue);
+   retro_atomic_store_release_int(&locals->queued_command,
+         CMD_EVENT_REWIND_INIT);
+   rcheevos_test();
+   CHECK(retro_atomic_load_acquire_int(&locals->queued_command) == CMD_EVENT_NONE,
+         "session cheevos rewind: queued_command not cleared");
+   seen_linked_toast = lane_cheevos_count_toast(queue,
+         msg_hash_to_str(MSG_SESSION_LINKED));
+   CHECK(seen_linked_toast == 0,
+         "session cheevos rewind: spurious MSG_SESSION_LINKED on queued rewind init");
+
+   /* Worker-queued CMD_CHEEVOS_FINALIZE_LOAD drained while linked with rewind enabled */
+   {
+#ifdef HAVE_REWIND
+      state_manager_t *saved_rewind_state = runloop_st->rewind_st.state;
+      state_manager_t *stub_rewind_state  = NULL;
+      if (!runloop_st->rewind_st.state)
+      {
+         stub_rewind_state = (state_manager_t*)calloc(1, sizeof(state_manager_t));
+         CHECK(stub_rewind_state != NULL,
+               "session cheevos rewind: stub rewind state alloc failed");
+         runloop_st->rewind_st.state = stub_rewind_state;
+      }
+#endif
+      msg_queue_clear(queue);
+      retro_atomic_store_release_int(&locals->queued_command,
+            CMD_CHEEVOS_FINALIZE_LOAD);
+      rcheevos_test();
+      CHECK(retro_atomic_load_acquire_int(&locals->queued_command) == CMD_EVENT_NONE,
+            "session cheevos rewind: finalize queued_command not cleared");
+      seen_linked_toast = lane_cheevos_count_toast(queue,
+            msg_hash_to_str(MSG_SESSION_LINKED));
+      CHECK(seen_linked_toast == 0,
+            "session cheevos rewind: spurious MSG_SESSION_LINKED on finalize load");
+#ifdef HAVE_REWIND
+      if (stub_rewind_state)
+      {
+         CHECK(runloop_st->rewind_st.state == stub_rewind_state,
+               "session cheevos rewind: finalize load tore down rewind state");
+         if (runloop_st->rewind_st.state == stub_rewind_state)
+            free(stub_rewind_state);
+         runloop_st->rewind_st.state = saved_rewind_state;
+      }
+#endif
+   }
+#endif
+
+#ifdef HAVE_MENU
+   CHECK(rc_client_get_game_info(locals->client) == NULL,
+         "session cheevos menu: game already loaded before no-game check");
+   lane_cheevos_check_menu(true, false, "session cheevos menu (no game)");
+   lane_cheevos_load_offline_game(locals->client);
+   CHECK(rc_client_get_game_info(locals->client) != NULL,
+         "session cheevos menu: offline game failed to load");
+   lane_cheevos_check_menu(true, false, "session cheevos menu (game loaded)");
+   rc_client_unload_game(locals->client);
+#endif
+
+   /* Deterministic frame_advanced tick guard */
+   runloop_frame_work_set(RUNLOOP_WORK_CHEEVOS, true);
+   cheevos_test_calls          = 0;
+   cheevos_idle_calls          = 0;
+   runloop_st->content_closing = true;
+   runloop_iterate();
+   runloop_st->content_closing = saved_content_closing;
+   CHECK(cheevos_test_calls == 0 && cheevos_idle_calls == 1,
+         "session cheevos: rcheevos_test ran or idle skipped when core_run returned false");
+
+   cheevos_test_calls = 0;
+   cheevos_idle_calls = 0;
+   CHECK(core_session_up(),
+         "session cheevos: session not up for frame_advanced tick test");
+   runloop_iterate();
+   CHECK(cheevos_test_calls == 1 && cheevos_idle_calls == 0,
+         "session cheevos: rcheevos_test did not run when frame advanced");
+   runloop_frame_work_set(RUNLOOP_WORK_CHEEVOS, saved_work_cheevos);
+
+#ifdef HAVE_MENU
+   settings->bools.menu_pause_libretro = false;
+   if (!was_menu_up)
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   CHECK(menu_is_up(),
+         "session cheevos: menu did not open for RUNLOOP_STATE_MENU test");
+   runloop_frame_work_set(RUNLOOP_WORK_CHEEVOS, true);
+   cheevos_test_calls          = 0;
+   cheevos_idle_calls          = 0;
+   runloop_st->content_closing = true;
+   runloop_iterate();
+   runloop_st->content_closing = saved_content_closing;
+   runloop_frame_work_set(RUNLOOP_WORK_CHEEVOS, saved_work_cheevos);
+   CHECK(   cheevos_test_calls == 0 && cheevos_idle_calls == 1
+         && runloop_st->menu_core_skipped,
+         "session cheevos: menu path did not idle when core_run returned false");
+   if (!was_menu_up && menu_is_up())
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   input_driver_hold_clear();
+   input_state_get_ptr()->flags &= ~INP_FLAG_WAIT_INPUT_RELEASE;
+   settings->bools.menu_pause_libretro = saved_menu_pause;
+#endif
+
+   if (locals->client)
+      rc_client_destroy(locals->client);
+   locals->client                               = saved_client;
+   locals->hardcore_allowed                     = saved_allowed;
+   locals->hardcore_requires_reload             = saved_requires_reload;
+   locals->hardcore_being_enabled               = saved_being_enabled;
+   locals->core_supports                        = saved_core_supports;
+   locals->hash_error                           = saved_hash_error;
+#ifdef HAVE_THREADS
+   retro_atomic_store_release_int(&locals->queued_command,
+         saved_queued_command);
+#endif
+   settings->bools.cheevos_enable               = saved_cheevos_enable;
+   settings->bools.cheevos_hardcore_mode_enable = saved_hardcore_enable;
+   settings->bools.rewind_enable                = saved_rewind_enable;
+   msg_queue_clear(queue);
+   if (queue_started)
+   {
+      msg_queue_deinitialize(queue);
+      runloop_st->msg_queue_size = 0;
+   }
+   if (failures == had)
+      printf("[pass] session cheevos: hardcore paused in softcore mode,"
+            " mid-session re-enable blocked, and linked rewind toast"
+            " suppressed\n");
 #endif
 }
 
@@ -14820,6 +15765,12 @@ static void lane_session_fail(unsigned shown)
          "session fail: a console that did not start left the session up");
    CHECK(!(runloop_st->current_core.flags & RETRO_CORE_FLAG_GAME_LOADED),
          "session fail: console 0's game stayed loaded");
+#ifdef HAVE_CHEEVOS
+   CHECK(cheevos_load_calls == 0,
+         "session fail: rcheevos_load fired for a session that never came up");
+   CHECK((content_get_flags() & CONTENT_ST_FLAG_SESSION_CHEEVOS_PENDING) == 0,
+         "session fail: SESSION_CHEEVOS_PENDING leaked after session close");
+#endif
    snprintf(want, sizeof(want),
          msg_hash_to_str(MSG_SESSION_CONSOLE_FAILED), shown);
    while (msg_queue_extract(queue, &entry))
@@ -14850,6 +15801,12 @@ static void lane_session_fail(unsigned shown)
    CHECK(autosave_on, "session fail: console 0 had no autosave");
    CHECK(lane_session_autosave_after(), "session fail: autosave stopped"
          " for the next game after the close");
+#ifdef HAVE_CHEEVOS
+   CHECK(   cheevos_load_calls == 1
+         && !strcmp(cheevos_load_basename, "c.bin")
+         && (content_get_flags() & CONTENT_ST_FLAG_SESSION_CHEEVOS_PENDING) == 0,
+         "session fail: subsequent single-console ROM did not fire rcheevos_load immediately");
+#endif
 #endif
    if (failures == had)
       printf("[pass] session fail: one message named console %u, the"
@@ -14885,6 +15842,12 @@ static void lane_session_early(void)
          "session close: the session or console 1's record was left");
    CHECK(!lane_session_copies_left() && !lane_session_copy_loaded(),
          "session close: a console's copy was left behind");
+#ifdef HAVE_CHEEVOS
+   CHECK(cheevos_load_calls == 0,
+         "session close: rcheevos_load fired for an early-closed session");
+   CHECK((content_get_flags() & CONTENT_ST_FLAG_SESSION_CHEEVOS_PENDING) == 0,
+         "session close: SESSION_CHEEVOS_PENDING leaked after early close");
+#endif
    if (failures == had)
       printf("[pass] session close: closed while console 1 loaded, its"
             " late result discarded, no copy left\n");
@@ -15165,6 +16128,541 @@ static void lane_session_guard(void)
 #endif
 
 #ifdef HARNESS_LINK_RUNS
+/* Between iterations, no console of n is inside retro_run */
+static bool lane_npwait_at_edge(const int **in_run, unsigned n)
+{
+   unsigned k;
+   for (k = 0; k < n; k++)
+      if (*in_run[k])
+         return false;
+   return true;
+}
+#endif
+
+static void lane_session_npwait(void)
+{
+#ifndef HARNESS_LINK_RUNS
+   printf("[skip] session npwait: no cothread link in this build\n");
+#else
+   struct lane_link l[3];
+   const unsigned *runs[3];
+   const unsigned *resets[3];
+   const int *in_run[3];
+   const uintptr_t *sent_buf[3];
+   const uintptr_t *recv_buf[3];
+   unsigned had = failures;
+   unsigned i;
+   unsigned k;
+   unsigned prev_recv;
+   unsigned prev_polls;
+   unsigned prev_polls1;
+   unsigned prev_to0;
+   unsigned prev_to1;
+   unsigned prev_runs[3];
+   unsigned prev_resets[3];
+#ifdef HARNESS_COUNT_HEAP
+   unsigned long rings;
+#endif
+
+#ifdef HARNESS_COUNT_HEAP
+   rings = heap_ring_allocs;
+#endif
+   for (i = 0; i < 600 && !core_session_up(); i++)
+      run_session_iterations(1);
+   CHECK(core_session_up(), "session npwait: three consoles did not come up");
+   if (!core_session_up())
+      return;
+   for (k = 0; k < 3; k++)
+   {
+      runs[k]   = (const unsigned*)lane_session_sym(k, "harness_runs");
+      resets[k] = (const unsigned*)lane_session_sym(k, "harness_resets");
+      in_run[k] = (const int*)lane_session_sym(k, "harness_in_run");
+      sent_buf[k] = (const uintptr_t*)lane_session_sym(k, "harness_sent_buf");
+      recv_buf[k] = (const uintptr_t*)lane_session_sym(k, "harness_recv_buf");
+      if (     !lane_link_find(&l[k], k) || !runs[k] || !resets[k]
+            || !in_run[k] || !sent_buf[k] || !recv_buf[k])
+      {
+         CHECK(0, "session npwait: a console's link globals not found");
+         return;
+      }
+   }
+
+   /* Lazy promotion without premature linked flag */
+   *l[0].empty_polls = 1;
+   run_session_iterations(1);
+   CHECK(!core_session_linked(),
+         "session npwait: empty poll marked session linked");
+   CHECK(!core_session_netpacket_cothreads_active(),
+         "session npwait: promoted mid-frame instead of next frame");
+   *l[0].empty_polls = 0;
+   run_session_iterations(1);
+   CHECK(core_session_netpacket_cothreads_active(),
+         "session npwait: did not promote on frame after empty poll");
+   CHECK(!core_session_linked(),
+         "session npwait: cothread promotion marked session linked");
+
+   /* Unlinked mutual empty polls finish each frame */
+   for (k = 0; k < 3; k++)
+      prev_runs[k] = *runs[k];
+   *l[0].empty_polls = 32;
+   *l[1].empty_polls = 32;
+   run_session_iterations(2);
+   *l[0].empty_polls = 0;
+   *l[1].empty_polls = 0;
+   CHECK(   *runs[0] == prev_runs[0] + 2 && *runs[1] == prev_runs[1] + 2
+         && *runs[2] == prev_runs[2] + 2,
+         "session npwait: mutual empty-poll lockstep did not finish 2 frames");
+   CHECK(!core_session_linked(),
+         "session npwait: empty-poll lockstep marked session linked");
+
+   /* Unlinked unanswered wait finishes in the same frame */
+   prev_polls        = *l[0].wait_polls;
+   prev_to0          = *l[0].wait_timed_out;
+   *l[0].wait_expect = 1;
+   *l[0].wait_cap    = 8;
+   run_session_iterations(1);
+   *l[0].wait_expect = 0;
+   *l[0].wait_cap    = 0;
+   CHECK(*l[0].wait_timed_out == prev_to0 + 1,
+         "session npwait: unlinked unanswered wait did not time out in-frame");
+   CHECK(*l[0].wait_polls == prev_polls + 8,
+         "session npwait: unlinked unanswered wait did not run to poll cap");
+
+   /* 2-console waiting request/reply */
+   prev_polls              = *l[0].wait_polls;
+   prev_to0                = *l[0].wait_timed_out;
+   *l[0].send_to           = 1;
+   *l[0].wait_expect       = 1;
+   *l[0].wait_cap          = 16;
+   *l[1].wait_reply_in_run = 1;
+   run_session_iterations(1);
+   *l[0].send_to           = -1;
+   *l[0].wait_expect       = 0;
+   *l[0].wait_cap          = 0;
+   *l[1].wait_reply_in_run = 0;
+   CHECK(*l[0].wait_timed_out == prev_to0,
+         "session npwait: 2-console request/reply timed out");
+   CHECK(*l[0].recv_count == 1,
+         "session npwait: console 0 missed console 1's reply");
+   CHECK(*l[0].recv_from == 1,
+         "session npwait: reply sender was not console 1");
+   CHECK(*l[0].reentered == 0,
+         "session npwait: console 0 re-entered during 2-console wait");
+   CHECK(*l[0].wait_polls == prev_polls + 1,
+         "session npwait: reply not drained on first poll resume");
+   CHECK(core_session_linked(),
+         "session npwait: not linked after first packet");
+   CHECK(*recv_buf[0] == *sent_buf[1],
+         "session npwait: the waiting console's reply was copied, not taken"
+         " on the sender's buffer");
+
+   /* 3-console broadcast and multi-reply wait */
+   prev_recv               = *l[0].recv_count;
+   prev_polls              = *l[0].wait_polls;
+   prev_to0                = *l[0].wait_timed_out;
+   *l[0].send_to           = RETRO_NETPACKET_BROADCAST;
+   *l[0].wait_expect       = 2;
+   *l[0].wait_cap          = 16;
+   *l[1].wait_reply_in_run = 1;
+   *l[2].wait_reply_in_run = 1;
+   run_session_iterations(1);
+   *l[0].send_to           = -1;
+   *l[0].wait_expect       = 0;
+   *l[0].wait_cap          = 0;
+   *l[1].wait_reply_in_run = 0;
+   *l[2].wait_reply_in_run = 0;
+   CHECK(*l[0].wait_timed_out == prev_to0,
+         "session npwait: 3-console broadcast wait timed out");
+   CHECK(*l[0].recv_count == prev_recv + 2,
+         "session npwait: console 0 missed a broadcast reply");
+   CHECK(*l[0].reentered == 0,
+         "session npwait: console 0 re-entered during 3-console broadcast");
+   CHECK(*l[0].wait_polls == prev_polls + 2,
+         "session npwait: console 0 did not wake immediately on each reply");
+
+   /* A reply only the peer's next frame gives, once linked: console 0
+    * runs that frame ahead inside the iteration, console 1's wait ends
+    * in it, and no console is left inside its run */
+   prev_recv               = *l[1].recv_count;
+   prev_polls1             = *l[1].wait_polls;
+   prev_to1                = *l[1].wait_timed_out;
+   for (k = 0; k < 3; k++)
+      prev_runs[k] = *runs[k];
+   *l[0].wait_reply_in_run = 1;
+   *l[1].send_to           = 0;
+   *l[1].wait_expect       = 1;
+   *l[1].wait_cap          = 16;
+   run_session_iterations(1);
+   *l[0].wait_reply_in_run = 0;
+   *l[1].send_to           = -1;
+   *l[1].wait_expect       = 0;
+   *l[1].wait_cap          = 0;
+   CHECK(lane_npwait_at_edge(in_run, 3),
+         "session npwait: a console was left inside retro_run between"
+         " iterations, waiting on its peer's next frame");
+   CHECK(*l[1].wait_timed_out == prev_to1,
+         "session npwait: the wait on the peer's next frame timed out");
+   CHECK(*l[1].recv_count == prev_recv + 1 && *l[1].recv_from == 0,
+         "session npwait: the waiter missed console 0's next-frame reply");
+   CHECK(*l[1].wait_polls == prev_polls1 + 1,
+         "session npwait: the waiter did not wake on the first reply");
+   CHECK(*l[1].reentered == 0,
+         "session npwait: the waiter was re-entered");
+   CHECK(*recv_buf[1] == *sent_buf[0],
+         "session npwait: the next-frame reply was copied, not taken on the"
+         " sender's buffer");
+   CHECK(   *runs[0] == prev_runs[0] + 2 && *runs[1] == prev_runs[1] + 1
+         && *runs[2] == prev_runs[2] + 1,
+         "session npwait: the replying peer alone did not run a frame ahead");
+   /* the frame run ahead is sat out */
+   run_session_iterations(1);
+   CHECK(   *runs[0] == prev_runs[0] + 2 && *runs[1] == prev_runs[1] + 2
+         && *runs[2] == prev_runs[2] + 2,
+         "session npwait: the consoles did not meet again after a frame"
+         " run ahead");
+
+   /* A linked wait nothing answers: each peer runs its frame ahead, then
+    * the wait runs out inside the iteration */
+   prev_polls1       = *l[1].wait_polls;
+   prev_to1          = *l[1].wait_timed_out;
+   for (k = 0; k < 3; k++)
+      prev_runs[k] = *runs[k];
+   *l[1].wait_expect = 1;
+   *l[1].wait_cap    = 8;
+   run_session_iterations(1);
+   *l[1].wait_expect = 0;
+   *l[1].wait_cap    = 0;
+   CHECK(lane_npwait_at_edge(in_run, 3),
+         "session npwait: an unanswered wait was left inside retro_run"
+         " between iterations");
+   CHECK(*l[1].wait_timed_out == prev_to1 + 1,
+         "session npwait: an unanswered linked wait did not run out in its"
+         " iteration");
+   CHECK(*l[1].wait_polls == prev_polls1 + 8,
+         "session npwait: an unanswered linked wait did not run to its cap");
+   CHECK(   *runs[0] == prev_runs[0] + 2 && *runs[1] == prev_runs[1] + 1
+         && *runs[2] == prev_runs[2] + 2,
+         "session npwait: a peer ran past one frame ahead for an unanswered"
+         " wait");
+   run_session_iterations(1);
+   CHECK(   *runs[0] == prev_runs[0] + 2 && *runs[1] == prev_runs[1] + 2
+         && *runs[2] == prev_runs[2] + 2,
+         "session npwait: the consoles did not meet again after an"
+         " unanswered wait");
+   prev_recv               = *l[0].recv_count;
+   prev_polls              = *l[0].wait_polls;
+   prev_to0                = *l[0].wait_timed_out;
+   *l[0].send_to           = 1;
+   *l[0].wait_expect       = 1;
+   *l[0].wait_cap          = 16;
+   *l[1].wait_reply_in_run = 1;
+   run_session_iterations(1);
+   *l[0].send_to           = -1;
+   *l[0].wait_expect       = 0;
+   *l[0].wait_cap          = 0;
+   *l[1].wait_reply_in_run = 0;
+   CHECK(*l[0].wait_timed_out == prev_to0,
+         "session npwait: the exchange after an unanswered wait timed out");
+   CHECK(*l[0].recv_count == prev_recv + 1 && *l[0].recv_from == 1,
+         "session npwait: the exchange after an unanswered wait missed its"
+         " reply");
+   CHECK(*l[0].wait_polls == prev_polls + 1,
+         "session npwait: the exchange after an unanswered wait did not wake"
+         " on the first poll");
+
+   /* Linked, two consoles wait on each other: each runs its own frame
+    * and the one ahead to its cap, inside the iteration */
+   prev_polls        = *l[0].wait_polls;
+   prev_polls1       = *l[1].wait_polls;
+   prev_to0          = *l[0].wait_timed_out;
+   prev_to1          = *l[1].wait_timed_out;
+   for (k = 0; k < 3; k++)
+      prev_runs[k] = *runs[k];
+   *l[0].wait_expect = 1;
+   *l[0].wait_cap    = 8;
+   *l[1].wait_expect = 1;
+   *l[1].wait_cap    = 8;
+   run_session_iterations(1);
+   *l[0].wait_expect = 0;
+   *l[0].wait_cap    = 0;
+   *l[1].wait_expect = 0;
+   *l[1].wait_cap    = 0;
+   CHECK(lane_npwait_at_edge(in_run, 3),
+         "session npwait: a mutual wait was left inside retro_run between"
+         " iterations");
+   CHECK(*l[0].wait_timed_out == prev_to0 + 2
+         && *l[1].wait_timed_out == prev_to1 + 2,
+         "session npwait: a mutual wait did not run out on both consoles");
+   CHECK(*l[0].wait_polls == prev_polls + 16
+         && *l[1].wait_polls == prev_polls1 + 16,
+         "session npwait: a mutual wait did not run to its cap on both");
+   CHECK(   *runs[0] == prev_runs[0] + 2 && *runs[1] == prev_runs[1] + 2
+         && *runs[2] == prev_runs[2] + 2,
+         "session npwait: a mutual wait ran a console past one frame ahead");
+
+   /* Reset between iterations finds every console at its frame's edge:
+    * no wait is resumed by it */
+   prev_polls  = *l[0].wait_polls;
+   prev_polls1 = *l[1].wait_polls;
+   for (k = 0; k < 3; k++)
+      prev_resets[k] = *resets[k];
+   command_event(CMD_EVENT_RESET, NULL);
+   CHECK(   *resets[0] == prev_resets[0] + 1
+         && *resets[1] == prev_resets[1] + 1
+         && *resets[2] == prev_resets[2] + 1,
+         "session npwait: reset did not reach every console");
+   CHECK(   *l[0].wait_polls == prev_polls
+         && *l[1].wait_polls == prev_polls1
+         && lane_npwait_at_edge(in_run, 3),
+         "session npwait: reset ran a console's wait");
+   /* every console ran a frame ahead: all sit one iteration out */
+   run_session_iterations(1);
+   CHECK(   *runs[0] == prev_runs[0] + 2 && *runs[1] == prev_runs[1] + 2
+         && *runs[2] == prev_runs[2] + 2,
+         "session npwait: the consoles did not sit out the frame run ahead");
+   for (k = 0; k < 3; k++)
+      prev_runs[k] = *runs[k];
+   prev_recv               = *l[0].recv_count;
+   prev_polls              = *l[0].wait_polls;
+   prev_to0                = *l[0].wait_timed_out;
+   *l[0].send_to           = 1;
+   *l[0].wait_expect       = 1;
+   *l[0].wait_cap          = 16;
+   *l[1].wait_reply_in_run = 1;
+   run_session_iterations(1);
+   *l[0].send_to           = -1;
+   *l[0].wait_expect       = 0;
+   *l[0].wait_cap          = 0;
+   *l[1].wait_reply_in_run = 0;
+   CHECK(*l[0].wait_timed_out == prev_to0
+         && *l[0].recv_count == prev_recv + 1
+         && *l[0].wait_polls == prev_polls + 1,
+         "session npwait: the exchange after a reset failed");
+   CHECK(   *runs[0] == prev_runs[0] + 1 && *runs[1] == prev_runs[1] + 1
+         && *runs[2] == prev_runs[2] + 1,
+         "session npwait: the frame after a reset ran a wrong frame count");
+
+   /* Reentrant poll_receive() inside receive() on cothread path */
+   prev_recv               = *l[0].recv_count;
+   prev_polls              = *l[0].wait_polls;
+   prev_to0                = *l[0].wait_timed_out;
+   *l[0].send_to           = 1;
+   *l[0].wait_expect       = 1;
+   *l[0].wait_cap          = 16;
+   *l[0].poll_in_recv      = 1;
+   *l[1].wait_reply_in_run = 1;
+   run_session_iterations(1);
+   *l[0].send_to           = -1;
+   *l[0].wait_expect       = 0;
+   *l[0].wait_cap          = 0;
+   *l[0].poll_in_recv      = 0;
+   *l[1].wait_reply_in_run = 0;
+   CHECK(*l[0].wait_timed_out == prev_to0,
+         "session npwait: reentrant poll in receive timed out");
+   CHECK(*l[0].recv_count == prev_recv + 1 && *l[0].recv_from == 1,
+         "session npwait: reentrant poll in receive missed reply");
+   CHECK(*l[0].reentered == 0,
+         "session npwait: reentrant poll in receive re-entered");
+   CHECK(*l[0].wait_polls == prev_polls + 1,
+         "session npwait: reentrant poll in receive did not drain on wake");
+
+   /* Cross-console receive() calling poll_receive() before console 1 runs
+    * must not park console 0 */
+   prev_recv = *l[1].recv_count;
+   for (k = 0; k < 3; k++)
+      prev_runs[k] = *runs[k];
+   *l[0].send_to      = 1;
+   *l[1].poll_in_recv = 1;
+   run_session_iterations(1);
+   *l[0].send_to      = -1;
+   *l[1].poll_in_recv = 0;
+   CHECK(*l[1].recv_count == prev_recv + 1 && *l[1].recv_from == 0,
+         "session npwait: cross-console synchronous receive missed packet");
+   CHECK(*l[0].reentered == 0 && *l[1].reentered == 0,
+         "session npwait: cross-console synchronous receive re-entered");
+   CHECK(   *runs[0] == prev_runs[0] + 1 && *runs[1] == prev_runs[1] + 1
+         && *runs[2] == prev_runs[2] + 1,
+         "session npwait: cross-console receive stalled a console");
+
+   CHECK(   *l[0].recv_bad == 0 && *l[1].recv_bad == 0
+         && *l[2].recv_bad == 0,
+         "session npwait: bad packet in waiting netpacket exchange");
+
+#ifdef HARNESS_COUNT_HEAP
+   /* no reply came from inside a receive: no console's ring was made */
+   CHECK(heap_ring_allocs == rings,
+         "session npwait: a link ring was made with no reply from inside"
+         " a receive");
+#endif
+   /* Unload after a wait nothing answered */
+   *l[1].wait_expect = 1;
+   *l[1].wait_cap    = 8;
+   run_session_iterations(1);
+   *l[1].wait_expect = 0;
+   *l[1].wait_cap    = 0;
+   CHECK(lane_npwait_at_edge(in_run, 3),
+         "session npwait: a console was inside retro_run at unload");
+
+   command_event(CMD_EVENT_UNLOAD_CORE, NULL);
+   lane_session_close_out();
+   CHECK(!core_session_netpacket_cothreads_active(),
+         "session npwait: cothreads still active after unload");
+#ifdef HARNESS_LEAK_CHECK
+   CHECK(!__lsan_do_recoverable_leak_check(),
+         "session npwait: unload leaked");
+#endif
+   if (failures == had)
+      printf("[pass] session npwait: lazy promotion without premature linked,"
+            " 2-console waiting reply, 3-console broadcast priority wake,"
+            " replies to a waiting console on the sender's buffer,"
+            " a peer's frame run ahead for a waiting reply, every console at"
+            " its frame's edge between iterations, unanswered and mutual"
+            " waits run out in their iteration, reset and unload, reentrant"
+            " and cross-console poll_receive, clean teardown\n");
+#endif
+}
+
+static void lane_session_npwait_guard(void)
+{
+#ifndef HARNESS_LINK_RUNS
+   printf("[skip] session npwait guard: no cothread link in this build\n");
+#else
+   runloop_state_t *runloop_st = runloop_state_get_ptr();
+   msg_queue_t *queue          = &runloop_st->msg_queue;
+   bool started                = !queue->size
+         && msg_queue_initialize(queue, 8);
+   struct lane_link l[2];
+   const int *in_run[2];
+   unsigned had                = failures;
+   unsigned seen               = 0;
+   retro_netpacket_send_t *send0;
+   unsigned before;
+   unsigned prev_to1;
+   unsigned prev_polls1;
+   unsigned i                  = 0;
+   unsigned k;
+   char want[256];
+   msg_queue_entry_t entry;
+#ifdef HAVE_THREADS
+   int *thread_send_to0;
+#else
+   static const uint32_t msg[3] = { 0, 0, 0 };
+#endif
+
+   for (i = 0; i < 600 && !core_session_up(); i++)
+      run_session_iterations(1);
+   CHECK(core_session_up(),
+         "session npwait guard: two consoles did not come up");
+   if (!core_session_up())
+      goto done;
+   for (k = 0; k < 2; k++)
+   {
+      in_run[k] = (const int*)lane_session_sym(k, "harness_in_run");
+      if (!lane_link_find(&l[k], k) || !in_run[k])
+      {
+         CHECK(0, "session npwait guard: a console's link globals not found");
+         goto done;
+      }
+   }
+   send0 = (retro_netpacket_send_t*)lane_session_sym(0, "harness_send_fn");
+#ifdef HAVE_THREADS
+   thread_send_to0 = (int*)lane_session_sym(0, "harness_thread_send_to");
+   if (!thread_send_to0)
+      send0 = NULL;
+#endif
+   if (!send0 || !*send0)
+   {
+      CHECK(0, "session npwait guard: console 0's link globals not found");
+      goto done;
+   }
+
+   *l[0].empty_polls = 1;
+   run_session_iterations(1);
+   *l[0].empty_polls = 0;
+   run_session_iterations(1);
+   CHECK(core_session_netpacket_cothreads_active(),
+         "session npwait guard: did not promote to cothreads");
+
+   /* Linked, so console 0 runs a frame ahead for console 1's wait */
+   *l[0].send_to = 1;
+   run_session_iterations(1);
+   *l[0].send_to = -1;
+   CHECK(core_session_linked(),
+         "session npwait guard: session did not link");
+
+   before      = *l[1].recv_count;
+   prev_to1    = *l[1].wait_timed_out;
+   prev_polls1 = *l[1].wait_polls;
+   msg_queue_clear(queue);
+
+#ifdef HAVE_THREADS
+   /* console 0 is inside its cothread run: the worker thread's send
+    * drops, and console 1's wait runs out inside the iteration */
+   *thread_send_to0  = 1;
+   *l[1].wait_expect = 1;
+   *l[1].wait_cap    = 8;
+   run_session_iterations(1);
+   *l[1].wait_expect = 0;
+   *l[1].wait_cap    = 0;
+#else
+   *l[1].wait_expect = 1;
+   *l[1].wait_cap    = 8;
+   run_session_iterations(1);
+   *l[1].wait_expect = 0;
+   *l[1].wait_cap    = 0;
+   (*send0)(RETRO_NETPACKET_RELIABLE, msg, sizeof(msg), 1);
+#endif
+   CHECK(*l[1].recv_count == before,
+         "session npwait guard: console 1 received a packet sent off-thread");
+   CHECK(   *l[1].wait_timed_out == prev_to1 + 1
+         && *l[1].wait_polls == prev_polls1 + 8
+         && lane_npwait_at_edge(in_run, 2),
+         "session npwait guard: console 1's wait was left inside retro_run"
+         " into the close");
+   run_session_iterations(1);
+   CHECK(core_session_pending() == 0 || *l[1].recv_count == before,
+         "session npwait guard: console 1 received the dropped packet later");
+
+   for (i = 1; i < 600 && core_session_pending(); i++)
+      run_session_iterations(1);
+   runahead_wait_tasks();
+   task_queue_check();
+   CHECK(core_session_pending() == 0,
+         "session npwait guard: off-thread send left the session up");
+   CHECK(i <= 2,
+         "session npwait guard: the close waited past the next iteration");
+   CHECK(!core_session_netpacket_cothreads_active(),
+         "session npwait guard: cothreads still active after close");
+
+   snprintf(want, sizeof(want), msg_hash_to_str(MSG_SESSION_LINK_THREAD),
+         "frontend_overhead_harness");
+   while (msg_queue_extract(queue, &entry))
+      if (!strcmp(entry.msg, want))
+         seen++;
+   CHECK(seen == 1,
+         "session npwait guard: the message naming the core was not shown once");
+
+done:
+   msg_queue_clear(queue);
+   if (started)
+   {
+      msg_queue_deinitialize(queue);
+      runloop_st->msg_queue_size = 0;
+   }
+#ifdef HARNESS_LEAK_CHECK
+   if (core_session_pending() == 0)
+      CHECK(!__lsan_do_recoverable_leak_check(),
+            "session npwait guard: close leaked");
+#endif
+   if (failures == had)
+      printf("[pass] session npwait guard: off-thread send on promoted"
+            " cothread dropped, session closed after %u iterations with"
+            " one message naming the core, no console inside retro_run at"
+            " the close, cothreads torn down cleanly\n", i);
+#endif
+}
+
+#ifdef HARNESS_LINK_RUNS
 /* The link test core's system RAM (link_test_core.c, LT_RAM_*) */
 #define LANE_LINK_RAM_HASH     0x00
 #define LANE_LINK_RAM_ATTACHED 0x08
@@ -15270,19 +16768,17 @@ static void lane_link_queued(const char *const *want, unsigned n,
             seen[i]++;
 }
 
-static struct link_bus_sent lane_link_journal[64];
-
 /* Console from sent to console to in the last iteration: the session
  * starts the journal over each iteration */
 static bool lane_link_sent(unsigned from, unsigned to)
 {
-   size_t n = link_bus_journal(core_session_bus_get(), lane_link_journal,
-         sizeof(lane_link_journal) / sizeof(lane_link_journal[0]));
+   size_t n;
+   const struct link_bus_sent *journal = link_bus_journal_view(
+         core_session_bus_get(), &n);
    size_t i;
-   for (i = 0; i < n && i < sizeof(lane_link_journal)
-         / sizeof(lane_link_journal[0]); i++)
-      if (     lane_link_journal[i].from_console == from
-            && lane_link_journal[i].to_console == to)
+   for (i = 0; i < n; i++)
+      if (     journal[i].from_console == from
+            && journal[i].to_console == to)
          return true;
    return false;
 }
@@ -15325,6 +16821,12 @@ static void lane_link_env(void)
       CHECK(   !core_session_bus_get() && ram
             && !(ram[LANE_LINK_RAM_ATTACHED] & 1),
             "link env: a normal launch got the link");
+#ifdef HAVE_CHEEVOS
+      CHECK(   cheevos_load_calls == 1 && !cheevos_load_was_up
+            && !strcmp(cheevos_load_basename, "a.bin")
+            && (content_get_flags() & CONTENT_ST_FLAG_SESSION_CHEEVOS_PENDING) == 0,
+            "link env: single-console ROM launch did not fire rcheevos_load immediately");
+#endif
       if (failures == had)
          printf("[pass] link env: a normal launch got no link\n");
       return;
@@ -16529,6 +18031,32 @@ static void lane_link_thread(void)
             " the link freed\n", lane_link_thread_text);
 }
 
+/* The reply case's two ports only answer, so nothing is sent and the
+ * bus's save holds still: the ceiling has room for what each owes */
+static void lane_link_reply(void)
+{
+   link_bus_t *bus;
+   unsigned had = failures;
+
+   run_session_iterations(10);
+   bus = core_session_bus_get();
+   if (!bus || !core_session_up())
+   {
+      CHECK(0, "link reply: the consoles not up");
+      return;
+   }
+   core_session_bus_up();
+   CHECK(core_session_bus_ceiling() == link_bus_save_size(bus)
+         + 2 * CORE_SESSION_BUS_ALLOWANCE
+         * (CORE_SESSION_BUS_QUEUED + RETRO_LINK_MAX_PAYLOAD)
+         + 2 * LINK_BUS_ASKED_ROOM,
+         "link reply: the ceiling does not count the reply-only ports");
+   if (failures == had)
+      printf("[pass] link reply: two ports that only answer, the ceiling"
+            " the bus's save, the allowance and room for what each"
+            " owes\n");
+}
+
 /* HARNESS_SESSION=link runs the case HARNESS_LINK names: its consoles'
  * ROMs, a letter each, the test core's options as key and value
  * without "link_test_", and its lanes */
@@ -16585,7 +18113,10 @@ static const struct lane_link_case lane_link_cases[] = {
    { "thread", "ab",
       { "thread", "broken", "bad_frame", "20", "send_0", "broadcast",
         "lookahead_0", "64", NULL },
-      lane_link_thread }
+      lane_link_thread },
+   /* no console sends unprompted */
+   { "reply", "ab", { "send_0", "answer", "reply_only_0", "on", NULL },
+      lane_link_reply }
 };
 #endif
 
@@ -16630,6 +18161,10 @@ int main(int argc, char *argv[])
          && !strcmp(session_env, "savedir");
    bool        session_saveclash = session_mode
          && !strcmp(session_env, "saveclash");
+   bool        session_npwait = session_mode
+         && !strcmp(session_env, "npwait");
+   bool        session_npwait_guard = session_mode
+         && !strcmp(session_env, "npwait_guard");
    bool        session_link  = session_mode
          && !strcmp(session_env, "link");
    const char *core_name     = "harness_core.so";
@@ -16655,16 +18190,27 @@ int main(int argc, char *argv[])
       if (     !session_run && !session_fail && !session_early
             && !session_gpu && !session_guard && !session_nosave
             && !session_shutdown && !session_savedir && !session_saveclash
-            && !session_link)
+            && !session_npwait && !session_npwait_guard && !session_link)
       {
          fprintf(stderr, "HARNESS_SESSION: run, fail, early, gpu, guard,"
-               " nosave, shutdown, savedir, saveclash or link\n");
+               " nosave, shutdown, savedir, saveclash, npwait, npwait_guard"
+               " or link\n");
          return 1;
       }
 #ifndef HARNESS_LINK_RUNS
       if (session_link)
       {
          printf("[skip] link: no sessions in this build\n");
+         return 0;
+      }
+      if (session_npwait)
+      {
+         printf("[skip] session npwait: no cothread link in this build\n");
+         return 0;
+      }
+      if (session_npwait_guard)
+      {
+         printf("[skip] session npwait guard: no cothread link in this build\n");
          return 0;
       }
 #endif
@@ -16822,6 +18368,7 @@ int main(int argc, char *argv[])
       fprintf(cfg, "input_joypad_driver = \"null\"\n");
 #endif
       fprintf(cfg, "menu_driver = \"rgui\"\n");
+      fprintf(cfg, "thumbnails_directory = \"%s/thumbs\"\n", dir);
       fprintf(cfg, "video_threaded = \"false\"\n");
       fprintf(cfg, "video_vsync = \"false\"\n");
       /* Audio stays on so the batch callback is on the measured path;
@@ -16995,7 +18542,7 @@ int main(int argc, char *argv[])
       if (session_fail)
          rarch_argv[rarch_argc++] = rom_path[3];
       else if (   session_run || session_guard || session_shutdown
-               || session_saveclash)
+               || session_saveclash || session_npwait)
          rarch_argv[rarch_argc++] = rom_path[0];
       /* the gpu run's load fails: to the dummy core, not out */
       if (session_gpu)
@@ -17077,6 +18624,7 @@ int main(int argc, char *argv[])
          lane_session_threads();
          lane_session_states();
          lane_session_link();
+         lane_session_cheevos();
          lane_session_states_linked();
          lane_session_features();
          /* after the lanes that read the first cells: it re-packs */
@@ -17098,6 +18646,10 @@ int main(int argc, char *argv[])
          lane_session_rewind_early();
          lane_session_nosave();
       }
+      else if (session_npwait)
+         lane_session_npwait();
+      else if (session_npwait_guard)
+         lane_session_npwait_guard();
    }
    else if (load_poll_env)
       lane_input_poll_sites(load_poll_name[load_poll]);
@@ -17180,6 +18732,8 @@ int main(int argc, char *argv[])
       lane_av_info_keeps_audio();
       lane_av_info_frame_limit();
       lane_hardcore_slow_fast_forward();
+      lane_single_cheevos_hardcore();
+      lane_cheevos_hash_lend();
    }
 
    /* the instance lane has unloaded the core */

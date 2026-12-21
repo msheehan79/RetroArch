@@ -35,6 +35,14 @@ OBJS := $(call sample_objs,$(SOURCES_C:.c=.o))
 
 all: $(TARGET)
 
+ifeq ($(shell uname -s),Linux)
+audio_transfer_ac3_test.o: CFLAGS += -DRAC3_TEST_ALLOCS
+$(TARGET): LDFLAGS += -Wl,--wrap=malloc
+endif
+
+audio_transfer_ac3_test.o: ../ac3/ecpl_fixture.h
+$(call sample_objs,$(LIBRETRO_COMM_DIR)/formats/ac3/rac3_decode.o) $(call sample_objs,$(LIBRETRO_COMM_DIR)/formats/audio_transfer.o) mp4_test$(EXE): $(LIBRETRO_COMM_DIR)/formats/ac3/rac3_output.h
+
 %.o: %.c
 	$(CC) $(INCDIRS) $(CFLAGS) $(flags) -c -o$@ $<
 

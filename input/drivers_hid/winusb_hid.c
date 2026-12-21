@@ -62,6 +62,8 @@
 #include "../input_defines.h"
 #include "../../tasks/tasks_internal.h"
 #include "../input_driver.h"
+#include "../include/input_pad_view.h"
+#include "usb_hid_state.h"
 #include "../../verbosity.h"
 
 /* winusb.h's, declared here: older SDKs do not have it */
@@ -271,6 +273,7 @@ typedef struct winusb_device
    bool out_busy;
    bool out_failed;     /* a write refused, said once */
    bool out_waiting;
+   uint8_t out_active;  /* Windows owns this slot while out_busy */
    uint8_t out[2][WINUSB_OUT_MAX];
    ULONG out_n[2];      /* each one's length, as it goes on WinUSB */
    sthread_t *reader;
@@ -879,24 +882,7 @@ static int16_t winusb_generic_scale(LONG v, LONG min, LONG max)
    return (int16_t)((((int64_t)(v - min) * 65534) / range) - 32767);
 }
 
-static void winusb_hidclass_write(winusb_device_t *dev,
-      const uint8_t *s, size_t len);
-
-/* The motors as the core last asked, in the adapter's output report:
- * at a poll, as every pad's rumble goes. */
-static void winusb_generic_send_rumble(winusb_generic_t *gen)
-{
-   uint8_t r[WINUSB_OUT_MAX];
-   winusb_device_t *dev = gen->dev;
-
-   gen->motors_due      = false;
-   if (     dev->out_len <= sizeof(r)
-         && hid_sjoy_output_report(&gen->out, gen->pp, r, dev->out_len,
-               gen->motors[0], gen->motors[1],
-               winusb_hidclass_api.SetUsageValue,
-               winusb_hidclass_api.SetUsageValueArray))
-      winusb_hidclass_write(dev, r, dev->out_len);
-}
+static void winusb_generic_send_rumble(winusb_generic_t *gen);
 
 /* One report into the pad's state; a report that does not carry a
  * value - a device that splits its state across report IDs - leaves
@@ -1830,18 +1816,19 @@ static bool winusb_hidclass_in_flight(winusb_device_t *dev)
 
 static void winusb_hidclass_start_write(winusb_device_t *dev)
 {
+   unsigned slot = dev->out_active;
    if (     (dev->hidclass
-               ? winusb_hidclass_api.Write(dev->file, dev->out[0],
+               ? winusb_hidclass_api.Write(dev->file, dev->out[slot],
                   dev->out_len, NULL, &dev->out_ov)
-               : winusb_api.WritePipe(dev->usb, dev->ep_out, dev->out[0],
-                  dev->out_n[0], NULL, &dev->out_ov))
+               : winusb_api.WritePipe(dev->usb, dev->ep_out, dev->out[slot],
+                  dev->out_n[slot], NULL, &dev->out_ov))
          || GetLastError() == ERROR_IO_PENDING)
       dev->out_busy = true;
    else if (!dev->out_failed)
    {
       dev->out_failed = true;
       RARCH_DBG("%s \"%s\": output report 0x%02x refused (error %lu).\n",
-            dev->tag, dev->name, dev->out[0][0],
+            dev->tag, dev->name, dev->out[slot][0],
             (unsigned long)GetLastError());
    }
 }
@@ -1850,15 +1837,52 @@ static void winusb_hidclass_flush(winusb_device_t *dev)
 {
    if (winusb_hidclass_in_flight(dev))
       return;
-   memmove(dev->out[0], dev->out[1], dev->out_len);
-   dev->out_n[0]    = dev->out_n[1];
+   dev->out_active ^= 1;
    dev->out_waiting = false;
    winusb_hidclass_start_write(dev);
+}
+
+static void winusb_hidclass_submit(winusb_device_t *dev,
+      unsigned slot, ULONG len)
+{
+   dev->out_n[slot] = len;
+   dev->out_waiting = slot != dev->out_active;
+   if (!dev->out_waiting)
+      winusb_hidclass_start_write(dev);
+}
+
+/* The motors as the core last asked, in the adapter's output report.
+ * The parser can fail after clearing its destination. Only when both
+ * slots are occupied must it build the replacement elsewhere. */
+static void winusb_generic_send_rumble(winusb_generic_t *gen)
+{
+   winusb_device_t *dev = gen->dev;
+   uint8_t replacement[WINUSB_OUT_MAX];
+   uint8_t *report;
+   unsigned slot;
+   bool busy;
+
+   gen->motors_due = false;
+   if (dev->out_len > WINUSB_OUT_MAX)
+      return;
+   busy   = winusb_hidclass_in_flight(dev);
+   slot   = dev->out_active ^ (busy ? 1 : 0);
+   report = busy && dev->out_waiting ? replacement : dev->out[slot];
+   if (!hid_sjoy_output_report(&gen->out, gen->pp, report, dev->out_len,
+            gen->motors[0], gen->motors[1],
+            winusb_hidclass_api.SetUsageValue,
+            winusb_hidclass_api.SetUsageValueArray))
+      return;
+   if (report == replacement)
+      memcpy(dev->out[slot], replacement, dev->out_len);
+   winusb_hidclass_submit(dev, slot, dev->out_len);
 }
 
 static void winusb_hidclass_write(winusb_device_t *dev,
       const uint8_t *s, size_t len)
 {
+   unsigned slot;
+
    /* longer than the device's reports only by noughts - a handler's
     * fixed-size buffer - it goes at the device's length */
    while (len > dev->out_len && !s[len - 1])
@@ -1873,19 +1897,11 @@ static void winusb_hidclass_write(winusb_device_t *dev,
       }
       return;
    }
-   if (winusb_hidclass_in_flight(dev))
-   {
-      memcpy(dev->out[1], s, len);
-      memset(dev->out[1] + len, 0, dev->out_len - len);
-      dev->out_n[1]    = (ULONG)len;
-      dev->out_waiting = true;
-      return;
-   }
-   memcpy(dev->out[0], s, len);
-   memset(dev->out[0] + len, 0, dev->out_len - len);
-   dev->out_n[0]    = (ULONG)len;
-   dev->out_waiting = false;
-   winusb_hidclass_start_write(dev);
+   slot = dev->out_active ^ (winusb_hidclass_in_flight(dev) ? 1 : 0);
+   memcpy(dev->out[slot], s, len);
+   if (dev->hidclass && len < dev->out_len)
+      memset(dev->out[slot] + len, 0, dev->out_len - len);
+   winusb_hidclass_submit(dev, slot, (ULONG)len);
 }
 
 /* An Xbox pad's gamepad in Windows.Gaming.Input: looked for while it
@@ -1997,32 +2013,15 @@ static void winusb_hid_joypad_get_buttons(void *data, unsigned port,
 static int16_t winusb_hid_joypad_button(void *data,
       unsigned port, uint16_t joykey)
 {
+   const input_pad_view_t *view;
    input_bits_t buttons;
-   unsigned hat_dir;
 
-   if (port >= MAX_USERS)
+   if (port >= MAX_USERS || (joykey >= 256 && !GET_HAT_DIR(joykey)))
       return 0;
-   /* the hat of a pad read from its layout; handlers give theirs as
-    * the RetroPad's D-pad */
-   if ((hat_dir = GET_HAT_DIR(joykey)))
-   {
-      winusb_hid_t *hid = (winusb_hid_t*)data;
-      const input_pad_view_t *view;
-      if (     !hid || GET_HAT(joykey) != 0
-            || !(view = pad_connection_view(&hid->slots[port])))
-         return 0;
-      switch (hat_dir)
-      {
-         case HAT_UP_MASK:    return (view->hats & 1) != 0;
-         case HAT_DOWN_MASK:  return (view->hats & 2) != 0;
-         case HAT_LEFT_MASK:  return (view->hats & 4) != 0;
-         case HAT_RIGHT_MASK: return (view->hats & 8) != 0;
-      }
-      return 0;
-   }
-   /* every one get_buttons() says: a home button's menu toggle is
-    * past the first 32 */
-   if (joykey >= 256)
+   view = winusb_hid_joypad_view(data, port);
+   if (view)
+      return input_pad_view_button(view, joykey);
+   if (GET_HAT_DIR(joykey))
       return 0;
    winusb_hid_joypad_get_buttons(data, port, &buttons);
    return BIT256_GET(buttons, joykey) != 0;
@@ -2035,23 +2034,7 @@ static int16_t winusb_hid_joypad_axis(void *data,
 
    if (!hid || port >= MAX_USERS)
       return 0;
-   /* the sticks, then what a handler has past them: a DualShock 3's
-    * pressures */
-   if (AXIS_NEG_GET(joyaxis) < 16)
-   {
-      int16_t val = pad_connection_get_axis(&hid->slots[port],
-            port, AXIS_NEG_GET(joyaxis));
-      if (val < 0)
-         return val;
-   }
-   else if (AXIS_POS_GET(joyaxis) < 16)
-   {
-      int16_t val = pad_connection_get_axis(&hid->slots[port],
-            port, AXIS_POS_GET(joyaxis));
-      if (val > 0)
-         return val;
-   }
-   return 0;
+   return usb_hid_bound_axis(&hid->slots[port], port, joyaxis);
 }
 
 static int16_t winusb_hid_joypad_state(
@@ -2061,21 +2044,16 @@ static int16_t winusb_hid_joypad_state(
       const uint32_t *joyaxes,
       unsigned port)
 {
-   unsigned i;
-   int16_t ret       = 0;
-   uint16_t port_idx = joypad_info->joy_idx;
+   winusb_hid_t *hid = (winusb_hid_t*)data;
+   unsigned idx = joypad_info->joy_idx;
+   const input_pad_view_t *view;
 
-   for (i = 0; i < RARCH_FIRST_CUSTOM_BIND; i++)
-   {
-      if (     joykeys[i] != NO_BTN
-            && winusb_hid_joypad_button(data, port_idx, joykeys[i]))
-         ret |= (1 << i);
-      else if (joyaxes[i] != AXIS_NONE
-            && ((float)abs(winusb_hid_joypad_axis(data, port_idx, joyaxes[i]))
-               / 0x8000) > joypad_info->axis_threshold)
-         ret |= (1 << i);
-   }
-   return ret;
+   if (!hid || idx >= MAX_USERS)
+      return 0;
+   view = pad_connection_view(&hid->slots[idx]);
+   if (view)
+      return input_pad_view_state(view, joypad_info, joykeys, joyaxes);
+   return usb_hid_bound_state(&hid->slots[idx], joypad_info, joykeys, joyaxes);
 }
 
 static bool winusb_hid_joypad_rumble(void *data, unsigned pad,

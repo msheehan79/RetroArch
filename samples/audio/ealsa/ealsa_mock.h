@@ -16,6 +16,7 @@
 typedef struct
 {
    unsigned rate_min, rate_max;
+   unsigned max_write_frames; /* zero accepts all available frames */
    unsigned channels_min, channels_max;
    int      allow_float;             /* the device takes FLOAT_LE */
    int      allow_s16;
@@ -32,8 +33,11 @@ typedef struct
 
 void ealsa_mock_reset(ealsa_mock_caps_t *caps);   /* NULL: a cooperative card */
 void ealsa_mock_drain(size_t frames);             /* the device plays this much */
-void ealsa_mock_inject_xrun(void);
+void ealsa_mock_inject_xruns(unsigned count, size_t after_frames);
+void ealsa_mock_fail_next_prepare(void);
+void ealsa_mock_inject_poll(int events_or_error, unsigned count);
 void ealsa_mock_freeze(int on);        /* the device takes nothing and never signals */
+void ealsa_mock_interrupt_writes(unsigned n);
 void ealsa_mock_inject_eintr(unsigned n);  /* the next n polls are cut short by a signal */
 unsigned ealsa_mock_polls(void);                /* the next write returns EPIPE */
 size_t ealsa_mock_queued(void);

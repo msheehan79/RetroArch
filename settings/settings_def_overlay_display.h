@@ -30,12 +30,17 @@ S_UINT_EX(input_overlay_show_inputs_port, INPUT_OVERLAY_SHOW_INPUTS_PORT,
       "input_overlay_show_inputs_port",
       DEFAULT_OVERLAY_SHOW_INPUTS_PORT, SD_FLAG_NONE, SDESC_RANGE_MINMAX, 0, 0, MAX_USERS-1, 1, 0, setting_action_ok_uint, setting_get_string_representation_uint_input_overlay_show_inputs_port, NULL, NULL, NULL, NULL, 0,
       "Show Inputs From Port",
-      "Select the port to monitor for input to display when 'Show Inputs on Overlay' is set to 'Touched'.")
+      "Select the port of the input device to monitor when 'Show Inputs on Overlay' is set to 'Physical (Controller)'.")
 S_BOOL_CH(input_overlay_show_mouse_cursor, INPUT_OVERLAY_SHOW_MOUSE_CURSOR,
       "input_overlay_show_mouse_cursor",
       DEFAULT_OVERLAY_SHOW_MOUSE_CURSOR, SD_FLAG_NONE, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, 0, overlay_show_mouse_cursor_change_handler,
       "Show Mouse Cursor With Overlay",
       "Show the mouse cursor when using an on-screen overlay.")
+S_BOOL_CH(input_overlay_allow_animated_images, INPUT_OVERLAY_ALLOW_ANIMATED_IMAGES,
+      "input_overlay_allow_animated_images",
+      DEFAULT_OVERLAY_ALLOW_ANIMATED_IMAGES, SD_FLAG_NONE, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, 0, overlay_enable_toggle_change_handler,
+      "Animated Overlay Images",
+      "Play animated overlay images. When off, each shows its first frame.")
 S_BOOL_CH(input_overlay_auto_rotate, INPUT_OVERLAY_AUTO_ROTATE,
       "input_overlay_auto_rotate",
       DEFAULT_OVERLAY_AUTO_ROTATE, SD_FLAG_NONE, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, 0, overlay_enable_toggle_change_handler,

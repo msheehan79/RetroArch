@@ -46,10 +46,14 @@
 #include <retro_miscellaneous.h>
 
 #include "../../../configuration.h"
+#include "../../../input/input_driver.h"
 #include "../../../version.h"
 #include "../../../ui/ui_companion_driver.h"
 #include "../../../ui/companion/companion_core.h"
+#include "../../../ui/companion/companion_cheats.h"
 #include "../../../runloop.h"
+#include "../../../paths.h"
+#include "../../../cheat_manager.h"
 #include "../../../core_option_manager.h"
 #include <file/file_path.h>
 extern runloop_state_t test_runloop;
@@ -147,6 +151,9 @@ struct wimp_peek { companion_core_t *core; void *controller; };
 
 /* The controller's dock methods this harness drives, declared as an
  * informal category so the calls compile against the private class. */
+extern void companion_cheats_test_seed(void);
+extern bool companion_test_core_loaded;
+
 @interface NSObject (RACompanionDockTesting)
 - (int)paneViews:(int)pane into:(NSView**)views max:(int)max;
 - (void)dockMouseDown:(NSPoint)pt clicks:(NSInteger)clicks;
@@ -157,6 +164,13 @@ struct wimp_peek { companion_core_t *core; void *controller; };
 - (void)floatDragEnd:(int)pane;
 - (void)showClosedDock:(id)sender;
 - (void)menuNeedsUpdate:(NSMenu*)menu;
+- (BOOL)chtMoveFrom:(NSInteger)from to:(NSInteger)to;
+- (void)chtEditorBuild;
+- (void)controlTextDidChange:(NSNotification*)note;
+- (void)chtSearchToggle:(id)sender;
+- (void)chtSearchAdd:(id)sender;
+- (void)chtMatchesChosen:(id)sender;
+- (BOOL)chtManage:(enum companion_cheats_action)what with:(const char*)arg;
 @end
 
 /* The first view of dock pane @pane (companion_dock_id), through the
@@ -240,6 +254,40 @@ extern void companion_test_setup_fixtures(char *root, size_t len);
 extern void companion_test_teardown_fixtures(const char *root);
 
 #include <signal.h>
+/* A form's control by its action and tag; how many have the action
+ * (by name: GNUstep's typed selectors need not be the same pointer) */
+static id form_find(NSView *body, SEL action, NSInteger tag)
+{
+   NSArray *views = [body subviews];
+   NSUInteger i;
+   for (i = 0; i < [views count]; i++)
+   {
+      id v = [views objectAtIndex:i];
+      if (     [v respondsToSelector:@selector(action)] && [v action]
+            && [NSStringFromSelector([v action]) isEqualToString:
+               NSStringFromSelector(action)]
+            && [v tag] == tag)
+         return v;
+   }
+   return nil;
+}
+
+static int form_count(NSView *body, SEL action)
+{
+   NSArray *views = [body subviews];
+   NSUInteger i;
+   int n = 0;
+   for (i = 0; i < [views count]; i++)
+   {
+      id v = [views objectAtIndex:i];
+      if (     [v respondsToSelector:@selector(action)] && [v action]
+            && [NSStringFromSelector([v action]) isEqualToString:
+               NSStringFromSelector(action)])
+         n++;
+   }
+   return n;
+}
+
 static void on_alarm(int sig) { (void)sig; printf("FAIL: harness timed out (hang)\n"); fflush(stdout); _exit(3); }
 
 /* A fault (SIGTRAP is what a libdispatch or runtime assertion raises on
@@ -334,7 +382,8 @@ int main(int argc, char **argv)
    }
 
    /* The toggle hotkey's window cycle (companion_core_cycle_*): main,
-    * Core Options, Shader Parameters (no Controls window here), main.
+    * Core Options, Shader Parameters (Controls only with a core
+    * running, and none is here), main.
     * Each step shows the next window before the last goes out. */
    {
       NSWindow *opts, *shp;
@@ -373,6 +422,62 @@ int main(int argc, char **argv)
       [ctrl performSelector:@selector(settingResetToDefault:) withObject:nil];
       CHECK(!test_settings.bools.desktop_menu_toggle_cycle, "Reset to Default resets the row");
       [[ctrl valueForKey:@"setWindow"] orderOut:nil];
+   }
+
+   /* Controls: the rows of the pad, Default, Clear, a button pressed to
+    * set one (through the iterate), then the settings page */
+   {
+      extern uint32_t stub_held;
+      rarch_system_info_t *sys = &runloop_state_get_ptr()->system;
+      NSTableView *ct;
+      NSTableColumn *vc;
+      NSWindow *cw;
+      NSString *before, *after;
+      unsigned k;
+      for (k = 0; k < RARCH_CUSTOM_BIND_LIST_END; k++)
+         input_config_set_remap_id(0, k, RARCH_UNMAPPED);
+      test_settings.uints.input_libretro_device[0] = RETRO_DEVICE_JOYPAD;
+      test_settings.uints.input_remap_ports[0]     = 0;
+      memset(sys->input_desc_btn, 0, sizeof(sys->input_desc_btn));
+      sys->input_desc_btn[0][RETRO_DEVICE_ID_JOYPAD_B] = "Jump";
+      sys->input_desc_btn[0][RETRO_DEVICE_ID_JOYPAD_A] = "Shoot";
+      [ctrl performSelector:@selector(showControls:) withObject:nil];
+      pump(data, 100);
+      cw = [ctrl valueForKey:@"ctlWindow"];
+      ct = [ctrl valueForKey:@"ctlTable"];
+      vc = [ct tableColumnWithIdentifier:@"cval"];
+      CHECK(cw && [cw isVisible] && ct && [ct numberOfRows] == 2,
+            "Controls: a row for each of the 2 inputs (%ld)", (long)[ct numberOfRows]);
+      [ct selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+      before = [[ct dataSource] tableView:ct objectValueForTableColumn:vc row:0];
+      [ctrl performSelector:@selector(ctlDefault:) withObject:nil];
+      after  = [[ct dataSource] tableView:ct objectValueForTableColumn:vc row:0];
+      CHECK(![before isEqualToString:after] && [after hasPrefix:@"Btn"],
+            "Controls: Default maps the pad's input (%s -> %s)",
+            [before UTF8String], [after UTF8String]);
+      [ctrl performSelector:@selector(ctlClear:) withObject:nil];
+      after  = [[ct dataSource] tableView:ct objectValueForTableColumn:vc row:0];
+      CHECK([before isEqualToString:after], "Controls: Clear unmaps it (%s)", [after UTF8String]);
+      stub_held = 0;
+      [ctrl performSelector:@selector(ctlDetect:) withObject:nil];
+      after  = [[ct dataSource] tableView:ct objectValueForTableColumn:vc row:0];
+      CHECK(![before isEqualToString:after], "Controls: Detect waits for a button (%s)",
+            [after UTF8String]);
+      pump(data, 20);
+      stub_held = 1u << RETRO_DEVICE_ID_JOYPAD_Y;
+      pump(data, 20);
+      stub_held = 0;
+      pump(data, 20);
+      CHECK(test_settings.uints.input_remap_ids[0][RETRO_DEVICE_ID_JOYPAD_Y]
+               == RETRO_DEVICE_ID_JOYPAD_B,
+            "Controls: the button pressed and let go gives the input");
+      [ctrl performSelector:@selector(ctlPageToggle:) withObject:nil];
+      CHECK([ct numberOfRows] > 0
+            && [[[ct dataSource] tableView:ct objectValueForTableColumn:vc row:0] length] == 0,
+            "Controls: the settings page lists a group, then its settings (%ld rows)",
+            (long)[ct numberOfRows]);
+      [ctrl performSelector:@selector(ctlPageToggle:) withObject:nil];
+      [cw orderOut:nil];
    }
 
    /* Playlist lands through iterate */
@@ -693,11 +798,15 @@ int main(int argc, char **argv)
    /* --- Core Options and Shader Parameters windows --- */
    {
       static struct retro_core_option_v2_definition defs[3];
+      static struct retro_core_option_v2_category cats[2];
       struct retro_core_options_v2 v2;
       char cfg[600];
-      NSTableView *ot, *st;
+      NSView *ob, *sb;
       NSWindow *ow, *sw;
-      id ds;
+      NSPopUpButton *p;
+      NSButton *b;
+      NSTextField *t;
+      NSSlider *s;
       extern int stub_calls_shader_apply;
       memset(defs, 0, sizeof(defs));
       defs[0].key = "test_speed"; defs[0].desc = "Speed";
@@ -707,54 +816,251 @@ int main(int argc, char **argv)
       defs[1].key = "test_color"; defs[1].desc = "Colour";
       defs[1].values[0].value = "rgb"; defs[1].values[1].value = "mono";
       defs[1].default_value = "rgb";
-      v2.categories = NULL; v2.definitions = defs;
+      defs[1].category_key = "video";
+      memset(cats, 0, sizeof(cats));
+      cats[0].key = "video"; cats[0].desc = "Video";
+      v2.categories = cats; v2.definitions = defs;
       snprintf(cfg, sizeof(cfg), "%s/core.opt", root);
-      test_runloop.core_options = core_option_manager_new(cfg, NULL, &v2, false);
+      test_runloop.core_options = core_option_manager_new(cfg, NULL, &v2, true);
 
       [ctrl performSelector:NSSelectorFromString(@"showCoreOptions:") withObject:nil];
       pump(data, 200);
       ow = [ctrl valueForKey:@"optsWindow"];
-      ot = [ctrl valueForKey:@"optsTable"];
-      CHECK(ow && [ow isVisible] && ot, "Core Options window shown");
-      CHECK([ot numberOfRows] == 2, "2 options listed (%ld)", (long)[ot numberOfRows]);
-      ds = [ot dataSource];
+      ob = [ctrl valueForKey:@"optsBody"];
+      CHECK(ow && [ow isVisible] && ob, "Core Options window shown");
+      /* a category starts closed, as Qt's and Win32's; its button opens it */
+      CHECK(form_count(ob, @selector(optionChosen:)) == 1
+            && form_count(ob, @selector(optionCategory:)) == 1,
+            "the category's options not laid out while it is closed (%d)",
+            form_count(ob, @selector(optionChosen:)));
       {
-         id v = [ds tableView:ot objectValueForTableColumn:[ot tableColumnWithIdentifier:@"val"] row:0];
-         CHECK([[v description] isEqualToString:@"Fast"], "value shows the default label (got %s)", [[v description] UTF8String]);
+         NSArray *views = [ob subviews];
+         NSUInteger i;
+         for (i = 0; i < [views count]; i++)
+         {
+            id v = [views objectAtIndex:i];
+            if (     [v respondsToSelector:@selector(action)] && [v action]
+                  && [NSStringFromSelector([v action]) isEqualToString:@"optionCategory:"])
+            {
+               [v setState:NSOnState];
+               [ctrl performSelector:@selector(optionCategory:) withObject:v];
+            }
+         }
       }
-      [ot selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
-      [ctrl performSelector:NSSelectorFromString(@"optionCycle:") withObject:nil];
+      pump(data, 50);
+      CHECK(form_count(ob, @selector(optionChosen:)) == 2,
+            "opening the category lays out its option (%d)",
+            form_count(ob, @selector(optionChosen:)));
+      p = form_find(ob, @selector(optionChosen:), 0);
+      CHECK(p && [[p titleOfSelectedItem] isEqualToString:@"Fast"],
+            "the drop-down shows the default (got %s)", p ? [[p titleOfSelectedItem] UTF8String] : "none");
+      if (p)
       {
-         id v = [ds tableView:ot objectValueForTableColumn:[ot tableColumnWithIdentifier:@"val"] row:0];
-         CHECK([[v description] isEqualToString:@"Slow"], "double-click cycles the value (got %s)", [[v description] UTF8String]);
+         [p selectItemAtIndex:0];
+         [ctrl performSelector:@selector(optionChosen:) withObject:p];
       }
-      [ctrl performSelector:NSSelectorFromString(@"optionReset:") withObject:nil];
-      CHECK(companion_core_option_current(peek->core, 0) == 1, "Reset restores the default");
+      CHECK(companion_core_option_current(peek->core, 0) == 0, "choosing a value sets the option");
+      b = form_find(ob, @selector(optionResetRow:), 0);
+      if (b)
+         [ctrl performSelector:@selector(optionResetRow:) withObject:b];
+      CHECK(companion_core_option_current(peek->core, 0) == 1
+            && [p indexOfSelectedItem] == 1, "Reset puts the default back, in place");
       [ow orderOut:nil];
 
       [ctrl performSelector:NSSelectorFromString(@"showShaderParams:") withObject:nil];
       pump(data, 200);
       sw = [ctrl valueForKey:@"shpWindow"];
-      st = [ctrl valueForKey:@"shpTable"];
-      CHECK(sw && [sw isVisible] && st, "Shader Parameters window shown");
-      CHECK([st numberOfRows] == 2, "2 parameters listed (%ld)", (long)[st numberOfRows]);
-      ds = [st dataSource];
+      sb = [ctrl valueForKey:@"shpBody"];
+      CHECK(sw && [sw isVisible] && sb, "Shader Parameters window shown");
+      CHECK(form_count(sb, @selector(shpParamSlid:)) + form_count(sb, @selector(shpParamCheck:)) == 2,
+            "a control for each of the 2 parameters");
+      CHECK(form_count(sb, @selector(shpPassChosen:)) == 6,
+            "a filter and a scale for each of the 3 passes (%d)",
+            form_count(sb, @selector(shpPassChosen:)));
+      p = form_find(sb, @selector(shpPassChosen:), 30000);
+      if (p)
       {
-         id v = [ds tableView:st objectValueForTableColumn:[st tableColumnWithIdentifier:@"range"] row:0];
-         CHECK([[v description] isEqualToString:@"0 .. 1 (step 0.05)"], "range column (got %s)", [[v description] UTF8String]);
+         companion_shader_pass_t pass;
+         [p selectItemAtIndex:1];
+         [ctrl performSelector:@selector(shpPassChosen:) withObject:p];
+         CHECK(companion_core_shader_pass(peek->core, 0, &pass) && pass.filter == 1,
+               "the filter drop-down sets the pass's filter");
       }
-      /* edit the Value cell as the table would */
-      [ds tableView:st setObjectValue:@"0.75" forTableColumn:[st tableColumnWithIdentifier:@"pval"] row:0];
-      CHECK(companion_core_shader_param_current(peek->core, 0) == 0.75f, "editing the cell sets the parameter");
+      t = form_find(sb, @selector(shpParamTyped:), 1002);
+      CHECK(t != nil, "a value field for the first");
+      if (t)
+      {
+         [t setStringValue:@"0.75"];
+         [ctrl performSelector:@selector(shpParamTyped:) withObject:t];
+      }
+      CHECK(companion_core_shader_param_current(peek->core, 0) == 0.75f, "a typed value sets the parameter");
       {
          int before = stub_calls_shader_apply;
          [ctrl performSelector:NSSelectorFromString(@"shaderApply:") withObject:nil];
          CHECK(stub_calls_shader_apply == before + 1, "Apply fires the shader-apply command");
       }
-      [st selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
-      [ctrl performSelector:NSSelectorFromString(@"shaderReset:") withObject:nil];
-      CHECK(companion_core_shader_param_current(peek->core, 0) == 0.5f, "Reset restores the initial value");
+      b = form_find(sb, @selector(shpParamReset:), 1001);
+      if (b)
+         [ctrl performSelector:@selector(shpParamReset:) withObject:b];
+      CHECK(companion_core_shader_param_current(peek->core, 0) == 0.5f
+            && t && [[t stringValue] isEqualToString:@"0.50"],
+            "Reset restores the initial value (%s)", t ? [[t stringValue] UTF8String] : "");
+      s = form_find(sb, @selector(shpParamSlid:), 1000);
+      if (s)
+      {
+         [s setIntValue:COMPANION_SHADER_SLIDER_MAX];
+         [ctrl performSelector:@selector(shpParamSlid:) withObject:s];
+      }
+      CHECK(companion_core_shader_param_current(peek->core, 0) == 1.0f
+            && t && [[t stringValue] isEqualToString:@"1.00"],
+            "the slider sets the value and its field");
+      {
+         /* the shared title, and Reset Pass from the pass's menu */
+         char title[PATH_MAX_LENGTH];
+         NSMenu *m = nil;
+         NSArray *views = [sb subviews];
+         NSUInteger i;
+         for (i = 0; i < [views count] && !m; i++)
+            if ([[views objectAtIndex:i] isKindOfClass:[NSBox class]])
+               m = [[views objectAtIndex:i] menu];
+         companion_core_shader_title(peek->core, title, sizeof(title));
+         CHECK([[sw title] isEqualToString:BOXSTRING(title)],
+               "the window has the shared title (%s)", [[sw title] UTF8String]);
+         CHECK(m && [m numberOfItems] == 2, "Reset Pass and Reset All Passes on a pass");
+         companion_core_shader_param_set(peek->core, 0, 0.25f);
+         if (m)
+            [ctrl performSelector:@selector(shaderResetPass:) withObject:[m itemAtIndex:0]];
+         CHECK(companion_core_shader_param_current(peek->core, 0) == 0.5f,
+               "Reset Pass restores the pass");
+      }
+      /* the menu changed the shader while the window is up: it follows */
+      [sw setTitle:@""];
+      ui_companion_wimp_cocoa.event_command(data, CMD_EVENT_SHADER_PRESET_LOADED);
+      pump(data, 20);
+      CHECK([[sw title] length] > 0, "a shader loaded elsewhere refreshes the window");
       [sw orderOut:nil];
+
+      /* The Cheats window: a table of the cheats, the switch in front of a
+       * row, the filter, the order, a cheat's menu, its fields, the
+       * search page. A build without cheats has no such window. */
+      if (companion_cheats_available())
+      {
+         NSWindow *cw, *ed;
+         NSTableView *ct, *mt;
+         NSTextField *cf;
+         NSMenuItem *mi;
+         NSUInteger fields_before, fields_after;
+         NSString *other;
+         FILE *f;
+         id cds;
+         companion_cheats_row_t r;
+         companion_cheats_status_t st;
+         companion_cheats_test_seed();
+         path_set(RARCH_PATH_CORE, "test_core");
+         companion_test_core_loaded = true;
+         [ctrl performSelector:NSSelectorFromString(@"showCheats:") withObject:nil];
+         pump(data, 200);
+         cw = [ctrl valueForKey:@"chtWindow"];
+         ct = [ctrl valueForKey:@"chtTable"];
+         cf = [ctrl valueForKey:@"chtFilter"];
+         CHECK(cw && [cw isVisible] && ct, "Cheats window shown");
+         CHECK([ct numberOfRows] == 3, "3 cheats listed (%ld)", (long)[ct numberOfRows]);
+         cds = [ct dataSource];
+         CHECK([[cds tableView:ct objectValueForTableColumn:[ct tableColumnWithIdentifier:@"desc"] row:1]
+               isEqual:@"Beta"], "description column");
+         CHECK([[cds tableView:ct objectValueForTableColumn:[ct tableColumnWithIdentifier:@"addr"] row:1]
+               isEqual:@"0x101"], "address column");
+         CHECK([[[ctrl valueForKey:@"chtFile"] stringValue] hasSuffix:@"Test Game.cht"],
+               "Current cheat: %s", [[[ctrl valueForKey:@"chtFile"] stringValue] UTF8String]);
+         /* the switch */
+         [cds tableView:ct setObjectValue:[NSNumber numberWithBool:YES]
+            forTableColumn:[ct tableColumnWithIdentifier:@"on"] row:0];
+         CHECK(companion_cheats_row(0, &r) && r.enabled, "the switch turns the cheat on");
+         CHECK([[cds tableView:ct objectValueForTableColumn:[ct tableColumnWithIdentifier:@"on"] row:0]
+               boolValue], "and the row shows it");
+         /* the filter */
+         [cf setStringValue:@"mm"];
+         [ctrl controlTextDidChange:[NSNotification
+            notificationWithName:NSControlTextDidChangeNotification object:cf]];
+         CHECK([ct numberOfRows] == 1 && [[cds tableView:ct objectValueForTableColumn:
+               [ct tableColumnWithIdentifier:@"desc"] row:0] isEqual:@"Gamma"],
+               "the filter keeps Gamma (%ld rows)", (long)[ct numberOfRows]);
+         [cf setStringValue:@""];
+         [ctrl controlTextDidChange:[NSNotification
+            notificationWithName:NSControlTextDidChangeNotification object:cf]];
+         CHECK([ct numberOfRows] == 3, "and clearing it brings them back");
+         /* the order */
+         CHECK([ctrl chtMoveFrom:0 to:2] && companion_cheats_row(2, &r) && !strcmp(r.desc, "Alpha")
+               && companion_cheats_row(0, &r) && !strcmp(r.desc, "Beta"),
+               "a cheat moves (Beta, Gamma, Alpha)");
+         CHECK([ct selectedRow] == 2, "and stays selected");
+         /* a cheat's menu: copy after, then remove the copy */
+         mi = [[[NSMenuItem alloc] initWithTitle:@"" action:NULL keyEquivalent:@""] autorelease];
+         [ct selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+         [mi setTag:COMPANION_CHEATS_COPY_AFTER];
+         [ctrl performSelector:NSSelectorFromString(@"chtRowChosen:") withObject:mi];
+         companion_cheats_status(&st);
+         CHECK(st.rows == 4 && companion_cheats_row(1, &r) && !strcmp(r.desc, "Beta"),
+               "Copy this cheat after (%lu cheats)", (unsigned long)st.rows);
+         [mi setTag:COMPANION_CHEATS_REMOVE];
+         [ct selectRowIndexes:[NSIndexSet indexSetWithIndex:1] byExtendingSelection:NO];
+         [ctrl performSelector:NSSelectorFromString(@"chtRowChosen:") withObject:mi];
+         companion_cheats_status(&st);
+         CHECK(st.rows == 3 && [ct numberOfRows] == 3, "Remove this cheat");
+         /* the fields: a handler change changes which apply */
+         [ct selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+         [ctrl performSelector:NSSelectorFromString(@"chtEditCheat:") withObject:nil];
+         ed = [ctrl valueForKey:@"chtEditor"];
+         CHECK(ed && [ed isVisible], "Edit opens the fields");
+         fields_before = [[[ed contentView] subviews] count];
+         companion_cheats_field_set_value(0, COMPANION_CHEAT_HANDLER, 0 /* the emulator handler */);
+         [ctrl chtEditorBuild];
+         fields_after = [[[ed contentView] subviews] count];
+         CHECK(fields_after < fields_before,
+               "the Emulator handler has fewer fields (%lu to %lu)",
+               (unsigned long)fields_before, (unsigned long)fields_after);
+         [ed orderOut:nil];
+         /* a change made elsewhere: the window follows */
+         cheat_manager_toggle_index(false, false, 1);
+         companion_core_iterate(peek->core, 1000);
+         CHECK([[cds tableView:ct objectValueForTableColumn:[ct tableColumnWithIdentifier:@"on"] row:1]
+               boolValue], "a toggle elsewhere shows");
+         /* a file loaded: the current cheat follows */
+         other = [NSTemporaryDirectory() stringByAppendingPathComponent:@"Other.cht"];
+         if ((f = fopen([other UTF8String], "w")))
+         {
+            fputs("cheats = 2\ncheat0_desc = \"One\"\ncheat1_desc = \"Two\"\n", f);
+            fclose(f);
+         }
+         CHECK([ctrl chtManage:COMPANION_CHEATS_LOAD_REPLACE with:[other UTF8String]]
+               && [ct numberOfRows] == 2
+               && [[[ctrl valueForKey:@"chtFile"] stringValue] hasSuffix:@"Other.cht"],
+               "Load Cheat File (Replace)");
+         remove([other UTF8String]);
+         /* the search page */
+         companion_cheats_test_seed();
+         [ctrl performSelector:NSSelectorFromString(@"chtFill")];
+         [ctrl chtSearchToggle:nil];
+         mt = [ctrl valueForKey:@"chtMatches"];
+         companion_cheats_status(&st);
+         CHECK((st.flags & COMPANION_CHEATS_F_SEARCHING) && [mt numberOfRows] == 16,
+               "the search starts, 16 matches (%ld)", (long)[mt numberOfRows]);
+         CHECK([[[mt dataSource] tableView:mt objectValueForTableColumn:
+               [mt tableColumnWithIdentifier:@"maddr"] row:5] isEqual:@"000005"],
+               "the address column");
+         [mt selectRowIndexes:[NSIndexSet indexSetWithIndex:4] byExtendingSelection:NO];
+         [mt selectRowIndexes:[NSIndexSet indexSetWithIndex:6] byExtendingSelection:YES];
+         [ctrl chtSearchAdd:nil];
+         companion_cheats_status(&st);
+         CHECK(st.rows == 5, "Add Cheat adds a cheat per selected row (%lu)",
+               (unsigned long)st.rows);
+         [ctrl chtSearchToggle:nil];
+         CHECK([ct numberOfRows] == 5, "back on the list: the new cheats show");
+         [cw orderOut:nil];
+         cheat_manager_state_free();
+         companion_test_core_loaded = false;
+         path_set(RARCH_PATH_CORE, "");
+      }
       core_option_manager_free(test_runloop.core_options);
       test_runloop.core_options = NULL;
    }
@@ -1231,7 +1537,7 @@ int main(int argc, char **argv)
                      "Closed Docks shows it again (%s)", test_settings.arrays.desktop_menu_dock_title);
             }
             /* Shortcuts (the shared table): a button per window and
-             * dock but Controls, which has no window here; a dock's
+             * dock; a dock's
              * button only while that dock is closed, and it reopens
              * it; Remove and Add to Shortcuts go through the shared
              * rows. */
@@ -1247,8 +1553,10 @@ int main(int argc, char **argv)
                for (j = 0; j < n; j++)
                   if ((size_t)[(NSButton*)sv[j] tag] == ti)
                      tb = (NSButton*)sv[j];
-               CHECK(n == COMPANION_SHORTCUT_COUNT - 1 && tb,
-                     "Shortcuts: %d buttons, no Controls", n);
+               /* no Cheats in a build without them */
+               CHECK(n == COMPANION_SHORTCUT_COUNT
+                     - (companion_cheats_available() ? 0 : 1) && tb,
+                     "Shortcuts: %d buttons, Controls among them", n);
                CHECK(tb && [tb isHidden], "Shortcuts: an open dock's button is hidden");
                [c2 showPane:4 shown:NO];
                pump(d2, 20);

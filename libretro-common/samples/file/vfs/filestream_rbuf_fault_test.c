@@ -156,6 +156,17 @@ static unsigned long gets_calls;
 static unsigned long vfs_tell_calls;
 static unsigned long vfs_read_calls;
 static bool          vfs_tell_fails;
+static bool          vfs_seek_fails;
+static unsigned      vfs_read_limit;
+static bool          vfs_read_overreports;
+
+static int64_t shim_seek(libretro_vfs_implementation_file *stream,
+      int64_t offset, int whence)
+{
+   if (vfs_seek_fails)
+      return -1;
+   return retro_vfs_file_seek_impl(stream, offset, whence);
+}
 
 static int64_t shim_tell(libretro_vfs_implementation_file *stream)
 {
@@ -169,7 +180,22 @@ static int64_t shim_read(libretro_vfs_implementation_file *stream,
       void *s, uint64_t len)
 {
    vfs_read_calls++;
+   if (vfs_read_overreports)
+      return (int64_t)len + 1;
+   if (vfs_read_limit && len > vfs_read_limit)
+      len = vfs_read_limit;
    return retro_vfs_file_read_impl(stream, s, len);
+}
+
+static unsigned write_fault_at;
+static int64_t write_fault_result;
+
+static int64_t shim_write(libretro_vfs_implementation_file *stream,
+      const void *s, uint64_t len)
+{
+   if (write_fault_at && !--write_fault_at)
+      return write_fault_result;
+   return retro_vfs_file_write_impl(stream, s, len);
 }
 
 static struct retro_vfs_interface shim_iface;
@@ -184,9 +210,9 @@ static void install_shim_vfs(void)
    shim_iface.close    = retro_vfs_file_close_impl;
    shim_iface.size     = retro_vfs_file_size_impl;
    shim_iface.tell     = shim_tell;
-   shim_iface.seek     = retro_vfs_file_seek_impl;
+   shim_iface.seek     = shim_seek;
    shim_iface.read     = shim_read;
-   shim_iface.write    = retro_vfs_file_write_impl;
+   shim_iface.write    = shim_write;
    shim_iface.flush    = retro_vfs_file_flush_impl;
    shim_iface.remove   = retro_vfs_file_remove_impl;
    shim_iface.rename   = retro_vfs_file_rename_impl;
@@ -307,6 +333,78 @@ static size_t scan_file(bool *err_flag_out)
 }
 
 /* ---- cases --------------------------------------------------------- */
+
+static unsigned view_calls;
+
+static int64_t shim_view(libretro_vfs_implementation_file *stream,
+      uint64_t len, const uint8_t **ptr)
+{
+   view_calls++;
+   return retro_vfs_file_view_impl(stream, len, ptr);
+}
+
+static void case_read_after_write_failure(void)
+{
+   struct retro_vfs_interface_info info;
+   const uint8_t *view = NULL;
+   char byte = 0;
+   RFILE *fp;
+   reset_counters();
+   shim_iface.view = shim_view;
+   info.required_interface_version = 7;
+   info.iface = &shim_iface;
+   filestream_vfs_init(&info);
+   fp = filestream_open(FIXTURE_PATH, RETRO_VFS_FILE_ACCESS_READ_WRITE
+         | RETRO_VFS_FILE_ACCESS_UPDATE_EXISTING,
+         RETRO_VFS_FILE_ACCESS_HINT_NONE);
+   CHECK(fp != NULL, "transition: opened update stream");
+   if (!fp)
+   {
+      install_shim_vfs();
+      return;
+   }
+   CHECK(filestream_write(fp, fixture, 1) == 1, "transition: wrote first byte");
+   vfs_seek_fails = true;
+   CHECK(filestream_view(fp, 1, &view) == -1 && !view,
+         "transition: no loan after failed seek");
+   CHECK(view_calls == 0, "transition: no backend view");
+   CHECK(filestream_error(fp), "transition: view reported failed seek");
+   CHECK(filestream_read(fp, &byte, 1) == -1,
+         "transition: fallback read must still synchronize");
+   CHECK(filestream_getc(fp) == EOF, "transition: refuse lookahead refill");
+   CHECK(vfs_read_calls == 0, "transition: no backend read");
+   vfs_seek_fails = false;
+   CHECK(filestream_read(fp, &byte, 1) == 1 && byte == fixture[1],
+         "transition: retry at original position");
+   filestream_close(fp);
+   install_shim_vfs();
+}
+
+static void case_rewind_failure(void)
+{
+   const struct retro_vfs_span spans[] = { { "x", 1 }, { "y", 1 } };
+   RFILE *fp;
+   reset_counters();
+   fp = filestream_open(FIXTURE_PATH, RETRO_VFS_FILE_ACCESS_READ_WRITE
+         | RETRO_VFS_FILE_ACCESS_UPDATE_EXISTING,
+         RETRO_VFS_FILE_ACCESS_HINT_NONE);
+   CHECK(fp != NULL, "rewind: opened update stream");
+   if (!fp)
+      return;
+   CHECK(filestream_getc(fp) == fixture[0], "rewind: fill lookahead");
+   vfs_seek_fails = true;
+   CHECK(filestream_write(fp, "x", 1) == -1, "rewind: refuse write");
+   CHECK(filestream_error(fp), "rewind: report failed seek");
+   CHECK(filestream_writev(fp, spans, 2) == -1, "rewind: refuse writev");
+   CHECK(filestream_flush(fp) == -1, "rewind: refuse flush");
+   CHECK(filestream_truncate(fp, 1) == -1, "rewind: refuse truncate");
+   CHECK(filestream_getc(fp) == fixture[1], "rewind: preserve unread bytes");
+   vfs_seek_fails = false;
+   CHECK(filestream_writev(fp, spans, 2) == 2, "rewind: retry writev");
+   CHECK(filestream_tell(fp) == 4, "rewind: retry at logical position");
+   CHECK(filestream_get_size(fp) == (int64_t)fixture_len, "rewind: size intact");
+   filestream_close(fp);
+}
 
 /* Baseline.  Nothing is faulted; this is what the shim on its own
  * costs, and it is what the faulted runs below are read against.  It
@@ -668,6 +766,171 @@ static void case_smaller_buffer_is_kept(void)
    filestream_close(fp);
 }
 
+static void case_getline(void)
+{
+   static const char tail[] = "\nA\0B\r\nZ";
+   size_t n = 2 * RBUF_LEN + 17;
+   unsigned mode;
+   FILE *out = fopen(FIXTURE_PATH, "wb");
+   char *bytes = (char*)malloc(n);
+   CHECK(out && bytes, "getline: fixture setup");
+   if (!out || !bytes)
+   {
+      if (out)
+         fclose(out);
+      free(bytes);
+      return;
+   }
+   memset(bytes, 'x', n);
+   CHECK(fwrite(bytes, 1, n, out) == n && fputc('\n', out) != EOF
+         && fwrite(tail, 1, sizeof(tail) - 1, out) == sizeof(tail) - 1,
+         "getline: fixture written");
+   fclose(out);
+
+   for (mode = 0; mode < 3; mode++)
+   {
+      char *line, *empty, *binary, *last;
+      RFILE *fp;
+      reset_counters();
+      vfs_tell_fails = mode == 1;
+      alloc_refuse_first_n = mode == 2 ? 3 : 0;
+      fp = filestream_open(FIXTURE_PATH, RETRO_VFS_FILE_ACCESS_READ,
+            RETRO_VFS_FILE_ACCESS_HINT_NONE);
+      CHECK(fp != NULL, "getline: fixture opened");
+      if (!fp)
+         break;
+      line   = filestream_getline(fp);
+      empty  = filestream_getline(fp);
+      binary = filestream_getline(fp);
+      last   = filestream_getline(fp);
+      CHECK(!filestream_getline(fp), "getline: EOF");
+      filestream_close(fp);
+      CHECK(line && !memcmp(line, bytes, n) && !line[n],
+            "getline: long line survives close");
+      CHECK(empty && !*empty, "getline: empty line");
+      CHECK(binary && !memcmp(binary, "A\0B\r", 5), "getline: NUL and CR");
+      CHECK(last && !strcmp(last, "Z"), "getline: unterminated last line");
+      free(line);
+      free(empty);
+      free(binary);
+      free(last);
+   }
+   free(bytes);
+}
+
+static void case_getc_short_reads(void)
+{
+   RFILE *fp;
+   char byte;
+   reset_counters();
+   fp = filestream_open(FIXTURE_PATH, RETRO_VFS_FILE_ACCESS_READ, 0);
+   CHECK(fp != NULL, "getc: open short-read fixture");
+   if (!fp)
+      return;
+   vfs_read_limit = 1;
+   CHECK(filestream_getc(fp) == fixture[0] && filestream_tell(fp) == 1,
+         "getc: one byte leaves no unread lookahead");
+   vfs_read_limit = 3;
+   CHECK(filestream_getc(fp) == fixture[1] && filestream_tell(fp) == 2,
+         "getc: retain the rest of a short read");
+   CHECK(filestream_read(fp, &byte, 1) == 1 && byte == fixture[2],
+         "getc: bulk read resumes at the second buffered byte");
+   CHECK(filestream_seek(fp, -1, RETRO_VFS_SEEK_POSITION_CURRENT) == 0
+         && filestream_getc(fp) == fixture[2], "getc: relative seek with lookahead");
+   CHECK(filestream_seek(fp, -1, RETRO_VFS_SEEK_POSITION_END) == 0
+         && filestream_getc(fp) == fixture[fixture_len - 1]
+         && filestream_getc(fp) == EOF, "getc: single final byte before EOF");
+   vfs_read_limit = 0;
+   filestream_close(fp);
+}
+
+static void case_read_counts(void)
+{
+   RFILE *fp;
+   char bytes[8];
+   reset_counters();
+   fp = filestream_open(FIXTURE_PATH, RETRO_VFS_FILE_ACCESS_READ, 0);
+   CHECK(fp != NULL, "read counts: open fixture");
+   if (!fp)
+      return;
+   vfs_read_limit = 3;
+   CHECK(filestream_getc(fp) == fixture[0], "read counts: seed lookahead");
+   vfs_read_calls = 0;
+   CHECK(filestream_read(fp, bytes, 0) == 0 && !filestream_error(fp),
+         "read counts: empty request is a no-op");
+   CHECK(filestream_read(fp, bytes, -1) == -1 && filestream_error(fp)
+         && !vfs_read_calls && filestream_tell(fp) == 1,
+         "read counts: invalid length leaves lookahead and backend alone");
+   vfs_read_limit = 0;
+   vfs_read_overreports = true;
+   CHECK(filestream_read(fp, bytes, sizeof(bytes)) == 2
+         && !memcmp(bytes, fixture + 1, 2) && filestream_tell(fp) == 3,
+         "read counts: only report bytes drained before an invalid count");
+   filestream_rewind(fp);
+   CHECK(filestream_read(fp, bytes, sizeof(bytes)) == -1 && filestream_error(fp),
+         "read counts: reject an oversized backend result");
+   vfs_read_overreports = false;
+   CHECK(filestream_read(fp, bytes, sizeof(bytes)) == sizeof(bytes)
+         && !memcmp(bytes, fixture, sizeof(bytes)), "read counts: retry");
+   filestream_close(fp);
+}
+
+static void case_write_counts(void)
+{
+   const struct retro_vfs_span spans[] = {
+      {NULL, 0}, {"ab", 2}, {NULL, 0}, {"cd", 2}
+   };
+   RFILE *fp;
+   reset_counters();
+   fp = filestream_open(FIXTURE_PATH, RETRO_VFS_FILE_ACCESS_READ_WRITE
+         | RETRO_VFS_FILE_ACCESS_UPDATE_EXISTING, 0);
+   CHECK(fp != NULL, "write counts: open fixture");
+   if (!fp)
+      return;
+   CHECK(filestream_getc(fp) == fixture[0], "write counts: seed lookahead");
+   vfs_seek_fails = true;
+   CHECK(filestream_write(fp, NULL, 0) == 0
+         && filestream_writev(fp, spans, 1) == 0
+         && filestream_writev(fp, NULL, 0) == 0 && !filestream_error(fp),
+         "write counts: empty requests need no seek");
+   vfs_seek_fails = false;
+   write_fault_at = 1;
+   write_fault_result = 3;
+   CHECK(filestream_write(fp, "a", -1) == -1 && filestream_error(fp)
+         && write_fault_at == 1 && filestream_tell(fp) == 1,
+         "write counts: reject negative length before dispatch");
+   filestream_rewind(fp);
+   CHECK(filestream_write(fp, "ab", 2) == -1 && filestream_error(fp),
+         "write counts: reject oversized callback result");
+   filestream_rewind(fp);
+   write_fault_at = 2;
+   CHECK(filestream_writev(fp, spans, 4) == 2 && filestream_error(fp)
+         && filestream_tell(fp) == 2, "write counts: reject oversized second result");
+   filestream_rewind(fp);
+   write_fault_at = 2;
+   write_fault_result = -1;
+   CHECK(filestream_writev(fp, spans, 4) == 2 && filestream_error(fp),
+         "write counts: preserve prefix on error");
+   filestream_rewind(fp);
+   write_fault_at = 1;
+   write_fault_result = 1;
+   CHECK(filestream_writev(fp, spans, 4) == 1 && !filestream_error(fp),
+         "write counts: stop at a positive short write");
+   write_fault_at = 0;
+   CHECK(filestream_writev(fp, spans, 2) == 2,
+         "write counts: single nonempty span");
+#if SIZE_MAX > INT64_MAX
+   {
+      const struct retro_vfs_span huge = { "x", SIZE_MAX };
+      write_fault_at = 1;
+      CHECK(filestream_writev(fp, &huge, 1) == -1 && filestream_error(fp)
+            && write_fault_at == 1, "write counts: unrepresentable span");
+      write_fault_at = 0;
+   }
+#endif
+   filestream_close(fp);
+}
+
 int main(void)
 {
    if (!make_fixture())
@@ -682,6 +945,8 @@ int main(void)
          (unsigned long)fixture_len, RBUF_LEN);
 
    case_baseline();
+   case_getc_short_reads();
+   case_read_counts();
    case_tell_failure_is_latched();
    case_tell_latch_clears_on_seek();
    case_failed_seek_keeps_the_latch();
@@ -690,6 +955,10 @@ int main(void)
    case_alloc_falls_back_to_smaller();
    case_smaller_buffer_is_kept();
    case_transient_alloc_failure_recovers();
+   case_read_after_write_failure();
+   case_rewind_failure();
+   case_write_counts();
+   case_getline();
 
    remove(FIXTURE_PATH);
    free(fixture);

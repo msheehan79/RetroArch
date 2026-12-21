@@ -815,14 +815,8 @@ static int                look_files;
 static retro_atomic_int_t look_hits;
 static retro_atomic_int_t look_late;
 
-database_info_list_t *__real_database_info_list_new_crc(
-      database_info_crc_index_t *idx, const char *rdb_path,
-      uint32_t crc, uint32_t archive_crc, unsigned fields);
-database_info_list_t *__wrap_database_info_list_new_crc(
-      database_info_crc_index_t *idx, const char *rdb_path,
-      uint32_t crc, uint32_t archive_crc, unsigned fields)
+static void watch_crc_lookup(uint32_t crc)
 {
-   database_info_list_t *list;
    unsigned              k;
 
    for (k = 0; k < look_n; k++)
@@ -849,6 +843,34 @@ database_info_list_t *__wrap_database_info_list_new_crc(
          look_end[k] = retro_atomic_load_acquire_int(n);
          break;
       }
+}
+
+bool __real_database_info_list_lookup_crc(database_info_list_t *list,
+      database_info_crc_index_t *idx, const char *rdb_path,
+      uint32_t crc, uint32_t archive_crc, unsigned fields);
+bool __wrap_database_info_list_lookup_crc(database_info_list_t *list,
+      database_info_crc_index_t *idx, const char *rdb_path,
+      uint32_t crc, uint32_t archive_crc, unsigned fields)
+{
+   bool ok;
+   watch_crc_lookup(crc);
+   ok = __real_database_info_list_lookup_crc(list, idx, rdb_path, crc,
+         archive_crc, fields);
+   if (   step_watch && rdb_path && strstr(rdb_path, step_watch)
+       && ok && list->count)
+      step_count(&step_reads);
+   return ok;
+}
+
+database_info_list_t *__real_database_info_list_new_crc(
+      database_info_crc_index_t *idx, const char *rdb_path,
+      uint32_t crc, uint32_t archive_crc, unsigned fields);
+database_info_list_t *__wrap_database_info_list_new_crc(
+      database_info_crc_index_t *idx, const char *rdb_path,
+      uint32_t crc, uint32_t archive_crc, unsigned fields)
+{
+   database_info_list_t *list;
+   watch_crc_lookup(crc);
    list = __real_database_info_list_new_crc(idx, rdb_path, crc,
          archive_crc, fields);
    if (   step_watch && rdb_path && strstr(rdb_path, step_watch)
@@ -2095,7 +2117,8 @@ static int write_rar5_entries(const char *path, const zip_entry_t *e,
       q += rar5_vint(b + q, 2);                /* a file */
       q += rar5_vint(b + q, 2);                /* data follows */
       q += rar5_vint(b + q, e[i].len);
-      q += rar5_vint(b + q, e[i].crc ? 4 : 0); /* a CRC field */
+      /* A NULL payload denotes a directory, otherwise bit 2 signals CRC. */
+      q += rar5_vint(b + q, !e[i].data ? 1 : (e[i].crc ? 4 : 0));
       q += rar5_vint(b + q, e[i].len);         /* unpacked */
       q += rar5_vint(b + q, 0);                /* attributes */
       if (e[i].crc)
@@ -2103,13 +2126,14 @@ static int write_rar5_entries(const char *path, const zip_entry_t *e,
          PUT32(b + q, e[i].crc);
          q += 4;
       }
-      q += rar5_vint(b + q, 0);                /* stored */
+      q += rar5_vint(b + q, e[i].method << 7); /* compression method */
       q += rar5_vint(b + q, 0);                /* host */
       q += rar5_vint(b + q, nlen);
       memcpy(b + q, e[i].name, nlen);
       q += nlen;
       rar5_head(f, b, q);
-      fwrite(e[i].data, 1, e[i].len, f);
+      if (e[i].data)
+         fwrite(e[i].data, 1, e[i].len, f);
    }
    rar5_head(f, end_head, sizeof(end_head));
    if (fflush(f) != 0 || ferror(f))
@@ -2944,7 +2968,7 @@ static int write_pkg(const char *path, const char *title_id, uint32_t type,
 static void vita_lane(const char *root, const char *pl_dir,
       const char *db_dir)
 {
-   db_rec_t  recs[8];
+   db_rec_t  recs[12];
    uint32_t  crc  = 0;
    uint32_t  size = 0;
    char     *v_db = (char*)malloc(512);
@@ -3009,6 +3033,40 @@ static void vita_lane(const char *root, const char *pl_dir,
    sprintf(p, "%s/84_dlc.pkg", v_in);
    if (!write_pkg(p, "PCSE00303", 0x16, &recs[4].crc, &recs[4].size))
    { check(0, "fixture", "could not write package"); goto end; }
+   {
+      uint8_t out[0x100] = {0};
+      unsigned i;
+      recs[8].name   = "PS3 Game";
+      recs[8].serial = "NPUB12345";
+      recs[9].name   = "PS4 Game";
+      recs[9].serial = "CUSA12345";
+      recs[10].name  = "PS4 Patch";
+      recs[11].name  = "PS4 Costume";
+      memcpy(out, "\177PKG", 4);
+      out[7] = 1;
+      xbox_put_be32(out + 8, 0xC0);
+      xbox_put_be32(out + 12, 1);
+      memcpy(out + 0x30, "UP0000-NPUB12345_00-TESTTESTTEST0000", 36);
+      xbox_put_be32(out + 0xC0, 2);
+      xbox_put_be32(out + 0xC4, 4);
+      xbox_put_be32(out + 0xC8, 5);
+      sprintf(p, "%s/88_ps3.pkg", v_in);
+      check(write_bytes(p, out, sizeof(out)), "PS3 fixture", p);
+      memset(out, 0, sizeof(out));
+      memcpy(out, "\177CNT", 4);
+      memcpy(out + 0x40, "UP0000-CUSA12345_00-TESTTESTTEST0000", 36);
+      for (i = 9; i <= 11; i++)
+      {
+         xbox_put_be32(out + 0x74, i == 11 ? 0x1B : 0x1A);
+         xbox_put_be32(out + 0x78, i == 10 ? 0x00100000 : 0);
+         sprintf(p, "%s/%u_ps4.pkg", v_in, 80 + i);
+         check(write_bytes(p, out, sizeof(out)), "PS4 fixture", p);
+         if (i > 9)
+            recs[i].crc = encoding_crc32(0, out, sizeof(out));
+      }
+      for (i = 8; i <= 11; i++)
+         recs[i].size = sizeof(out);
+   }
    sprintf(p, "%s/Test Vita.rdb", v_db);
    if (!write_db_set(p, recs, ARRAY_SIZE(recs)))
    { check(0, "fixture", "could not write database"); goto end; }
@@ -3046,6 +3104,13 @@ static void vita_lane(const char *root, const char *pl_dir,
    check(   file_contains(p, "84_dlc.pkg")
          && file_contains(p, "Costume The Pack"),
          "PKG of add-on content matches as itself", "84_dlc.pkg");
+   check(file_contains(p, "88_ps3.pkg") && file_contains(p, "NPUB12345|serial"),
+         "PS3 game matches by title ID", p);
+   check(file_contains(p, "89_ps4.pkg") && file_contains(p, "CUSA12345|serial"),
+         "PS4 game matches by title ID", p);
+   check(file_contains(p, "90_ps4.pkg") && file_contains(p, "PS4 Patch")
+         && file_contains(p, "91_ps4.pkg") && file_contains(p, "PS4 Costume"),
+         "PS4 patch and DLC match by their own CRC", p);
    check(   file_contains(p, "85_wrapped.vpk")
          && file_contains(p, "Wrapped Sfo The Game")
          && !file_contains(p, "PCSE-00305|serial"),
@@ -6537,7 +6602,7 @@ static void crc0_lane(const char *root, const char *pl_dir, bool threaded)
    char           db[512], dir[512], p[1024], lpl[1024];
    char           what[80], detail[64];
    db_rec_t       rec;
-   zip_entry_t    e[2];
+   zip_entry_t    e[4];
    int            stored;
    bool           started;
    unsigned       j;
@@ -6593,6 +6658,104 @@ static void crc0_lane(const char *root, const char *pl_dir, bool threaded)
    sprintf(what, "every CRC stored, nothing hit: not expanded %s", q);
    sprintf(detail, "%d member lookups", stored);
    check(started && stored == 0, what, detail);
+
+   /* A real zero CRC cannot match. A second database must not
+    * cause another lookup of the same expanded member. */
+   fill_forced(d[0], MF_MEMBER_LEN, 161, 0);
+   e[0].data = d[0];
+   e[0].crc  = 0;
+   e[1].data = d[1];
+   e[1].crc  = 0;
+   sprintf(p, "%s/c0_nocrc.rar", dir);
+   if (!write_rar5_entries(p, e, 2))
+      goto fixture;
+   sprintf(p, "%s/Test Arc Gate.rdb", db);
+   if (!write_db(p, "Other", crc[0], MF_MEMBER_LEN))
+      goto fixture;
+   filestream_delete(lpl);
+   retro_atomic_store_release_int(&stored_reads, 0);
+   stored_name = "c0_nocrc.rar#a.ct";
+   started     = run_scan(dir) && scan_completed;
+   stored_name = NULL;
+   stored      = retro_atomic_load_acquire_int(&stored_reads);
+   sprintf(what, "zero CRC: one member lookup across databases %s", q);
+   sprintf(detail, "%d member lookups", stored);
+   check(started && stored == 1 && file_contains(lpl, "c0_nocrc.rar#b.ct"),
+         what, detail);
+
+   /* A later a.ct would match, but a named read always takes the
+    * first one. Only b.ct needs a read to get its missing CRC. */
+   e[0].data = d[2];
+   e[0].crc  = crc[2];
+   e[2]      = e[1];
+   e[2].name = "a.ct";
+   sprintf(p, "%s/c0_nocrc.rar", dir);
+   if (!write_rar5_entries(p, e, 3))
+      goto fixture;
+   filestream_delete(lpl);
+   retro_atomic_store_release_int(&stored_reads, 0);
+   stored_name = "c0_nocrc.rar#";
+   started     = run_scan(dir) && scan_completed;
+   stored_name = NULL;
+   stored      = retro_atomic_load_acquire_int(&stored_reads);
+   sprintf(what, "expanded RAR: first name wins, only missing CRC read %s", q);
+   sprintf(detail, "%d member lookups", stored);
+   check(started && stored == 1 && file_contains(lpl, "c0_nocrc.rar#b.ct")
+         && !file_contains(lpl, "c0_nocrc.rar#a.ct"), what, detail);
+
+   /* An explicit folder must not force fresh reads of stored CRCs. */
+   e[3] = e[2];
+   e[2] = e[1];
+   memset(&e[1], 0, sizeof(e[1]));
+   e[1].name = "folder";
+   if (!write_rar5_entries(p, e, 4))
+      goto fixture;
+   filestream_delete(lpl);
+   retro_atomic_store_release_int(&stored_reads, 0);
+   stored_name = "c0_nocrc.rar#";
+   started     = run_scan(dir) && scan_completed;
+   stored_name = NULL;
+   stored      = retro_atomic_load_acquire_int(&stored_reads);
+   sprintf(what, "expanded RAR with folder: only missing CRC read %s", q);
+   sprintf(detail, "%d member lookups", stored);
+   check(started && stored == 1 && file_contains(lpl, "c0_nocrc.rar#b.ct")
+         && !file_contains(lpl, "c0_nocrc.rar#a.ct"), what, detail);
+
+   /* Method 7 is unsupported. Its stored CRC would otherwise match. */
+   e[1]        = e[2];
+   e[1].name   = "skip.ct";
+   e[1].crc    = crc[1];
+   e[1].method = 7;
+   if (!write_rar5_entries(p, e, 4))
+      goto fixture;
+   filestream_delete(lpl);
+   retro_atomic_store_release_int(&stored_reads, 0);
+   stored_name = "c0_nocrc.rar#";
+   started     = run_scan(dir) && scan_completed;
+   stored_name = NULL;
+   stored      = retro_atomic_load_acquire_int(&stored_reads);
+   sprintf(what, "expanded RAR with unsupported file: only missing CRC read %s", q);
+   sprintf(detail, "%d member lookups", stored);
+   check(started && stored == 1 && file_contains(lpl, "c0_nocrc.rar#b.ct")
+         && !file_contains(lpl, "c0_nocrc.rar#a.ct")
+         && !file_contains(lpl, "c0_nocrc.rar#skip.ct"), what, detail);
+
+   /* A slash-terminated file is listed without an extension filter.
+    * It must not force a lookup for either occurrence of a.ct. */
+   e[1]      = e[0];
+   e[1].name = "folder/";
+   if (!write_rar5_entries(p, e, 4))
+      goto fixture;
+   filestream_delete(lpl);
+   retro_atomic_store_release_int(&stored_reads, 0);
+   stored_name = "c0_nocrc.rar#a.ct";
+   started     = run_scan(dir) && scan_completed;
+   stored_name = NULL;
+   stored      = retro_atomic_load_acquire_int(&stored_reads);
+   sprintf(what, "expanded RAR with slash name: stored CRC reused %s", q);
+   sprintf(detail, "%d member lookups", stored);
+   check(started && stored == 0 && file_contains(lpl, "c0_nocrc.rar#b.ct")
+         && !file_contains(lpl, "c0_nocrc.rar#a.ct"), what, detail);
    return;
 
 fixture:

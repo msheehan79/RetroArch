@@ -194,6 +194,9 @@ jobs:
           # shows up as a vertically displaced surface rather than as
           # noise.  The 4bpp and 8bpp fixtures put the wall inside the
           # palette as well.
+          # RLE8/RLE4 BMPs wait for the whole file; BI_PNG/BI_JPEG
+          # payloads are decoded by rpng/rjpeg against the same wall,
+          # moved by the payload's offset.
           #
           # Steps of 1, 3 and 7 bytes put the wall inside every field,
           # inside RLE packets and mid-pixel for both 24bpp and 32bpp;
@@ -303,7 +306,7 @@ jobs:
     name: VP9 and Matroska codec conformance
     runs-on: ubuntu-latest
     env:
-      APT_PKGS: build-essential ffmpeg clang ccache
+      APT_PKGS: build-essential ffmpeg clang ccache pkg-config libvpx-dev
     timeout-minutes: 20
 
     steps:
@@ -355,7 +358,7 @@ jobs:
       - name: VP9 sessions and WebM GPU dispatch (ASan + UBSan)
         working-directory: libretro-common/samples/formats/vp9
         run: |
-          make check stream-check h26x-check h26x-color-check pixel-check SANITIZER=address,undefined
+          make check stream-check h26x-check h26x-color-check pixel-check scaled-check vp9-stream-check SANITIZER=address,undefined
           make stack-check CC=gcc
           make stack-check CC=clang
           H26X_TEST_THREADS=4 make h26x-check h26x-color-check SANITIZER=address,undefined

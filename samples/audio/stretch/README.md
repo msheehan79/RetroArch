@@ -33,11 +33,28 @@ restricted to 8..192 kHz and 1..8 channels. Radius is 4 * hop: a splice can
 only land on matching phase if the search reaches a full period, and 10.7 ms
 covers fundamentals down to about 47 Hz. The ring holds only 2*hop + 2*radius
 frames, irrespective of tempo (0.25..32). High tempos
-consume skipped source directly. A shared linear search neighborhood is staged
-once per hop; sample storage stays native. Integer correlation uses int32
-references and int64 accumulation, with native int16 overlap synthesis using
-Q15 weights and nearest rounding, halfway away from zero. Float uses the shared
-scalar/SSE2/NEON correlation selected once at creation.
+consume skipped source directly. Mono searches read the ring directly and
+mirror only the prefix needed by windows that cross its boundary. Multichannel
+searches gather the selected channel once per hop in its native format.
+Integer correlation uses int16 samples, int64 dot products and a rolling
+sum of squares. On selected hardware with double precision, the engine checks
+a scalar square-root estimate against exact integer bounds before using it.
+The integer square root handles other targets and failed estimates.
+Integer overlap synthesis uses Q15 weights and nearest rounding, halfway away from zero.
+On ARM, the runtime NEON mask enables integer synthesis for stereo and
+4 through 8 channels. AArch64 GCC also uses NEON for even float layouts through
+eight channels. Other ARM builds retain the original float loop to preserve
+rounding and subnormal handling.
+Both formats select scalar, SSE2 or NEON correlation at stream creation.
+Integer searches also select AVX2 or AVX-512BW when the build, CPU and OS
+support them. AVX-512BW is used for hops of at least 64 samples and masks
+the final partial group of 32 samples.
+On AVX hosts, float searches can score two adjacent windows in parallel,
+using one 128-bit half per window to preserve SSE2 accumulation order.
+GCC 6+ and Clang 10+ builds can select four windows at runtime on AVX-512
+hosts. Clang fast-math builds retain the two-window path to avoid rounding
+differences. The nominal window and unpaired candidates use the single-window
+routine.
 
 Fractional source advance is Q32 with rounding error at most half a Q32 unit
 per hop. Scheduling follows the nominal position, not the correlation offset,
@@ -46,8 +63,9 @@ next analysis advance using that call's tempo. Large tempo changes should be
 slewed by the future transport owner, not by an independent queue controller.
 
 Processing reports actual input consumed and output produced. It emits directly
-into caller storage whenever a complete hop fits. Otherwise it retains at most
-one hop for partial-output calls. Zero output capacity consumes nothing. Invalid
+into caller storage even when only part of a hop fits. The engine keeps the
+source ring and unfinished overlap in place until processing or drain emits
+the remaining frames. Zero output capacity consumes nothing. Invalid
 parameters return false and leave state unchanged (result counts are zeroed).
 Input/output storage must not overlap, and its sample format must match creation.
 
@@ -80,9 +98,9 @@ from the reference, duration bounds and a coarse 440 Hz pitch check. They do not
 constitute listening or device-latency acceptance.
 
 The tests print allocated bytes (including state) for 2/6/8 channels at several
-rates. On x86-64, 48 kHz uses 11,656/23,944/30,088 bytes for int16 and
-18,056/42,632/54,920 bytes for float. The largest supported eight-channel float
-instance uses 219,272 bytes at 192 kHz. ABI padding can change these figures.
+rates. On x86-64, 48 kHz uses 8,576/19,840/25,472 bytes for int16 and
+17,024/39,552/50,816 bytes for float. The largest supported eight-channel float
+instance uses 202,880 bytes at 192 kHz. ABI padding can change these figures.
 
 ## Native transition spans
 
@@ -135,31 +153,31 @@ short-write ownership, entry scheduling and listening acceptance remain pending.
 
 ## Stream adapter
 
-`audio_stretch_stream` owns the engine, transition owner and one hop of native
-exit staging. Construction performs three allocations; processing and reset perform
+`audio_stretch_stream` owns the engine and uses its retained overlap for exit fades.
+Construction performs two allocations. Processing and reset perform
 none. All objects are single-consumer. The runtime must publish control changes
 to that consumer and call reset at a stream discontinuity; the adapter does not
 provide atomics, epoch publication or device I/O.
 
 Process accepts a desired active flag and tempo with consumed/produced counts.
 Raw state copies caller input directly. Activation starts the engine with empty
-history. Exit drains pending synthesis/lookahead through the transition owner,
-applies the reported gap boundary, joins future raw input if needed, flushes
-retained transition audio and returns to raw. A subsequent activation waits for
+history. Exit drains pending synthesis and lookahead, joins future raw
+input across a gap if needed, and returns to raw. A subsequent activation waits for
 this exit to finish. EOF drains without future input and latches until reset.
 Zero-capacity calls do not mutate state, including zero-capacity EOF queries.
 
 Active processing emits directly from the engine into caller output; its
-consumed/produced counts match direct engine calls. The adapter stages at most
-one hop during exit, retaining partial progress and gap markers across output
-backpressure. Exit handling retains the transition tail, but steady active
-processing adds no holdback beyond the engine's own lookahead. The runtime must retain produced audio until
+consumed/produced counts match direct engine calls. Exit also drains directly
+to caller output.
+At a gap, the adapter mixes the overlap with retained ring frames and then
+new caller input, keeping the fade position across short writes.
+The runtime must retain produced audio until
 SRC/device consumers accept it; resetting or reprocessing a partially written
 output buffer is incorrect. Default inactive frontend paths must bypass the
 adapter entirely. No frontend setting is enabled by this patch.
 
 Tests cover repeated raw/stretch transitions, rapid requests, EOF, allocation
-failures at all three construction stages, reset during processing, output
+failures at both construction stages, reset during processing, output
 canaries and bulk/fragmented equality. Uninterrupted active output is compared
 against direct engine processing plus drain at slow, unity and fractional tempos.
 Full runtime ownership, SRC capacity integration and hardware acceptance remain.
@@ -180,9 +198,8 @@ and preserves the buffer binding. Rebind/unbind is allowed only in empty raw
 state. Direct process/flush reject a bound stream to prevent mixed ownership.
 
 The API adds a pointer and three size_t fields to adapter metadata (32 bytes on
-x86-64), no sample storage, allocations, copies or format conversions. Exit
-staging/holdback costs still apply. The frontend can supply an existing
-sized arena slice. A downstream SRC must acknowledge source frames actually
+x86-64), no sample storage, allocations, copies or format conversions.
+The frontend can supply an existing sized arena slice. A downstream SRC must acknowledge source frames actually
 consumed; its produced device samples need their own short-write lifetime.
 This API does not itself change driver write behavior or publish stream epochs.
 

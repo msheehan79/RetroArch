@@ -109,9 +109,10 @@ void pad_connection_packet(joypad_connection_t *c, uint32_t idx,
 }
 bool pad_connection_has_interface(joypad_connection_t *c, unsigned idx) { return true; }
 static input_bits_t fake_pad_buttons;
+static unsigned test_button_reads;
 static int16_t      fake_pad_axes[16];
 void pad_connection_get_buttons(joypad_connection_t *c, unsigned idx, input_bits_t *s)
-{ *s = fake_pad_buttons; }
+{ test_button_reads++; *s = fake_pad_buttons; }
 int16_t pad_connection_get_axis(joypad_connection_t *c, unsigned idx, unsigned i)
 { return (i < 16) ? fake_pad_axes[i] : 0; }
 bool pad_connection_rumble(joypad_connection_t *c, unsigned pad,
@@ -244,25 +245,57 @@ static unsigned bridge_check(void *hid)
 
 int main(void)
 {
-   struct libusb_device *pad = fake_new_device();
+   struct libusb_device *pad = fake_new_device(64, 0);
    void *hid;
-   unsigned char rep[4] = { 0x42, 0, 0, 0 };
-   uint8_t cmd[3][2]    = { { 0xA1, 1 }, { 0xB2, 2 }, { 0xC3, 3 } };
+   void *pad_handle;
+   unsigned char rep[65] = { 0x42 };
+   uint8_t cmd[3][65]    = { { 0xA1, 1 }, { 0xB2, 2 }, { 0xC3, 3 } };
    double t0, took;
 
    printf("attach\n");
+   fake_plug(fake_new_device(0, 0));
    fake_plug(pad);
    hid = libusb_hid.init();
    check(hid != NULL, "driver initialises");
    if (!hid)
       return 1;
-   check(fake_snapshot().opens == 1, "the pad is opened");
+   check(fake_snapshot().opens == 1, "only the pad with a usable IN endpoint is opened");
+   check(!fake_snapshot().manufacturer_reads, "unused manufacturer string is not fetched");
    check(bridge_check(hid) == 0,
          "the bridge reads the pad as the driver does");
    check(fake_in_flight(pad, 1) == 1, "one read is in flight");
 
+   {
+      rarch_joypad_info_t info;
+      uint16_t keys[RARCH_FIRST_CUSTOM_BIND];
+      uint32_t axes[RARCH_FIRST_CUSTOM_BIND];
+      unsigned i;
+      int16_t state;
+      memset(&info, 0, sizeof(info));
+      BIT256_CLEAR_ALL(fake_pad_buttons);
+      BIT256_SET(fake_pad_buttons, 255);
+      for (i = 0; i < RARCH_FIRST_CUSTOM_BIND; i++)
+      {
+         keys[i] = i ? i : 255;
+         axes[i] = AXIS_NONE;
+      }
+      test_button_reads = 0;
+      state = libusb_hid.state(hid, &info, keys, axes, 0);
+      check(state == 1 && test_button_reads == 1,
+            "all digital binds share one button read including bit 255");
+      for (i = 0; i < RARCH_FIRST_CUSTOM_BIND; i++)
+         keys[i] = NO_BTN;
+      axes[0] = AXIS_POS(0);
+      fake_pad_axes[0] = 16384;
+      test_button_reads = 0;
+      state = libusb_hid.state(hid, &info, keys, axes, 0);
+      check(state == 1 && !test_button_reads,
+            "axis-only binds skip the button read");
+   }
+
    printf("reports\n");
-   check(fake_report(pad, rep, 4), "the pad sends a report");
+   check(!fake_report(pad, rep, 65), "the read respects the endpoint limit");
+   check(fake_report(pad, rep, 64), "the pad sends a full report");
    EVENTUALLY(retro_atomic_load_acquire_int(&packets) == 1);
    check(retro_atomic_load_acquire_int(&packets) == 1
       && retro_atomic_load_acquire_int(&last_byte) == 0x42,
@@ -272,10 +305,14 @@ int main(void)
 
    printf("commands\n");
    /* The pad sends nothing from here: a command must not wait on it. */
-   libusb_hid.send_control(last_device, cmd[0], 2);
+   cmd[0][63] = 0x11;
+   cmd[1][63] = 0x22;
+   cmd[2][64] = 0x33;
+   libusb_hid.send_control(last_device, cmd[0], 64);
    check(fake_in_flight(pad, 0) == 1, "a command goes out at once, with no report pending");
-   libusb_hid.send_control(last_device, cmd[1], 2);
-   libusb_hid.send_control(last_device, cmd[2], 2);
+   libusb_hid.send_control(last_device, cmd[1], 64);
+   libusb_hid.send_control(last_device, cmd[2], 65);
+   cmd[1][63] = cmd[2][64] = 0;
    check(fake_in_flight(pad, 0) == 1, "further commands queue behind it");
    fake_ack_out(pad);
    EVENTUALLY(fake_snapshot().nsent == 2);
@@ -287,6 +324,10 @@ int main(void)
       && fake_snapshot().sent[0][0] == 0xA1
       && fake_snapshot().sent[1][0] == 0xB2
       && fake_snapshot().sent[2][0] == 0xC3, "all three are sent, in order");
+   check(fake_snapshot().sent[0][1] == 0x11
+      && fake_snapshot().sent[1][1] == 0x22
+      && fake_snapshot().sent[2][1] == 0x33,
+      "both pooled commands and the heap command retain their last byte");
    check(fake_snapshot().max_outs_in_flight == 1, "one at a time");
 
    printf("two senders\n");
@@ -445,22 +486,84 @@ int main(void)
       check(fake_snapshot().closes == 2, "it is freed once the sender leaves");
    }
 
+   printf("input-only pad\n");
+   {
+      struct libusb_device *reader = fake_new_device(64, 1);
+      int before_allocs = fake_snapshot().allocs;
+      int before_packets = retro_atomic_load_acquire_int(&packets);
+      fake_plug(reader);
+      EVENTUALLY(fake_in_flight(reader, 1) == 1);
+      check(fake_snapshot().allocs == before_allocs + 1,
+            "only the IN transfer is allocated");
+      libusb_hid.send_control(last_device, cmd[0], 2);
+      check(!fake_in_flight(reader, 0), "output is ignored without an OUT endpoint");
+      /* Reattach the other pad, then repeat the older pad's arrival.
+       * The report queued behind the duplicate confirms its delivery. */
+      fake_plug(pad);
+      EVENTUALLY(fake_in_flight(pad, 1) == 1);
+      pad_handle = last_device;
+      fake_plug(reader);
+      check(fake_report(reader, rep, 64), "the input-only pad sends a full report");
+      EVENTUALLY(retro_atomic_load_acquire_int(&packets) > before_packets);
+      check(retro_atomic_load_acquire_int(&packets) == before_packets + 1,
+            "the input-only report reaches the handler");
+      check(fake_snapshot().opens == 4 && fake_snapshot().allocs == before_allocs + 3,
+            "a repeated arrival opens no handle and allocates no transfers");
+      fake_unplug(reader);
+      EVENTUALLY(fake_snapshot().closes == 3);
+      check(fake_snapshot().closes == 3, "the input-only pad is released");
+   }
+
    printf("free with a pad attached and a send pending\n");
-   fake_plug(pad);
-   EVENTUALLY(fake_snapshot().opens == 3 && fake_in_flight(pad, 1) == 1);
-   check(fake_snapshot().opens == 3 && fake_in_flight(pad, 1) == 1, "the pad comes back");
-   libusb_hid.send_control(last_device, cmd[0], 2);
+   check(fake_in_flight(pad, 1) == 1, "removing the older pad leaves the newer pad active");
+   libusb_hid.send_control(pad_handle, cmd[0], 2);
    check(fake_in_flight(pad, 0) == 1, "a send is left pending");
    t0 = now_ms();
    libusb_hid.free(hid);
    took = now_ms() - t0;
    check(took < 100, "free returns at once");
-   check(fake_snapshot().closes == 3, "the handle is closed");
+   check(fake_snapshot().closes == 4, "the handle is closed");
    check(fake_snapshot().frees == fake_snapshot().allocs, "every transfer is freed");
    check(fake_snapshot().freed_in_flight == 0, "none while in flight");
    check(fake_snapshot().double_submits == 0, "no transfer submitted twice");
    check(fake_snapshot().exits == 1, "libusb is shut down");
-   check(retro_atomic_load_acquire_int(&deinits) == 3, "the slot is released");
+   check(retro_atomic_load_acquire_int(&deinits) == 4, "the slot is released");
+
+   printf("startup without hotplug\n");
+   fake_forget_devices();
+   fake_scan_only(0);
+   hid = libusb_hid.init();
+   check(hid && fake_snapshot().lists_freed == 1,
+         "an empty scan releases its list");
+   if (hid)
+      libusb_hid.free(hid);
+   {
+      struct libusb_device *unnamed = fake_new_device(64, 0);
+      int configs = fake_snapshot().config_reads;
+      int opens = fake_snapshot().opens;
+      int reads = fake_snapshot().descriptor_reads;
+      fake_omit_product(unnamed);
+      fake_plug(unnamed);
+      pad = fake_new_device(64, 0);
+      fake_plug(pad);
+      hid = libusb_hid.init();
+      check(hid && fake_in_flight(pad, 1) == 1
+            && fake_snapshot().descriptor_reads == reads + 2,
+            "the startup scan reads each device descriptor once");
+      check(fake_snapshot().config_reads == configs + 1
+            && fake_snapshot().opens == opens + 1,
+            "a missing product string skips configuration and open");
+      if (hid)
+         libusb_hid.free(hid);
+      check(fake_snapshot().lists_freed == 2, "the populated list is released");
+   }
+
+   fake_scan_only(1);
+   hid = libusb_hid.init();
+   check(!hid && fake_snapshot().lists_freed == 2,
+         "a failed scan stops initialization without freeing an invalid list");
+   if (hid)
+      libusb_hid.free(hid);
 
    if (failures)
    {

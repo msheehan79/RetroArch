@@ -13,6 +13,10 @@
  *  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#ifdef HAVE_CONFIG_H
+#include "../config.h"
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,6 +25,7 @@
 #include <string/stdstring.h>
 #include <compat/strl.h>
 #include <file/file_path.h>
+#include <file/archive_mount.h>
 #include <net/net_compat.h>
 #include <streams/file_stream.h>
 #include <retro_miscellaneous.h>
@@ -56,7 +61,7 @@ struct http_handle
     * accumulated and then written in one go.  NULL for every other
     * entry point.  sink_temp is the file written, renamed over
     * sink_path at the end; NULL when sink_path is written itself.
-    * Both names share sink_path's allocation. */
+    * Both names live in the handle's tail storage. */
    RFILE *sink_file;
    char  *sink_path;
    char  *sink_temp;
@@ -76,25 +81,13 @@ struct http_handle
    enum http_status_enum status;
    bool error;
    bool headers_accept_err;
+   bool allow_not_modified;
    bool sink_failed;
-   bool attempt_started;       /* first body bytes of this attempt seen */
+   bool writing_file;          /* response accepted for this attempt */
    bool error_response;        /* this response is an error, not the file */
    bool resumable;             /* the first response allows a Range resume */
-   /* Full request URL, owned.  This was a char[NAME_MAX_LENGTH]
-    * filled by strlcpy, but task_http_finder() compares the stored
-    * copy against the raw candidate URL -- so truncation on the
-    * stored side alone meant that past NAME_MAX_LENGTH (256, or 128
-    * on the small-path platforms) the two could never compare equal
-    * and the "concurrent download of the same file is not allowed"
-    * guard silently stopped guarding.  Playlist thumbnail URLs
-    * exceed it routinely, and the result was two tasks reaching
-    * cb_http_task_download_pl_thumbnail() and racing to
-    * filestream_write_file() the same path.
-    *
-    * NULL means "no key", which matches nothing: an allocation
-    * failure therefore degrades to admitting a redundant download
-    * rather than dropping one, which is the safe direction -- a
-    * dropped push strands the caller's completion callback forever. */
+   /* Full URL in the handle's tail storage. The duplicate finder needs
+    * the untruncated key until the task retires, even after sink close. */
    char *connection_url;
 };
 
@@ -182,7 +175,17 @@ static bool task_http_range_starts_at(const char *v, uint64_t start)
  * reused.  A successful download hands its callback no body at all. */
 #define TASK_HTTP_ERROR_BODY_MAX 4096
 
-static void task_http_error_body_append(http_handle_t *http,
+/* Keep response setup and error-body allocation out of the callback
+ * that runs for every buffer of a successful download. */
+#if defined(__GNUC__) && (__GNUC__ >= 4)
+#define TASK_HTTP_NOINLINE __attribute__((noinline))
+#define TASK_HTTP_UNLIKELY(cond) __builtin_expect(!!(cond), 0)
+#else
+#define TASK_HTTP_NOINLINE
+#define TASK_HTTP_UNLIKELY(cond) (cond)
+#endif
+
+static TASK_HTTP_NOINLINE void task_http_error_body_append(http_handle_t *http,
       const struct net_http_span *spans, size_t count)
 {
    size_t i;
@@ -209,11 +212,10 @@ static void task_http_error_body_append(http_handle_t *http,
  * later.  On a resume, a 206 must continue exactly where the file ends;
  * a 200 means the server sent the whole resource again (it ignored the
  * range, or If-Range found it changed), so the file starts over. */
-static bool task_http_attempt_begin(http_handle_t *http)
+static TASK_HTTP_NOINLINE bool task_http_attempt_begin(http_handle_t *http)
 {
    int status = net_http_status(http->handle);
 
-   http->attempt_started = true;
    if (!http->resumes)
    {
       const char *ranges = net_http_header(http->handle, "Accept-Ranges");
@@ -260,37 +262,36 @@ static bool task_http_attempt_begin(http_handle_t *http)
  * transfer, which is how a full disk surfaces as a failed download
  * rather than a truncated core. */
 static bool task_http_file_sink_spans(void *userdata,
-      const struct net_http_span *spans, size_t count)
+      const struct net_http_span *spans, size_t count, size_t total)
 {
-   struct retro_vfs_span v[NET_HTTP_SINK_SPANS_MAX];
    http_handle_t *http = (http_handle_t*)userdata;
-   size_t total        = 0;
-   size_t i;
+   int64_t written;
    if (!http->sink_file || count > NET_HTTP_SINK_SPANS_MAX)
       return false;
-   if (!http->attempt_started && !task_http_attempt_begin(http))
+   if (!http->writing_file)
    {
-      http->sink_failed = true;
-      return false;
+      if (!http->error_response && !task_http_attempt_begin(http))
+         goto fail;
+      if (http->error_response)
+      {
+         task_http_error_body_append(http, spans, count);
+         return true;
+      }
+      http->writing_file = true;
    }
-   if (http->error_response)
-   {
-      task_http_error_body_append(http, spans, count);
-      return true;
-   }
-   for (i = 0; i < count; i++)
-   {
-      v[i].data = spans[i].data;
-      v[i].len  = spans[i].len;
-      total    += spans[i].len;
-   }
-   if (filestream_writev(http->sink_file, v, count) != (int64_t)total)
-   {
-      http->sink_failed = true;
-      return false;
-   }
+   /* The decoder supplies the exact total before releasing its spans. */
+   if (TASK_HTTP_UNLIKELY(count != 1))
+      written = filestream_writev(http->sink_file, spans, count);
+   else
+      written = filestream_write(http->sink_file, spans[0].data, (int64_t)total);
+   if (TASK_HTTP_UNLIKELY(written != (int64_t)total))
+      goto fail;
    http->sink_written += total;
    return true;
+
+fail:
+   http->sink_failed = true;
+   return false;
 }
 
 /* An interrupted download to a file picks up where it stopped: a new
@@ -323,14 +324,14 @@ static bool task_http_resume(http_handle_t *http, uint8_t flg)
    snprintf(headers, sizeof(headers), "Range: bytes=%s-\r\nIf-Range: %s\r\n",
          offset, http->validator);
    net_http_connection_set_headers(conn, headers);
-   net_http_connection_set_sink_spans(conn, task_http_file_sink_spans, http);
+   net_http_connection_set_sink_spans_sized(conn, task_http_file_sink_spans, http);
 
    net_http_delete(http->handle);
    http->handle            = NULL;
    http->connection.handle = conn;
    http->status            = HTTP_STATUS_CONNECTION_TRANSFER;
    http->attempt_base      = http->sink_written;
-   http->attempt_started   = false;
+   http->writing_file      = false;
    http->resumes++;
    return true;
 }
@@ -341,12 +342,13 @@ static bool task_http_resume(http_handle_t *http, uint8_t flg)
  * the next run.  Returns true when the download is in place. */
 static bool task_http_sink_close(http_handle_t *http, bool keep)
 {
-   if (http->sink_file)
-   {
-      if (filestream_close(http->sink_file) != 0)
-         keep = false;
-      http->sink_file = NULL;
-   }
+   /* A failed open gives us no file to remove. In particular the
+    * caller's staging path may already name a file we could not open. */
+   if (!http->sink_file)
+      return keep;
+   if (filestream_close(http->sink_file) != 0)
+      keep = false;
+   http->sink_file = NULL;
    if (http->sink_temp)
    {
       int ret = filestream_finish_atomic_temp(http->sink_path,
@@ -363,11 +365,7 @@ static bool task_http_sink_close(http_handle_t *http, bool keep)
    }
    else if (http->sink_path && !keep)
       filestream_delete(http->sink_path);
-   if (http->sink_path)
-   {
-      free(http->sink_path);
-      http->sink_path = NULL;
-   }
+   http->sink_path = NULL;
    return keep;
 }
 
@@ -605,7 +603,8 @@ task_finished:
              * looked like a successfully downloaded empty core list. */
             /* A failed download to a file already set the error when
              * its sink was closed; setting it again leaked that one. */
-            if (net_http_error(http->handle) && !task_get_error(task))
+            if (net_http_error(http->handle) && !task_get_error(task)
+                  && !(http->allow_not_modified && data->status == 304))
                task_set_error(task, task_http_failure_string(http->handle));
          }
       }
@@ -669,7 +668,6 @@ static void task_http_transfer_cleanup(retro_task_t *task)
        * including a resume's fresh connection. */
       if (http->connection.handle)
          net_http_connection_free(http->connection.handle);
-      free(http->connection_url);
       free(http->validator);
       free(http->error_body);
       free(http);
@@ -691,10 +689,51 @@ static bool task_http_finder(retro_task_t *task, void *user_data)
    return false;
 }
 
+/* Keep the request and its strings alive as one task-owned allocation.
+ * The queue owns the title separately. */
+static http_handle_t *task_http_alloc(const char *url,
+      const char *path, bool in_place)
+{
+   http_handle_t *http;
+   size_t url_size = strlen(url) + 1;
+   size_t path_size = path ? strlen(path) + 1 : 0;
+   size_t size = sizeof(*http);
+   size_t temp_size = 0;
+
+   if (url_size > SIZE_MAX - size)
+      return NULL;
+   size += url_size;
+   if (path_size > SIZE_MAX - size)
+      return NULL;
+   size += path_size;
+   if (path && !in_place)
+   {
+      if (size > SIZE_MAX - (sizeof(".tmp") - 1)
+            || path_size > SIZE_MAX - size - (sizeof(".tmp") - 1))
+         return NULL;
+      temp_size = path_size + sizeof(".tmp") - 1;
+   }
+   if (!(http = (http_handle_t*)malloc(size + temp_size)))
+      return NULL;
+   memset(http, 0, sizeof(*http));
+   http->connection_url = (char*)(http + 1);
+   memcpy(http->connection_url, url, url_size);
+   if (path)
+   {
+      http->sink_path = http->connection_url + url_size;
+      memcpy(http->sink_path, path, path_size);
+      if (temp_size && filestream_atomic_temp_name(
+               http->sink_path + path_size, temp_size, path))
+         http->sink_temp = http->sink_path + path_size;
+   }
+   return http;
+}
+
 static void *task_push_http_transfer_generic_titled(
       struct http_connection_t *conn,
       const char *url, bool mute, bool headers_accept_err,
       const char *title, const char *sink_path, bool sink_in_place,
+      bool allow_not_modified,
       retro_task_callback_t cb, void *user_data)
 {
    retro_task_t  *t        = NULL;
@@ -732,70 +771,27 @@ static void *task_push_http_transfer_generic_titled(
       }
    }
 
-   if (!(http = (http_handle_t*)malloc(sizeof(*http))))
+   if (!(http = task_http_alloc(url, sink_path, sink_in_place)))
       goto error;
 
-   http->handle              = NULL;
-   http->connection.handle   = conn;
-   http->connection.cb       = &cb_http_conn_default;
-   http->status              = HTTP_STATUS_CONNECTION_TRANSFER;
-   http->error               = false;
+   http->connection.handle  = conn;
+   http->connection.cb      = &cb_http_conn_default;
+   http->status             = HTTP_STATUS_CONNECTION_TRANSFER;
    http->headers_accept_err = headers_accept_err;
-   http->sink_file           = NULL;
-   http->sink_path           = NULL;
-   http->sink_temp           = NULL;
-   http->error_body          = NULL;
-   http->error_body_len      = 0;
-   http->error_response      = false;
-   http->sink_failed         = false;
-   http->validator           = NULL;
-   http->sink_written        = 0;
-   http->attempt_base        = 0;
-   http->expected_total      = 0;
-   http->resumes             = 0;
-   http->attempt_started     = false;
-   http->resumable           = false;
-   http->connection_url      = strdup(url);
+   http->allow_not_modified = allow_not_modified;
 
-   /* Streaming to disk: open the output now, so a bad path fails the
-    * push rather than surfacing megabytes later, and arm the sink
-    * before net_http_new() consumes the connection in
-    * cb_http_conn_default(). */
-   if (sink_path && sink_in_place)
+   /* Arm the sink before net_http_new() consumes the connection. */
+   if (sink_path)
    {
-      /* The caller's own staging file: written straight to */
-      size_t _len = strlen(sink_path) + 1;
-      if (!(http->sink_path = (char*)malloc(_len)))
-         goto error;
-      memcpy(http->sink_path, sink_path, _len);
-      if (!(http->sink_file = filestream_open(sink_path,
-                  RETRO_VFS_FILE_ACCESS_WRITE,
-                  RETRO_VFS_FILE_ACCESS_HINT_SEQUENTIAL_BULK)))
-         goto error;
-      net_http_connection_set_sink_spans(conn,
-            task_http_file_sink_spans, http);
-   }
-   else if (sink_path)
-   {
-      /* One allocation: the path, then its temporary name */
-      size_t _len = strlen(sink_path) + 1;
-      if (!(http->sink_path = (char*)malloc(_len * 2 + sizeof(".tmp") - 1)))
-         goto error;
-      memcpy(http->sink_path, sink_path, _len);
-      if (filestream_atomic_temp_name(http->sink_path + _len,
-               _len + sizeof(".tmp") - 1, sink_path))
-      {
-         http->sink_temp = http->sink_path + _len;
+      if (http->sink_temp)
          http->sink_file = filestream_open(http->sink_temp,
                RETRO_VFS_FILE_ACCESS_WRITE,
                RETRO_VFS_FILE_ACCESS_HINT_SEQUENTIAL_BULK);
-      }
       if (!http->sink_file)
       {
          http->sink_temp = NULL;
-         /* No file to lose: write it in place.  Otherwise the task
-          * fails as soon as it runs, leaving that file alone. */
-         if (!path_is_valid(sink_path))
+         /* Only overwrite the caller's own staging file directly. */
+         if (sink_in_place || !path_is_valid(sink_path))
          {
             if (!(http->sink_file = filestream_open(sink_path,
                         RETRO_VFS_FILE_ACCESS_WRITE,
@@ -804,13 +800,12 @@ static void *task_push_http_transfer_generic_titled(
          }
          else
          {
-            free(http->sink_path);
             http->sink_path = NULL;
             http->error     = true;
          }
       }
       if (http->sink_file)
-         net_http_connection_set_sink_spans(conn,
+         net_http_connection_set_sink_spans_sized(conn,
                task_http_file_sink_spans, http);
    }
 
@@ -855,7 +850,6 @@ error:
    if (http)
    {
       task_http_sink_close(http, false);
-      free(http->connection_url);
       free(http->validator);
       free(http);
    }
@@ -869,7 +863,7 @@ static void *task_push_http_transfer_generic(
       retro_task_callback_t cb, void *user_data)
 {
    return task_push_http_transfer_generic_titled(
-         conn, url, mute, headers_accept_err, NULL, NULL, false,
+         conn, url, mute, headers_accept_err, NULL, NULL, false, false,
          cb, user_data);
 }
 
@@ -1059,10 +1053,11 @@ void *task_push_webdav_copy(const char *url,
          headers, cb, userdata);
 }
 
-void* task_push_http_transfer_file(const char* url, bool mute,
-      const char* type,
-      retro_task_callback_t cb, file_transfer_t* transfer_data)
+static void *task_push_http_conditional_sink(const char *url, bool mute,
+      net_http_sink_t sink, void *sink_data,
+      const char *headers, retro_task_callback_t cb, file_transfer_t *transfer_data)
 {
+   struct http_connection_t *conn;
    size_t _len;
    const char *s               = NULL;
    char tmp[NAME_MAX_LENGTH]   = "";
@@ -1089,11 +1084,194 @@ void* task_push_http_transfer_file(const char* url, bool mute,
 
    strlcpy_append(tmp, sizeof(tmp), &_len, s);
 
-   /* should be using type but some callers now rely on type being ignored */
-   return task_push_http_transfer_generic_titled(
-         net_http_connection_new(url, "GET", NULL),
-         url, mute, false, tmp, NULL, false, cb, transfer_data);
+   if (!(conn = net_http_connection_new(url, "GET", NULL)))
+      return NULL;
+   if (headers)
+      net_http_connection_set_headers(conn, headers);
+   if (sink)
+      net_http_connection_set_range_sink(conn, sink, sink_data);
+   return task_push_http_transfer_generic_titled(conn,
+         url, mute, false, tmp, NULL, false, headers != NULL, cb, transfer_data);
 }
+
+void *task_push_http_conditional_file(const char *url, bool mute,
+      const char *headers, retro_task_callback_t cb, file_transfer_t *transfer_data)
+{
+   return task_push_http_conditional_sink(url, mute, NULL, NULL,
+         headers, cb, transfer_data);
+}
+
+void* task_push_http_transfer_file(const char* url, bool mute,
+      const char* type,
+      retro_task_callback_t cb, file_transfer_t* transfer_data)
+{
+   /* Some callers rely on type being ignored. */
+   return task_push_http_conditional_file(url, mute, NULL, cb, transfer_data);
+}
+
+#ifdef HAVE_ASSET_MOUNTS
+/* One task per request. The completion callback transfers the plan to
+ * the next request or returns one complete body to the updater. */
+typedef struct
+{
+   char *url;
+   char etag[128];
+   unsigned slot;
+   unsigned index;
+   size_t suffix;
+   bool mute;
+   retro_task_callback_t complete;
+   file_archive_plan_t plan;
+   size_t received;
+   bool overflow;
+} zip_http_t;
+
+/* The plan is private until every range has passed validation. Only
+ * one request owns it at a time. Never hand an interior pointer to
+ * HTTP cleanup, which frees an ordinary buffered body. */
+static bool task_zip_range_sink(void *userdata, const void *bytes, size_t len)
+{
+   zip_http_t *z = (zip_http_t*)userdata;
+   const file_archive_range_t *r = z->plan.ranges + z->index;
+   if (z->overflow || len > r->end - r->start - z->received)
+   {
+      /* Reject the response at completion and retry the whole file. */
+      z->overflow = true;
+      return true;
+   }
+   if (len)
+      memcpy(z->plan.bytes + r->start + z->received, bytes, len);
+   z->received += len;
+   return true;
+}
+
+static bool task_zip_accept_range(zip_http_t *z, http_transfer_data_t *data)
+{
+   uint64_t start, last, total;
+   const char *p = net_http_header_value(data->headers, "Content-Range");
+   const char *tag = net_http_header_value(data->headers, "ETag");
+   size_t len = z->plan.bytes ? z->received : data->len;
+   if (z->overflow || (!z->plan.bytes && !data->data)
+         || !p || strncmp(p, "bytes ", 6)
+         || !file_archive_valid_tag(tag) || strlen(tag) >= sizeof(z->etag))
+      return false;
+   p += 6;
+   if (!task_http_parse_u64(&p, &start) || *p++ != '-'
+         || !task_http_parse_u64(&p, &last) || *p++ != '/'
+         || !task_http_parse_u64(&p, &total) || *p || start > last
+         || last >= total || total > SIZE_MAX || last - start + 1 != len)
+      return false;
+   if (!z->plan.bytes)
+   {
+      if (last + 1 != total || data->len != z->suffix)
+         return false;
+      strlcpy(z->etag, tag, sizeof(z->etag));
+      return file_archive_plan(z->slot, (const uint8_t*)data->data,
+            data->len, (size_t)total, &z->plan);
+   }
+   else
+   {
+      const file_archive_range_t *r = z->plan.ranges + z->index;
+      if (strcmp(z->etag, tag) || z->plan.length != total
+            || start != r->start || last + 1 != r->end)
+         return false;
+      z->received = 0;
+      z->index++;
+      return true;
+   }
+}
+
+static void task_zip_response(retro_task_t *task, void *raw,
+      void *userdata, const char *err)
+{
+   file_transfer_t *transfer = (file_transfer_t*)userdata;
+   zip_http_t *z = (zip_http_t*)transfer->user_data;
+   http_transfer_data_t *data = (http_transfer_data_t*)raw;
+   retro_task_callback_t complete = z->complete;
+   bool retry = false;
+
+   if (data && !err && data->status == 206)
+   {
+      if (!task_zip_accept_range(z, data))
+         retry = true;
+      else if (z->index < z->plan.count)
+      {
+         char headers[256];
+         const file_archive_range_t *r = z->plan.ranges + z->index;
+         snprintf(headers, sizeof(headers),
+               "Range: bytes=%u-%u\r\nIf-Range: %s\r\n",
+               (unsigned)r->start, (unsigned)(r->end - 1), z->etag);
+         if (r->start < r->end && r->end <= z->plan.length
+               && task_push_http_conditional_sink(z->url, z->mute,
+                  task_zip_range_sink, z, headers,
+                  task_zip_response, transfer))
+            return;
+         err = "Could not queue ZIP range.";
+      }
+      else
+      {
+         free(data->data);
+         data->data = (char*)z->plan.bytes;
+         data->len = z->plan.length;
+         data->status = 200;
+         z->plan.bytes = NULL;
+      }
+   }
+   else if (data && (data->status == 416 ||
+            (data->status == 304 && z->plan.bytes)))
+      retry = true;
+
+   /* A 200 in response to If-Range already contains the replacement.
+    * Never combine partial bodies after an inconsistent validator. */
+   transfer->user_data = NULL;
+   free(z->plan.bytes);
+   if (retry && !(task_get_flags(task) & RETRO_TASK_FLG_CANCELLED))
+   {
+      if (task_push_http_transfer_file(z->url, z->mute, NULL, complete, transfer))
+         complete = NULL;
+      else
+         err = "Could not queue full ZIP download.";
+   }
+   free(z->url);
+   free(z);
+   if (complete)
+      complete(task, raw, transfer, err);
+}
+
+void *task_push_http_zip_update(const char *url, bool mute, unsigned slot,
+      const char *tag, retro_task_callback_t cb, file_transfer_t *transfer)
+{
+   char headers[256];
+   zip_http_t *z;
+   size_t suffix = file_archive_tail_size(slot);
+   if (!file_archive_valid_tag(tag) || strlen(tag) >= 128)
+      return task_push_http_transfer_file(url, mute, NULL, cb, transfer);
+   if (suffix && !transfer->user_data && (z = (zip_http_t*)calloc(1, sizeof(*z))))
+   {
+      if ((z->url = strdup(url)))
+      {
+         void *t;
+         z->slot = slot;
+         z->suffix = suffix;
+         z->mute = mute;
+         z->complete = cb;
+         transfer->user_data = z;
+         snprintf(headers, sizeof(headers),
+               "If-None-Match: %s\r\nRange: bytes=-%u\r\n", tag, (unsigned)suffix);
+         t = task_push_http_conditional_file(url, mute, headers,
+               task_zip_response, transfer);
+         if (t)
+            return t;
+         transfer->user_data = NULL;
+         free(z->url);
+      }
+      free(z);
+   }
+   snprintf(headers, sizeof(headers), "If-None-Match: %s\r\n", tag);
+   return task_push_http_conditional_file(url, mute, headers, cb, transfer);
+}
+#endif
+
 
 void* task_push_http_transfer_with_user_agent(const char *url, bool mute,
    const char *type, const char *user_agent,
@@ -1266,7 +1444,7 @@ static void *task_push_http_download(const char *url,
    if (headers)
       net_http_connection_set_headers(conn, headers);
    return task_push_http_transfer_generic_titled(conn,
-         url, mute, false, title, path, in_place, cb, user_data);
+         url, mute, false, title, path, in_place, false, cb, user_data);
 }
 
 void *task_push_http_download_file_with_headers(const char *url,

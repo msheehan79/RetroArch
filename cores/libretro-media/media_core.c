@@ -8,9 +8,10 @@
  * Intended for builds without FFmpeg or MPV -- consoles and other
  * minimal targets -- where it acts as the built-in media player.
  *
- * Audio tracks (Opus via ropus, Vorbis via rvorbis, and for MP4 also
- * AAC via raac) play through the audio_transfer demuxed path when the
- * decoders are built in; emission is paced by the presented video
+ * Audio tracks (Opus via ropus, Vorbis via rvorbis, AAC via raac, and
+ * Matroska DTS core via the optional native decoder) play through the
+ * audio_transfer demuxed path when the decoders are built in;
+ * emission is paced by the presented video
  * frame's timestamp, which keeps A/V in sync without a separate
  * clock.  Files without a supported audio track fall back to silence
  * to keep frame pacing driven by the audio callback.  VP9 superframes
@@ -53,7 +54,7 @@
 #include <formats/rh264.h>
 #endif
 
-#if defined(HAVE_ROPUS) || defined(HAVE_RVORBIS) || defined(HAVE_RAAC) || defined(HAVE_RWMA)
+#if defined(HAVE_ROPUS) || defined(HAVE_RVORBIS) || defined(HAVE_RAAC) || defined(HAVE_RWMA) || defined(HAVE_RDTS_DECODER) || defined(HAVE_RMP3) || defined(HAVE_RLPCM)
 #define MEDIA_HAVE_AUDIO 1
 #include <formats/audio.h>
 #endif
@@ -81,6 +82,16 @@
 #endif
 
 #include "media_hw.h"
+#ifdef HAVE_RAVI
+#include <formats/ravi.h>
+#include <formats/rmp3.h>
+#include <formats/rmpeg4_video.h>
+#endif
+#ifdef HAVE_RDVDPLAYER
+#include <media/dvd_media.h>
+#include <file/file_path.h>
+#include <string/stdstring.h>
+#endif
 
 #define MEDIA_AUDIO_RATE 48000
 #define MEDIA_AUDIO_CHUNK 256
@@ -168,6 +179,7 @@ typedef struct
    int          hw_restart;
 #ifdef HAVE_RMP4
    int64_t      mp4_prefetch_ns, mp4_prefetch_start_ns;
+   int mp4_audio_only;
    rmp4_video_stream_t *mp4vs;       /* video stream when playing MP4   */
    int          mp4_hw_required;
    int          mp4_restoring, mp4_cpu_resume;
@@ -184,6 +196,15 @@ typedef struct
    rh264_video *h264;
    int          wait_key;            /* prediction chain broken: hold  */
 #endif
+#ifdef HAVE_RAVI
+   ravi_movie avi_start, avi_cursor;
+   rmpeg4_video_t *avi_decoder;
+   const uint8_t *avi_packet;
+   size_t avi_remaining;
+   rmp3 *avi_mp3;
+   uint8_t *avi_audio;
+   double avi_phase;
+#endif
    uint32_t    *fb;                  /* XRGB8888 output                 */
    unsigned     width, height;
    double       fps;
@@ -197,13 +218,14 @@ typedef struct
    uint8_t     *apkts;               /* concatenated audio packets
                                         (arena base; re-read after
                                         every ensure)                   */
-   data_transfer_arena_t aark;       /* backing for apkts: reserved to
-                                        the file's own length - the
-                                        audio track cannot exceed the
-                                        file it came from - so growth
-                                        never copies and never spikes  */
+   data_transfer_arena_t aark;       /* growable storage for codecs using
+                                        concatenated packets; DTS borrows
+                                        file spans instead             */
    uint32_t    *asizes;
    struct media_audio_time *atimes;
+#ifdef HAVE_RDTS_DECODER
+   size_t      *aoffsets;            /* borrowed DTS packet spans in file_buf */
+#endif
    size_t       amapped, amap_bytes, atime_cursor;
    int64_t      araw_frames, asource, atime_bias, atime_end;
    int          atime_ready, atime_failed;
@@ -223,6 +245,11 @@ typedef struct
    uint64_t     atrim_left;          /* owner-side trim beyond codec pre-skip */
    uint64_t     atrim;               /* container start trim (frames)   */
    unsigned     ach;                 /* decoded channels (1 or 2)       */
+#ifdef HAVE_RDTS_DECODER
+   float       *dts_pcm;             /* bounded multichannel downmix input */
+   float        dts_matrix[8][2];
+   unsigned     dts_channels;
+#endif
    unsigned     arate;
    int64_t      apos;                /* frames emitted so far           */
    int64_t      atotal;              /* emit clamp; <0 = no clamp       */
@@ -389,13 +416,43 @@ static void media_audio_trim_reset(media_player_t *p)
       p->atrim_left = (uint64_t)(trim - p->apreskip);
 }
 
-/* Both arrays grow under the core owner; borrowed decoder bindings are
+/* DTS borrows packet spans from the stable prefix. The core owns both
+ * the metadata arrays and source residency, and refreshes bindings after
+ * metadata growth. Other codecs retain their concatenated packet adapter. */
+static bool media_audio_bind(media_player_t *p, void *decoder,
+      const void *setup, size_t setup_size)
+{
+#ifdef HAVE_RDTS_DECODER
+   if (p->atype == AUDIO_TYPE_DTS)
+   {
+      if (setup_size) return false;
+      return audio_transfer_set_demuxed_spans(decoder, p->atype, p->file_buf,
+            (size_t)p->file_len, p->aoffsets, p->asizes, p->anpkts);
+   }
+#endif
+   return audio_transfer_set_demuxed_ptr(decoder, p->atype, setup, setup_size,
+         p->apkts, p->apkts_used, p->asizes, p->anpkts);
+}
+
+static const uint8_t *media_audio_packet_data(media_player_t *p, size_t index, size_t offset)
+{
+#ifdef HAVE_RDTS_DECODER
+   if (p->atype == AUDIO_TYPE_DTS) return p->file_buf + p->aoffsets[index];
+#endif
+   (void)index;
+   return p->apkts + offset;
+}
+
+/* Packet metadata grows under the core owner; borrowed decoder bindings are
  * refreshed by the pump after a successful append. */
 static bool media_audio_packet_reserve(media_player_t *p)
 {
    size_t cap;
    uint32_t *sizes;
    struct media_audio_time *times;
+#ifdef HAVE_RDTS_DECODER
+   size_t *offsets = NULL;
+#endif
    if (p->atime_failed) goto failed;
    if (p->anpkts < p->anpkts_cap) return true;
    cap = p->anpkts_cap ? p->anpkts_cap : 2048;
@@ -403,14 +460,31 @@ static bool media_audio_packet_reserve(media_player_t *p)
    cap *= 2;
    sizes = (uint32_t*)malloc(cap * sizeof(*sizes));
    times = (struct media_audio_time*)malloc(cap * sizeof(*times));
-   if (!sizes || !times) { free(sizes); free(times); goto failed; }
+#ifdef HAVE_RDTS_DECODER
+   if (p->atype == AUDIO_TYPE_DTS) offsets = (size_t*)malloc(cap * sizeof(*offsets));
+   if (p->atype == AUDIO_TYPE_DTS && !offsets)
+   { free(sizes); free(times); goto failed; }
+#endif
+   if (!sizes || !times)
+   {
+#ifdef HAVE_RDTS_DECODER
+      free(offsets);
+#endif
+      free(sizes); free(times); goto failed;
+   }
    if (p->anpkts)
    {
       memcpy(sizes, p->asizes, p->anpkts * sizeof(*sizes));
       memcpy(times, p->atimes, p->anpkts * sizeof(*times));
+#ifdef HAVE_RDTS_DECODER
+      if (offsets) memcpy(offsets, p->aoffsets, p->anpkts * sizeof(*offsets));
+#endif
    }
    free(p->asizes); free(p->atimes);
    p->asizes = sizes; p->atimes = times;
+#ifdef HAVE_RDTS_DECODER
+   free(p->aoffsets); p->aoffsets = offsets;
+#endif
    /* A later append can fail before the pump's final growth update.
     * Refresh borrowed table pointers immediately, even at old count. */
    if (p->actx)
@@ -429,8 +503,7 @@ static bool media_audio_packet_reserve(media_player_t *p)
          setup = at->codec_private; size = at->codec_private_size;
       }
 #endif
-      if (!audio_transfer_set_demuxed_ptr(p->actx, p->atype, setup, size,
-               p->apkts, p->apkts_used, p->asizes, p->anpkts)) goto failed;
+      if (!media_audio_bind(p, p->actx, setup, size)) goto failed;
    }
    p->anpkts_cap = cap;
    return true;
@@ -475,7 +548,8 @@ static int media_audio_map(media_player_t *p)
    {
       struct media_audio_time *t = &p->atimes[p->amapped];
       int frames = audio_transfer_demuxed_packet_frames(p->actx, p->atype,
-            p->apkts + p->amap_bytes, p->asizes[p->amapped], p->amapped);
+            media_audio_packet_data(p, p->amapped, p->amap_bytes),
+            p->asizes[p->amapped], p->amapped);
       int64_t pts, skip, start, anchor;
       if (frames < 0 || p->araw_frames > maximum - frames
             || !media_audio_ns_frames(t->pts, p->arate, &pts)) goto failed;
@@ -530,6 +604,16 @@ static int media_audio_map(media_player_t *p)
       }
       p->amap_bytes += p->asizes[p->amapped++];
    }
+#ifdef HAVE_RDTS_DECODER
+   if (p->atype == AUDIO_TYPE_DTS && p->amapped == p->anpkts
+         && !media_audio_may_grow(p))
+   {
+      int64_t padding;
+      if (p->adiscard_ns < 0 || !media_audio_ns_frames(p->adiscard_ns, p->arate, &padding))
+         goto failed;
+      p->atotal = p->araw_frames > padding ? p->araw_frames - padding : 0;
+   }
+#endif
    return p->amapped == p->anpkts;
 failed:
    p->atime_failed = 1;
@@ -576,6 +660,51 @@ static int64_t media_audio_timeline_total(media_player_t *p)
    return end;
 }
 
+/* Read mono/stereo into the caller's output. Multichannel DTS needs one
+ * bounded heap span, then folds directly into the caller's stereo output. */
+static int media_audio_decode(media_player_t *p, int16_t *out, size_t want, size_t *got)
+{
+#ifdef HAVE_RDTS_DECODER
+   if (p->dts_channels)
+   {
+      size_t i;
+      unsigned lane, side;
+      int result;
+      if (want > MEDIA_AUDIO_CHUNK) want = MEDIA_AUDIO_CHUNK;
+      result = audio_transfer_read_f32(p->actx, p->atype, p->dts_pcm, want, got);
+      for (i = 0; i < *got; i++) for (side = 0; side < 2; side++)
+      {
+         float value = 0;
+         for (lane = 0; lane < p->dts_channels; lane++)
+            value += p->dts_pcm[i * p->dts_channels + lane] * p->dts_matrix[lane][side];
+         value *= 32768;
+         value += value >= 0 ? 0.5f : -0.5f;
+         if (value > 32767) value = 32767;
+         if (value < -32768) value = -32768;
+         out[2 * i + side] = (int16_t)value;
+      }
+      return result;
+   }
+#endif
+   return audio_transfer_read_s16(p->actx, p->atype, out, want, got);
+}
+
+static bool media_audio_channels(media_player_t *p)
+{
+#ifdef HAVE_RDTS_DECODER
+   if (p->atype == AUDIO_TYPE_DTS && p->ach > 2 && p->ach <= 6)
+   {
+      if (!audio_transfer_stereo_matrix_f32(p->actx, p->atype, p->dts_matrix))
+         return false;
+      p->dts_pcm = (float*)malloc(MEDIA_AUDIO_CHUNK * p->ach * sizeof(float));
+      if (!p->dts_pcm) return false;
+      p->dts_channels = p->ach;
+      p->ach = 2;
+   }
+#endif
+   return p->ach >= 1 && p->ach <= 2 && p->arate;
+}
+
 /* One shared reader for playback and seek. apos is the presentation
  * position; asource is the decoder position. A positive jump emits
  * silence; a negative jump discards only the overlapping source frames.
@@ -583,8 +712,14 @@ static int64_t media_audio_timeline_total(media_player_t *p)
 static int media_audio_read(media_player_t *p, int16_t *out, size_t want, size_t *got)
 {
    unsigned walked;
-   int mapped = media_audio_map(p);
+   int mapped;
    *got = 0;
+#if defined(HAVE_RMP4) && (defined(HAVE_RMP3) || defined(HAVE_RLPCM))
+   /* Indexed transfers own their sample cursor. */
+   if (p->atype == AUDIO_TYPE_MP3 || p->atype == AUDIO_TYPE_LPCM)
+      return media_audio_decode(p, out, want, got);
+#endif
+   mapped = media_audio_map(p);
    if (mapped < 0) return AUDIO_PROCESS_ERROR_END;
    if (!mapped && p->atime_cursor >= p->amapped) return AUDIO_PROCESS_NEXT;
    for (walked = 0; walked < 16; walked++)
@@ -599,7 +734,7 @@ static int media_audio_read(media_player_t *p, int16_t *out, size_t want, size_t
       {
          size_t dropped = 0;
          count = p->atrim_left < (uint64_t)want ? (size_t)p->atrim_left : want;
-         ret = audio_transfer_read_s16(p->actx, p->atype, out, count, &dropped);
+         ret = media_audio_decode(p, out, count, &dropped);
          p->atrim_left -= dropped;
          if (ret != AUDIO_PROCESS_NEXT || !dropped) return ret;
          continue;
@@ -626,7 +761,7 @@ static int media_audio_read(media_player_t *p, int16_t *out, size_t want, size_t
       count = end - p->asource < (int64_t)want ? (size_t)(end - p->asource) : want;
       if (position < p->apos && position > p->apos - (int64_t)count)
          count = (size_t)(p->apos - position);
-      ret = audio_transfer_read_s16(p->actx, p->atype, out, count, got);
+      ret = media_audio_decode(p, out, count, got);
       p->asource += (int64_t)*got;
       if (position == p->apos) return ret;
       *got = 0;
@@ -1429,6 +1564,13 @@ static size_t media_native_consumed(media_player_t *p)
       if (gathered < consumed)
          consumed = gathered;
    }
+#if defined(MEDIA_HAVE_AUDIO) && defined(HAVE_RDTS_DECODER)
+   if (p->actx && !p->aeof && p->atype == AUDIO_TYPE_DTS)
+   {
+      size_t audio = audio_transfer_buffer_tell(p->actx, p->atype);
+      if (audio < consumed) consumed = audio;
+   }
+#endif
    return consumed;
 }
 
@@ -1457,6 +1599,11 @@ static size_t media_native_read_end(media_player_t *p)
 
 static void media_free_player(media_player_t *p)
 {
+#ifdef HAVE_RAVI
+   if (p->avi_decoder) rmpeg4_video_free(p->avi_decoder);
+   free(p->avi_mp3);
+   free(p->avi_audio);
+#endif
    media_close_webm_hw(p);
    if (p->vp9)
    {
@@ -1481,7 +1628,14 @@ static void media_free_player(media_player_t *p)
 #ifdef MEDIA_HAVE_AUDIO
    if (p->actx)
       audio_transfer_free(p->actx, p->atype);
+#ifdef HAVE_RDTS_DECODER
+   free(p->dts_pcm);
+   p->dts_pcm = NULL; p->dts_channels = 0;
+#endif
    data_transfer_arena_release(&p->aark);
+#ifdef HAVE_RDTS_DECODER
+   free(p->aoffsets); p->aoffsets = NULL;
+#endif
    free(p->asizes);
    free(p->atimes);
    p->atimes = NULL;
@@ -1534,8 +1688,17 @@ void MEDIA_CORE_PREFIX(retro_get_system_info)(
    info->library_version  = "v1";
    info->need_fullpath    = true;
    info->valid_extensions = "webm|mkv"
+#ifdef HAVE_RAVI
+      "|avi"
+#endif
+#ifdef HAVE_RDVDPLAYER
+      "|ifo|vob"
+#endif
 #ifdef HAVE_RMP4
       "|mp4|m4v|mov"
+#ifdef HAVE_RMPEG4
+      "|flv"
+#endif
 #endif
 #ifdef HAVE_RWMA
       "|wma|xwma|xma"
@@ -1545,6 +1708,9 @@ void MEDIA_CORE_PREFIX(retro_get_system_info)(
 
 static unsigned media_audio_rate(const media_player_t *p)
 {
+#ifdef HAVE_RAVI
+   if (p->avi_mp3) return p->avi_mp3->sampleRate;
+#endif
 #ifdef MEDIA_HAVE_AUDIO
    if (p->actx)
       return p->arate;
@@ -1558,6 +1724,13 @@ void MEDIA_CORE_PREFIX(retro_get_system_av_info)(
       struct retro_system_av_info *info)
 {
    media_player_t *p = &media_player;
+#ifdef HAVE_RDVDPLAYER
+   if (dvd_media_active())
+   {
+      dvd_media_av_info(info);
+      return;
+   }
+#endif
    memset(info, 0, sizeof(*info));
    info->timing.fps            = p->fps;
    info->timing.sample_rate    = (double)media_audio_rate(p);
@@ -1618,6 +1791,24 @@ void MEDIA_CORE_PREFIX(retro_set_input_state)(retro_input_state_t cb)
 void MEDIA_CORE_PREFIX(retro_reset)(void)
 {
    media_player_t *p = &media_player;
+#ifdef HAVE_RAVI
+   if (p->avi_decoder)
+   {
+      rmpeg4_video_reset(p->avi_decoder);
+      p->avi_cursor = p->avi_start;
+      p->avi_remaining = 0;
+      p->avi_phase = 0;
+      if (p->avi_mp3) rmp3_seek_to_frame(p->avi_mp3, 0);
+      return;
+   }
+#endif
+#ifdef HAVE_RDVDPLAYER
+   if (dvd_media_active())
+   {
+      dvd_media_reset();
+      return;
+   }
+#endif
 #ifdef HAVE_RWMA
    if (p->wma_audio_only)
    {
@@ -1713,6 +1904,15 @@ static bool media_seek_audio(media_player_t *p, int64_t want)
    int16_t scratch[MEDIA_AUDIO_CHUNK * 2];
    if (!p->actx)
       return true;
+#ifdef HAVE_RDTS_DECODER
+   if (p->atype == AUDIO_TYPE_DTS && p->dt && p->discarded)
+   {
+      /* Span-backed replay needs the file bytes again; pending PCM owns
+       * only the current frame. The core is the sole retirement owner. */
+      if (!data_transfer_refill(p->dt, 0)) return false;
+      p->discarded = 0;
+   }
+#endif
    if (!audio_transfer_seek(p->actx, p->atype, 0))
       return false;
    p->apos = 0;
@@ -1905,6 +2105,11 @@ static int64_t media_seek_internal_resume(media_player_t *p, int64_t target_ns,
    }
 
 #ifdef HAVE_RMP4
+   if (p->mp4_audio_only)
+   {
+      p->play_ns = p->vpts_ns = target_ns;
+      goto seek_audio;
+   }
    if (p->mp4vs)
    {
       int64_t ms;
@@ -2599,9 +2804,120 @@ static void media_run_wma(media_player_t *p)
 }
 #endif
 
+#ifdef HAVE_RAVI
+static int media_load_avi(media_player_t *p, size_t length)
+{
+   ravi_movie scan;
+   enum ravi_packet_type type;
+   const uint8_t *packet;
+   size_t n, total = 0, pos = 0;
+   if (!ravi_open(&p->avi_start, p->file_buf, length)) return 0;
+   p->avi_cursor = scan = p->avi_start;
+   p->width = scan.width;
+   p->height = scan.height;
+   p->fps = (double)scan.rate / scan.scale;
+   if (p->fps < 1 || p->fps > 240) return 0;
+   p->avi_decoder = rmpeg4_video_init();
+   p->fb = (uint32_t*)calloc((size_t)p->width * p->height, sizeof(*p->fb));
+   if (!p->avi_decoder || !p->fb) return 0;
+
+   /* MP3 frames may straddle AVI chunks. Present one elementary stream
+    * to the decoder and pull audio against the video clock. */
+   while ((type = ravi_next(&scan, &packet, &n)) != RAVI_END)
+   {
+      if (type == RAVI_ERROR) return 0;
+      if (type == RAVI_AUDIO) total += n;
+   }
+   if (!total) return 1;
+   p->avi_audio = (uint8_t*)malloc(total);
+   p->avi_mp3 = (rmp3*)calloc(1, sizeof(*p->avi_mp3));
+   if (!p->avi_audio || !p->avi_mp3) return 0;
+   scan = p->avi_start;
+   while ((type = ravi_next(&scan, &packet, &n)) != RAVI_END)
+      if (type == RAVI_AUDIO)
+      {
+         memcpy(p->avi_audio + pos, packet, n);
+         pos += n;
+      }
+   if (!rmp3_init_memory(p->avi_mp3, p->avi_audio, total)) return 0;
+   p->silence_frames = (size_t)(p->avi_mp3->sampleRate / p->fps) + 1;
+   p->silence = (int16_t*)calloc(p->silence_frames * 2, sizeof(int16_t));
+   return p->silence != NULL;
+}
+
+static void media_run_avi(media_player_t *p)
+{
+   rmpeg4_video_frame_t frame;
+   MEDIA_CORE_PREFIX(input_poll_cb)();
+   for (;;)
+   {
+      size_t used = 0;
+      if (!p->avi_remaining)
+      {
+         enum ravi_packet_type type = ravi_next(&p->avi_cursor,
+               &p->avi_packet, &p->avi_remaining);
+         if (type != RAVI_VIDEO)
+         {
+            p->avi_remaining = 0;
+            if (type == RAVI_AUDIO) continue;
+            if (type == RAVI_END && rmpeg4_video_flush(p->avi_decoder, &frame))
+               break;
+            MEDIA_CORE_PREFIX(environ_cb)(RETRO_ENVIRONMENT_SHUTDOWN, NULL);
+            return;
+         }
+         if (!p->avi_remaining) goto present; /* dropped frame repeats the framebuffer */
+      }
+      {
+         int ready = rmpeg4_video_decode(p->avi_decoder, p->avi_packet,
+               p->avi_remaining, &used, &frame);
+         p->avi_packet += used;
+         p->avi_remaining -= used;
+         if (ready) goto render;
+         if (!used) p->avi_remaining = 0;
+      }
+   }
+render:
+   if (frame.width == p->width && frame.height == p->height)
+      image_yuv_420_to_rgb32(p->fb, p->width, frame.y, frame.y_stride,
+            frame.cb, frame.c_stride, frame.cr, frame.c_stride, 1,
+            p->width, p->height, 0);
+present:
+   MEDIA_CORE_PREFIX(video_cb)(p->fb, p->width, p->height, p->width * 4);
+   if (p->avi_mp3)
+   {
+      size_t frames, got, i;
+      p->avi_phase += p->avi_mp3->sampleRate / p->fps;
+      frames = (size_t)p->avi_phase;
+      p->avi_phase -= frames;
+      got = (size_t)rmp3_read_s16(p->avi_mp3, frames, p->silence);
+      if (p->avi_mp3->channels == 1)
+         for (i = got; i > 0; i--)
+            p->silence[2*i-1] = p->silence[2*i-2] = p->silence[i-1];
+      memset(p->silence + got*2, 0, (frames-got)*2*sizeof(int16_t));
+      MEDIA_CORE_PREFIX(audio_batch_cb)(p->silence, frames);
+   }
+}
+#endif
+
 void MEDIA_CORE_PREFIX(retro_run)(void)
 {
    media_player_t *p = &media_player;
+#ifdef HAVE_RAVI
+   if (p->avi_decoder)
+   {
+      media_run_avi(p);
+      return;
+   }
+#endif
+#ifdef HAVE_RDVDPLAYER
+   if (dvd_media_active())
+   {
+      dvd_media_run(MEDIA_CORE_PREFIX(environ_cb), MEDIA_CORE_PREFIX(video_cb),
+            MEDIA_CORE_PREFIX(audio_batch_cb), MEDIA_CORE_PREFIX(input_poll_cb),
+            MEDIA_CORE_PREFIX(input_state_cb));
+      return;
+   }
+#endif
 #ifdef HAVE_RWMA
    if (p->wma_audio_only)
    {
@@ -2631,7 +2947,7 @@ void MEDIA_CORE_PREFIX(retro_run)(void)
    media_check_input(p);
 
 #ifdef HAVE_RMP4
-   if (p->mp4vs)
+   if (p->mp4vs || p->mp4_audio_only)
    {
       if (p->mp4_hw_required && !p->hw_video)
       {
@@ -2650,13 +2966,14 @@ void MEDIA_CORE_PREFIX(retro_run)(void)
       if (p->dt && !data_transfer_complete(p->dt)
             && !data_transfer_failed(p->dt)
             && !data_transfer_capped(p->dt)
-            && (   p->pending_seek_ns >= 0
+            && (   p->mp4_audio_only || p->pending_seek_ns >= 0
                 || data_transfer_avail(p->dt)
                    < rmp4_video_stream_consumed(p->mp4vs)
                      + MEDIA_FILL_LOOKAHEAD))
       {
          size_t avail = data_transfer_iterate(p->dt, 4 * 1024 * 1024);
-         rmp4_video_stream_set_avail(p->mp4vs, avail);
+         if (p->mp4vs)
+            rmp4_video_stream_set_avail(p->mp4vs, avail);
          if (p->pending_seek_ns >= 0 && !p->seeking)
          {
             int64_t pos = media_seek(p, p->pending_seek_ns);
@@ -2666,6 +2983,10 @@ void MEDIA_CORE_PREFIX(retro_run)(void)
                p->pending_seek_ns = -1;
          }
 #ifdef MEDIA_HAVE_AUDIO
+#ifdef HAVE_RLPCM
+         if (p->actx && p->atype == AUDIO_TYPE_LPCM)
+            audio_transfer_set_avail(p->actx, p->atype, avail);
+#endif
          if (p->agather)
          {
             rmp4_set_avail(p->agather, avail);
@@ -2674,6 +2995,19 @@ void MEDIA_CORE_PREFIX(retro_run)(void)
 #endif
       }
 
+#ifdef MEDIA_HAVE_AUDIO
+      if (p->mp4_audio_only)
+      {
+         if (p->aeof)
+         {
+            MEDIA_CORE_PREFIX(environ_cb)(RETRO_ENVIRONMENT_SHUTDOWN, NULL);
+            return;
+         }
+         MEDIA_CORE_PREFIX(video_cb)(p->fb, 1, 1, sizeof(uint32_t));
+         p->play_ns = p->vpts_ns = (int64_t)((double)p->apos * 1e9 / p->arate);
+         goto audio;
+      }
+#endif
       if (p->mp4_restoring)
       {
          int ready = media_mp4_restore_step(p);
@@ -2764,6 +3098,11 @@ void MEDIA_CORE_PREFIX(retro_run)(void)
       {
          size_t mfloor  = rmp4_video_stream_media_floor(p->mp4vs);
          size_t consumed = rmp4_video_stream_consumed(p->mp4vs);
+#if defined(HAVE_RMP3) || defined(HAVE_RLPCM)
+         /* Indexed audio borrows the source bytes, including on rewind. */
+         if (p->actx && (p->atype == AUDIO_TYPE_MP3 || p->atype == AUDIO_TYPE_LPCM))
+            consumed = 0;
+#endif
          if (   consumed > mfloor
              && consumed - mfloor > MEDIA_DISCARD_MARGIN)
          {
@@ -2913,7 +3252,8 @@ mp4_presented:
                  "arrived.\n");
    }
 
-   /* Both demuxers can retain unread laces behind their walk cursor. */
+   /* Demuxers can retain unread laces behind their walk cursors; borrowed
+    * DTS packets additionally pin the audio decoder's unread source. */
    if (p->dt && p->webm && p->pending_seek_ns < 0)
    {
       size_t mfloor   = rwebm_media_floor(p->webm);
@@ -3018,10 +3358,15 @@ static void media_native_pump(media_player_t *p)
 #ifdef MEDIA_HAVE_AUDIO
       if (p->atrack >= 0 && pkt.track == p->atrack)
       {
-         if (!data_transfer_arena_ensure(&p->aark,
-               p->apkts_used + pkt.size))
-            return;
-         p->apkts = p->aark.base;
+#ifdef HAVE_RDTS_DECODER
+         if (p->atype != AUDIO_TYPE_DTS)
+#endif
+         {
+            if (!data_transfer_arena_ensure(&p->aark,
+                  p->apkts_used + pkt.size))
+               return;
+            p->apkts = p->aark.base;
+         }
          if (!media_audio_packet_reserve(p)) return;
          {
             const rwebm_track *at = rwebm_get_track(p->wgather, p->atrack);
@@ -3032,6 +3377,11 @@ static void media_native_pump(media_player_t *p)
             p->atimes[p->anpkts].pts = pkt.timestamp - (int64_t)at->codec_delay_ns;
             p->atimes[p->anpkts].continued = pkt.timestamp_continuation;
          }
+#ifdef HAVE_RDTS_DECODER
+         if (p->atype == AUDIO_TYPE_DTS)
+            p->aoffsets[p->anpkts] = (size_t)(pkt.data - p->file_buf);
+         else
+#endif
          memcpy(p->apkts + p->apkts_used, pkt.data, pkt.size);
          p->asizes[p->anpkts++] = (uint32_t)pkt.size;
          p->apkts_used         += pkt.size;
@@ -3089,9 +3439,7 @@ static void media_native_pump(media_player_t *p)
       if (p->actx)
       {
          const rwebm_track *at = rwebm_get_track(p->wgather, p->atrack);
-         audio_transfer_set_demuxed_ptr(p->actx, p->atype,
-               at->codec_private, at->codec_private_size,
-               p->apkts, p->apkts_used, p->asizes, p->anpkts);
+         media_audio_bind(p, p->actx, at->codec_private, at->codec_private_size);
       }
    }
 #else
@@ -3197,29 +3545,28 @@ static bool media_load_mp4(media_player_t *p)
 #endif
       if (p->mp4vs)
          break;
-      if (!need_more || data_transfer_failed(p->dt)
-            || data_transfer_complete(p->dt))
-      {
-         if (MEDIA_CORE_PREFIX(log_cb))
-            MEDIA_CORE_PREFIX(log_cb)(RETRO_LOG_ERROR,
-               "[media] No supported MP4 video track.\n");
+      if (!need_more)
+         break; /* The movie may contain only audio. */
+      if (data_transfer_failed(p->dt) || data_transfer_complete(p->dt))
          return false;
-      }
       data_transfer_iterate(p->dt, 512 * 1024);
    }
-   /* The video callback consumes XRGB8888 words; have the stream's
-    * blit emit that order directly (the swap is baked at the blit's
-    * interleave stage at no per-frame cost), so the per-frame copy
-    * below needs no per-pixel swizzle. */
-   rmp4_video_stream_set_argb(p->mp4vs, 1);
-   rmp4_video_stream_set_decode_ahead(p->mp4vs, 1);
-   p->hw_video = 0;
-   p->hw_started = 0;
-   rmp4_video_stream_get_info(p->mp4vs, &w, &h, &nframes, &loops);
-   if (!w || !h)
-      return false;
-   p->width  = w;
-   p->height = h;
+   if (p->mp4vs)
+   {
+      /* The video callback consumes XRGB8888 words; have the stream's
+       * blit emit that order directly (the swap is baked at the blit's
+       * interleave stage at no per-frame cost), so the per-frame copy
+       * below needs no per-pixel swizzle. */
+      rmp4_video_stream_set_argb(p->mp4vs, 1);
+      rmp4_video_stream_set_decode_ahead(p->mp4vs, 1);
+      p->hw_video = 0;
+      p->hw_started = 0;
+      rmp4_video_stream_get_info(p->mp4vs, &w, &h, &nframes, &loops);
+      if (!w || !h)
+         return false;
+      p->width  = w;
+      p->height = h;
+   }
 
    /* Audio and duration come from a second, persistent demuxer over
     * the same buffer: the audio-gather cursor.  It walks only as far
@@ -3231,8 +3578,23 @@ static bool media_load_mp4(media_player_t *p)
       rmp4_t *m = rmp4_open_memory_avail(p->file_buf,
             (size_t)p->file_len, data_transfer_avail(p->dt), &need_more,
             NULL, NULL);
-      /* the video open above required the moov, so this cannot fail
-       * for want of bytes */
+      /* Do not silently drop unsupported video tracks. */
+      if (m && !p->mp4vs)
+      {
+         int i;
+         for (i = 0; i < rmp4_num_tracks(m); i++)
+         {
+            const rmp4_track *t = rmp4_get_track(m, i);
+            if (t && t->type == RMP4_TRACK_VIDEO)
+            {
+               if (MEDIA_CORE_PREFIX(log_cb))
+                  MEDIA_CORE_PREFIX(log_cb)(RETRO_LOG_ERROR,
+                        "[media] No supported MP4 video track.\n");
+               rmp4_close(m);
+               return false;
+            }
+         }
+      }
       if (m)
       {
          dur_ns = rmp4_duration_ns(m);
@@ -3272,6 +3634,44 @@ static bool media_load_mp4(media_player_t *p)
                }
 #endif
             }
+#if defined(HAVE_RMP3) || defined(HAVE_RLPCM)
+            if (atrack < 0)
+            {
+               for (i = 0; i < rmp4_num_tracks(m); i++)
+               {
+                  const rmp4_track *t = rmp4_get_track(m, i);
+                  if (!t) continue;
+#ifdef HAVE_RMP3
+                  if (t->codec == RMP4_CODEC_MPEG_AUDIO
+                        && !memcmp(p->file_buf, "FLV\1", 4))
+                     p->atype = AUDIO_TYPE_MP3;
+                  else
+#endif
+#ifdef HAVE_RLPCM
+                  if (t->codec == RMP4_CODEC_PCM)
+                     p->atype = AUDIO_TYPE_LPCM;
+                  else
+#endif
+                     continue;
+                  p->actx = audio_transfer_new(p->atype);
+                  if (!p->actx) break;
+                  audio_transfer_set_buffer_ptr(p->actx, p->atype,
+                        p->file_buf, (size_t)p->file_len);
+                  audio_transfer_set_avail(p->actx, p->atype, data_transfer_avail(p->dt));
+                  if (!audio_transfer_set_container_track(p->actx, p->atype, i)
+                        || !audio_transfer_start(p->actx, p->atype)
+                        || !audio_transfer_info(p->actx, p->atype,
+                           &p->ach, &p->arate, NULL)
+                        || !media_audio_channels(p))
+                  {
+                     audio_transfer_free(p->actx, p->atype);
+                     p->actx = NULL;
+                  }
+                  p->atotal = -1;
+                  break;
+               }
+            }
+#endif
             if (atrack >= 0)
             {
                uint32_t tcount = 0;
@@ -3313,7 +3713,7 @@ static bool media_load_mp4(media_player_t *p)
                      && audio_transfer_start(p->actx, p->atype)
                      && audio_transfer_info(p->actx, p->atype,
                         &p->ach, &p->arate, NULL)
-                     && p->ach >= 1 && p->ach <= 2 && p->arate)
+                     && media_audio_channels(p))
                {
                   media_audio_trim_reset(p);
                   if (MEDIA_CORE_PREFIX(log_cb))
@@ -3353,6 +3753,20 @@ static bool media_load_mp4(media_player_t *p)
    }
 
    p->dur_ns = dur_ns > 0 ? dur_ns : 0;
+   if (!p->mp4vs)
+   {
+#ifdef MEDIA_HAVE_AUDIO
+      if (!p->actx)
+         return false;
+      p->mp4_audio_only = 1;
+      p->width = p->height = 1;
+      p->fps = 60.0;
+      p->frame_ns = (int64_t)(1000000000.0 / p->fps + 0.5);
+      return media_make_framebuffer(p, true);
+#else
+      return false;
+#endif
+   }
    /* the true mean rate comes from the timestamp span (presentation is
     * paced against the timestamps, so the announced rate must be their
     * mean or the pacing clock drifts); the duration-derived rate is
@@ -3465,6 +3879,16 @@ bool MEDIA_CORE_PREFIX(retro_load_game)(const struct retro_game_info *info)
    if (!info || !info->path)
       return false;
 
+#ifdef HAVE_RDVDPLAYER
+   {
+      const char *extension = path_get_extension(info->path);
+      if (string_is_equal_noncase(extension, "ifo")
+            || string_is_equal_noncase(extension, "vob")
+            || string_is_equal_noncase(extension, "iso"))
+         return dvd_media_load(info->path, MEDIA_CORE_PREFIX(environ_cb));
+   }
+#endif
+
    memset(p, 0, sizeof(*p));
    p->pending_seek_ns = -1;
 #ifdef HAVE_RWMA
@@ -3484,9 +3908,8 @@ bool MEDIA_CORE_PREFIX(retro_load_game)(const struct retro_game_info *info)
     * completion below, load-time behaviour unchanged. */
    {
       size_t l = 0;
-      /* the audio blob's ceiling: packets are a subset of the file,
-       * so the file's own length bounds them - reserve that much
-       * address space and the blob commits only what it holds */
+      /* The prefix has one retirement owner. Video, gather and borrowed
+       * audio spans pin the lowest byte still needed by any cursor. */
       if (!(p->dt = data_transfer_open_prefix(info->path, 0)))
          goto error;
       p->file_buf = (uint8_t*)data_transfer_ptr(p->dt, &l);
@@ -3502,6 +3925,17 @@ bool MEDIA_CORE_PREFIX(retro_load_game)(const struct retro_game_info *info)
          goto error;
    }
    p->file_len = len;
+#ifdef HAVE_RAVI
+   if (len >= 12 && !memcmp(p->file_buf, "RIFF", 4))
+   {
+      while (!data_transfer_complete(p->dt) && !data_transfer_failed(p->dt))
+         data_transfer_iterate(p->dt, 1024 * 1024);
+      if (!data_transfer_failed(p->dt) && media_load_avi(p, (size_t)len) &&
+          MEDIA_CORE_PREFIX(environ_cb)(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &fmt))
+         return true;
+      goto error;
+   }
+#endif
 #ifdef MEDIA_HAVE_AUDIO
    data_transfer_arena_init(&p->aark, (size_t)len);
 #endif
@@ -3512,7 +3946,9 @@ bool MEDIA_CORE_PREFIX(retro_load_game)(const struct retro_game_info *info)
     * starts with the EBML magic.  Only MP4 goes down the mp4 path;
     * everything else tries the EBML demuxer as before. */
    if (len >= 8
-         && (   !memcmp(p->file_buf + 4, "ftyp", 4)
+         && (   !memcmp(p->file_buf, "FLV\1", 4)
+             || !memcmp(p->file_buf + 4, "ftyp", 4)
+             || !memcmp(p->file_buf + 4, "udta", 4)
              || !memcmp(p->file_buf + 4, "moov", 4)
              || !memcmp(p->file_buf + 4, "styp", 4)))
    {
@@ -3625,6 +4061,13 @@ bool MEDIA_CORE_PREFIX(retro_load_game)(const struct retro_game_info *info)
          p->atype  = AUDIO_TYPE_VORBIS;
       }
 #endif
+#ifdef HAVE_RDTS_DECODER
+      if (t->codec == RWEBM_CODEC_DTS && p->atrack < 0)
+      {
+         p->atrack = i;
+         p->atype = AUDIO_TYPE_DTS;
+      }
+#endif
 #ifdef HAVE_RAAC
       if (t->codec == RWEBM_CODEC_AAC && t->codec_private_size
             && p->atrack < 0)
@@ -3708,23 +4151,22 @@ bool MEDIA_CORE_PREFIX(retro_load_game)(const struct retro_game_info *info)
          const rwebm_track *at = rwebm_get_track(p->webm, p->atrack);
          p->actx = audio_transfer_new(p->atype);
          if (p->actx
-               && audio_transfer_set_demuxed_ptr(p->actx, p->atype,
-                  at->codec_private, at->codec_private_size,
-                  p->apkts, p->apkts_used, p->asizes, p->anpkts)
+               && media_audio_bind(p, p->actx, at->codec_private, at->codec_private_size)
                && (p->atype != AUDIO_TYPE_AAC
                   || audio_transfer_set_start_trim(p->actx,
                      p->atype, p->atrim))
                && audio_transfer_start(p->actx, p->atype)
                && audio_transfer_info(p->actx, p->atype,
                   &p->ach, &p->arate, NULL)
-               && p->ach >= 1 && p->ach <= 2 && p->arate)
+               && media_audio_channels(p))
          {
             media_audio_trim_reset(p);
             if (MEDIA_CORE_PREFIX(log_cb))
                MEDIA_CORE_PREFIX(log_cb)(RETRO_LOG_INFO,
                   "[media] audio: %s, %u Hz, %u ch.\n",
                   p->atype == AUDIO_TYPE_OPUS ? "Opus"
-                  : p->atype == AUDIO_TYPE_AAC ? "AAC" : "Vorbis",
+                  : p->atype == AUDIO_TYPE_AAC ? "AAC"
+                  : p->atype == AUDIO_TYPE_DTS ? "DTS core" : "Vorbis",
                   p->arate, p->ach);
          }
          else
@@ -3736,6 +4178,9 @@ bool MEDIA_CORE_PREFIX(retro_load_game)(const struct retro_game_info *info)
                audio_transfer_free(p->actx, p->atype);
             p->actx = NULL;
             data_transfer_arena_release(&p->aark);
+#ifdef HAVE_RDTS_DECODER
+            free(p->aoffsets); p->aoffsets = NULL;
+#endif
             free(p->asizes);
             free(p->atimes);
             p->atimes = NULL;
@@ -3833,6 +4278,13 @@ bool MEDIA_CORE_PREFIX(retro_load_game_special)(unsigned type,
 
 void MEDIA_CORE_PREFIX(retro_unload_game)(void)
 {
+#ifdef HAVE_RDVDPLAYER
+   if (dvd_media_active())
+   {
+      dvd_media_unload();
+      return;
+   }
+#endif
    media_free_player(&media_player);
 }
 
@@ -3861,6 +4313,12 @@ size_t MEDIA_CORE_PREFIX(retro_get_memory_size)(unsigned id)
 
 size_t MEDIA_CORE_PREFIX(retro_serialize_size)(void)
 {
+#ifdef HAVE_RAVI
+   if (media_player.avi_decoder) return 0;
+#endif
+#ifdef HAVE_RDVDPLAYER
+   if (dvd_media_active()) return 0;
+#endif
 #ifdef HAVE_RWMA
    if (media_player.wma_audio_only) return 0;
 #endif
@@ -3876,6 +4334,12 @@ bool MEDIA_CORE_PREFIX(retro_serialize)(void *data, size_t size)
    uint64_t clock = (uint64_t)p->play_ns;
    uint64_t audio_pos = 0;
    int i;
+#ifdef HAVE_RAVI
+   if (media_player.avi_decoder) return false;
+#endif
+#ifdef HAVE_RDVDPLAYER
+   if (dvd_media_active()) return false;
+#endif
 #ifdef HAVE_RWMA
    if (p->wma_audio_only) return false;
 #endif
@@ -3918,6 +4382,12 @@ bool MEDIA_CORE_PREFIX(retro_unserialize)(const void *data, size_t size)
    const uint8_t *d = (const uint8_t*)data;
    uint64_t v = 0, s = 0, clock = 0, audio_pos = 0;
    int i;
+#ifdef HAVE_RAVI
+   if (media_player.avi_decoder) return false;
+#endif
+#ifdef HAVE_RDVDPLAYER
+   if (dvd_media_active()) return false;
+#endif
 #ifdef HAVE_RWMA
    if (p->wma_audio_only) return false;
 #endif

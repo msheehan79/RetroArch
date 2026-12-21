@@ -45,7 +45,7 @@ static int      scr_pause_rc   = 0;   /* what snd_pcm_pause() returns */
 static unsigned n_pause_on, n_pause_off, n_drop, n_prepare;
 
 /* The write loop: what writei returns each call, and how many waits. */
-static int      scr_writei_seq[16];   /* >0 frames accepted; <0 an error; 0 = accept all */
+static int      scr_writei_seq[16];   /* frames accepted or a negative error; unscripted calls accept all */
 static unsigned scr_writei_i, scr_writei_n;
 static unsigned n_writei, n_wait, n_recover;
 static int      scr_wait_rc = 1;
@@ -88,8 +88,6 @@ snd_pcm_sframes_t __wrap_snd_pcm_writei(snd_pcm_t *pcm, const void *buffer, snd_
    if (scr_writei_i < scr_writei_n)
    {
       r = scr_writei_seq[scr_writei_i++];
-      if (r == 0)
-         return (snd_pcm_sframes_t)size;
       if (r < 0)
          return r;
       return r < (int)size ? r : (snd_pcm_sframes_t)size;
@@ -113,6 +111,7 @@ int __wrap_snd_pcm_wait(snd_pcm_t *pcm, int timeout)
 static int      scr_state = -1;
 static int      scr_resume_running;
 static unsigned n_start;
+static int fail_next_start;
 
 snd_pcm_state_t __real_snd_pcm_state(snd_pcm_t *pcm);
 snd_pcm_state_t __wrap_snd_pcm_state(snd_pcm_t *pcm)
@@ -126,6 +125,11 @@ int __real_snd_pcm_start(snd_pcm_t *pcm);
 int __wrap_snd_pcm_start(snd_pcm_t *pcm)
 {
    n_start++;
+   if (fail_next_start)
+   {
+      fail_next_start = 0;
+      return -EIO;
+   }
    if (scr_state < 0)
       return __real_snd_pcm_start(pcm);
    if (scr_state != SND_PCM_STATE_PREPARED)
@@ -136,7 +140,9 @@ int __wrap_snd_pcm_start(snd_pcm_t *pcm)
 
 /* The capture read: what readi returns, and how often it was called. */
 static int      scr_readi_rc = -EAGAIN;
+static int      scr_after_partial = -EAGAIN;
 static unsigned n_readi;
+static void *stop_on_read_drv, *stop_on_read_mic;
 
 snd_pcm_sframes_t __real_snd_pcm_readi(snd_pcm_t *pcm, void *buffer, snd_pcm_uframes_t size);
 snd_pcm_sframes_t __wrap_snd_pcm_readi(snd_pcm_t *pcm, void *buffer, snd_pcm_uframes_t size)
@@ -145,6 +151,17 @@ snd_pcm_sframes_t __wrap_snd_pcm_readi(snd_pcm_t *pcm, void *buffer, snd_pcm_ufr
    n_readi++;
    if (scr_readi_rc == 0)
       return (snd_pcm_sframes_t)size;
+   if (scr_readi_rc > 0)
+   {
+      int frames = scr_readi_rc;
+      if (stop_on_read_mic)
+      {
+         microphone_alsa.stop_mic(stop_on_read_drv, stop_on_read_mic);
+         stop_on_read_mic = NULL;
+      }
+      scr_readi_rc = scr_after_partial;
+      return (snd_pcm_uframes_t)frames < size ? frames : (snd_pcm_sframes_t)size;
+   }
    /* An overrun stops the stream, as the device does. */
    if (scr_readi_rc == -EPIPE && scr_state >= 0)
       scr_state = SND_PCM_STATE_XRUN;
@@ -289,7 +306,7 @@ static void s_blocking_write(void)
 
    /* Half now, EAGAIN, then the rest: one wait, for the EAGAIN. */
    reset_counts();
-   scr_writei_seq[0] = 128; scr_writei_seq[1] = -EAGAIN; scr_writei_seq[2] = 0; scr_writei_n = 3;
+   scr_writei_seq[0] = 128; scr_writei_seq[1] = -EAGAIN; scr_writei_n = 2;
    w = audio_alsa.write(ctx, buf, sizeof(buf));
    CHECK(w == (ssize_t)sizeof(buf), "a write completed across an EAGAIN returned %ld", (long)w);
    CHECK(n_wait == 1, "one EAGAIN, %u waits", n_wait);
@@ -313,13 +330,58 @@ static void s_blocking_write(void)
    CHECK(w >= 0 && w < (ssize_t)sizeof(buf), "a device that never accepts: write returned %ld", (long)w);
    CHECK(n_wait >= 1 && n_wait <= 4, "a device that never accepts was waited on %u times", n_wait);
 
+   /* After one accepted stereo frame, a PCM may repeatedly return zero
+    * even though its wait says it is writable. */
+   reset_counts();
+   scr_writei_seq[0] = 1;
+   scr_writei_seq[1] = scr_writei_seq[2] = scr_writei_seq[3] = 0;
+   scr_writei_n = 4;
+   scr_wait_rc = 1;
+   w = audio_alsa.write(ctx, buf, sizeof(buf));
+   CHECK(w == (audio_alsa.use_float(ctx) ? 8 : 4) && n_wait == 2 && n_writei == 4,
+         "zero progress after one frame: %ld bytes, %u waits, %u writes", (long)w, n_wait, n_writei);
+
    /* Non-blocking: EAGAIN returns at once, no wait. */
    reset_counts();
    audio_alsa.set_nonblock_state(ctx, true);
    scr_writei_seq[0] = -EAGAIN; scr_writei_n = 1;
    w = audio_alsa.write(ctx, buf, sizeof(buf));
    CHECK(w == 0 && n_wait == 0, "non-blocking EAGAIN: returned %ld after %u waits", (long)w, n_wait);
+   reset_counts();
+   scr_writei_seq[0] = 0;
+   scr_writei_n = 1;
+   w = audio_alsa.write(ctx, buf, sizeof(buf));
+   CHECK(w == 0 && !n_wait && n_writei == 1,
+         "non-blocking zero progress: %ld bytes, %u waits, %u writes", (long)w, n_wait, n_writei);
 
+   {
+      unsigned mode;
+      ssize_t frame = audio_alsa.use_float(ctx) ? 8 : 4;
+      for (mode = 0; mode < 2; mode++)
+      {
+         audio_alsa.set_nonblock_state(ctx, mode != 0);
+         reset_counts();
+         scr_writei_seq[0] = 1;
+         scr_writei_seq[1] = -ENODEV;
+         scr_writei_n = 2;
+         w = audio_alsa.write(ctx, buf, sizeof(buf));
+         CHECK(w == frame, "write error lost the accepted frame: %ld bytes", (long)w);
+         reset_counts();
+         scr_writei_seq[0] = -ENODEV;
+         scr_writei_n = 1;
+         CHECK(audio_alsa.write(ctx, buf, sizeof(buf)) < 0,
+               "initial device removal did not fail the write");
+      }
+      audio_alsa.set_nonblock_state(ctx, false);
+      reset_counts();
+      scr_writei_seq[0] = 1;
+      scr_writei_seq[1] = -EAGAIN;
+      scr_writei_n = 2;
+      scr_wait_rc = -ENODEV;
+      w = audio_alsa.write(ctx, buf, sizeof(buf));
+      CHECK(w == frame && n_writei == 2 && n_wait == 1,
+            "device removal during wait: %ld bytes, %u writes, %u waits", (long)w, n_writei, n_wait);
+   }
    audio_alsa.free(ctx);
 }
 
@@ -367,7 +429,59 @@ static void s_blocking_read(void)
    scr_wait_rc  = 1;
    scr_readi_rc = 0;
    got = microphone_alsa.read(drv, mic, buf, sizeof(buf));
-   CHECK(got > 0, "a delivering microphone: read returned %d", got);
+   CHECK(got == (int)sizeof(buf) && !n_wait,
+         "a ready microphone delivered %d bytes with %u waits", got, n_wait);
+
+   /* The device delivers one frame, then stalls. */
+   reset_counts();
+   scr_wait_rc  = 0;
+   scr_readi_rc = 1;
+   got = microphone_alsa.read(drv, mic, buf, sizeof(buf));
+   CHECK(got == (microphone_alsa.mic_use_float(drv, mic) ? 4 : 2),
+         "a stalled read lost its one captured frame (returned %d bytes)", got);
+
+   /* Device removal can surface either on the next read or in a wait. */
+   scr_readi_rc = 1;
+   scr_after_partial = -ENODEV;
+   got = microphone_alsa.read(drv, mic, buf, sizeof(buf));
+   CHECK(got == (microphone_alsa.mic_use_float(drv, mic) ? 4 : 2),
+         "read error lost the captured frame (returned %d bytes)", got);
+   CHECK(microphone_alsa.read(drv, mic, buf, sizeof(buf)) < 0,
+         "read error before any frames did not reach the caller");
+
+   scr_readi_rc = 1;
+   scr_after_partial = -EAGAIN;
+   scr_wait_rc = -ENODEV;
+   got = microphone_alsa.read(drv, mic, buf, sizeof(buf));
+   CHECK(got == (microphone_alsa.mic_use_float(drv, mic) ? 4 : 2),
+         "wait error lost the captured frame (returned %d bytes)", got);
+   CHECK(microphone_alsa.read(drv, mic, buf, sizeof(buf)) < 0,
+         "wait error before any frames did not reach the caller");
+
+   /* A readiness notification can race with a read that sees EAGAIN. */
+   reset_counts();
+   scr_wait_rc  = 1;
+   scr_readi_rc = -EAGAIN;
+   got = microphone_alsa.read(drv, mic, buf, sizeof(buf));
+   CHECK(got == 0 && n_wait > 0 && n_wait <= 16,
+         "stale readiness returned %d bytes after %u waits", got, n_wait);
+
+   /* Use the real null PCM state transitions after the scripted refusal. */
+   reset_counts();
+   scr_pause_rc = -ENOSYS;
+   CHECK(microphone_alsa.stop_mic(drv, mic), "stop failed after pause refusal");
+   CHECK(!microphone_alsa.mic_alive(drv, mic) && n_drop == 1,
+         "pause refusal did not stop capture with one drop");
+   CHECK(microphone_alsa.stop_mic(drv, mic) && n_drop == 1,
+         "repeated stop dropped the device again");
+   fail_next_start = 1;
+   CHECK(!microphone_alsa.start_mic(drv, mic), "failed start reported success");
+   got = microphone_alsa.read(drv, mic, buf, sizeof(buf));
+   CHECK(!got && !n_readi && n_start == 1 && !microphone_alsa.mic_alive(drv, mic),
+         "read retried a failed start: %d bytes, %u starts, %u reads", got, n_start, n_readi);
+   CHECK(microphone_alsa.start_mic(drv, mic) && n_prepare == 1 && n_start == 2
+         && microphone_alsa.mic_alive(drv, mic), "dropped capture did not restart");
+   scr_pause_rc = 0;
 
    microphone_alsa.close_mic(drv, mic);
    microphone_alsa.free(drv);
@@ -439,6 +553,24 @@ static void s_stopped_capture(void)
    got = microphone_alsa.read(drv, mic, buf, sizeof(buf));
    CHECK(got < 0 && n_start == 0 && n_recover == 0,
          "a paused capture: read returned %d, %u start(s)", got, n_start);
+
+   /* Stop while readi is returning its first frame. */
+   reset_counts();
+   scr_state = SND_PCM_STATE_RUNNING;
+   scr_readi_rc = 1;
+   stop_on_read_drv = drv;
+   stop_on_read_mic = mic;
+   got = microphone_alsa.read(drv, mic, buf, sizeof(buf));
+   CHECK(got == (microphone_alsa.mic_use_float(drv, mic) ? 4 : 2)
+         && n_readi == 1 && !n_wait, "stop after one frame: %d bytes, %u reads, %u waits",
+         got, n_readi, n_wait);
+
+   reset_counts();
+   scr_state = SND_PCM_STATE_PREPARED;
+   got = microphone_alsa.read(drv, mic, buf, sizeof(buf));
+   CHECK(got == 0 && !n_start && !n_readi && !n_wait,
+         "late read after stop: %d bytes, %u starts, %u reads, %u waits",
+         got, n_start, n_readi, n_wait);
 
    reset_counts();
    microphone_alsa.close_mic(drv, mic);

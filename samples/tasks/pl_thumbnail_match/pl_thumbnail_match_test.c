@@ -38,15 +38,18 @@
 #include "../../../core_info.h"
 #include "../../../file_path_special.h"
 #include "../../../playlist.h"
-#include "../../../gfx/gfx_thumbnail_results.c"
 #include "../../../libretro-db/libretrodb.h"
 #include "../../../tasks/tasks_internal.h"
 
-/* Engine allocations of oom_size bytes fail, to fake running out. */
+/* Engine and task allocations of oom_size bytes fail, to fake running out. */
 static size_t oom_size;
 static unsigned oom_hits;
+static size_t counted_size;
+static unsigned counted_allocations;
 static void *oom_malloc(size_t size)
 {
+   if (counted_size && size == counted_size)
+      counted_allocations++;
    if (oom_size && size == oom_size)
    {
       oom_hits++;
@@ -55,6 +58,7 @@ static void *oom_malloc(size_t size)
    return malloc(size);
 }
 #define malloc oom_malloc
+#include "../../../gfx/gfx_thumbnail_results.c"
 #include "../../../gfx/gfx_thumbnail_match.c"
 #undef malloc
 
@@ -112,7 +116,9 @@ static bool failing_results_set(gfx_thumbnail_results_t *t, size_t rec,
 #define libretrodb_scan_step counted_scan_step
 #define gfx_thumbnail_results_add failing_results_add
 #define gfx_thumbnail_results_set failing_results_set
+#define malloc oom_malloc
 #include "../../../tasks/task_pl_thumbnail_match.c"
+#undef malloc
 #undef gfx_thumbnail_results_set
 #undef gfx_thumbnail_results_add
 #undef libretrodb_scan_step
@@ -150,6 +156,26 @@ static void lane_names(void)
 {
    char s[PATH_MAX_LENGTH];
    unsigned had = failures;
+   unsigned i;
+
+   /* The direct matcher must agree with the menu for every byte,
+    * including NUL and non-ASCII bytes in UTF-8 filenames. */
+   for (i = 0; i < 256; i++)
+   {
+      s[0] = (char)i;
+      s[1] = '\0';
+      gfx_thumbnail_scrub_name_in_place(s);
+      CHECK(gtm_scrub_char((char)i) == s[0], "matcher scrub byte %u", i);
+      if (i)
+      {
+         static struct gtm_query_slot slot;
+         char query[] = "AxB?";
+         query[1] = (char)i;
+         gtm_parse_query(&slot, query, 4);
+         CHECK(slot.parsed.query_stem == slot.stem && slot.stem[1] == s[0]
+               && slot.stem[3] == '_', "query scrub byte %u", i);
+      }
+   }
 
    gfx_thumbnail_scrub_name(s, sizeof(s), "A&B*C/D:E`F\"G<H>I?J\\K|L");
    CHECK(string_is_equal(s, "A_B_C_D_E_F_G_H_I_J_K_L"), "scrub: %s", s);
@@ -344,6 +370,63 @@ static gfx_thumbnail_results_t *stepped_table(size_t n)
    return t;
 }
 
+static void lane_lazy_results_sort(void)
+{
+   unsigned pass;
+   for (pass = 0; pass < 2; pass++)
+   {
+      gfx_thumbnail_results_t *t = gfx_thumbnail_results_new();
+      const char *key[4], *names[GFX_THUMBNAIL_RESULT_TYPES];
+      unsigned i;
+      if (!t)
+      {
+         CHECK(false, "allocate lazy results table");
+         return;
+      }
+      /* One record past the point where the merge fits in the tail. */
+      for (i = 0; i < 33; i++)
+         CHECK(gfx_thumbnail_results_add(t, pass && i == 32 ? "a" : "b",
+                  "Game", "", "Sys") == i, "add lazy result %u", i);
+      CHECK(gfx_thumbnail_results_set(t, 0, 0, "first.png"), "set first result");
+      oom_hits = 0;
+      oom_size = 33 * sizeof(*t->recs);
+      CHECK(gfx_thumbnail_results_sort_step(t) && !t->scratch && !oom_hits,
+            "scan without merge allocation");
+      gfx_thumbnail_results_get(t, 0, key, names);
+      CHECK(!key[0] && !names[0]
+            && !gfx_thumbnail_results_find(t, "b", "Game", "Sys", 0)
+            && !gfx_thumbnail_results_set(t, 0, 0, "other.png")
+            && gfx_thumbnail_results_add(t, "c", "Game", "", "Sys") == (size_t)-1,
+            "hide records and reject changes during scan");
+      gfx_thumbnail_results_sort(t);
+      CHECK(oom_hits == pass && !t->sorting && !t->scratch && !t->sort.moved
+            && t->sorted == !pass && string_is_equal("first.png",
+               gfx_thumbnail_results_find(t, "b", "Game", "Sys", 0)),
+            "ordered completion or linear fallback after allocation failure");
+      oom_size = 0;
+      gfx_thumbnail_results_sort(t);
+      CHECK(t->sorted && (!pass || t->sort.moved), "retry deferred sort");
+      gfx_thumbnail_results_free(t);
+   }
+   {
+      gfx_thumbnail_results_t *t = stepped_table(32);
+      oom_hits = 0;
+      oom_size = 32 * sizeof(gfx_thumb_result_t);
+      CHECK(t && gfx_thumbnail_results_sort_step(t) && !t->scratch
+            && t->sort.dst == (char*)(t->recs + 32) && t->sort.moved,
+            "merge into the exact-fit record tail");
+      gfx_thumbnail_results_sort(t);
+      CHECK(t && t->sorted && !oom_hits && !t->scratch,
+            "finish borrowed merge without allocating");
+      gfx_thumbnail_results_free(t);
+      t = stepped_table(32);
+      CHECK(t && gfx_thumbnail_results_sort_step(t) && !t->scratch,
+            "cancel borrowed merge");
+      gfx_thumbnail_results_free(t);
+      oom_size = 0;
+   }
+}
+
 static bool same_str(const char *a, const char *b)
 {
    return (!a || !b) ? a == b : string_is_equal(a, b);
@@ -353,7 +436,7 @@ static bool same_str(const char *a, const char *b)
  * order, as an unsorted table's linear find does. */
 static void lane_table_steps(void)
 {
-   static const size_t lens[] = { 0, 1, 2, STEPPED_RECS };
+   static const size_t lens[] = { 0, 1, 2, 31, 32, 33, STEPPED_RECS };
    unsigned had = failures;
    size_t n;
    for (n = 0; n < ARRAY_SIZE(lens); n++)
@@ -582,6 +665,37 @@ static void lane_store_order(void)
       fprintf(stderr, "[pass] store order\n");
 }
 
+static void lane_shared_artwork(void)
+{
+   gfx_thumbnail_results_t *older = gfx_thumbnail_results_new();
+   gfx_thumbnail_results_t *newer = gfx_thumbnail_results_new();
+   char filename[] = "Game.png";
+   size_t a = gfx_thumbnail_results_add(older, "/game", "Game", "", "Sys");
+   size_t b = gfx_thumbnail_results_add(newer, "/game", "Game", "", "Sys");
+   const char *stored;
+   CHECK(gfx_thumbnail_results_set(older, a, GFX_THUMBNAIL_RESULT_BOXARTS, filename)
+         && gfx_thumbnail_results_set(older, a, GFX_THUMBNAIL_RESULT_TITLES, "Other.png")
+         && gfx_thumbnail_results_set(older, a, GFX_THUMBNAIL_RESULT_SNAPS, "Game.png")
+         && gfx_thumbnail_results_set(newer, b, GFX_THUMBNAIL_RESULT_TITLES, "New.png"),
+         "populate artwork in reverse order");
+   filename[0] = 'X';
+   stored = gfx_thumbnail_results_find(older, "/game", "Game", "Sys",
+         GFX_THUMBNAIL_RESULT_SNAPS);
+   CHECK(stored && !strcmp(stored, "Game.png")
+         && stored == gfx_thumbnail_results_find(older, "/game", "Game", "Sys",
+               GFX_THUMBNAIL_RESULT_BOXARTS), "equal artwork shares owned storage");
+   newer = gfx_thumb_results_merge(newer, older);
+   stored = gfx_thumbnail_results_find(newer, "/game", "Game", "Sys",
+         GFX_THUMBNAIL_RESULT_SNAPS);
+   CHECK(stored && !strcmp(stored, "Game.png")
+         && stored == gfx_thumbnail_results_find(newer, "/game", "Game", "Sys",
+               GFX_THUMBNAIL_RESULT_BOXARTS)
+         && string_is_equal(gfx_thumbnail_results_find(newer, "/game", "Game",
+               "Sys", GFX_THUMBNAIL_RESULT_TITLES), "New.png"),
+         "merged names share storage after source release and newer titles win");
+   gfx_thumbnail_results_free(newer);
+}
+
 static void lane_forget(void)
 {
    static char playlist[PATH_MAX_LENGTH];
@@ -768,7 +882,8 @@ void ui_companion_driver_notify_thumbnails(const char *playlist_path)
 
 /* The menu shows the cached playlist; a refresh reloads its art. */
 static unsigned refreshed;
-static void count_refresh(void *data, size_t i) { refreshed++; }
+static void count_refresh(void *data, size_t i,
+      enum menu_thumbnail_refresh_reason reason) { refreshed++; }
 static menu_ctx_driver_t refresh_driver;
 static struct menu_state menu_stub;
 struct menu_state *menu_state_get_ptr(void) { return &menu_stub; }
@@ -896,9 +1011,6 @@ static void art(const char *type_dir, const char *name, bool present)
    else
       filestream_delete(path);
 }
-
-/* The names fixture_init puts in its art folders, one index's worth */
-#define FX_ART 8
 
 static void fixture_init(void)
 {
@@ -1315,6 +1427,16 @@ static void lane_history(void)
    task_queue_init(false, NULL);
    playlist = playlist_init(config);
    CHECK(playlist && playlist_size(playlist) == 3, "history loads");
+   if (playlist)
+   {
+      pl_thumb_match_core_t *cores = NULL;
+      size_t count = pl_thumb_match_cores(playlist, &cores);
+      CHECK(count == 2 && string_is_equal(cores[0].core_path, HIST_CORE)
+            && cores[0].db_name == cores[0].core_path + sizeof(HIST_CORE)
+            && string_is_equal(cores[0].db_name, hist_core.databases)
+            && !cores[1].db_name, "history stores each core and database together");
+      pl_thumb_match_cores_free(cores, count);
+   }
    CHECK(task_push_pl_thumbnail_match(config, playlist, thumbs_dir, "",
          false, true), "push history");
    /* The task keeps nothing of the caller's playlist */
@@ -1371,6 +1493,37 @@ static void lane_history(void)
    CHECK(gfx_thumbnail_results_open(config->path)
          & GFX_THUMBNAIL_RESULTS_RESOLVE,
          "no playlist given: still to resolve");
+   playlist = playlist_init(config);
+   CHECK(playlist != NULL, "reload history for core growth");
+   if (playlist)
+   {
+      pl_thumb_match_core_t *cores = NULL;
+      size_t count;
+      unsigned k;
+      /* Push prepends. After cores 16..0, revisit 8 twice and 7
+       * twice to exercise wraparound, repeated hits and forward hits. */
+      for (k = 0; k < 21; k++)
+      {
+         struct playlist_entry item = {0};
+         char path[64], core[64];
+         unsigned core_id = k < 4 ? 7 + k / 2 : k - 4;
+         snprintf(path, sizeof(path), "/roms/test%u.nes", k);
+         snprintf(core, sizeof(core), "/cores/test%u_libretro.so", core_id);
+         item.path = path;
+         item.core_path = core;
+         item.core_name = (char*)"Test";
+         CHECK(playlist_push(playlist, &item), "add distinct history core");
+      }
+      count = pl_thumb_match_cores(playlist, &cores);
+      CHECK(count == 19
+            && string_is_equal(cores[8].core_path, "/cores/test8_libretro.so")
+            && string_is_equal(cores[9].core_path, "/cores/test7_libretro.so")
+            && string_is_equal(cores[17].core_path, HIST_CORE)
+            && string_is_equal(cores[17].db_name, hist_core.databases)
+            && !cores[18].db_name, "core growth preserves order and deduplicates");
+      pl_thumb_match_cores_free(cores, count);
+      playlist_free(playlist);
+   }
    hist_core.databases = NULL;
    task_queue_deinit();
    gfx_thumbnail_results_deinit();
@@ -1745,33 +1898,75 @@ static void lane_download_note(void)
 
    gfx_thumbnail_results_set_other_regions(true);
    gfx_thumbnail_results_open("/p/dl.lpl");
-   CHECK(task_pl_thumbnail_match_note_download("/p/dl.lpl", "/roms/t.nes",
-         "Tetris (USA)", SYS, GFX_THUMBNAIL_RESULT_BOXARTS, "Tetris.png",
+   oom_hits = 0;
+   oom_size = sizeof(struct gtm_pool) + GTM_POOL_BLOCK;
+   counted_size = sizeof(struct gtm_parse)
+         + 2 * (sizeof(struct gtm_query_slot) + sizeof(size_t)
+               + sizeof(uint16_t) + 2);
+   counted_allocations = 0;
+   CHECK(task_pl_thumbnail_match_note_downloads("/p/dl.lpl", "/roms/t.nes",
+         "Tetris (USA)", SYS, (1u << GFX_THUMBNAIL_RESULT_BOXARTS)
+         | (1u << GFX_THUMBNAIL_RESULT_SNAPS)
+         | (1u << GFX_THUMBNAIL_RESULT_TITLES), "Tetris.png",
          false, true), "Tetris.png fits Tetris (USA)");
+   counted_size = 0;
+   CHECK(counted_allocations == 1, "three folders share one fuzzy allocation");
+   CHECK(string_is_equal(gfx_thumbnail_results_lookup("/roms/t.nes",
+         "Tetris (USA)", SYS, GFX_THUMBNAIL_RESULT_SNAPS, false), "Tetris.png")
+         && string_is_equal(gfx_thumbnail_results_lookup("/roms/t.nes",
+         "Tetris (USA)", SYS, GFX_THUMBNAIL_RESULT_TITLES, false), "Tetris.png"),
+         "short name also noted for snaps and titles");
+   oom_size = 0;
+   CHECK(!oom_hits, "single download skips the directory string pool");
    CHECK(string_is_equal(find_box("/roms/t.nes", "Tetris (USA)", SYS),
          "Tetris.png"), "shown at once");
-   CHECK(!task_pl_thumbnail_match_note_download("/p/dl.lpl",
+   {
+      const char *box = find_box("/roms/t.nes", "Tetris (USA)", SYS);
+      CHECK(box && box == gfx_thumbnail_results_lookup("/roms/t.nes",
+            "Tetris (USA)", SYS, GFX_THUMBNAIL_RESULT_SNAPS, false)
+            && box == gfx_thumbnail_results_lookup("/roms/t.nes",
+            "Tetris (USA)", SYS, GFX_THUMBNAIL_RESULT_TITLES, false),
+            "three folders share one stored filename");
+      CHECK(gfx_thumbnail_results_note_types("/p/dl.lpl", "/roms/t.nes",
+            "Tetris (USA)", SYS, (1u << GFX_THUMBNAIL_RESULT_BOXARTS)
+            | (1u << GFX_THUMBNAIL_RESULT_LOGOS), "Tetris.png")
+            && box == gfx_thumbnail_results_lookup("/roms/t.nes",
+            "Tetris (USA)", SYS, GFX_THUMBNAIL_RESULT_LOGOS, false),
+            "adding a folder reuses the stored filename");
+   }
+   CHECK(!task_pl_thumbnail_match_note_downloads("/p/dl.lpl",
          "/roms/tetris-tengen.nes", "Tetris (USA) (Tengen) (Unl)", SYS,
-         GFX_THUMBNAIL_RESULT_BOXARTS, "Tetris.png", false, true),
+         1u << GFX_THUMBNAIL_RESULT_BOXARTS, "Tetris.png", false, true),
          "Tetris.png never fits the Tengen entry");
    CHECK(!find_box("/roms/tetris-tengen.nes", "Tetris (USA) (Tengen) (Unl)",
          SYS), "not shown for it");
-   CHECK(task_pl_thumbnail_match_note_download("/p/dl.lpl",
-         "/roms/Tetris (Japan).nes", "", SYS, GFX_THUMBNAIL_RESULT_BOXARTS,
+   /* A missing label must not reserve a second parse for the same stem. */
+   oom_hits = 0;
+   oom_size = sizeof(struct gtm_parse)
+         + 2 * (sizeof(struct gtm_query_slot) + sizeof(size_t)
+               + sizeof(uint16_t) + 2);
+   CHECK(task_pl_thumbnail_match_note_downloads("/p/dl.lpl",
+         "/roms/Tetris (Japan).nes", "", SYS, 1u << GFX_THUMBNAIL_RESULT_BOXARTS,
          "Tetris.png", false, true), "no label: the file name fits");
+   oom_size = 0;
+   CHECK(!oom_hits, "unlabelled download uses a single query slot");
+   CHECK(task_pl_thumbnail_match_note_downloads("/p/dl.lpl",
+         "/roms/Tetris (Canada).nes", "Unrelated", SYS,
+         1u << GFX_THUMBNAIL_RESULT_BOXARTS, "Tetris.png", false, true),
+         "distinct filename remains a fallback after the label");
    CHECK(string_is_equal(find_box("/roms/Tetris (Japan).nes",
          "Tetris (Japan)", SYS), "Tetris.png"),
          "shown under the menu's label, the file name");
-   CHECK(!task_pl_thumbnail_match_note_download("/p/dl.lpl", "/roms/e.nes",
-         "Tetris (Europe)", SYS, GFX_THUMBNAIL_RESULT_BOXARTS, "Tetris.jpg",
+   CHECK(!task_pl_thumbnail_match_note_downloads("/p/dl.lpl", "/roms/e.nes",
+         "Tetris (Europe)", SYS, 1u << GFX_THUMBNAIL_RESULT_BOXARTS, "Tetris.jpg",
          false, true), "no JPEG while non-PNG is off");
    CHECK(!find_box("/roms/e.nes", "Tetris (Europe)", SYS),
          "the JPEG is not shown");
-   CHECK(task_pl_thumbnail_match_note_download("/p/dl.lpl", "/roms/e.nes",
-         "Tetris (Europe)", SYS, GFX_THUMBNAIL_RESULT_BOXARTS, "Tetris.jpg",
+   CHECK(task_pl_thumbnail_match_note_downloads("/p/dl.lpl", "/roms/e.nes",
+         "Tetris (Europe)", SYS, 1u << GFX_THUMBNAIL_RESULT_BOXARTS, "Tetris.jpg",
          true, true), "a JPEG while non-PNG is on");
-   CHECK(!task_pl_thumbnail_match_note_download("/p/none.lpl", "/roms/u.nes",
-         "Tetris (USA)", SYS, GFX_THUMBNAIL_RESULT_BOXARTS, "Tetris.png",
+   CHECK(!task_pl_thumbnail_match_note_downloads("/p/none.lpl", "/roms/u.nes",
+         "Tetris (USA)", SYS, 1u << GFX_THUMBNAIL_RESULT_BOXARTS, "Tetris.png",
          false, true), "a playlist not open notes nothing");
 
    t   = gfx_thumbnail_results_new();
@@ -1786,16 +1981,16 @@ static void lane_download_note(void)
    gfx_thumbnail_results_sort(t);
    CHECK(gfx_thumbnail_results_install("/p/dl.lpl", t, NULL, true),
          "install the folder match");
-   CHECK(!task_pl_thumbnail_match_note_download("/p/dl.lpl", "/roms/usa.nes",
-         "Tetris (USA)", SYS, GFX_THUMBNAIL_RESULT_BOXARTS, "Tetris.png",
+   CHECK(!task_pl_thumbnail_match_note_downloads("/p/dl.lpl", "/roms/usa.nes",
+         "Tetris (USA)", SYS, 1u << GFX_THUMBNAIL_RESULT_BOXARTS, "Tetris.png",
          true, true), "no note over a JPEG match while non-PNG is on");
-   CHECK(task_pl_thumbnail_match_note_download("/p/dl.lpl", "/roms/usa.nes",
-         "Tetris (USA)", SYS, GFX_THUMBNAIL_RESULT_BOXARTS, "Tetris.png",
+   CHECK(task_pl_thumbnail_match_note_downloads("/p/dl.lpl", "/roms/usa.nes",
+         "Tetris (USA)", SYS, 1u << GFX_THUMBNAIL_RESULT_BOXARTS, "Tetris.png",
          false, true), "a JPEG match the menu hides does not block a PNG");
    CHECK(string_is_equal(find_box("/roms/usa.nes", "Tetris (USA)", SYS),
          "Tetris.png"), "the PNG is shown");
-   CHECK(!task_pl_thumbnail_match_note_download("/p/dl.lpl", "/roms/j.nes",
-         "Tetris (Japan)", SYS, GFX_THUMBNAIL_RESULT_BOXARTS, "Tetris.png",
+   CHECK(!task_pl_thumbnail_match_note_downloads("/p/dl.lpl", "/roms/j.nes",
+         "Tetris (Japan)", SYS, 1u << GFX_THUMBNAIL_RESULT_BOXARTS, "Tetris.png",
          false, true), "no note over the folder match");
    CHECK(string_is_equal(find_box("/roms/j.nes", "Tetris (Japan)", SYS),
          "Tetris (Japan) (Rev 1).png"), "the folder match still shows");
@@ -2452,19 +2647,19 @@ static void lane_regions_note(void)
 
    gfx_thumbnail_results_set_other_regions(false);
    gfx_thumbnail_results_open("/p/rn.lpl");
-   CHECK(!task_pl_thumbnail_match_note_download("/p/rn.lpl",
-         "/roms/zelda.nes", label, SYS, GFX_THUMBNAIL_RESULT_SNAPS, file,
+   CHECK(!task_pl_thumbnail_match_note_downloads("/p/rn.lpl",
+         "/roms/zelda.nes", label, SYS, 1u << GFX_THUMBNAIL_RESULT_SNAPS, file,
          false, false), "strict: no Europe snap for a USA entry");
-   CHECK(!task_pl_thumbnail_match_note_download("/p/rn.lpl",
-         "/roms/zelda.nes", label, SYS, GFX_THUMBNAIL_RESULT_SNAPS, file,
+   CHECK(!task_pl_thumbnail_match_note_downloads("/p/rn.lpl",
+         "/roms/zelda.nes", label, SYS, 1u << GFX_THUMBNAIL_RESULT_SNAPS, file,
          false, true), "an any download notes nothing in a strict store");
    gfx_thumbnail_results_set_other_regions(true);
    gfx_thumbnail_results_open("/p/rn.lpl");
-   CHECK(!task_pl_thumbnail_match_note_download("/p/rn.lpl",
-         "/roms/zelda.nes", label, SYS, GFX_THUMBNAIL_RESULT_SNAPS, file,
+   CHECK(!task_pl_thumbnail_match_note_downloads("/p/rn.lpl",
+         "/roms/zelda.nes", label, SYS, 1u << GFX_THUMBNAIL_RESULT_SNAPS, file,
          false, false), "a strict download notes nothing once any is set");
-   CHECK(task_pl_thumbnail_match_note_download("/p/rn.lpl",
-         "/roms/zelda.nes", label, SYS, GFX_THUMBNAIL_RESULT_SNAPS, file,
+   CHECK(task_pl_thumbnail_match_note_downloads("/p/rn.lpl",
+         "/roms/zelda.nes", label, SYS, 1u << GFX_THUMBNAIL_RESULT_SNAPS, file,
          false, true), "any region: the Europe snap");
    gfx_thumbnail_results_deinit();
    if (failures == had)
@@ -3218,7 +3413,8 @@ static void lane_engine_oom(void)
    notified  = 0;
    oom_hits  = 0;
    leftovers = 0;
-   oom_size  = FX_ART * sizeof(struct gtm_rec);
+   /* The small fixture no longer allocates during sorting. */
+   oom_size  = sizeof(struct gtm_parse);
    task_queue_set_slow_handler_cb(count_leftovers, 1);
    push("");
    run(ONE_ITEM);
@@ -3371,7 +3567,8 @@ static void measure_item(retro_task_t *task, retro_time_t took)
    if (task->handler != task_pl_thumbnail_match_handler || !m)
       return;
    count_leftovers(task, took);
-   index_moves = sort_delta(m->index, m->index ? &m->index->sort : NULL,
+   index_moves = sort_delta(m->index && m->index->scratch ? m->index : NULL,
+         m->index ? &m->index->work.sort : NULL,
          &last_index, &last_index_moved);
    /* The want and hit sorts share m->sort */
    t1_moves    = sort_delta(m->sort.base, &m->sort, &last_t1,
@@ -3449,8 +3646,9 @@ static void write_big(const char *big_pl)
       snprintf(name, sizeof(name), "Synth %05u (U)", (unsigned)i);
       raw(w, ", \"label\": ");
       rjsonwriter_add_string(w, name);
+      /* Keep both CRC sorts unsorted so the move budget is exercised. */
       if (i < BIG_ANCHORS)
-         snprintf(name, sizeof(name), "%08X|crc", (unsigned)i + 1);
+         snprintf(name, sizeof(name), "%08X|crc", (unsigned)(BIG_ANCHORS - i));
       else
          name[0] = '\0';
       raw(w, ", \"core_path\": \"DETECT\", \"core_name\": \"DETECT\", "
@@ -3467,7 +3665,7 @@ static void write_big(const char *big_pl)
    for (i = 0; i < BIG_ANCHORS; i++)
    {
       snprintf(name, sizeof(name), "Synth %05u (USA)", (unsigned)i);
-      mp_crc_item(&body, name, (uint32_t)i + 1);
+      mp_crc_item(&body, name, (uint32_t)(BIG_ANCHORS - i));
    }
    CHECK(write_rdb(path, &body, BIG_ANCHORS), "write %s", path);
 }
@@ -3645,9 +3843,937 @@ static void lane_lend(void)
       fprintf(stderr, "[pass] lend\n");
 }
 
+static void lane_cache_lend(void)
+{
+   static const char data[] =
+      "{\"version\":\"1\",\"regions\":\"strict\",\"items\":[{"
+      "\"path\":\"a.nes\",\"label\":\"A\\u0020B\",\"crc32\":\"1234\","
+      "\"system\":\"NES\"}]}";
+   pl_thumb_match_t *m = (pl_thumb_match_t*)calloc(1, sizeof(*m));
+   const char *key[4], *names[GFX_THUMBNAIL_RESULT_TYPES];
+   CHECK(m, "cache task allocation");
+   if (!m)
+      return;
+   path_mkdir(FIX);
+   strlcpy(m->cache_path, FIX "/lent.lpl.thumbs", sizeof(m->cache_path));
+   CHECK(write_text(m->cache_path, data), "write lent cache");
+   m->results = gfx_thumbnail_results_new();
+   pl_thumb_match_cache_open(m);
+   if (m->status == PL_THUMB_MATCH_CACHE_READ)
+      pl_thumb_match_cache_read(m);
+   CHECK(m->cache_crc == encoding_crc32(0, (const uint8_t*)data, sizeof(data) - 1),
+         "CRC covers the original cache bytes");
+   while (m->status == PL_THUMB_MATCH_CACHE_PARSE)
+      pl_thumb_match_cache_parse(m);
+   CHECK(m->status == PL_THUMB_MATCH_CACHE_SORT && !m->buf && !m->json,
+         "cache released before sorting");
+   CHECK(gfx_thumbnail_results_count(m->results) == 1, "cache record retained");
+   if (gfx_thumbnail_results_count(m->results) == 1)
+   {
+      gfx_thumbnail_results_get(m->results, 0, key, names);
+      CHECK(!strcmp(key[0], "a.nes") && !strcmp(key[1], "A B"),
+            "plain and escaped strings survive cache release");
+   }
+   filestream_delete(m->cache_path);
+   pl_thumb_match_free(m);
+}
+
+#ifdef HAVE_LIBRETRODB
+static void lane_hit_ranges(void)
+{
+   pl_thumb_match_t m = {0};
+   pl_thumb_match_entry_t e = {0};
+   pl_thumb_match_anchor_t keys[3] = {0};
+   pl_thumb_match_hit_t hits[6];
+   size_t i;
+   keys[0].crc = 2;
+   keys[1].crc = 4;
+   keys[2].crc = 6;
+   hits[0].anchor = &keys[0];
+   hits[0].name = "Only";
+   for (i = 1; i < 5; i++)
+      hits[i].anchor = &keys[1];
+   hits[1].name = "A";
+   hits[2].name = hits[3].name = "B";
+   hits[4].name = "C";
+   hits[5].anchor = &keys[2];
+   hits[5].name = "D";
+   m.hits = hits;
+   m.hit_count = ARRAY_SIZE(hits);
+   for (i = 1; i <= 7; i += 2)
+   {
+      e.anchor.crc = (uint32_t)i;
+      CHECK(!pl_thumb_match_t1(&m, &e), "miss between or outside hit ranges");
+   }
+   e.anchor = keys[0];
+   CHECK(pl_thumb_match_t1(&m, &e) == hits[0].name, "unique first hit");
+   e.anchor = keys[2];
+   CHECK(pl_thumb_match_t1(&m, &e) == hits[5].name, "unique last hit");
+   e.anchor = keys[1];
+   for (i = 1; i < 5; i++)
+   {
+      e.label = hits[i].name;
+      CHECK(string_is_equal(pl_thumb_match_t1(&m, &e), e.label),
+            "match label inside duplicate range");
+   }
+   e.label = "D";
+   CHECK(!pl_thumb_match_t1(&m, &e), "exclude next anchor's title");
+   m.hit_count = 3;
+   hits[1].name = "B";
+   CHECK(string_is_equal(pl_thumb_match_t1(&m, &e), "B"), "two identical final hits");
+}
+
+static void lane_playlist_crc(void)
+{
+   static const char *invalid[] = {
+      "", "1234567", "123456789", "00000000", "0x123456", "-1234567",
+      " 1234567", "1234567G", "abcde:01", "1234567\xff"
+   };
+   size_t i;
+   CHECK(pl_thumb_match_crc("aBcD0123|crc", 8) == 0xabcd0123u
+         && pl_thumb_match_crc("FFFFFFFF", 8) == 0xffffffffu
+         && pl_thumb_match_crc("00000001", 8) == 1, "decode playlist CRC span");
+   for (i = 0; i < ARRAY_SIZE(invalid); i++)
+      CHECK(!pl_thumb_match_crc(invalid[i], strlen(invalid[i])),
+            "ignore invalid or placeholder CRC %u", (unsigned)i);
+}
+
+static void lane_repeated_database(void)
+{
+   pl_thumb_match_t *m = (pl_thumb_match_t*)calloc(1, sizeof(*m));
+   playlist_lend_t lend = {0};
+   pl_thumb_match_entry_t entries[9] = {0};
+   static char long_name[PATH_MAX_LENGTH], expected[PATH_MAX_LENGTH];
+   char repeated[] = "MAME 2003.lpl";
+   const char *keys[] = { "00000001|crc", "ABC|serial", "00000001|crc",
+      "ABCD|serial", "00000003|crc" };
+   const char *names[] = { "MAME 2003.lpl", repeated,
+      "MAME 2010.lpl", repeated, repeated, "MAME|Other",
+      "MAME 2003", "Other.v1.lpl", long_name };
+   uint8_t art = PL_THUMB_ART_PRESENT;
+   size_t i;
+   CHECK(m != NULL, "database matcher allocation");
+   if (!m)
+      return;
+   m->lend = &lend;
+   lend.count = sizeof(names) / sizeof(names[0]);
+   m->system_art = &art;
+   memset(long_name, 'x', sizeof(long_name) - 1);
+   strlcpy(m->dir_database, "db.v1", sizeof(m->dir_database));
+   for (i = 0; i < lend.count; i++)
+   {
+      entries[i].crc32 = i < ARRAY_SIZE(keys) ? keys[i] : "12345678|crc";
+      m->path[0] = '\0';
+      if (i == 4)
+      {
+         pl_thumb_match_entry_t duplicate = {0};
+         oom_hits = 0;
+         oom_size = lend.count * sizeof(*m->want);
+         duplicate.crc32 = "ABC|serial";
+         CHECK(pl_thumb_match_anchor(m, &duplicate, repeated)
+               && duplicate.anchor.serial_len == 3 && !oom_hits
+               && m->want_count == 4 && m->want == m->pending.anchors,
+               "repeated serial keeps its row without promoting the lookup list");
+         memset(&duplicate, 0, sizeof(duplicate));
+         duplicate.crc32 = keys[0];
+         CHECK(pl_thumb_match_anchor(m, &duplicate, repeated)
+               && duplicate.anchor.crc == 1 && !oom_hits && m->want_count == 4,
+               "repeated CRC shares lookup only within the same database");
+         CHECK(!pl_thumb_match_anchor(m, &entries[i], names[i])
+               && oom_hits == 1 && m->want == m->pending.anchors
+               && m->want_count == 4, "failed growth preserves inline anchors");
+         oom_size = 0;
+      }
+      CHECK(pl_thumb_match_anchor(m, &entries[i], names[i]), "anchor");
+      if (i < 4)
+         CHECK(m->want == m->pending.anchors, "first four anchors use cache slots");
+      if (i == 4)
+         CHECK(m->want != m->pending.anchors && m->want[0] == &entries[0].anchor
+               && m->want[3] == &entries[3].anchor && m->want[4] == &entries[4].anchor,
+               "retry promotes all anchor pointers");
+      if (i < 2)
+         CHECK(m->rdbs == &m->first_rdb && m->first_rdb == m->stem,
+               "single database uses task storage");
+      if (i == 1 || i == 4)
+         CHECK(!*m->path, "repeated database skips path construction");
+      if (i != 5)
+      {
+         fill_pathname_join_special(expected, m->dir_database, names[i],
+               sizeof(expected));
+         path_remove_extension(expected);
+         strlcat(expected, ".rdb", sizeof(expected));
+         CHECK(entries[i].anchor.rdb < m->rdb_count &&
+               string_is_equal(m->rdbs[entries[i].anchor.rdb], expected),
+               "stored database path matches extension replacement");
+      }
+   }
+   CHECK(m->rdb_count == 4 && m->want_count == 8
+         && m->rdbs != &m->first_rdb && m->rdbs[0] == m->stem
+         && entries[6].anchor.rdb == 0
+         && entries[4].anchor.rdb == 0 && !entries[5].anchor.crc
+         && entries[0].anchor.rdb == 0 && entries[1].anchor.rdb == 0
+         && entries[2].anchor.rdb == 1 && entries[3].anchor.rdb == 0,
+         "distinct databases sharing one artwork system");
+   m->pos = lend.count;
+   pl_thumb_match_key(m);
+   while (m->status == PL_THUMB_MATCH_WANT_SORT)
+      pl_thumb_match_want_sort(m);
+   for (i = 0; i < 4; i++)
+   {
+      m->cur_rdb = (unsigned)i;
+      pl_thumb_match_select_rdb(m);
+      CHECK(m->want_begin == (i ? i + 4 : 0) && m->want_end == i + 5,
+            "database %u has its own sorted range", (unsigned)i);
+      CHECK(m->want_crc == (i ? m->want_begin : 2),
+            "mixed and CRC-only ranges split at first CRC");
+      if (!i)
+         CHECK(pl_thumb_match_find_serial(m, (const uint8_t*)"ABCD", 3) == &entries[1].anchor
+               && pl_thumb_match_find_serial(m, (const uint8_t*)"ABCD", 4) == &entries[3].anchor
+               && !pl_thumb_match_find_serial(m, (const uint8_t*)"ABCD", 2)
+               && pl_thumb_match_find_crc(m, entries[6].anchor.crc) == &entries[6].anchor,
+               "prefix serials and last CRC remain searchable");
+      CHECK(pl_thumb_match_find_crc(m, 1)
+            == (!i ? &entries[0].anchor : i == 1 ? &entries[2].anchor : NULL),
+            "same CRC resolves to the current database's anchor");
+   }
+   /* Reuse the two serial keys with an empty database between them. */
+   m->want[0] = &entries[1].anchor;
+   m->want[1] = &entries[3].anchor;
+   entries[3].anchor.rdb = 2;
+   m->want_count = 2;
+   m->rdb_count = 3;
+   m->cur_rdb = 0;
+   pl_thumb_match_select_rdb(m);
+   m->cur_rdb = 1;
+   pl_thumb_match_rdb(m);
+   CHECK(m->cur_rdb == 2 && !m->scan && m->want_begin == 1
+         && m->want_crc == 1 && m->want_end == 1,
+         "skip an empty database range");
+   pl_thumb_match_select_rdb(m);
+   CHECK(m->want_begin == 1 && m->want_crc == 2 && m->want_end == 2
+         && pl_thumb_match_find_serial(m, (const uint8_t*)"ABCD", 4) == &entries[3].anchor,
+         "serial-only range after an empty database");
+   m->rdb_count = 4;
+   m->system_art = NULL;
+   pl_thumb_match_drop_rdbs(m);
+   m->system_art = &art;
+   CHECK(pl_thumb_match_anchor(m, &entries[8], long_name)
+         && m->rdbs == &m->first_rdb && m->first_rdb != m->stem
+         && string_is_equal(m->first_rdb, expected),
+         "long first database keeps full path in owned storage");
+   /* Collect distinct keys before creating a tie to test sort stability. */
+   memset(entries, 0, 3 * sizeof(*entries));
+   entries[0].crc32 = "00000001|crc";
+   entries[1].crc32 = "00000002|crc";
+   entries[2].crc32 = "00000003|crc";
+   for (i = 0; i < 3; i++)
+      CHECK(pl_thumb_match_anchor(m, &entries[i], long_name), "inline anchor");
+   entries[8].anchor.crc = 3;
+   entries[0].anchor.crc = 2;
+   entries[1].anchor.crc = 2;
+   entries[2].anchor.crc = 1;
+   m->pos = lend.count;
+   for (i = 1; i <= 4; i++)
+   {
+      m->want_count = i;
+      oom_hits = 0;
+      oom_size = i * sizeof(*m->want);
+      pl_thumb_match_key(m);
+      CHECK(m->status == PL_THUMB_MATCH_RDB && !m->scratch && !oom_hits
+            && m->want[i - 1] == &entries[8].anchor,
+            "inline anchors sort in one step without allocation");
+      oom_size = 0;
+   }
+   CHECK(m->want[0] == &entries[2].anchor && m->want[1] == &entries[0].anchor
+         && m->want[2] == &entries[1].anchor,
+         "inline sort preserves equal CRC order");
+   m->system_art = NULL;
+   pl_thumb_match_drop_rdbs(m);
+   free(m);
+}
+#endif
+
+static gfx_thumbnail_match_index_t *near_full_index(unsigned spare)
+{
+   gfx_thumbnail_match_index_t *idx = gfx_thumbnail_match_index_new();
+   unsigned i;
+   for (i = 0; idx && (i < 2 || i + spare < idx->cap); i++)
+   {
+      char name[32];
+      snprintf(name, sizeof(name), "Full%u.png", i);
+      CHECK(gfx_thumbnail_match_index_add(idx, name), "fill record %u", i);
+   }
+   return idx;
+}
+
+static void lane_lazy_index(void)
+{
+   gfx_thumbnail_match_index_t *idx;
+   void *parser;
+   void *name_table;
+   unsigned i;
+   const unsigned limit = sizeof(struct gtm_parse) / sizeof(struct gtm_rec);
+   oom_hits = 0;
+   oom_size = sizeof(struct gtm_parse);
+   idx = gfx_thumbnail_match_index_new();
+   CHECK(idx && gfx_thumbnail_match_index_add(idx, "notes.txt")
+         && !idx->parse && !oom_hits, "ignored names need no parser");
+   CHECK(idx && !gfx_thumbnail_match_index_finalize_step(idx)
+         && idx->finalized && !gfx_thumbnail_match_index_add(idx, "One.png")
+         && !oom_hits, "empty index closes without allocating");
+   gfx_thumbnail_match_index_free(idx);
+   idx = gfx_thumbnail_match_index_new();
+   CHECK(idx && !gfx_thumbnail_match_index_add(idx, "One.png")
+         && oom_hits == 1 && !idx->count, "first parser allocation fails");
+   oom_size = 0;
+   CHECK(idx && gfx_thumbnail_match_index_add(idx, "One.png")
+         && gfx_thumbnail_match_index_add(idx, "Two.png"),
+         "retry parser allocation");
+   parser = idx ? idx->parse : NULL;
+   oom_hits = 0;
+   oom_size = 2 * sizeof(struct gtm_rec);
+   CHECK(idx && gfx_thumbnail_match_index_finalize_step(idx)
+         && !oom_hits && !idx->parse && idx->scratch == parser
+         && !idx->owns_loose && (void*)idx->by_loose == (void*)(idx->recs + 2)
+         && !gfx_thumbnail_match_index_add(idx, "Three.png"),
+         "reuse parser storage and reject additions during sorting");
+   oom_size = 0;
+   gfx_thumbnail_match_index_free(idx);
+
+   idx = gfx_thumbnail_match_index_new();
+   for (i = 0; idx && i <= limit; i++)
+   {
+      char name[32];
+      snprintf(name, sizeof(name), "Item%u.png", i);
+      CHECK(gfx_thumbnail_match_index_add(idx, name), "add record %u", i);
+   }
+   oom_hits = 0;
+   oom_size = (limit + 1) * sizeof(struct gtm_rec);
+   if (idx && idx->pool)
+      idx->pool->used = GTM_POOL_BLOCK - oom_size + 1;
+   CHECK(idx && !gfx_thumbnail_match_index_finalize_step(idx)
+         && oom_hits == 1 && idx->finalized && !idx->count
+         && !idx->parse && !idx->scratch,
+         "failed sort allocation just beyond parser capacity");
+   oom_size = 0;
+   gfx_thumbnail_match_index_free(idx);
+
+   idx = near_full_index(1);
+   i = idx ? (unsigned)idx->count : 0;
+   oom_hits = 0;
+   oom_size = i * sizeof(struct gtm_rec);
+   if (idx && idx->pool)
+      idx->pool->used = GTM_POOL_BLOCK - oom_size - i * sizeof(*idx->by_loose);
+   CHECK(idx && gfx_thumbnail_match_index_finalize_step(idx)
+         && !oom_hits && idx->borrowed_scratch && !idx->owns_loose
+         && idx->scratch == (char*)(idx->pool + 1) + idx->pool->used
+         && (char*)idx->scratch + oom_size == (char*)idx->by_loose,
+         "both sort buffers fit exactly in the pool tail");
+   gfx_thumbnail_match_index_finalize(idx);
+   CHECK(idx && idx->finalized && idx->count == i && !idx->scratch
+         && !strcmp(idx->by_loose[0]->name, "Full0.png"),
+         "pool-backed merge preserves loose order");
+   oom_size = 0;
+   gfx_thumbnail_match_index_free(idx);
+
+   idx = near_full_index(1);
+   CHECK(idx && gfx_thumbnail_match_index_finalize_step(idx)
+         && idx->borrowed_scratch, "cancel a pool-backed sort");
+   gfx_thumbnail_match_index_free(idx);
+
+   idx = near_full_index(1);
+   oom_hits = 0;
+   oom_size = i * sizeof(const struct gtm_rec*);
+   if (idx && idx->pool && idx->pool->used <= GTM_POOL_BLOCK - oom_size)
+      idx->pool->used = GTM_POOL_BLOCK - oom_size;
+   gfx_thumbnail_match_index_finalize(idx);
+   CHECK(idx && !oom_hits && idx->finalized && idx->count == i
+         && idx->pool && !idx->owns_loose
+         && (void*)idx->by_loose == (char*)(idx->pool + 1) + idx->pool->used
+         && !strcmp(idx->by_loose[0]->name, "Full0.png"),
+         "loose order fits exactly in the string pool tail");
+   oom_size = 0;
+   gfx_thumbnail_match_index_free(idx);
+
+   idx = near_full_index(1);
+   oom_hits = 0;
+   oom_size = i * sizeof(const struct gtm_rec*);
+   if (idx && idx->pool)
+      idx->pool->used = GTM_POOL_BLOCK - oom_size + 1;
+   CHECK(idx && !gfx_thumbnail_match_index_finalize_step(idx)
+         && oom_hits == 1 && idx->finalized && !idx->count && !idx->scratch,
+         "loose order allocation fails when pool is one byte short");
+   oom_size = 0;
+   gfx_thumbnail_match_index_free(idx);
+
+   idx = near_full_index(0);
+   i = idx ? (unsigned)idx->count : 0;
+   oom_hits = 0;
+   oom_size = i * sizeof(const struct gtm_rec*);
+   name_table = idx ? idx->names : NULL;
+   if (idx && idx->pool)
+      idx->pool->used = GTM_POOL_BLOCK;
+   if (sizeof(const struct gtm_rec*) == 2 * sizeof(uint32_t))
+   {
+      gfx_thumbnail_match_index_finalize(idx);
+      CHECK(idx && !oom_hits && idx->finalized && idx->count == i
+            && !idx->names && idx->owns_loose && name_table
+            && (void*)idx->by_loose == name_table
+            && !strcmp(idx->by_loose[0]->name, "Full0.png"),
+            "full record storage reuses the filename table for loose order");
+   }
+   else
+      CHECK(idx && !gfx_thumbnail_match_index_finalize_step(idx)
+            && oom_hits == 1 && idx->finalized && !idx->count && !idx->scratch,
+            "failed loose order allocation for full record storage");
+   oom_size = 0;
+   gfx_thumbnail_match_index_free(idx);
+}
+
+static void lane_query_growth(void)
+{
+   const char *names[] = { "One", "Two", "Two" };
+   char label[] = "Game";
+   char oversized[GTM_NAME_MAX + 1];
+   gfx_thumbnail_match_query_t *q = gfx_thumbnail_match_query_new();
+   size_t bytes = sizeof(struct gtm_query_slot) + sizeof(size_t)
+         + sizeof(uint16_t) + 2;
+   CHECK(q != NULL, "allocate query for growth");
+   if (!q)
+      return;
+   oom_hits = 0;
+   oom_size = sizeof(struct gtm_parse) + bytes;
+   CHECK(gfx_thumbnail_match_single("One.png", names, 1, false)
+         && !oom_hits, "exact filename skips parse allocation");
+   names[0] = "A&";
+   CHECK(gfx_thumbnail_match_single("A_.png", names, 1, false)
+         && !oom_hits, "even stem with scrubbed final byte");
+   names[0] = "?";
+   CHECK(gfx_thumbnail_match_single("_.png", names, 1, false)
+         && !oom_hits, "single scrubbed byte");
+   names[0] = "A&B";
+   oom_size = sizeof(struct gtm_parse) + 2 * bytes;
+   CHECK(gfx_thumbnail_match_single("A_B.png", names, 2, true)
+         && !oom_hits, "exact scrubbed label skips parse allocation");
+   names[0] = "Other (Japan)";
+   names[1] = "A&B (USA)";
+   CHECK(gfx_thumbnail_match_single("A_B (USA).png", names, 2, false)
+         && !oom_hits, "exact fallback skips allocation across regions");
+   names[0] = NULL;
+   CHECK(gfx_thumbnail_match_single("A_B (USA).png", names, 2, true)
+         && !oom_hits, "absent label permits exact fallback");
+   names[1] = "Game";
+   CHECK(gfx_thumbnail_match_single("Game (USA).png", names, 2, true)
+         && !oom_hits, "absent label reserves only the fallback parse");
+   names[0] = label;
+   CHECK(gfx_thumbnail_match_single("Game (USA).png", names, 2, true)
+         && !oom_hits, "equal names reserve one fuzzy parse");
+   names[1] = "";
+   CHECK(gfx_thumbnail_match_single("Game (USA).png", names, 2, true)
+         && !oom_hits, "empty fallback reserves only the label parse");
+   memset(oversized, 'x', GTM_NAME_MAX);
+   oversized[GTM_NAME_MAX] = '\0';
+   names[1] = oversized;
+   CHECK(gfx_thumbnail_match_single("Game (USA).png", names, 2, true)
+         && !oom_hits, "oversized fallback reserves only the label parse");
+   names[0] = oversized;
+   names[1] = label;
+   CHECK(gfx_thumbnail_match_single("Game (USA).png", names, 2, true)
+         && !oom_hits, "oversized label keeps the valid fallback");
+   oom_size = sizeof(struct gtm_parse) + bytes;
+   CHECK(!gfx_thumbnail_match_single("Game.png", names, 1, true)
+         && !oom_hits, "oversized query skips allocation");
+   names[0] = "One";
+   names[1] = "Two";
+   oom_size = sizeof(struct gtm_parse) + 3 * bytes;
+   CHECK(!gfx_thumbnail_match_single("Two.png", names, 3, true)
+         && oom_hits == 1, "candidate and queries share one allocation");
+   oom_size = 0;
+   CHECK(!gfx_thumbnail_match_single("Two.png", names, (size_t)-1, true),
+         "reject overflowing single-candidate storage");
+   CHECK(gfx_thumbnail_match_single("Two.png", names, 3, true),
+         "single candidate retry after failed allocation");
+   CHECK(gfx_thumbnail_match_query_set(q, names, 1, false),
+         "initial query storage");
+   oom_hits = 0;
+   oom_size = 3 * bytes;
+   CHECK(!gfx_thumbnail_match_query_set(q, names, 3, false)
+         && oom_hits == 1 && !q->count && q->cap == 1,
+         "failed growth retains previous capacity");
+   oom_size = 0;
+   CHECK(gfx_thumbnail_match_query_set(q, names, 1, false)
+         && gfx_thumbnail_match_query_is_exact(q, 0, "One.png"),
+         "reuse query storage after failed growth");
+   CHECK(!gfx_thumbnail_match_query_set(q, names, (size_t)-1, false),
+         "reject overflowing query count");
+   CHECK(gfx_thumbnail_match_query_set(q, names, 3, false)
+         && gfx_thumbnail_match_query_is_exact(q, 2, "Two.png"),
+         "retry growth and reuse duplicate stem");
+   names[2] = "Six";
+   CHECK(gfx_thumbnail_match_query_set_unique(q, names, 3, false)
+         && q->same[2] == 2
+         && gfx_thumbnail_match_query_is_exact(q, 2, "Six.png"),
+         "distinct same-length stem clears previous duplicate slot");
+   gfx_thumbnail_match_query_free(q);
+}
+
+static void lane_query_cut(void)
+{
+   const char label[] = "Game";
+   char buf[5] = "xxxx";
+   const char path[] = "roms/Game";
+   CHECK(pl_thumb_match_stem(path, buf, sizeof(buf)) == path + 5
+         && !strcmp(buf, "xxxx"), "borrow extensionless basename");
+   CHECK(!strcmp(pl_thumb_match_stem("Game.zip", buf, sizeof(buf)), "Game")
+         && !strcmp(pl_thumb_match_stem("A.B.C", buf, sizeof(buf)), "A.B")
+         && !strcmp(pl_thumb_match_stem("A.BC.D", buf, sizeof(buf)), "A")
+         && !strcmp(pl_thumb_match_stem(".bin", buf, sizeof(buf)), ""),
+         "strip the last dot visible after truncation");
+   memcpy(buf, "xxxx", sizeof(buf));
+   CHECK(pl_thumb_match_cut(label, buf, sizeof(buf)) == label
+         && !strcmp(buf, "xxxx"), "exact fit borrows without copying");
+   CHECK(pl_thumb_match_cut(label, buf, 4) == buf
+         && !strcmp(buf, "Gam"), "cut terminates the retained prefix");
+   CHECK(pl_thumb_match_cut(label, buf, 1) == buf && !buf[0],
+         "one byte holds only the terminator");
+}
+
+static void lane_query_slots(void)
+{
+   pl_thumb_match_t *m = (pl_thumb_match_t*)calloc(1, sizeof(*m));
+   pl_thumb_match_entry_t entries[4] = {0};
+#ifdef HAVE_LIBRETRODB
+   pl_thumb_match_hit_t hit = {0};
+#endif
+   size_t i;
+   CHECK(m != NULL, "query slot matcher allocation");
+   if (!m)
+      return;
+   m->entries = entries;
+   m->entry_count = 4;
+   for (i = 0; i < m->entry_count; i++)
+      entries[i].path = "roms/Game.zip";
+   entries[1].label = entries[2].label = "Title";
+   pl_thumb_match_resolve(m);
+   CHECK(m->query && m->query->count == 1 && m->query->cap == 1
+         && m->query->lens[0] == 4, "filename alone reserves one parse");
+   m->pos = 0;
+   entries[0].label = "Game";
+#ifdef HAVE_LIBRETRODB
+   hit.name = "Game";
+   entries[0].anchor.crc = 1;
+   hit.anchor = &entries[0].anchor;
+   m->hits = &hit;
+   m->hit_count = 1;
+#endif
+   pl_thumb_match_resolve(m);
+   CHECK(m->query && m->query->count == 1 && m->query->cap == 1
+         && m->query->lens[0] == 4,
+         "equal title, label and stem share one slot");
+   pl_thumb_match_resolve(m);
+   CHECK(m->query && m->query->count == 2 && m->query->cap == 2
+         && m->query->lens[0] == 5 && m->query->lens[1] == 4,
+         "label precedes the filename without a database title");
+#ifdef HAVE_LIBRETRODB
+   hit.name = "Title";
+   entries[2].anchor.crc = 1;
+   hit.anchor = &entries[2].anchor;
+   pl_thumb_match_resolve(m);
+   CHECK(m->query && m->query->count == 2 && m->query->cap == 2
+         && m->query->lens[0] == 5 && m->query->lens[1] == 4,
+         "duplicate database title preserves label and stem order");
+   m->pos = 2;
+   hit.name = "Game";
+   m->index = gfx_thumbnail_match_index_new();
+   m->results = gfx_thumbnail_results_new();
+   CHECK(m->index && m->results
+         && gfx_thumbnail_match_index_add_types(m->index, "Game.png", 1)
+         && gfx_thumbnail_results_add(m->results, entries[2].path, "Title", "", "Sys") == 0,
+         "exact database title fixture");
+   gfx_thumbnail_match_index_finalize(m->index);
+   pl_thumb_match_resolve(m);
+   CHECK(m->query && m->query->count == 2 && m->query->cap == 2
+         && m->query->lens[0] == 4 && m->query->lens[1] == 5
+         && !gfx_thumbnail_results_find(m->results, entries[2].path, "Title", "Sys", 0),
+         "database title doubles as exact filename ahead of distinct label");
+   gfx_thumbnail_match_index_free(m->index);
+   gfx_thumbnail_results_free(m->results);
+   m->index = NULL;
+   m->results = NULL;
+   m->pos = 2;
+   hit.name = "Database";
+#endif
+   pl_thumb_match_resolve(m);
+#ifdef HAVE_LIBRETRODB
+   CHECK(m->query && m->query->count == 3 && m->query->lens[0] == 8
+         && m->query->lens[1] == 5 && m->query->lens[2] == 4,
+         "database title remains first");
+#endif
+   pl_thumb_match_resolve(m);
+   CHECK(m->query && m->query->count == 1 && m->query->lens[0] == 4,
+         "filename alone after a larger query");
+   gfx_thumbnail_match_query_free(m->query);
+   free(m);
+}
+
+static void lane_exact_queries(void)
+{
+   const char *names[] = { "First", "A&B.v1", "A&B.v1", NULL };
+   const char *found = NULL;
+   gfx_thumbnail_match_query_t *q = gfx_thumbnail_match_query_new();
+   gfx_thumbnail_match_index_t *idx = gfx_thumbnail_match_index_new();
+   if (!idx || !q || !gfx_thumbnail_match_query_set(q, names, 4, true)
+         || !gfx_thumbnail_match_index_add_types(idx, "First.png", 1)
+         || !gfx_thumbnail_match_index_add_types(idx, "A_B.v1.png", 2))
+   {
+      CHECK(false, "exact query fixture");
+      goto done;
+   }
+   gfx_thumbnail_match_index_finalize(idx);
+   oom_hits = 0;
+   oom_size = sizeof(struct gtm_parse);
+   CHECK(gfx_thumbnail_match_find(idx, names[0], &found)
+         == GFX_THUMBNAIL_MATCH_NONE && !found && oom_hits == 1,
+         "one-shot clean query reserves no stem");
+   oom_size += sizeof("A&B.v1");
+   CHECK(gfx_thumbnail_match_find(idx, names[1], &found)
+         == GFX_THUMBNAIL_MATCH_NONE && !found && oom_hits == 2,
+         "one-shot scrubbed query reserves only its terminated stem");
+   oom_size = 0;
+   CHECK(gfx_thumbnail_match_find(idx, names[1], &found)
+         == GFX_THUMBNAIL_MATCH_FOUND && !strcmp(found, "A_B.v1.png"),
+         "one-shot scrubbed query succeeds after allocation failure");
+   found = names[0];
+   CHECK(gfx_thumbnail_match_query_find(idx, q, 4, &found)
+         == GFX_THUMBNAIL_MATCH_NONE && !found
+         && q->state[0] == GTM_Q_UNPARSED && q->state[1] == GTM_Q_UNPARSED,
+         "missing artwork type leaves queries unparsed");
+   CHECK(gfx_thumbnail_match_query_find(idx, q, 1, &found)
+         == GFX_THUMBNAIL_MATCH_FOUND
+         && gfx_thumbnail_match_query_is_exact(q, 0, found),
+         "reuse the first parsed stem");
+   CHECK(q->parses[0].parsed.query_stem == names[0], "borrow unchanged query");
+   q->parses[1].stem[0] = '!';
+   CHECK(gfx_thumbnail_match_query_is_exact(q, 2, "A_B.v1.png")
+         && !gfx_thumbnail_match_query_is_exact(q, 1, "A")
+         && !gfx_thumbnail_match_query_is_exact(q, 1, "A_")
+         && !gfx_thumbnail_match_query_is_exact(q, 1, "A_B.v1.extra.png")
+         && !gfx_thumbnail_match_query_is_exact(q, 3, "First.png")
+         && q->state[1] == GTM_Q_UNPARSED && q->parses[1].stem[0] == '!',
+         "compare a deferred duplicate without writing its stem");
+   CHECK(gfx_thumbnail_match_query_find(idx, q, 2, &found)
+         == GFX_THUMBNAIL_MATCH_FOUND
+         && gfx_thumbnail_match_query_is_exact(q, 1, found),
+         "parse the deferred stem for another artwork type");
+   CHECK(q->parses[1].parsed.query_stem == q->parses[1].stem
+         && !strcmp(q->parses[1].stem, "A_B.v1"), "own scrubbed query");
+   CHECK(gfx_thumbnail_match_query_set(q, names, 1, true)
+         && !gfx_thumbnail_match_query_is_exact(q, 1, "A_B.v1.png"),
+         "reset discards old query slots");
+done:
+   gfx_thumbnail_match_index_free(idx);
+   gfx_thumbnail_match_query_free(q);
+}
+
+static void lane_folder_paths(void)
+{
+   pl_thumb_match_t *m = (pl_thumb_match_t*)calloc(1, sizeof(*m));
+   static char expected[PATH_MAX_LENGTH], long_name[PATH_MAX_LENGTH];
+   const char *names[] = { "", "NES", "MAME/", long_name, "Other" };
+   size_t i;
+   CHECK(m != NULL, "folder path matcher allocation");
+   if (!m)
+      return;
+   memset(long_name, 'x', sizeof(long_name) - 1);
+   for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+   {
+      unsigned t;
+      strlcpy(m->dir_thumbnails, i ? "thumbs/" : "", sizeof(m->dir_thumbnails));
+      for (t = 0; t < GFX_THUMBNAIL_RESULT_TYPES; t++)
+      {
+         fill_pathname_join_special(expected, m->dir_thumbnails, names[i],
+               sizeof(expected));
+         fill_pathname_join_special(expected, expected,
+               gfx_thumbnail_result_type_dir(t), sizeof(expected));
+         pl_thumb_match_folder_path(m, names[i], t);
+         CHECK(string_is_equal(m->path, expected), "artwork folder prefix reuse");
+      }
+   }
+   free(m);
+}
+
+static void lane_history_system(void)
+{
+   pl_thumb_match_t *m = (pl_thumb_match_t*)calloc(1, sizeof(*m));
+   pl_thumb_match_core_t cores[] = {{"named", "NES.rdb"}, {"folder", NULL}};
+   playlist_lend_row_t rows[5] = {0};
+   playlist_lend_t lend = {0};
+   pl_thumb_match_entry_t entries[5] = {0};
+   size_t i;
+   CHECK(m != NULL, "history matcher allocation");
+   if (!m)
+      return;
+   m->cores = cores;
+   m->core_count = 2;
+   m->entries = entries;
+   m->lend = &lend;
+   lend.rows = rows;
+   lend.count = 5;
+   for (i = 0; i < lend.count; i++)
+   {
+      rows[i].path = i < 2 ? "First/game.zip" :
+            (i == 2 ? "bare.zip" : "Second/game.zip");
+      rows[i].core_path = (i == 1 || i == 4) ? "named" : "folder";
+      m->name[0] = '\0';
+      pl_thumb_match_key(m);
+   }
+   CHECK(m->folder_core == &cores[1] && m->resolved_core == &cores[0]
+         && !*m->name && m->entry_count == 4 && m->system_count == 3
+         && entries[0].system == 0 && entries[1].system == 1
+         && entries[2].system == 2 && entries[3].system == 1
+         && string_is_equal(m->systems[0], "First")
+         && string_is_equal(m->systems[1], "NES")
+         && string_is_equal(m->systems[2], "Second"),
+         "reuse named core system while resolving folders per row");
+#ifdef HAVE_LIBRETRODB
+   CHECK(!m->system_art, "no database directory needs no artwork flags");
+#endif
+   for (i = 0; i < m->system_count; i++)
+      free(m->systems[i]);
+   free(m->systems);
+#ifdef HAVE_LIBRETRODB
+   free(m->system_art);
+#endif
+   free(m);
+}
+
+static void lane_collection_system(void)
+{
+   pl_thumb_match_t *m = (pl_thumb_match_t*)calloc(1, sizeof(*m));
+   char repeated[] = "Third.rdb";
+   playlist_lend_row_t rows[6] = {0};
+   playlist_lend_t lend = {0};
+   pl_thumb_match_entry_t entries[6] = {0};
+   size_t i;
+   CHECK(m != NULL, "collection matcher allocation");
+   if (!m)
+      return;
+   playlist_config_set_path(&m->playlist_config, "lists/MAME 2003.lpl");
+   m->flags   = PL_THUMB_MATCH_FLAG_COLLECTION;
+   m->entries = entries;
+   m->lend    = &lend;
+   lend.rows  = rows;
+   lend.count = 6;
+   rows[0].db_name = "Other.rdb";
+   rows[2].db_name = "Third.rdb";
+   rows[3].db_name = "";
+   rows[4].db_name = repeated;
+   rows[5].db_name = "Other.rdb";
+#ifdef HAVE_LIBRETRODB
+   strlcpy(m->dir_database, "db", sizeof(m->dir_database));
+   strlcpy(m->dir_thumbnails, FIX "/missing-art", sizeof(m->dir_thumbnails));
+   rows[2].crc32 = "00000000|crc";
+   rows[4].crc32 = "12345678|crc";
+#endif
+   for (i = 0; i < lend.count; i++)
+   {
+      rows[i].path = "game.zip";
+      m->name[0] = '\0';
+      pl_thumb_match_key(m);
+      if (!i)
+      {
+         CHECK(m->systems == &m->first_system
+               && string_is_equal(m->first_system, "Other"),
+               "first system uses task storage");
+#ifdef HAVE_LIBRETRODB
+         CHECK(m->system_art == &m->first_art, "first artwork flag uses task storage");
+#endif
+      }
+      if (i == 4)
+         CHECK(!*m->name, "repeat skips system name extraction");
+   }
+   CHECK(m->system_count == 3 && m->entry_count == 6
+         && entries[0].system == 0 && entries[1].system == 1
+         && entries[2].system == 2 && entries[3].system == 1
+         && entries[4].system == 2 && entries[5].system == 0
+         && string_is_equal(m->systems[1], "MAME")
+         && string_is_equal(m->collection_db, "MAME 2003.lpl"),
+         "collection fallback survives explicit systems");
+#ifdef HAVE_LIBRETRODB
+   CHECK(m->system_art && m->system_count == 3
+         && m->system_art[0] == PL_THUMB_ART_UNKNOWN
+         && m->system_art[1] == PL_THUMB_ART_UNKNOWN
+         && m->system_art[2] == PL_THUMB_ART_MISSING
+         && !entries[4].anchor.crc && !m->want_count,
+         "probe only systems with usable anchors and discard missing artwork anchors");
+#endif
+   for (i = 0; i < m->system_count; i++)
+      free(m->systems[i]);
+   free(m->systems);
+#ifdef HAVE_LIBRETRODB
+   free(m->system_art);
+#endif
+   free(m);
+}
+
+#ifdef HAVE_LIBRETRODB
+static void lane_lazy_crc_sort(void)
+{
+   pl_thumb_match_t m;
+   pl_thumb_match_anchor_t anchors[32];
+   const pl_thumb_match_anchor_t *want[64];
+   unsigned i;
+   memset(&m, 0, sizeof(m));
+   memset(anchors, 0, sizeof(anchors));
+   for (i = 0; i < 32; i++)
+   {
+      anchors[i].crc = i + 1;
+      want[i] = &anchors[i];
+   }
+   oom_hits = 0;
+   oom_size = 32 * sizeof(*want);
+   pl_thumb_match_sort_begin(&m, want, 32, 32, sizeof(*want),
+         pl_thumb_match_want_cmp, PL_THUMB_MATCH_WANT_SORT);
+   pl_thumb_match_want_sort(&m);
+   pl_thumb_match_want_sort(&m);
+   CHECK(m.status == PL_THUMB_MATCH_RDB && !oom_hits && !m.scratch
+         && !m.sort.moved, "ordered CRCs need no merge storage");
+   want[31] = want[0];
+   pl_thumb_match_sort_begin(&m, want, 32, 63, sizeof(*want),
+         pl_thumb_match_want_cmp, PL_THUMB_MATCH_WANT_SORT);
+   pl_thumb_match_want_sort(&m);
+   CHECK(m.status == PL_THUMB_MATCH_WANT_SORT && !oom_hits && !m.scratch,
+         "late inversion yields before allocation");
+   pl_thumb_match_want_sort(&m);
+   CHECK(m.status == PL_THUMB_MATCH_DONE && oom_hits == 1 && !m.scratch,
+         "deferred allocation failure stops resolve");
+   pl_thumb_match_sort_begin(&m, want, 32, 64, sizeof(*want),
+         pl_thumb_match_want_cmp, PL_THUMB_MATCH_WANT_SORT);
+   pl_thumb_match_want_sort(&m);
+   CHECK(m.sort.moved && !m.scratch && oom_hits == 1 && want[1] == want[0],
+         "anchor sort borrows exact-fit tail");
+   pl_thumb_match_want_sort(&m);
+   oom_size = 0;
+}
+
+static void lane_borrow_hit_anchor(void)
+{
+   pl_thumb_match_t m;
+   pl_thumb_match_rdb_ctx_t ctx;
+   uint8_t crc[] = {0, 0, 0, 1};
+   uint8_t serial[] = "ABC";
+   char name[] = "Title";
+   memset(&m, 0, sizeof(m));
+   m.entries = (pl_thumb_match_entry_t*)calloc(2, sizeof(*m.entries));
+   m.want = (const pl_thumb_match_anchor_t**)malloc(2 * sizeof(*m.want));
+   if (!m.entries || !m.want)
+   {
+      CHECK(false, "allocate serial fixture");
+      pl_thumb_match_drop_playlist(&m);
+      return;
+   }
+   m.entries[0].anchor.serial = "ABC|serial";
+   m.entries[0].anchor.serial_len = 3;
+   m.want[0] = &m.entries[0].anchor;
+   m.entries[1].anchor.crc = 1;
+   m.want[1] = &m.entries[1].anchor;
+   m.want_count = 2;
+   pl_thumb_match_select_rdb(&m);
+   ctx.m = &m;
+   ctx.oom = false;
+   strlcpy(m.dir_database, "db", sizeof(m.dir_database));
+   oom_hits = 0;
+   oom_size = sizeof(pl_thumb_title_block_t);
+   CHECK(!pl_thumb_match_rdb_record(&ctx, crc, 4, serial, 3, name, 5, 0, NULL)
+         && m.hit_count == 2 && m.hits[0].name == m.hits[1].name
+         && !m.titles && !oom_hits && m.title_offset == 9
+         && !strcmp(m.dir_database, "db"), "share a title past the database path");
+   oom_size = 0;
+   m.title_offset = sizeof(m.dir_database) - 6;
+   CHECK(!pl_thumb_match_rdb_record(&ctx, crc, 4, NULL, 0, name, 5, 0, NULL)
+         && !m.titles && m.title_offset == sizeof(m.dir_database),
+         "exact fit after database path");
+   CHECK(!pl_thumb_match_rdb_record(&ctx, crc, 4, NULL, 0, name, 5, 0, NULL)
+         && m.titles && m.titles->used == 6, "spill to title block");
+   if (m.titles)
+   {
+      m.rdb_titles = m.titles;
+      m.rdb_used = m.titles->used;
+      m.titles->used = sizeof(m.titles->data) - 1;
+      CHECK(!pl_thumb_match_rdb_record(&ctx, crc, 4, NULL, 0, name, 5, 0, NULL)
+            && m.titles != m.rdb_titles, "grow title storage");
+      m.hit_count = 4;
+      pl_thumb_match_drop_titles(&m, m.rdb_titles, m.rdb_used);
+      CHECK(m.titles == m.rdb_titles && m.titles->used == 6, "roll back titles");
+   }
+   m.hit_count = 2;
+   pl_thumb_match_drop_titles(&m, NULL, 9);
+   CHECK(!m.titles && m.title_offset == 9 && !strcmp(m.dir_database, "db"),
+         "rollback across first title block preserves directory");
+   serial[0] = name[0] = 'X';
+   pl_thumb_match_drop_rdbs(&m);
+   CHECK(m.hit_count == 2 && m.hits[1].anchor == &m.entries[0].anchor
+         && !strcmp(m.hits[0].name, "Title"),
+         "hit borrows playlist anchor and owns transient database title");
+   pl_thumb_match_drop_playlist(&m);
+}
+
+static void lane_cancel_hit_merge(void)
+{
+   pl_thumb_match_t m;
+   /* One inversion check, a full pass and three writes back to base. */
+   const size_t count = GFX_THUMBNAIL_MATCH_SORT_STEP - 4;
+   size_t i;
+   memset(&m, 0, sizeof(m));
+   m.hit_cap = count * 2;
+   m.hits = (pl_thumb_match_hit_t*)calloc(m.hit_cap, sizeof(*m.hits));
+   m.entries = (pl_thumb_match_entry_t*)calloc(count, sizeof(*m.entries));
+   m.want = (const pl_thumb_match_anchor_t**)malloc(sizeof(*m.want));
+   if (!m.hits || !m.entries || !m.want)
+   {
+      CHECK(false, "allocate hits");
+      pl_thumb_match_drop_playlist(&m);
+      return;
+   }
+   for (i = 0; i < count; i++)
+   {
+      const char *title = NULL;
+      m.entries[i].anchor.crc = (uint32_t)(count - i);
+      m.want[0] = &m.entries[i].anchor;
+      m.want_count = 1;
+      pl_thumb_match_select_rdb(&m);
+      CHECK(pl_thumb_match_add_hit(&m, "hit", 3, &title, m.want[0]), "add hit");
+   }
+   pl_thumb_match_rdb(&m);
+   pl_thumb_match_hit_sort(&m);
+   CHECK(m.titles && m.titles->prev && m.sort.src == (char*)(m.hits + count) && !m.scratch
+         && m.hits[0].name == m.hits[3].name,
+         "interrupt borrowed hit sort during partial write back");
+   pl_thumb_match_drop_playlist(&m);
+}
+#endif
+
 int main(void)
 {
    shim_vfs();
+#ifdef HAVE_LIBRETRODB
+   lane_repeated_database();
+   lane_playlist_crc();
+   lane_hit_ranges();
+   lane_lazy_crc_sort();
+   lane_borrow_hit_anchor();
+   lane_cancel_hit_merge();
+#endif
+   lane_collection_system();
+   lane_folder_paths();
+   lane_exact_queries();
+   lane_query_cut();
+   lane_query_slots();
+   lane_lazy_index();
+   lane_lazy_results_sort();
+   lane_query_growth();
+   lane_history_system();
+   lane_cache_lend();
    lane_names();
    lane_table();
    lane_table_edges();
@@ -3655,6 +4781,7 @@ int main(void)
    lane_table_steps_bounded();
    lane_store();
    lane_store_order();
+   lane_shared_artwork();
    lane_forget();
    lane_rename();
    lane_resolve(false);

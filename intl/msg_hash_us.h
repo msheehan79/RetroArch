@@ -39,6 +39,10 @@ MSG_HASH(
    "History"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_IMAGE,
+   "Image"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_VALUE_IMAGES_TAB,
    "Images"
    )
@@ -1260,6 +1264,62 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_SUBSYSTEM_START_ENTRY,
    "Start %s"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_SESSION_CORE,
+   "Core"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_SESSION_CORE,
+   "Select the core to run in this session."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_SESSION_ADD_ROM,
+   "Console"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_SESSION_ADD_ROM,
+   "Select a ROM for this console slot."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_SESSION_CLEAR,
+   "Clear All"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_SESSION_CLEAR,
+   "Clear all staged ROM slots."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_SESSION_START,
+   "Start Session"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_SESSION_START,
+   "Start a multi-console session."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_SESSION_START_WITH_CONTENT,
+   "Start Session with Content"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_SESSION_START_WITH_CONTENT,
+   "Stage this content as Console 1 in a multi-console session."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_SESSION_NOT_SELECTED,
+   "Not Selected"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_SESSION_EMPTY,
+   "Empty"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_SESSION_SLOT_REQUIRED,
+   "Select a ROM for this console slot (Required)."
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_SESSION_START_NO_CORE,
+   "Select a core before starting the session."
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_DISC_INFO_TITLE,
@@ -8114,16 +8174,156 @@ MSG_HASH(
    "Window Y"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_CORNER,
+   "Corner"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_SIZE,
+   "Size"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_OPACITY,
+   "Opacity"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_SHADER,
+   "Shader"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_FILTER,
+   "Filter"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_INTEGER,
+   "Integer Scale"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_DISPLAY,
    "Game Screen %u Display"
    )
 MSG_HASH(
    MENU_ENUM_SUBLABEL_VIDEO_SCREEN_DISPLAY,
-   "The display this game screen appears on. Auto picks one; Both shows it on another display and on RetroArch's own as well; Off leaves it out."
+   "The display this game screen appears on. Auto picks one; Both shows it on another display and on RetroArch's own as well; Over draws it in a corner of another game screen; Off leaves it out."
    )
 MSG_HASH(
    MENU_ENUM_SUBLABEL_VIDEO_SCREEN_DISPLAY_DESKTOP,
-   "Where this game screen appears: in the main window, in a window of its own on a monitor, both, or nowhere. Auto keeps Game Screen 1 in the main window and gives the others a window on another monitor."
+   "Where this game screen appears: in the main window, in a window of its own on a monitor, both, in a corner of another game screen (Over), or nowhere. Auto keeps Game Screen 1 in the main window and gives the others a window on another monitor."
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_VIDEO_SCREEN_DISPLAY_SHOWN,
+   "Off leaves this game screen out. Over draws it in a corner of another game screen. Auto shows it; until you choose, a core can hide it. Chosen while a core runs, it is kept for that core."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_CORE_DEFAULT,
+   "%s (core default)"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_OVER,
+   "Over %s"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_CORNER,
+   "Game Screen %u Corner"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_VIDEO_SCREEN_CORNER,
+   "Where this game screen sits over the screen it is drawn over. Chosen while a core runs, it is kept for that core."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_SIZE,
+   "Game Screen %u Size"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_VIDEO_SCREEN_SIZE,
+   "This game screen's height, as a share of the screen it is drawn over. Chosen while a core runs, it is kept for that core."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_OPACITY,
+   "Game Screen %u Opacity"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_VIDEO_SCREEN_OPACITY,
+   "How solid this game screen is drawn over the other; some video drivers draw it solid. Chosen while a core runs, it is kept for that core."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_SHADER,
+   "Game Screen %u Shader"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_VIDEO_SCREEN_SHADER,
+   "Same as Game draws this game screen through the game's shader, None without one, a preset file through that preset; until you choose, a core can leave its shader off. It is kept for this core."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_FILTER,
+   "Game Screen %u Filter"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_VIDEO_SCREEN_FILTER,
+   "How this game screen is sampled when it is drawn without a shader, and by the passes of its own preset that set no filter: Smooth blends its pixels, Sharp keeps them square. It does not change a Same as Game screen while the game has a shader. Auto follows the core, then Bilinear Filtering. It is kept for this core."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_INTEGER,
+   "Game Screen %u Integer Scale"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_VIDEO_SCREEN_INTEGER,
+   "Scale this game screen by whole multiples of its size only. A core's default counts only for a screen alone or drawn over another: screens that share an area do so only while each of them is On here or through Integer Scale. Auto follows the core, then Integer Scale. It is kept for this core."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_SHADER_GAME,
+   "Same as Game"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_SHADER_NONE,
+   "None"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_SHADER_FAILED,
+   "%s (not loaded)"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_FILTER_SMOOTH,
+   "Smooth"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_FILTER_SHARP,
+   "Sharp"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_INSET_DEFAULT,
+   "Default (%s)"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_CORNER_TOP_LEFT,
+   "Top Left"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_CORNER_TOP,
+   "Top"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_CORNER_TOP_RIGHT,
+   "Top Right"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_CORNER_LEFT,
+   "Left"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_CORNER_RIGHT,
+   "Right"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_CORNER_BOTTOM_LEFT,
+   "Bottom Left"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_CORNER_BOTTOM,
+   "Bottom"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_CORNER_BOTTOM_RIGHT,
+   "Bottom Right"
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_WINDOW_FULLSCREEN,
@@ -12552,11 +12752,11 @@ MSG_HASH(
    )
 MSG_HASH(
    MENU_ENUM_SUBLABEL_INPUT_META_ENABLE_HOTKEY,
-   "When assigned, the 'Hotkey Enable' key must be held before any other hotkeys are recognized. Allows controller buttons to be mapped to hotkey functions without affecting normal input. Assigning the modifier to controller only will not require it for keyboard hotkeys, and vice versa, but both modifiers work for both devices."
+   "Hold this modifier to use hotkeys. On a hotkey row, press Right to allow it without the modifier [Always], or Left to restore normal behavior. A modifier assigned to just one device type normally affects only that type."
    )
 MSG_HASH(
    MENU_ENUM_LABEL_HELP_ENABLE_HOTKEY,
-   "If this hotkey is bound to either keyboard, joybutton or joyaxis, all other hotkeys will be disabled unless this hotkey is also held at the same time.\nThis is useful for RETRO_KEYBOARD centric implementations which query a large area of the keyboard, where it is not desirable that hotkeys get in the way."
+   "If this hotkey is bound to either keyboard, joybutton or joyaxis, hold it to use hotkeys. Press Right on an individual hotkey to exempt it, or Left to remove the exemption.\nThis is useful for RETRO_KEYBOARD centric implementations which query a large area of the keyboard, where it is not desirable that hotkeys get in the way."
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_INPUT_META_MENU_TOGGLE,
@@ -14286,6 +14486,105 @@ MSG_HASH(MENU_ENUM_LABEL_VALUE_##T, us)
 #undef S_FLOAT
 #undef S_FLOAT_NS
 #undef SETTINGS_DEF_STRINGS_PASS
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_MENU_FILE_BROWSER_VIEW_LIST,
+   "List"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_MENU_FILE_BROWSER_VIEW_TILES,
+   "Tiles"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_MENU_BROWSER_SORT_NAME,
+   "Name"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_MENU_BROWSER_SORT_DATE,
+   "Date Modified"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_MENU_BROWSER_SORT_SIZE,
+   "Size"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_MENU_BROWSER_SORT_TYPE,
+   "File Type"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_MEDIA_TIP_PLAY,
+   "Play"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_MEDIA_TIP_PAUSE,
+   "Pause"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_MEDIA_TIP_BACK,
+   "Seek backward"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_MEDIA_TIP_FORWARD,
+   "Seek forward"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_MEDIA_TIP_STOP,
+   "Stop"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_MEDIA_TIP_DVD,
+   "DVD controls"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_MEDIA_TIP_PREVIOUS,
+   "Previous file"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_MEDIA_TIP_NEXT,
+   "Next file"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_MEDIA_TIP_SETTINGS,
+   "Media player settings"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_MEDIA_TIP_AUDIO,
+   "Switch audio track"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_MEDIA_TIP_SUBTITLES,
+   "Subtitles"
+   )
+MSG_HASH(MENU_ENUM_LABEL_VALUE_MEDIA_PREV_PAGE, "Previous page")
+MSG_HASH(MENU_ENUM_LABEL_VALUE_MEDIA_NEXT_PAGE, "Next page")
+MSG_HASH(MENU_ENUM_LABEL_VALUE_MEDIA_MULTI_VIEW, "Two-page view")
+MSG_HASH(MENU_ENUM_LABEL_VALUE_MEDIA_SINGLE_VIEW, "Single-page view")
+MSG_HASH(MENU_ENUM_LABEL_VALUE_MEDIA_PREV_CHAPTER, "Previous chapter")
+MSG_HASH(MENU_ENUM_LABEL_VALUE_MEDIA_NEXT_CHAPTER, "Next chapter")
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_MEDIA_ZOOM_IN,
+   "Zoom in"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_MEDIA_ZOOM_OUT,
+   "Zoom out"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_MEDIA_TIP_SHADERS,
+   "Open shader settings"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_MENU_TILE_DENSITY_COMPACT,
+   "Compact"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_MENU_TILE_DENSITY_STANDARD,
+   "Standard"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_MENU_TILE_DENSITY_LARGE,
+   "Large"
+   )
+
 /* Settings > User Interface > File Browser > File Extension Display */
 
 MSG_HASH(
@@ -15735,6 +16034,14 @@ MSG_HASH(
    "Show the mouse cursor when using an on-screen overlay."
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_INPUT_OVERLAY_ALLOW_ANIMATED_IMAGES,
+   "Animated Overlay Images"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_INPUT_OVERLAY_ALLOW_ANIMATED_IMAGES,
+   "Play animated overlay images. When off, each shows its first frame."
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_VALUE_INPUT_OVERLAY_AUTO_ROTATE,
    "Auto-Rotate Overlay"
    )
@@ -15984,6 +16291,14 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_MAX_ABBREV,
    "Max."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_XMB_CONTROLS_CONTEXTUAL,
+   "Contextual (PS3)"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_XMB_CONTROLS_BAR,
+   "Auto-hiding Bar"
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_XMB_LAYOUT_CONSOLE,
@@ -26702,6 +27017,10 @@ MSG_HASH(
    "No Information Available"
    )
 MSG_HASH(
+   MSG_NO_MATCHING_ENTRIES,
+   "No Matching Entries"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_VALUE_NO_PLAYLIST_ENTRIES_AVAILABLE,
    "No Playlist Entries Available"
    )
@@ -26755,7 +27074,7 @@ MSG_HASH(
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_PARENT_DIRECTORY,
-   "<Parent Directory>"
+   "Parent Directory"
    )
 MSG_HASH(
    MENU_ENUM_LABEL_HELP_PARENT_DIRECTORY,
@@ -26778,12 +27097,28 @@ MSG_HASH(
    "<Default>"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_MENU_CHANGED_SETTING_SOURCE_CONFIG,
+   "Config"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_MENU_CHANGED_SETTING_SOURCE_DEFAULT,
+   "Default"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_VALUE_DIRECTORY_NONE,
    "<None>"
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_DIRECTORY_NOT_FOUND,
    "Directory Not Found"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_FILE_BROWSER_RETRY,
+   "Retry"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_NO_ITEMS_AVAILABLE,
+   "No Items Available"
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_NO_ITEMS,
@@ -29386,6 +29721,66 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_PIX16_PALETTE_MIDNIGHT,
    "Midnight"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_PICKER_NOTIFICATION,
+   "Notification Color"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_PICKER_BACKGROUND,
+   "Notification Background Color"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_PICKER_FONT,
+   "Font Color"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_PICKER_BOTTOM_FONT,
+   "Bottom Screen Font Color"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_PICKER_PALETTE,
+   "Palette"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_PICKER_RED,
+   "Red"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_PICKER_GREEN,
+   "Green"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_PICKER_BLUE,
+   "Blue"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_PICKER_HEX,
+   "Hex Color"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_PICKER_COPY,
+   "Copy Color"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_PICKER_PASTE,
+   "Paste Color"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_PICKER_COPIED,
+   "Color copied"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_PICKER_COPY_FAILED,
+   "Could not copy color"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_PICKER_INVALID,
+   "Enter a hex color such as #30B0EF"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_PICKER_APPLY,
+   "Apply Color"
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_RGUI_MENU_COLOR_THEME_CUSTOM,
@@ -32771,6 +33166,50 @@ MSG_HASH(
    "Reset to Default"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_CHEATS_CURRENT,
+   "Current cheat:"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_CHEATS_ADDRESS,
+   "Address"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_CHEATS_CURR_VALUE,
+   "Curr. Value"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_CHEATS_PREV_VALUE,
+   "Prev. Value"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_CHEATS_ADD,
+   "Add Cheat"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_CHEATS_COMPARISON,
+   "Comparison Type"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_CHEATS_DATA_SIZE,
+   "Data Size"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_CHEATS_ENTER_VALUE,
+   "Enter a value:"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_CHEATS_HEX,
+   "Hexadecimal"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_CHEATS_MATCHES,
+   "%u matches"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_CHEATS_REMOVE_MATCH,
+   "Remove from Results"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_VALUE_QT_CONTROLS_ANALOG,
    "Analog"
    )
@@ -34407,6 +34846,186 @@ MSG_HASH(
    "Set Buttons"
    )
 MSG_HASH(
+   MSG_OZONE_FOOTER_MORE,
+   "More"
+   )
+MSG_HASH(
+   MSG_TILES_SELECT_FILES,
+   "Select Files"
+   )
+MSG_HASH(
+   MSG_TILES_SELECTED,
+   "%u selected"
+   )
+MSG_HASH(
+   MSG_TILES_SELECT_CLIPBOARD,
+   "Select from Clipboard"
+   )
+MSG_HASH(
+   MSG_TILES_COPY_SELECTED_FILENAMES,
+   "Copy Selected Filenames"
+   )
+MSG_HASH(
+   MSG_TILES_FILENAMES_COPIED,
+   "Selected filenames copied"
+   )
+MSG_HASH(
+   MSG_TILES_COPY_SELECTED_PATHS,
+   "Copy Selected Paths"
+   )
+MSG_HASH(
+   MSG_TILES_PATHS_COPIED,
+   "Selected paths copied"
+   )
+MSG_HASH(
+   MSG_TILES_COPY_SELECTED,
+   "Copy Selected"
+   )
+MSG_HASH(
+   MSG_TILES_CUT_SELECTED,
+   "Cut Selected"
+   )
+MSG_HASH(
+   MSG_TILES_CLEAR_CLIPBOARD,
+   "Clear File Clipboard"
+   )
+MSG_HASH(
+   MSG_TILES_INVERT_SELECTION,
+   "Invert Selection"
+   )
+MSG_HASH(
+   MSG_TILES_SELECT_ALL_FILES,
+   "Select All Files"
+   )
+MSG_HASH(
+   MSG_TILES_CLEAR_SELECTION,
+   "Clear Selection"
+   )
+MSG_HASH(
+   MSG_TILES_READY_COPIES,
+   "Choose Paste File Here in the destination folder."
+   )
+MSG_HASH(
+   MSG_TILES_READY_MOVES,
+   "Choose Move Here in the destination folder."
+   )
+MSG_HASH(
+   MSG_TILES_BATCH_RESULT,
+   "%u of %u files transferred"
+   )
+MSG_HASH(
+   MSG_TILES_COPY_TO,
+   "Copy to"
+   )
+MSG_HASH(
+   MSG_TILES_MOVE_TO,
+   "Move to"
+   )
+MSG_HASH(
+   MSG_TILES_COPY_FILE,
+   "Copy File"
+   )
+MSG_HASH(
+   MSG_TILES_CUT_FILE,
+   "Cut File"
+   )
+MSG_HASH(
+   MSG_TILES_PASTE_INTO,
+   "Paste Into Folder"
+   )
+MSG_HASH(
+   MSG_TILES_MOVE_INTO,
+   "Move Into Folder"
+   )
+MSG_HASH(
+   MSG_TILES_PASTE_FILE,
+   "Paste File Here"
+   )
+MSG_HASH(
+   MSG_TILES_MOVE_FILE,
+   "Move Here"
+   )
+MSG_HASH(
+   MSG_TILES_READY_COPY,
+   "File selected. Choose Paste File Here in the destination folder."
+   )
+MSG_HASH(
+   MSG_TILES_READY_MOVE,
+   "File selected. Choose Move Here in the destination folder."
+   )
+MSG_HASH(
+   MSG_TILES_FILE_EXISTS,
+   "A file or folder with that name already exists."
+   )
+MSG_HASH(
+   MSG_TILES_TRANSFER_FAILED,
+   "Could not transfer file. The source was left in place."
+   )
+MSG_HASH(
+   MSG_TILES_FILE_COPIED,
+   "File copied"
+   )
+MSG_HASH(
+   MSG_TILES_FILE_MOVED,
+   "File moved"
+   )
+MSG_HASH(
+   MSG_TILES_COPY_PATH,
+   "Copy Path"
+   )
+MSG_HASH(
+   MSG_TILES_PASTE_PATH,
+   "Paste Path"
+   )
+MSG_HASH(
+   MSG_TILES_PATH_COPIED,
+   "Path copied"
+   )
+MSG_HASH(
+   MSG_TILES_COPY_FAILED,
+   "Could not copy path"
+   )
+MSG_HASH(
+   MSG_TILES_PASTE_FAILED,
+   "Could not find a matching file or folder for the clipboard path"
+   )
+MSG_HASH(
+   MSG_OZONE_CONFIRM_OPEN,
+   "Open"
+   )
+MSG_HASH(
+   MSG_OZONE_CONFIRM_OPTIONS,
+   "Options"
+   )
+MSG_HASH(
+   MSG_OZONE_SHOW_DETAILS,
+   "Show details"
+   )
+MSG_HASH(
+   MSG_OZONE_HIDE_DETAILS,
+   "Hide details"
+   )
+MSG_HASH(
+   MSG_OZONE_RANDOM_PLAYLIST,
+   "Random playlist"
+   )
+MSG_HASH(
+   MSG_OZONE_RANDOM_GAME,
+   "Random game"
+   )
+MSG_HASH(
+   MSG_OZONE_SORT_BY_TITLE,
+   "Sort by title"
+   )
+MSG_HASH(
+   MSG_OZONE_RESTORE_PLAYLIST_ORDER,
+   "Restore playlist order"
+   )
+MSG_HASH(
+   MSG_OZONE_PAGE_NAVIGATION,
+   "Page Up/Down"
+   )
+MSG_HASH(
    MSG_INPUT_PAD_PRESS_TO_FIND,
    "Press to Find"
    )
@@ -34661,6 +35280,10 @@ MSG_HASH(
 MSG_HASH(
    MSG_TOGGLE_CONTENT_METADATA,
    "Toggle metadata"
+   )
+MSG_HASH(
+   MSG_UNABLE_TO_DISPLAY_IMAGE,
+   "Unable to display image"
    )
 MSG_HASH(
    MSG_NO_THUMBNAIL_AVAILABLE,
@@ -35179,6 +35802,14 @@ MSG_HASH(
    "Console %u (%s) stopped the link. Play goes on unlinked; load a state to link again."
    )
 MSG_HASH(
+   MSG_SESSION_INVALID_CONTENT,
+   "Session ROM path is invalid or missing."
+   )
+MSG_HASH(
+   MSG_SESSION_NO_CORE,
+   "Select a core before starting a session."
+   )
+MSG_HASH(
    MSG_SCANNING_OF_FILE_FINISHED,
    "Scanning of file finished."
    )
@@ -35425,6 +36056,14 @@ MSG_HASH(
 MSG_HASH(
    MSG_CHEEVOS_HARDCORE_PAUSED_SYSTEM_NOT_FOR_CORE,
    "Hardcore paused. You cannot earn hardcore achievements for %s using %s"
+   )
+MSG_HASH(
+   MSG_CHEEVOS_HARDCORE_PAUSED_SESSION,
+   "Hardcore mode paused: multi-console sessions run in softcore mode."
+   )
+MSG_HASH(
+   MSG_CHEEVOS_SESSION_CONSOLE1_NOTICE,
+   "Achievements track Console 1 only (softcore mode)."
    )
 MSG_HASH(
    MSG_CHEEVOS_GAME_NOT_IDENTIFIED,
@@ -35877,6 +36516,10 @@ MSG_HASH(
 MSG_HASH(
    MSG_OPENXR_EDIT_TAG_MENU,
    "Menu"
+   )
+MSG_HASH(
+   MSG_VIDEO_SCREEN_SHADER_FAILED,
+   "Screen %u's shader could not be loaded; shown without one"
    )
 
 

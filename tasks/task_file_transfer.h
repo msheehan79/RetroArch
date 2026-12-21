@@ -54,7 +54,8 @@ enum nbio_type
    NBIO_TYPE_MOD,
    NBIO_TYPE_WAV,
    NBIO_TYPE_GIF,
-   NBIO_TYPE_IMAGE_ART
+   NBIO_TYPE_IMAGE_ART,
+   NBIO_TYPE_DTS
 };
 
 enum nbio_status_flags
@@ -94,6 +95,9 @@ typedef struct nbio_handle
    bool is_finished;
 } nbio_handle_t;
 
+/* Open an image file or archive member for an individual or batched load. */
+struct data_transfer *task_image_transfer_open(const char *path);
+
 /* Folders over the transfer for the shared call sites: one contract,
  * whatever the load path underneath. */
 const uint8_t *nbio_xfer_ptr(nbio_handle_t *nbio, size_t *len);
@@ -112,6 +116,8 @@ typedef struct
     * resolved the destination up front; empty when the body is handed
     * to the callback in memory instead. */
    char sink_path[PATH_MAX_LENGTH];
+   bool keep_zip;
+   uint32_t zip_source;
 } file_transfer_t;
 
 /**
@@ -149,6 +155,15 @@ void *task_push_http_download_staged_file(const char *url,
 
 void* task_push_http_transfer_file(const char* url, bool mute, const char* type,
       retro_task_callback_t cb, file_transfer_t* transfer_data);
+
+#ifndef __EMSCRIPTEN__
+#ifdef HAVE_ZIP_ASSETS
+void *task_push_http_zip_update(const char *url, bool mute, unsigned slot,
+      const char *tag, retro_task_callback_t cb, file_transfer_t *transfer);
+#endif
+void *task_push_http_conditional_file(const char *url, bool mute,
+      const char *headers, retro_task_callback_t cb, file_transfer_t *transfer_data);
+#endif
 
 RETRO_END_DECLS
 

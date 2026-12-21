@@ -20,7 +20,7 @@
 
 /* The region find_first keeps a strict query to, as the engine takes
  * it from the first query with one. */
-static bool gtm_want_of(struct gtm_want *w, struct gtm_parse *p,
+static bool gtm_want_of(struct gtm_want *w, struct gtm_query_slot *p,
       const char *query)
 {
    size_t len = strlen(query);
@@ -30,10 +30,9 @@ static bool gtm_want_of(struct gtm_want *w, struct gtm_parse *p,
    w->flags   = 0;
    if (!len || len >= GTM_NAME_MAX)
       return false;
-   gtm_scrub(p->stem, query, len);
-   gtm_parse_stem(p, p->stem, len);
-   w->region = p->region;
-   w->flags  = p->flags;
+   gtm_parse_query(p, query, len);
+   w->region = p->parsed.region;
+   w->flags  = p->parsed.flags;
    return (w->flags & (GTM_WEST | GTM_EAST)) != 0;
 }
 
@@ -226,8 +225,32 @@ static void test_parser(void)
    names_free(&l);
 }
 
+static void test_query_lengths(void)
+{
+   static char oversized[65538];
+   static char longest[GTM_NAME_MAX];
+   const char *names[] = { oversized, longest, NULL, "", longest };
+   gfx_thumbnail_match_query_t *q = gfx_thumbnail_match_query_new();
+   /* A premature uint16_t cast would turn 65537 into a valid length. */
+   memset(oversized, 'x', sizeof(oversized) - 1);
+   memset(longest, 'x', sizeof(longest) - 1);
+   longest[sizeof(longest) - 1] = '\0';
+   if (!gfx_thumbnail_match_query_set(q, names, GTM_COUNT(names), false)
+         || gfx_thumbnail_match_query_is_exact(q, 0, "x.png")
+         || q->lens[0] || q->lens[2] || q->lens[3]
+         || q->lens[1] != sizeof(longest) - 1 || q->same[4] != 1)
+   {
+      printf("[FAIL] query length bounds and duplicates\n");
+      failures++;
+   }
+   gfx_thumbnail_match_query_free(q);
+}
+
 static void test_fold(void)
 {
+   static struct gtm_parse parsed;
+   static const char tagged[] = "Fight, The [!] (USA)";
+   char expanded[GTM_NAME_MAX];
    static const char *const cases[][2] = {
       { "Legend of Zelda, The - Ocarina of Time (USA)",
         "the legend of zelda ocarina of time usa" },
@@ -264,6 +287,102 @@ static void test_fold(void)
       { "", "" } };
    char out[64];
    size_t i;
+   gtm_parse_stem(&parsed, tagged, sizeof(tagged) - 1);
+   if (strcmp(parsed.key, "the fight usa") || parsed.tlen != 9
+         || strcmp(parsed.loose, "fight usa") || parsed.ltlen != 5
+         || parsed.region != GTM_USA)
+   {
+      printf("[FAIL] mixed tag boundary for both title folds and region\n");
+      failures++;
+   }
+   gtm_parse_stem(&parsed, "The (USA)", sizeof("The (USA)") - 1);
+   if (parsed.ltlen || strcmp(parsed.loose, "usa"))
+   {
+      printf("[FAIL] dropped title left a space before tags\n");
+      failures++;
+   }
+   /* Fractions expand to three bytes plus a separator. The first
+    * fold fills its buffer but the loose title leaves room for Japan. */
+   for (i = 0; i < 800; i += 4)
+      memcpy(expanded + i, "The ", 4);
+   memcpy(expanded + i, "X (", 3);
+   for (i += 3; i < 1003; i += 2)
+      memcpy(expanded + i, "\302\275", 2);
+   strcpy(expanded + i, ") (Japan)");
+   gtm_parse_stem(&parsed, expanded, strlen(expanded));
+   if (parsed.key_len != sizeof(parsed.key) - 1
+         || !strstr(parsed.loose, " japan"))
+   {
+      printf("[FAIL] truncated key lost loose tags\n");
+      failures++;
+   }
+   {
+      const char *multi = "Game (Zulu Soft) (Alpha Soft)";
+      const char *ordered = "Game (Alpha Soft) (Alpha Soft) (Zulu Soft)";
+      const char *partial = "Game (Alpha Soft) (Zulu Soft) (Bravo Soft)";
+      const char *single = "Game (USA) (Zulu Soft) [!]";
+      gtm_parse_stem(&parsed, multi, strlen(multi));
+      if (strcmp(gtm_identity_key(&parsed), "alpha soft\001zulu soft"))
+      {
+         printf("[FAIL] sorted identity tags\n");
+         failures++;
+      }
+      gtm_parse_stem(&parsed, ordered, strlen(ordered));
+      if (gtm_identity_key(&parsed) != parsed.tagbuf
+            || strcmp(parsed.tagbuf, "alpha soft\001alpha soft\001zulu soft")
+            || parsed.ident_len != strlen(parsed.tagbuf))
+      {
+         printf("[FAIL] join ordered and duplicate tags in place\n");
+         failures++;
+      }
+      gtm_parse_stem(&parsed, partial, strlen(partial));
+      if (strcmp(gtm_identity_key(&parsed), "alpha soft\001bravo soft\001zulu soft"))
+      {
+         printf("[FAIL] reorder tags after a sorted prefix\n");
+         failures++;
+      }
+      gtm_parse_stem(&parsed, single, strlen(single));
+      if (gtm_identity_key(&parsed) != parsed.tagbuf
+            || parsed.ident_len != strlen("zulu soft")
+            || strcmp(gtm_identity_key(&parsed), "zulu soft"))
+      {
+         printf("[FAIL] borrow lone identity after multiple tags\n");
+         failures++;
+      }
+   }
+   gtm_parse_stem(&parsed, "Fight", 5);
+   if (parsed.region || parsed.ident_len || *gtm_identity_key(&parsed)
+         || parsed.tlen != 5 || parsed.ltlen != 5
+         || strcmp(parsed.key, "fight") || strcmp(parsed.loose, "fight"))
+   {
+      printf("[FAIL] untagged title after mixed tags\n");
+      failures++;
+   }
+   /* Reorder unequal spans with the final NUL at the buffer limit. */
+   {
+      char full[sizeof(parsed.tagbuf)];
+      const char *first = "alpha";
+      memset(full, 'z', sizeof(full));
+      gtm_identity(&parsed, full, full + sizeof(full) - 7, true);
+      gtm_identity(&parsed, first, first + 5, true);
+      gtm_join_identity(&parsed);
+      if (parsed.tag_len != sizeof(full) || parsed.ident_len != sizeof(full) - 1
+            || memcmp(gtm_identity_key(&parsed), "alpha\001", 6)
+            || memcmp(gtm_identity_key(&parsed) + 6, full, sizeof(full) - 7)
+            || gtm_identity_key(&parsed)[sizeof(full) - 1])
+      {
+         printf("[FAIL] reorder full identity buffer\n");
+         failures++;
+      }
+      gtm_parse_stem(&parsed, full, sizeof(full));
+      if (parsed.key_len != sizeof(parsed.key) - 1
+            || parsed.loose_len != sizeof(parsed.loose) - 1
+            || parsed.tlen != parsed.key_len || parsed.ltlen != parsed.loose_len)
+      {
+         printf("[FAIL] truncated title lengths\n");
+         failures++;
+      }
+   }
    for (i = 0; i < GTM_COUNT(cases); i++)
    {
       size_t n = gfx_thumbnail_match_fold(cases[i][0], out, sizeof(out));
@@ -301,6 +420,223 @@ static void expect(const gfx_thumbnail_match_index_t *idx,
             other_regions ? "" : " strict", last, (int)st,
             out ? out : "null", (int)want, want_name ? want_name : "null");
       failures++;
+   }
+}
+
+static void test_name_growth(void)
+{
+   gfx_thumbnail_match_index_t *idx = gfx_thumbnail_match_index_new();
+   unsigned pass, i;
+   if (!idx)
+   {
+      failures++;
+      return;
+   }
+   /* Cross two growth boundaries, then merge the same names in
+    * another artwork folder without losing the original type. */
+   for (pass = 0; pass < 2; pass++)
+      for (i = 0; i < 600; i++)
+      {
+         char name[64];
+         sprintf(name, "Game.v1.%u%s", i, i & 1 ? ".JPEG" : ".png");
+         if (!gfx_thumbnail_match_index_add_types(idx, name, 1u << pass)
+               || idx->count != (pass ? 600 : i + 1)
+               || gtm_name_length(&idx->recs[i]) != strlen(name)
+               || GTM_TYPES(&idx->recs[i]) != (pass ? 3u : 1u))
+         {
+            printf("[FAIL] name table growth at %s pass %u\n", name, pass);
+            failures++;
+            gfx_thumbnail_match_index_free(idx);
+            return;
+         }
+         if (!pass && (i == 255 || i == 511))
+         {
+            size_t cap = idx->names_cap;
+            if (!gfx_thumbnail_match_index_add_types(idx, name, 2)
+                  || idx->names_cap != cap || idx->count != i + 1
+                  || GTM_TYPES(&idx->recs[i]) != 3u)
+            {
+               printf("[FAIL] duplicate at half load: %s\n", name);
+               failures++;
+            }
+         }
+         if (!pass && !i && (idx->names || idx->names_cap
+                  || !gfx_thumbnail_match_index_add_types(idx, name, 2)
+                  || idx->names || idx->count != 1 || GTM_TYPES(idx->recs) != 3
+                  || idx->recs != &idx->work.first))
+         {
+            printf("[FAIL] first duplicate allocated a name table\n");
+            failures++;
+         }
+      }
+   gfx_thumbnail_match_index_free(idx);
+}
+
+static void test_pool_boundary(void)
+{
+   gfx_thumbnail_match_index_t *idx = gfx_thumbnail_match_index_new();
+   struct gtm_pool *first;
+   if (!idx || gtm_pool_add(idx, "a", 1) != idx->inline_text || idx->pool)
+      goto fail;
+   idx->inline_used = sizeof(idx->inline_text) - 2;
+   if (!gtm_pool_add(idx, "z", 1) || idx->pool
+         || idx->inline_used != sizeof(idx->inline_text)
+         || !gtm_pool_add(idx, "a", 1) || !idx->pool)
+      goto fail;
+   first = idx->pool;
+   first->used = GTM_POOL_BLOCK - 2;
+   if (!gtm_pool_add(idx, "b", 1) || idx->pool != first
+         || first->used != GTM_POOL_BLOCK
+         || !gtm_pool_add(idx, "c", 1) || idx->pool->next != first
+         || idx->pool->used != 2)
+      goto fail;
+   gfx_thumbnail_match_index_free(idx);
+   return;
+fail:
+   printf("[FAIL] string pool boundary\n");
+   failures++;
+   gfx_thumbnail_match_index_free(idx);
+}
+
+static void test_stem_hash(void)
+{
+   static const char stem[] = "Game II (USA) (Zulu Soft)";
+   char shifted[sizeof(stem) + 3];
+   size_t len, offset;
+   for (len = 1; len < sizeof(stem); len++)
+      for (offset = 0; offset < 4; offset++)
+      {
+         memset(shifted, '!', sizeof(shifted));
+         memcpy(shifted + offset, stem, len);
+         if (gtm_hash(shifted + offset, len) != gtm_hash(stem, len))
+         {
+            printf("[FAIL] stem hash depends on alignment or suffix\n");
+            failures++;
+            return;
+         }
+      }
+}
+
+static void test_shared_stems(void)
+{
+   gfx_thumbnail_match_index_t *idx = gfx_thumbnail_match_index_new();
+   const char *jpg = "Game II (Zulu Soft) (USA).jpg";
+   const char *png = "Game II (Zulu Soft) (USA).png";
+   const char *found = NULL;
+   unsigned i;
+   if (!idx || !gfx_thumbnail_match_index_add_types(idx, jpg, 1))
+      goto fail;
+   for (i = 1; i < 256; i++)
+   {
+      char name[32];
+      sprintf(name, "Other%u.png", i);
+      if (!gfx_thumbnail_match_index_add(idx, name))
+         goto fail;
+   }
+   /* Grow both arrays while adding an extension variant. */
+   if (!gfx_thumbnail_match_index_add_types(idx, png, 2)
+         || !gfx_thumbnail_match_index_add_types(idx, png, 4)
+         || idx->count != 257 || GTM_TYPES(idx->recs) != 1
+         || GTM_TYPES(&idx->recs[256]) != 6
+         || idx->recs[0].key != idx->recs[256].key
+         || idx->recs[0].loose != idx->recs[256].loose
+         || idx->recs[0].ident != idx->recs[256].ident)
+      goto fail;
+   gfx_thumbnail_match_index_finalize(idx);
+   if (gfx_thumbnail_match_find(idx, "Game II (Zulu Soft) (USA)", &found)
+         != GFX_THUMBNAIL_MATCH_FOUND || !found || strcmp(found, png))
+      goto fail;
+   gfx_thumbnail_match_index_free(idx);
+   idx = gfx_thumbnail_match_index_new();
+   if (!idx || !gfx_thumbnail_match_index_add_types(idx, "Game.png", 1)
+         || !gfx_thumbnail_match_index_add_types(idx, "Game.PNG", 2)
+         || !gfx_thumbnail_match_index_add_types(idx, "Game.PNG", 4)
+         || idx->count != 2 || GTM_TYPES(idx->recs) != 1
+         || GTM_TYPES(&idx->recs[1]) != 6
+         || strcmp(idx->recs[0].name, "Game.png")
+         || strcmp(idx->recs[1].name, "Game.PNG")
+         || idx->recs[0].key != idx->recs[1].key)
+      goto fail;
+   gfx_thumbnail_match_index_free(idx);
+   return;
+fail:
+   printf("[FAIL] shared stems across index growth\n");
+   failures++;
+   gfx_thumbnail_match_index_free(idx);
+}
+
+static void test_single(void)
+{
+   static const char *const names[] = {
+      "Tetris.png", "Tetris (Japan).jpg", "Tetris (USA) (Tengen) (Unl).png",
+      "A Long Game Title That Spans Both Storage Areas (USA).png",
+      "Game (USA) (Zulu Soft).png", "Game (Zulu Soft) (USA).png",
+      "Game (Zulu Soft) (Alpha Soft).png",
+      "The Fight (Japan).png", "The Big Fight (Europe).png",
+      "Fight, The (Europe).png", "A_B.png", "readme.txt", ".png" };
+   static const char *const labels[] = {
+      "Tetris (USA)", "Tetris (Japan)", "The Fight", "A&B", "Other" };
+   size_t i, j;
+   for (i = 0; i < sizeof(names) / sizeof(*names); i++)
+   {
+      gfx_thumbnail_match_index_t *idx = gfx_thumbnail_match_index_new();
+      if (!idx || !gfx_thumbnail_match_index_add(idx, names[i]))
+      {
+         gfx_thumbnail_match_index_free(idx);
+         failures++;
+         return;
+      }
+      if (idx->count)
+      {
+         const struct gtm_rec *r = idx->recs;
+         const struct gtm_parse *p = idx->parse;
+         size_t offset = p->loose_len < p->key_len ? p->key_len - p->loose_len : 0;
+         bool shared = !strcmp(p->key + offset, p->loose);
+         bool suffix = p->ident_len && p->ident_len <= p->key_len
+               && !strcmp(r->key + (p->key_len - p->ident_len), gtm_identity_key(p));
+         size_t used = strlen(names[i]) + 1 + p->key_len + 1
+               + (shared ? 0 : p->loose_len + 1)
+               + (p->ident_len && !suffix ? p->ident_len + 1 : 0);
+         if ((r->key + offset == r->loose) != shared
+               || (idx->pool != NULL) != (used > sizeof(idx->inline_text))
+               || idx->inline_used + (idx->pool ? idx->pool->used : 0) != used
+               || (suffix && r->ident != r->key + (p->key_len - p->ident_len))
+               || strcmp(r->key, p->key) || strcmp(r->loose, p->loose)
+               || strcmp(r->ident, gtm_identity_key(p)))
+         {
+            printf("[FAIL] pooled matching keys for %s\n", names[i]);
+            failures++;
+         }
+      }
+      if (gfx_thumbnail_match_index_finalize_step(idx) || !idx->finalized
+            || idx->scratch || idx->parse || idx->names
+            || (idx->count && (idx->by_loose != &idx->order.single
+                  || idx->order.single != idx->recs)))
+      {
+         printf("[FAIL] single-step finalize for %s\n", names[i]);
+         failures++;
+      }
+      gfx_thumbnail_match_index_finalize(idx);
+      for (j = 0; j < sizeof(labels) / sizeof(*labels); j++)
+      {
+         const char *queries[2];
+         unsigned mode;
+         queries[0] = "Unrelated";
+         queries[1] = labels[j];
+         for (mode = 0; mode < 2; mode++)
+         {
+            bool expected = gfx_thumbnail_match_find_first(idx, queries, 2,
+                  mode != 0, NULL) == GFX_THUMBNAIL_MATCH_FOUND;
+            if (gfx_thumbnail_match_single(names[i], queries, 2,
+                     mode != 0) != expected)
+            {
+               printf("[FAIL] single %s against %s mode %u\n",
+                     names[i], labels[j], mode);
+               failures++;
+            }
+         }
+      }
+      gfx_thumbnail_match_index_free(idx);
    }
 }
 
@@ -448,7 +784,7 @@ static void run_case(const char *dir, char **f, size_t nf, bool strict)
 {
    struct names base;
    struct gtm_want want;
-   struct gtm_parse *p = NULL;
+   struct gtm_query_slot *p = NULL;
    gfx_thumbnail_match_index_t *idx;
    const struct gtm_rec *hit = NULL;
    enum gfx_thumbnail_match_status st;
@@ -510,7 +846,7 @@ static void run_case(const char *dir, char **f, size_t nf, bool strict)
       return;
    }
    gfx_thumbnail_match_index_finalize(idx);
-   if (strict && !(p = (struct gtm_parse*)malloc(sizeof(*p))))
+   if (strict && !(p = (struct gtm_query_slot*)malloc(sizeof(*p))))
    {
       printf("[FAIL] %s: out of memory\n", f[1]);
       failures++;
@@ -628,10 +964,10 @@ static void print_pair(const char *label, const struct gtm_rec *a,
 static int measure(const char *dir, int count, char **systems, bool strict)
 {
    struct gtm_want want;
-   struct gtm_parse *p = NULL;
+   struct gtm_query_slot *p = NULL;
    int s;
    int bad = 0;
-   if (strict && !(p = (struct gtm_parse*)malloc(sizeof(*p))))
+   if (strict && !(p = (struct gtm_query_slot*)malloc(sizeof(*p))))
       return 1;
    for (s = 0; s < count; s++)
    {
@@ -736,6 +1072,14 @@ static size_t step_moves(const gfx_thumbnail_match_sort_t *s,
 }
 
 /* Stable on equal keys, bounded per step, any length. */
+static size_t ordered_comparisons;
+
+static int ordered_cmp(const void *a, const void *b)
+{
+   ordered_comparisons++;
+   return sort_el_cmp_key(a, b);
+}
+
 static void test_sort(void)
 {
    static const size_t lens[] = { 0, 1, 2, 3, 7,
@@ -743,6 +1087,42 @@ static void test_sort(void)
       GFX_THUMBNAIL_MATCH_SORT_STEP + 1, 2 * GFX_THUMBNAIL_MATCH_SORT_STEP + 3,
       5 * GFX_THUMBNAIL_MATCH_SORT_STEP + 1 };
    size_t n;
+   {
+      static struct sort_el a[GFX_THUMBNAIL_MATCH_SORT_STEP + 3];
+      static struct sort_el tmp[GTM_COUNT(a)];
+      gfx_thumbnail_match_sort_t s;
+      size_t i;
+      for (i = 0; i < GTM_COUNT(a); i++)
+      {
+         a[i].key = (unsigned)i / 3;
+         a[i].seq = (unsigned)i;
+      }
+      ordered_comparisons = 0;
+      gfx_thumbnail_match_sort_begin(&s, a, tmp, GTM_COUNT(a), sizeof(*a),
+            ordered_cmp);
+      if (!gfx_thumbnail_match_sort_step(&s)
+            || ordered_comparisons != GFX_THUMBNAIL_MATCH_SORT_STEP)
+      {
+         printf("[FAIL] ordered scan exceeded its step budget\n");
+         failures++;
+      }
+      while (gfx_thumbnail_match_sort_step(&s)) {}
+      for (i = 0; i < GTM_COUNT(a) && a[i].seq == i; i++) {}
+      if (i != GTM_COUNT(a) || ordered_comparisons != GTM_COUNT(a) - 1 || s.moved)
+      {
+         printf("[FAIL] ordered runs lost stability or merged individually\n");
+         failures++;
+      }
+      a[GTM_COUNT(a) - 1].key = 0;
+      gfx_thumbnail_match_sort_begin(&s, a, tmp, GTM_COUNT(a), sizeof(*a),
+            ordered_cmp);
+      while (gfx_thumbnail_match_sort_step(&s)) {}
+      if (a[3].seq != GTM_COUNT(a) - 1 || !s.moved)
+      {
+         printf("[FAIL] late inversion missed after ordered scan\n");
+         failures++;
+      }
+   }
    for (n = 0; n < GTM_COUNT(lens); n++)
    {
       gfx_thumbnail_match_sort_t s;
@@ -844,12 +1224,12 @@ static bool check_steps(gfx_thumbnail_match_index_t *idx, const char *what,
    }
    for (;;)
    {
-      const char *base = idx->sort.base;
-      size_t moved     = idx->sort.moved;
+      const char *base = idx->scratch ? idx->work.sort.base : NULL;
+      size_t moved     = idx->scratch ? idx->work.sort.moved : 0;
       clock_t t0       = clock();
       bool more        = gfx_thumbnail_match_index_finalize_step(idx);
       clock_t t        = clock() - t0;
-      size_t m         = step_moves(&idx->sort, base, moved);
+      size_t m         = count > 1 ? step_moves(&idx->work.sort, base, moved) : 0;
       all             += t;
       if (t > slow)
          slow = t;
@@ -969,8 +1349,46 @@ static int steps_lists(const char *dir, int count, char **systems)
    return bad;
 }
 
+/* Report CPU time separately from the correctness suite. Use the same
+ * candidates for direct and fallback hits so the extra label is the
+ * only difference between the two runs. */
+static int measure_exact(void)
+{
+   static const char *names[] = {
+      "Super Mario World (USA).png", "Rock_n_Roll Racing (Europe).png",
+      "Street Fighter II - The World Warrior (Japan).jpg",
+      "Sonic The Hedgehog (USA, Europe).png"
+   };
+   static const char *queries[][2] = {
+      { "Other", "Super Mario World (USA)" },
+      { "Other", "Rock&n:Roll Racing (Europe)" },
+      { "Other", "Street Fighter II - The World Warrior (Japan)" },
+      { "Other", "Sonic The Hedgehog (USA, Europe)" }
+   };
+   unsigned count, trial;
+   for (count = 1; count <= 2; count++)
+      for (trial = 0; trial < 5; trial++)
+      {
+         unsigned i, hits = 0;
+         clock_t start = clock();
+         for (i = 0; i < 1000000; i++)
+         {
+            size_t k = i % GTM_COUNT(names);
+            hits += gfx_thumbnail_match_single(names[k],
+                  queries[k] + (2 - count), count, false);
+         }
+         printf("%s: %u hits in %.2f ms\n", count == 1 ? "direct" : "fallback",
+               hits, (clock() - start) * 1000.0 / CLOCKS_PER_SEC);
+         if (hits != 1000000)
+            return 1;
+      }
+   return 0;
+}
+
 int main(int argc, char **argv)
 {
+   if (argc == 2 && !strcmp(argv[1], "--measure-exact"))
+      return measure_exact();
    if (argc >= 4 && !strcmp(argv[1], "--measure"))
       return measure(argv[2], argc - 3, argv + 3, false);
    if (argc >= 4 && !strcmp(argv[1], "--measure-strict"))
@@ -982,13 +1400,20 @@ int main(int argc, char **argv)
       printf("usage: %s FIXTURES CASES\n"
              "       %s --measure NAMES SYSTEM...\n"
              "       %s --measure-strict NAMES SYSTEM...\n"
+             "       %s --measure-exact\n"
              "       %s --steps NAMES SYSTEM...\n",
-             argv[0], argv[0], argv[0], argv[0]);
+             argv[0], argv[0], argv[0], argv[0], argv[0]);
       return 2;
    }
    test_parser();
    test_fold();
+   test_query_lengths();
    test_api();
+   test_single();
+   test_shared_stems();
+   test_stem_hash();
+   test_pool_boundary();
+   test_name_growth();
    test_api_regions();
    test_sort();
    test_finalize_steps();

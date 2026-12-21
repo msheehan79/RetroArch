@@ -297,6 +297,7 @@ samples/tasks/pl_thumbnail_match/fixture/
 samples/gfx/gfx_thumbnail_anim/lookup-fixture/
 libretro-common/test/formats/rxml_oom_test
 libretro-common/test/formats/rxml_write_test
+libretro-common/test/formats/ryaml_oom_test
 libretro-common/test/formats/rjson_oom_test
 libretro-common/test/formats/rjson_oom_test_clang
 libretro-common/test/formats/rjson_lent_test
@@ -338,6 +339,7 @@ samples/audio/wasapi_mic/wasapi_mic_sim.c
 samples/gfx/font_lifecycle/lifecycle
 samples/gfx/font_lifecycle/lifecycle-threaded
 samples/gfx/font_lifecycle/create
+samples/gfx/font_lifecycle/strokes
 samples/gfx/font_lifecycle/fallback
 samples/gfx/font_lifecycle/chain
 samples/gfx/font_lifecycle/frame
@@ -414,6 +416,7 @@ __pycache__/
 samples/audio/asio_clock/asio_clock_driver.h
 samples/audio/asio_teardown/asio_teardown_driver.h
 samples/gfx/integer_scale_axis/integer_scale_driver.h
+samples/gfx/viewport_fold/fold_driver.h
 samples/gfx/scanline_wait/scanline_wait_driver.h
 samples/gfx/pace_hold_start/pace_hold_start_driver.h
 samples/gfx/coord_array/coord_array_driver.h
@@ -476,3 +479,5 @@ samples/gfx/gfx_thumbnail_preview/preview_audio_feed_test_ac3
 
 /samples/menu/pix16_media/pix16_media_test
 /samples/menu/pix16_media/pix16_media_test.exe
+/libretro-common/samples/formats/vp9/rvp9_scaled_fixture
+/libretro-common/samples/formats/vp9/rvp9_scaled_fixture.exe

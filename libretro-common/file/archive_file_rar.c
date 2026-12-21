@@ -35,18 +35,12 @@
 
 #include <rar/rrar_archive.h>
 
-/* The first six bytes of both containers: RAR 1.5 to 4.x carries 0x00
- * after them, RAR 5 0x01 0x00. rrar_archive_open() tells them apart. */
-#define RAR_MAGIC     "Rar!\x1A\x07"
-#define RAR_MAGIC_LEN 6
-
 /* archive_file.c has already opened the file and, where it could,
  * mapped it before this backend is entered. Where that mapping exists
  * rrar_archive parses it in place, as the zip, 7z and zstd backends
  * do. Without one (no mapping on the platform, a network share, an
  * archive over a 32-bit host's ceiling) it reads the open stream through
- * file_archive_read_at(): headers at open, a member's packed bytes
- * only when that member is extracted. */
+ * rar_read_at() with bounded read-ahead during the header walk. */
 struct rar_context_t
 {
    rrar_archive_t *archive;
@@ -54,6 +48,7 @@ struct rar_context_t
    /* The last extracted member, owned here so the handle handed to the
     * caller stays valid until the next call. */
    uint8_t        *output;
+   uint64_t        stream_pos;
    uint32_t        parse_index;
    uint32_t        decompress_index;
    bool            to_sink;   /* the member goes to the file as it comes */
@@ -66,13 +61,23 @@ struct rar_context_t
 
 static int rar_sink_write(void *ud, const uint8_t *data, size_t len)
 {
-   return filestream_write((RFILE*)ud, data, (int64_t)len) != (int64_t)len;
+   return !file_archive_write_all((RFILE*)ud, data, len);
 }
 
 static int rar_crc_write(void *ud, const uint8_t *data, size_t len)
 {
    *(uint32_t*)ud = encoding_crc32(*(uint32_t*)ud, data, len);
    return 0;
+}
+
+/* The backend owns the cursor of a freshly opened stream. Its first
+ * read and contiguous header reads need no seek. On an error the
+ * cursor is unknown, so the next request must reposition it. */
+static int64_t rar_read_at(void *ud, uint64_t off, void *dst, size_t len)
+{
+   struct rar_context_t *ctx = (struct rar_context_t*)ud;
+   return file_archive_read_at_cursor(ctx->state->archive_file, off, dst,
+         len, &ctx->stream_pos);
 }
 
 static int rar_open_archive(struct rar_context_t *ctx,
@@ -85,7 +90,7 @@ static int rar_open_archive(struct rar_context_t *ctx,
 #endif
    return rrar_archive_open_read(&ctx->archive,
          (uint64_t)state->archive_size,
-         file_archive_read_at, state->archive_file) == RRAR_OK;
+         rar_read_at, ctx) == RRAR_OK;
 }
 
 static void rar_parse_file_free(void *context)
@@ -105,8 +110,8 @@ static void rar_parse_file_free(void *context)
 /* State for the compressed_file_read driver below. */
 typedef struct
 {
-   char   *opt_file;
-   char   *needle;
+   const char *opt_file;
+   const char *needle;
    void  **buf;
    size_t  size;
    bool    found;
@@ -177,18 +182,9 @@ static int64_t rar_file_read(
    memset(&decomp,   0, sizeof(decomp));
    memset(&userdata, 0, sizeof(userdata));
 
-   if (needle)
-      decomp.needle   = strdup(needle);
-   if (optional_outfile)
-      decomp.opt_file = strdup(optional_outfile);
-
-   if (     (needle && !decomp.needle)
-         || (optional_outfile && !decomp.opt_file))
-   {
-      free(decomp.needle);
-      free(decomp.opt_file);
-      return -1;
-   }
+   /* The walk and any pending output finish before this call returns. */
+   decomp.needle   = needle;
+   decomp.opt_file = optional_outfile;
 
    state.type        = ARCHIVE_TRANSFER_INIT;
    userdata.transfer = &state;
@@ -205,9 +201,6 @@ static int64_t rar_file_read(
    } while (ret == 0 && (!decomp.found || state.pending_active));
 
    file_archive_parse_file_iterate_stop(&state);
-
-   free(decomp.opt_file);
-   free(decomp.needle);
 
    if (!decomp.found)
       return -1;
@@ -275,7 +268,6 @@ static int rar_stream_decompress_data_to_file_iterate(
 static int rar_parse_file_init(file_archive_transfer_t *state,
       const char *file)
 {
-   uint8_t magic_buf[RAR_MAGIC_LEN];
    struct rar_context_t *ctx = NULL;
 
    (void)file;
@@ -283,14 +275,7 @@ static int rar_parse_file_init(file_archive_transfer_t *state,
    if (state->archive_size < RRAR_SIGNATURE_SIZE)
       goto error;
 
-   filestream_seek(state->archive_file, 0, SEEK_SET);
-   if (filestream_read(state->archive_file, magic_buf, RAR_MAGIC_LEN)
-         != RAR_MAGIC_LEN)
-      goto error;
-
-   if (memcmp(magic_buf, RAR_MAGIC, RAR_MAGIC_LEN) != 0)
-      goto error;
-
+   /* Both reader paths already validate the signature. */
    if (!(ctx = (struct rar_context_t*)calloc(1, sizeof(*ctx))))
       goto error;
 
@@ -330,18 +315,56 @@ static int rar_parse_file_iterate_step(void *context,
 
    entry = rrar_archive_entry(ctx->archive, ctx->parse_index);
 
+   /* A named CRC lookup only consumes the requested file. Search the
+    * open directory here instead of returning each preceding member to
+    * the generic iterator. Leave long names to its truncation rules. */
+   if (   !file_cb && ctx->state->borrow_name && userdata->crc_wanted
+       && ctx->state->crc_target && *ctx->state->crc_target)
+   {
+      const char *target = ctx->state->crc_target;
+      size_t len         = strlen(target);
+      while (entry)
+      {
+         if (   entry->supported && !entry->is_dir
+             && (   entry->name_len >= sizeof(userdata->current_file_path)
+                 || (entry->name_len == len && !memcmp(entry->name, target, len))))
+            break;
+         entry = rrar_archive_entry(ctx->archive, ++ctx->parse_index);
+      }
+      if (!entry)
+         return 0;
+   }
+
+   ctx->state->rar_directory = entry && entry->is_dir;
+
    /* Directories and members this reader cannot unpack (solid,
     * encrypted, an older packer) are passed over: the rest of the
     * archive stays usable. */
    if (entry && !entry->is_dir && entry->supported)
    {
-      strlcpy(userdata->current_file_path, entry->name,
-            sizeof(userdata->current_file_path));
+      /* The member reader consumes the archive-owned name directly.
+       * Listings still publish the current path to callers. */
+      const char *name = entry->name;
+      if (!file_cb && ctx->state->borrow_name
+            && entry->name_len < sizeof(userdata->current_file_path))
+      {
+         ctx->state->borrowed_name     = name;
+         ctx->state->borrowed_name_len = entry->name_len;
+      }
+      else if (file_cb != rar_file_decompressed)
+      {
+         strlcpy(userdata->current_file_path, name,
+               sizeof(userdata->current_file_path));
+         name = userdata->current_file_path;
+      }
       userdata->crc  = entry->crc;
       userdata->size = entry->size;
 
-      /* A RAR 5 member may have a BLAKE2 hash in place of its CRC */
-      if (userdata->crc_wanted && !entry->has_crc)
+      /* A RAR 5 member may have a BLAKE2 hash in place of its CRC.
+       * A named lookup needs no payload from preceding members. */
+      if (   userdata->crc_wanted && !entry->has_crc
+          && (   !ctx->state->crc_target
+              || string_is_equal(name, ctx->state->crc_target)))
       {
          userdata->crc = 0;
          if (rrar_archive_extract_sink(ctx->archive, ctx->parse_index,
@@ -351,7 +374,7 @@ static int rar_parse_file_iterate_step(void *context,
 
       /* The entry index travels in cdata; the packed size is reported
        * only for progress. */
-      if (file_cb && !file_cb(userdata->current_file_path, valid_exts,
+      if (file_cb && !file_cb(name, valid_exts,
                (const uint8_t*)(size_t)ctx->parse_index, 0,
                entry->packed_size, entry->size, userdata->crc, userdata))
          return 0;

@@ -1349,6 +1349,16 @@ static bool sp_sent_command(unsigned back, uint8_t cmd, uint8_t arg)
 
 #define SWITCH_PRO_TEST_TRIES 4 /* the handler's greetings before it gives up */
 
+/* Model a core changing rumble while a backend still reads the report. */
+static void *sp_sending_device;
+static void sp_change_during_send(void *handle, uint8_t *data, size_t len)
+{
+   stub_send_control(handle, data, len);
+   pad_connection_switch_pro.set_rumble(sp_sending_device, RETRO_RUMBLE_WEAK, 0);
+   CHECK(len == 10 && !memcmp(data, sent, 10),
+         "switch_pro: outgoing report changed during send");
+}
+
 static void test_switch_pro(void)
 {
    static const uint8_t hello[2]  = { 0x80, 0x02 };
@@ -1499,7 +1509,14 @@ static void test_switch_pro(void)
          && sent[2] == 0x74 && sent[3] == 0xc8 && sent[4] == 0x3d && sent[5] == 0x72
          && sent[6] == 0x74 && sent[7] == 0x02 && sent[8] == 0xbd && sent[9] == 0x40,
          "switch_pro: rumble is not the motors asked for");
-   for (n = 0; n < 12; n++)
+   /* Both requests still encode the same amplitudes. Keep the normal
+    * refresh cadence even when the core varies the raw strengths. */
+   ifc->set_rumble(dev, RETRO_RUMBLE_STRONG, 64316);
+   ifc->set_rumble(dev, RETRO_RUMBLE_WEAK, 514);
+   for (n = 0; n < 5; n++)
+      deliver(ifc, dev, p, (uint16_t)sp_report(p, 0x30, &st));
+   CHECK(sent_count == count + 1, "switch_pro: identical amplitudes sent early");
+   for (; n < 12; n++)
       deliver(ifc, dev, p, (uint16_t)sp_report(p, 0x30, &st));
    CHECK(sent_count == count + 3, "switch_pro: held rumble not kept up (%u)", sent_count - count);
    ifc->set_rumble(dev, RETRO_RUMBLE_STRONG, 0);
@@ -1508,6 +1525,32 @@ static void test_switch_pro(void)
       deliver(ifc, dev, p, (uint16_t)sp_report(p, 0x30, &st));
    CHECK(sent_count == count + 4 && !memcmp(sent + 2, neutral, 8),
          "switch_pro: rumble not put at rest once");
+   /* Each threshold includes its upper endpoint. */
+   ifc->set_rumble(dev, RETRO_RUMBLE_STRONG, 514);
+   ifc->set_rumble(dev, RETRO_RUMBLE_WEAK, 515);
+   for (n = 0; n < 2; n++)
+      deliver(ifc, dev, p, (uint16_t)sp_report(p, 0x30, &st));
+   CHECK(sent[0] == 0x10 && sent[3] == 2 && sent[7] == 4,
+         "switch_pro: first amplitude boundary");
+   sp_sending_device = dev;
+   stub_hid.send_control = sp_change_during_send;
+   ifc->set_rumble(dev, RETRO_RUMBLE_STRONG, 64315);
+   ifc->set_rumble(dev, RETRO_RUMBLE_WEAK, 64316);
+   for (n = 0; n < 2; n++)
+      deliver(ifc, dev, p, (uint16_t)sp_report(p, 0x30, &st));
+   CHECK(sent[0] == 0x10 && sent[3] == 198 && sent[7] == 200,
+         "switch_pro: last amplitude boundary");
+   stub_hid.send_control = stub_send_control;
+   sp_sending_device = NULL;
+   count = sent_count;
+   for (n = 0; n < 2; n++)
+      deliver(ifc, dev, p, (uint16_t)sp_report(p, 0x30, &st));
+   CHECK(sent_count == count + 1 && sent[3] == 198 && !memcmp(sent + 6, neutral, 4),
+         "switch_pro: motor change during send lost");
+   ifc->set_rumble(dev, RETRO_RUMBLE_STRONG, 0);
+   ifc->set_rumble(dev, RETRO_RUMBLE_WEAK, 0);
+   for (n = 0; n < 2; n++)
+      deliver(ifc, dev, p, (uint16_t)sp_report(p, 0x30, &st));
    /* told its port once ready: the lights as a command of their own,
     * port 5 as the console lights it; on no port, out */
    ifc->set_player(dev, 5);
@@ -1967,12 +2010,20 @@ static int16_t ref_ds3_axis(const uint8_t *report, uint32_t axis)
 }
 
 static unsigned set_reports;
+static uint8_t ds3_test_weak, ds3_test_strong;
 static int32_t stub_count_set_report(void *handle, uint8_t type, uint8_t id,
       uint8_t *data, size_t len)
 {
    (void)handle; (void)id; (void)data;
    if (type == HID_REPORT_OUTPUT)
+   {
       set_reports++;
+      if (len >= 6)
+      {
+         ds3_test_weak   = data[3];
+         ds3_test_strong = data[5];
+      }
+   }
    return (int32_t)len;
 }
 
@@ -2025,6 +2076,24 @@ static void test_ds3(void)
             bad++;
    }
    CHECK(!bad, "ds3: %u reads disagree with the copying handler", bad);
+   stub_hid.set_report = stub_count_set_report;
+   set_reports = 0;
+   ifc->set_rumble(dev, RETRO_RUMBLE_WEAK, 0x0100);
+   deliver(ifc, dev, p, sizeof(p));
+   CHECK(set_reports == 1 && ds3_test_weak == 1, "ds3: weak motor did not start");
+   ifc->set_rumble(dev, RETRO_RUMBLE_WEAK, 0xffff);
+   deliver(ifc, dev, p, sizeof(p));
+   CHECK(set_reports == 1, "ds3: duplicate weak motor output");
+   set_reports = 0;
+   ifc->set_rumble(dev, RETRO_RUMBLE_STRONG, 0x7f00);
+   deliver(ifc, dev, p, sizeof(p));
+   CHECK(set_reports == 1 && ds3_test_strong == 0x7f && ds3_test_weak == 1,
+         "ds3: strong motor magnitude lost");
+   ifc->set_rumble(dev, RETRO_RUMBLE_WEAK, 0x00ff);
+   deliver(ifc, dev, p, sizeof(p));
+   CHECK(set_reports == 2 && !ds3_test_weak && ds3_test_strong == 0x7f,
+         "ds3: weak motor did not stop");
+   stub_hid.set_report = stub_set_report;
    ifc->deinit(dev);
    /* ShanWan's: no output report at init; the converter's 7-byte
     * report read as SDL reads it; a state of 0xFF not taken */

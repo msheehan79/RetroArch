@@ -683,17 +683,24 @@ static void playlist_str_free(const playlist_t *playlist, char *s)
 
 /* A string read from the file: into the store, sized from the file on
  * first use, or strdup()ed when no block can be had */
-static char *playlist_str_read(playlist_t *playlist, const char *s)
+/* @s[@len] is its terminator */
+static char *playlist_str_read_len(playlist_t *playlist, const char *s,
+      size_t len)
 {
    char *out;
    if (!playlist->strings)
       playlist->strings = file_list_strings_new((size_t)(
             playlist->file_size > 0 && playlist->file_size < (1 << 20)
             ? playlist->file_size : (1 << 20)));
-   if ((out = file_list_strings_dup(playlist->strings, s)))
+   if ((out = file_list_strings_dup_len(playlist->strings, s, len)))
       return out;
    playlist->flags |= CNT_PLAYLIST_FLG_STRINGS_SET;
    return strdup(s);
+}
+
+static char *playlist_str_read(playlist_t *playlist, const char *s)
+{
+   return playlist_str_read_len(playlist, s, strlen(s));
 }
 
 static void playlist_free_entry(const playlist_t *playlist,
@@ -1046,6 +1053,10 @@ struct playlist_dedup
    size_t owned_cnt;
    size_t owned_cap;
    size_t seed_pos;                /* next entry index to seed */
+   /* The ID the last playlist_dedup_check_add() stored, and the path
+    * it was made from, for playlist_push_unchecked_dedup() */
+   const playlist_path_id_t *last_added;
+   const char *last_path;
    bool seeded;
    bool degraded;
 };
@@ -1119,7 +1130,7 @@ static bool playlist_dedup_reserve(playlist_dedup_t *dedup)
 
 /* Takes ownership of @pid and indexes it under its hash(es).
  * On failure the index is degraded and @pid is freed. */
-static void playlist_dedup_insert(playlist_dedup_t *dedup,
+static bool playlist_dedup_insert(playlist_dedup_t *dedup,
       playlist_path_id_t *pid)
 {
    /* IDs with no real path can never satisfy the matcher;
@@ -1127,13 +1138,13 @@ static void playlist_dedup_insert(playlist_dedup_t *dedup,
    if (!pid->real_path || !*pid->real_path)
    {
       playlist_path_id_free(pid);
-      return;
+      return false;
    }
 
    if (!playlist_dedup_reserve(dedup))
    {
       playlist_path_id_free(pid);
-      return;
+      return false;
    }
 
    if (dedup->owned_cnt == dedup->owned_cap)
@@ -1145,7 +1156,7 @@ static void playlist_dedup_insert(playlist_dedup_t *dedup,
       {
          playlist_dedup_degrade(dedup);
          playlist_path_id_free(pid);
-         return;
+         return false;
       }
       dedup->owned     = grown;
       dedup->owned_cap = new_cap;
@@ -1161,6 +1172,7 @@ static void playlist_dedup_insert(playlist_dedup_t *dedup,
             pid->archive_path_hash, pid);
       dedup->table_used++;
    }
+   return true;
 }
 
 /* Probes the chain of @hash for a stored ID matching @probe. */
@@ -1253,13 +1265,23 @@ bool playlist_dedup_check_add(playlist_dedup_t *dedup,
    if (!dedup || dedup->degraded)
       return playlist_entry_exists(playlist, path);
 
+   dedup->last_added = NULL;
+   dedup->last_path  = NULL;
+
    if (!(path_id = playlist_path_id_init(path)))
       return false;
 
    found = playlist_dedup_lookup(dedup, path_id, &playlist->config);
 
    if (!found && will_add)
-      playlist_dedup_insert(dedup, path_id);   /* consumes path_id */
+   {
+      /* consumes path_id */
+      if (playlist_dedup_insert(dedup, path_id) && !dedup->degraded)
+      {
+         dedup->last_added = path_id;
+         dedup->last_path  = path;
+      }
+   }
    else
       playlist_path_id_free(path_id);
 
@@ -1818,7 +1840,8 @@ bool playlist_content_path_is_valid(const char *path)
  **/
 /* Shared validation preamble of playlist_push() and
  * playlist_push_unchecked(): checks the core path, builds the path
- * ID (returned to the caller, who owns it), resolves the real core
+ * ID (returned to the caller, who owns it) when @path_id is not NULL,
+ * resolves the real core
  * path into @real_core_path and derives the core name into
  * @core_name (which may point at @core_name_buf or at the entry's
  * own string).  Returns false, having freed nothing but its own
@@ -1830,7 +1853,8 @@ static bool playlist_push_prepare(playlist_t *playlist,
       char *core_name_buf, size_t core_name_buf_size,
       const char **core_name)
 {
-   *path_id   = NULL;
+   if (path_id)
+      *path_id = NULL;
    *core_name = entry ? entry->core_name : NULL;
 
    if (!playlist || !entry)
@@ -1842,8 +1866,8 @@ static bool playlist_push_prepare(playlist_t *playlist,
       return false;
    }
 
-   /* Get path ID */
-   if (!(*path_id = playlist_path_id_init(entry->path)))
+   /* Get path ID, unless the caller has it */
+   if (path_id && !(*path_id = playlist_path_id_init(entry->path)))
       return false;
 
    /* Get 'real' core path */
@@ -1877,8 +1901,11 @@ static bool playlist_push_prepare(playlist_t *playlist,
    return true;
 
 error:
-   playlist_path_id_free(*path_id);
-   *path_id = NULL;
+   if (path_id)
+   {
+      playlist_path_id_free(*path_id);
+      *path_id = NULL;
+   }
    return false;
 }
 
@@ -1980,6 +2007,63 @@ bool playlist_push_unchecked(playlist_t *playlist,
       return false;
    }
 
+   return true;
+}
+
+/* A copy of @src, its strings duplicated rather than resolved again */
+static playlist_path_id_t *playlist_path_id_dup(const playlist_path_id_t *src)
+{
+   playlist_path_id_t *id = (playlist_path_id_t*)malloc(sizeof(*id));
+   if (!id)
+      return NULL;
+   *id              = *src;
+   id->real_path    = NULL;
+   id->archive_path = NULL;
+   if (src->real_path && !(id->real_path = strdup(src->real_path)))
+      goto fail;
+   if (src->archive_path)
+   {
+      /* An archive's own path is its real path, shared */
+      if (src->archive_path == src->real_path)
+         id->archive_path = id->real_path;
+      else if (!(id->archive_path = strdup(src->archive_path)))
+         goto fail;
+   }
+   return id;
+fail:
+   playlist_path_id_free(id);
+   return NULL;
+}
+
+bool playlist_push_unchecked_dedup(playlist_t *playlist,
+      const struct playlist_entry *entry, playlist_dedup_t *dedup)
+{
+   char real_core_path[PATH_MAX_LENGTH];
+   char base_path[NAME_MAX_LENGTH];
+   playlist_path_id_t *path_id = NULL;
+   const char *core_name       = NULL;
+   const playlist_path_id_t *made;
+
+   if (     !dedup || !entry || !(made = dedup->last_added)
+         || dedup->degraded || entry->path != dedup->last_path)
+      return playlist_push_unchecked(playlist, entry);
+   dedup->last_added = NULL;
+   dedup->last_path  = NULL;
+
+   /* The dedup check resolved this path a moment ago: its ID, copied,
+    * is the one playlist_path_id_init() would make again */
+   if (!playlist_push_prepare(playlist, entry, NULL,
+         real_core_path, sizeof(real_core_path),
+         base_path, sizeof(base_path), &core_name))
+      return false;
+   if (!(path_id = playlist_path_id_dup(made)))
+      return false;
+   if (!playlist_push_new_entry(playlist, entry, path_id,
+         real_core_path, core_name))
+   {
+      playlist_path_id_free(path_id);
+      return false;
+   }
    return true;
 }
 
@@ -3244,8 +3328,8 @@ static bool JSONStringHandler(void *context, const char *pValue, size_t len)
                && (pValue && *pValue))
          {
             playlist_str_free(pCtx->playlist, *pCtx->current_string_val);
-            *pCtx->current_string_val = playlist_str_read(pCtx->playlist,
-                  pValue);
+            *pCtx->current_string_val = playlist_str_read_len(
+                  pCtx->playlist, pValue, len);
          }
       }
    }
@@ -3372,6 +3456,10 @@ static bool JSONBoolHandler(void *context, bool value)
    return true;
 }
 
+/* A member name against a literal, by its length first: no call */
+#define PLAYLIST_JSON_KEY_IS(lit) \
+   (len == sizeof(lit) - 1 && !memcmp(pValue, lit, sizeof(lit) - 1))
+
 static bool JSONObjectMemberHandler(void *context, const char *pValue, size_t len)
 {
    JSONContext *pCtx = (JSONContext *)context;
@@ -3394,55 +3482,55 @@ static bool JSONObjectMemberHandler(void *context, const char *pValue, size_t le
             switch (pValue[0])
             {
                case 'c':
-                     if (!strcmp(pValue, "core_name"))
+                     if (PLAYLIST_JSON_KEY_IS("core_name"))
                         pCtx->current_string_val = &pCtx->current_entry->core_name;
-                     else if (!strcmp(pValue, "core_path"))
+                     else if (PLAYLIST_JSON_KEY_IS("core_path"))
                         pCtx->current_string_val = &pCtx->current_entry->core_path;
-                     else if (!strcmp(pValue, "crc32"))
+                     else if (PLAYLIST_JSON_KEY_IS("crc32"))
                         pCtx->current_string_val = &pCtx->current_entry->crc32;
                      break;
                case 'd':
-                     if (!strcmp(pValue, "db_name"))
+                     if (PLAYLIST_JSON_KEY_IS("db_name"))
                         pCtx->current_string_val = &pCtx->current_entry->db_name;
                      break;
                case 'e':
-                     if (!strcmp(pValue, "entry_slot"))
+                     if (PLAYLIST_JSON_KEY_IS("entry_slot"))
                         pCtx->current_entry_packed_val = PLAYLIST_JSON_PACKED_ENTRY_SLOT;
                      break;
                case 'l':
-                     if (!strcmp(pValue, "label"))
+                     if (PLAYLIST_JSON_KEY_IS("label"))
                         pCtx->current_string_val = &pCtx->current_entry->label;
-                     else if (!strcmp(pValue, "last_played_day"))
+                     else if (PLAYLIST_JSON_KEY_IS("last_played_day"))
                         pCtx->current_entry_packed_val = PLAYLIST_JSON_PACKED_LAST_PLAYED_DAY;
-                     else if (!strcmp(pValue, "last_played_hour"))
+                     else if (PLAYLIST_JSON_KEY_IS("last_played_hour"))
                         pCtx->current_entry_packed_val = PLAYLIST_JSON_PACKED_LAST_PLAYED_HOUR;
-                     else if (!strcmp(pValue, "last_played_minute"))
+                     else if (PLAYLIST_JSON_KEY_IS("last_played_minute"))
                         pCtx->current_entry_packed_val = PLAYLIST_JSON_PACKED_LAST_PLAYED_MINUTE;
-                     else if (!strcmp(pValue, "last_played_month"))
+                     else if (PLAYLIST_JSON_KEY_IS("last_played_month"))
                         pCtx->current_entry_packed_val = PLAYLIST_JSON_PACKED_LAST_PLAYED_MONTH;
-                     else if (!strcmp(pValue, "last_played_second"))
+                     else if (PLAYLIST_JSON_KEY_IS("last_played_second"))
                         pCtx->current_entry_packed_val = PLAYLIST_JSON_PACKED_LAST_PLAYED_SECOND;
-                     else if (!strcmp(pValue, "last_played_year"))
+                     else if (PLAYLIST_JSON_KEY_IS("last_played_year"))
                         pCtx->current_entry_packed_val = PLAYLIST_JSON_PACKED_LAST_PLAYED_YEAR;
                      break;
                case 'p':
-                     if (!strcmp(pValue, "path"))
+                     if (PLAYLIST_JSON_KEY_IS("path"))
                         pCtx->current_string_val = &pCtx->current_entry->path;
                      break;
                case 'r':
-                     if (!strcmp(pValue, "runtime_hours"))
+                     if (PLAYLIST_JSON_KEY_IS("runtime_hours"))
                         pCtx->current_entry_packed_val = PLAYLIST_JSON_PACKED_RUNTIME_HOURS;
-                     else if (!strcmp(pValue, "runtime_minutes"))
+                     else if (PLAYLIST_JSON_KEY_IS("runtime_minutes"))
                         pCtx->current_entry_packed_val = PLAYLIST_JSON_PACKED_RUNTIME_MINUTES;
-                     else if (!strcmp(pValue, "runtime_seconds"))
+                     else if (PLAYLIST_JSON_KEY_IS("runtime_seconds"))
                         pCtx->current_entry_packed_val = PLAYLIST_JSON_PACKED_RUNTIME_SECONDS;
                      break;
                case 's':
-                     if (!strcmp(pValue, "subsystem_ident"))
+                     if (PLAYLIST_JSON_KEY_IS("subsystem_ident"))
                         pCtx->current_string_val = &pCtx->current_entry->subsystem_ident;
-                     else if (!strcmp(pValue, "subsystem_name"))
+                     else if (PLAYLIST_JSON_KEY_IS("subsystem_name"))
                         pCtx->current_string_val = &pCtx->current_entry->subsystem_name;
-                     else if (!strcmp(pValue, "subsystem_roms"))
+                     else if (PLAYLIST_JSON_KEY_IS("subsystem_roms"))
                         pCtx->flags |= (JSON_CTX_FLG_IN_SUBSYSTEM_CONTENT);
                      break;
             }
@@ -4719,11 +4807,24 @@ static int playlist_qsort_func(const void *a_ptr,
 
 void playlist_qsort(playlist_t *playlist)
 {
+   size_t i;
+
    /* Avoid inadvertent sorting if 'sort mode'
     * has been set explicitly to PLAYLIST_SORT_MODE_OFF */
    if (   !playlist
        || !playlist->entries
        || (playlist->sort_mode == PLAYLIST_SORT_MODE_OFF))
+      return;
+
+   /* The menu sorts the playlist each time it opens it, and after the
+    * first time it is in order: one pass says so, and nothing moves.
+    * Entries that compare equal stay as they are, an order qsort()
+    * never promised either way. */
+   for (i = 1; i < playlist->entries_len; i++)
+      if (playlist_qsort_func(&playlist->entries[i - 1],
+               &playlist->entries[i]) > 0)
+         break;
+   if (i >= playlist->entries_len)
       return;
 
    qsort(playlist->entries, playlist->entries_len,

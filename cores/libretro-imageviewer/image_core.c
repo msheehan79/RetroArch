@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include "../../frontend/clipboard.h"
 
 #include <boolean.h>
 #include <lists/dir_list.h>
@@ -18,6 +19,10 @@
 
 #if defined(HAVE_STB_IMAGE) && !defined(PREFER_NON_STB_IMAGE)
 #define STB_IMAGE_IMPLEMENTATION
+/* Keep the decoder private to this file: as a shared object the core
+ * would otherwise export every stbi_* symbol and bind its own calls to
+ * whichever copy the host process already carries. */
+#define STB_IMAGE_STATIC
 
 #if 0
 #define STBI_NO_PSD
@@ -30,10 +35,19 @@
 #include "stb_image.h"
 #else
 #include <formats/image.h>
+#ifdef IMAGE_LOADER_HAS_WINDOW
+#include <formats/data_transfer.h>
+#include <streams/data_transfer_file.h>
+#endif
 #include <streams/image_texture_file.h>
 #endif
 
 #include <libretro.h>
+#include <formats/rpdf.h>
+#include <compat/posix_string.h>
+
+static rpdf_t *document;
+static unsigned document_page;
 
 #ifdef RARCH_INTERNAL
 #include "internal_cores.h"
@@ -65,10 +79,17 @@ static bool      slideshow_enable;
 static struct string_list *image_file_list;
 
 #ifdef STB_IMAGE_IMPLEMENTATION
-static const char* IMAGE_CORE_PREFIX(valid_extensions) = "jpg|jpeg|png|bmp|psd|tga|gif|hdr|pic|ppm|pgm";
+static const char* IMAGE_CORE_PREFIX(valid_extensions) =
+#if HAVE_RPDF
+   "pdf|"
+#endif
+   "jpg|jpeg|png|bmp|psd|tga|gif|hdr|pic|ppm|pgm";
 #else
 
-static const char image_formats[] =
+static const char image_formats[] = ""
+#if HAVE_RPDF
+"|pdf"
+#endif
 
 #ifdef HAVE_RJPEG
 "|jpg|jpeg"
@@ -98,13 +119,10 @@ static const char image_formats[] =
 "|dds"
 #endif
 
-#if !defined(HAVE_RJPEG) && !defined(HAVE_RPNG) && !defined(HAVE_RBMP) && !defined(HAVE_RTGA) && !defined(HAVE_RWEBP) && !defined(HAVE_RDDS) && !defined(HAVE_RGIF)
-#error "can't build this core with no image formats"
-#endif
 ;
 
 /* to remove the first |, the alternative is 25 extra lines of ifdef/etc */
-static const char* IMAGE_CORE_PREFIX(valid_extensions) = image_formats + 1;
+static const char* IMAGE_CORE_PREFIX(valid_extensions) = image_formats + (sizeof(image_formats) > 1);
 
 #endif
 
@@ -150,6 +168,13 @@ void IMAGE_CORE_PREFIX(retro_init)(void)
 
 static void imageviewer_free_image(void)
 {
+   if (document)
+   {
+      rpdf_close(document);
+      document = NULL;
+      free(image_buffer);
+      image_buffer = NULL;
+   }
 #ifdef STB_IMAGE_IMPLEMENTATION
    if (image_buffer)
       free(image_buffer);
@@ -180,6 +205,9 @@ static void imageviewer_free_image(void)
 
 typedef struct
 {
+#ifdef IMAGE_LOADER_HAS_WINDOW
+   data_transfer_t *window;
+#endif
    RFILE           *f;
    uint8_t         *buf;
    image_loader_t  *l;
@@ -234,6 +262,10 @@ static void imageviewer_pending_free(void)
 {
    if (iv_pend.l)
       image_loader_free(iv_pend.l);
+#ifdef IMAGE_LOADER_HAS_WINDOW
+   if (iv_pend.window)
+      data_transfer_free(iv_pend.window);
+#endif
    if (iv_pend.f)
       filestream_close(iv_pend.f);
    free(iv_pend.buf);
@@ -311,6 +343,7 @@ static unsigned imageviewer_request(image_texture_request_t *req)
    req->want_10bit      = false;
    req->want_fp16       = false;
    req->want_compressed = false;
+   req->jpeg_thumbnail  = false;
 #ifdef RARCH_INTERNAL
    {
       gfx_surface_requirements_t want;
@@ -354,25 +387,61 @@ static bool imageviewer_begin(const char *path)
    imageviewer_pending_free();
    iv_pend.cap  = imageviewer_request(&req);
    iv_pend.rgba = req.rgba;
+   iv_pend.type = image_texture_get_type(path);
+#ifdef IMAGE_LOADER_HAS_WINDOW
+   if (image_loader_window_supported(iv_pend.type)
+         && data_transfer_reserve_supported()
+         && (iv_pend.window = data_transfer_open_window(path, 0)))
+   {
+      iv_pend.l = image_loader_new(iv_pend.type, &req);
+      if (!iv_pend.l)
+      {
+         imageviewer_pending_free();
+         return false;
+      }
+#ifdef HAVE_RJPEG
+      data_transfer_window_base(iv_pend.window, &iv_pend.len);
+      if (iv_pend.len > 65536)
+         image_loader_enable_jpeg_previews(iv_pend.l);
+#endif
+      iv_row_cost = 1;
+      if (iv_pend.cap)
+         image_loader_set_row_sink(iv_pend.l, iv_pend.cap, &iv_sink);
+      return true;
+   }
+#endif
    if (!(iv_pend.f = filestream_open(path, RETRO_VFS_FILE_ACCESS_READ,
                RETRO_VFS_FILE_ACCESS_HINT_NONE)))
       return false;
    size = filestream_get_size(iv_pend.f);
    if (     size <= 0 || (uint64_t)size > (uint64_t)((size_t)-1)
          || !(iv_pend.buf = (uint8_t*)malloc((size_t)size))
-         || !(iv_pend.l   = image_loader_new(
-               image_texture_get_type(path), &req)))
+         || !(iv_pend.l   = image_loader_new(iv_pend.type, &req)))
    {
       imageviewer_pending_free();
       return false;
    }
    iv_pend.len  = (size_t)size;
-   iv_pend.type = image_texture_get_type(path);
+#ifdef HAVE_RJPEG
+   if (iv_pend.len > 65536)
+      image_loader_enable_jpeg_previews(iv_pend.l);
+#endif
    iv_row_cost  = (iv_pend.type == IMAGE_TYPE_WEBP) ? 2 : 1;
    if (iv_pend.cap)
       image_loader_set_row_sink(iv_pend.l, iv_pend.cap, &iv_sink);
    return true;
 }
+
+#ifdef HAVE_RJPEG
+static bool imageviewer_preview(void)
+{
+   struct texture_image preview;
+   if (!image_loader_jpeg_preview(iv_pend.l, &preview))
+      return false;
+   imageviewer_take(&preview, iv_pend.cap);
+   return true;
+}
+#endif
 
 /* A frame's worth of the next image: false when it failed */
 static bool imageviewer_pump(void)
@@ -383,6 +452,25 @@ static bool imageviewer_pump(void)
    if (!iv_pend.l)
       return true;
 
+#ifdef IMAGE_LOADER_HAS_WINDOW
+   if (iv_pend.window)
+   {
+      unsigned reads = IV_READ_PER_FRAME / 65536;
+      deadline = iv_work + iv_steps * IV_ITER_PX + IV_PX_PER_FRAME;
+      do
+      {
+         st = image_loader_step_window(iv_pend.l, iv_pend.window,
+               imageviewer_work_now, deadline);
+         if (st != IMAGE_LOADER_RUNNING)
+            goto result;
+#ifdef HAVE_RJPEG
+         if (imageviewer_preview())
+            return true;
+#endif
+      } while (--reads && imageviewer_work_now() < deadline);
+      return true;
+   }
+#endif
    if (iv_pend.f)
    {
       size_t  want = iv_pend.len - iv_pend.avail;
@@ -419,6 +507,13 @@ static bool imageviewer_pump(void)
 
    deadline = iv_work + iv_steps * IV_ITER_PX + IV_PX_PER_FRAME;
    st       = image_loader_step(iv_pend.l, imageviewer_work_now, deadline);
+#ifdef HAVE_RJPEG
+   if (st == IMAGE_LOADER_RUNNING || st == IMAGE_LOADER_WAIT)
+      imageviewer_preview();
+#endif
+#ifdef IMAGE_LOADER_HAS_WINDOW
+result:
+#endif
    switch (st)
    {
       case IMAGE_LOADER_RUNNING:
@@ -532,19 +627,12 @@ static bool imageviewer_load(const char *path, int image_index)
    return true;
 }
 
-bool IMAGE_CORE_PREFIX(retro_load_game)(const struct retro_game_info *info)
+static bool imageviewer_load_game(const struct retro_game_info *info, struct clipboard_image *image)
 {
    enum retro_pixel_format fmt = RETRO_PIXEL_FORMAT_XRGB8888;
-   char *dir                   = strdup(info->path);
+
 
    slideshow_enable            = false;
-
-   path_basedir(dir);
-
-   image_file_list = dir_list_new(dir, IMAGE_CORE_PREFIX(valid_extensions),
-         false,true,false,false);
-   dir_list_sort(image_file_list, false);
-   free(dir);
 
    if (!IMAGE_CORE_PREFIX(environ_cb)(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &fmt))
    {
@@ -560,8 +648,56 @@ bool IMAGE_CORE_PREFIX(retro_load_game)(const struct retro_game_info *info)
             &can_dupe))
       can_dupe = false;
 
-   if (!imageviewer_load(info->path, 0))
+   if (image)
+   {
+      image_width  = image->width;
+      image_height = image->height;
+      image_buffer = image->pixels;
+#ifndef STB_IMAGE_IMPLEMENTATION
+      image_texture.pixels = image_buffer;
+#endif
+      image->pixels = NULL;
+      process_new_image = true;
+      return true;
+   }
+   if (!info || !info->path)
       goto error;
+#if HAVE_RPDF
+   if (strcasecmp(path_get_extension(info->path), "pdf") == 0)
+   {
+      document = rpdf_open(info->path);
+      document_page = 0;
+      if (!document || !(image_buffer = rpdf_render(document, 0, &image_width, &image_height)))
+      {
+         rpdf_close(document);
+         document = NULL;
+         goto error;
+      }
+      process_new_image = true;
+   }
+   else
+#endif
+   {
+      const char *extensions = IMAGE_CORE_PREFIX(valid_extensions);
+      char *dir;
+#if HAVE_RPDF
+      /* Skip the leading PDF entry when browsing adjacent images. */
+      extensions = strchr(extensions, '|');
+      if (!extensions)
+         goto error;
+      extensions++;
+#endif
+      if (!*extensions || !(dir = strdup(info->path)))
+         goto error;
+      path_basedir(dir);
+      image_file_list = dir_list_new(dir, extensions, false,true,false,false);
+      free(dir);
+      if (!image_file_list)
+         goto error;
+      dir_list_sort(image_file_list, false);
+      if (!imageviewer_load(info->path, 0))
+         goto error;
+   }
 
    return true;
 
@@ -570,6 +706,18 @@ error:
    image_file_list = NULL;
    return false;
 }
+
+bool IMAGE_CORE_PREFIX(retro_load_game)(const struct retro_game_info *info)
+{
+   return imageviewer_load_game(info, NULL);
+}
+
+#ifdef RARCH_INTERNAL
+bool libretro_imageviewer_load_memory(struct clipboard_image *image)
+{
+   return imageviewer_load_game(NULL, image);
+}
+#endif
 
 bool IMAGE_CORE_PREFIX(retro_load_game_special)(unsigned a,
       const struct retro_game_info *b, size_t c) { return false; }
@@ -608,6 +756,9 @@ void IMAGE_CORE_PREFIX(retro_run)(void)
 
    IMAGE_CORE_PREFIX(input_poll_cb)();
 
+   if (!image_file_list && !document)
+      goto display;
+
    if (slideshow_enable)
    {
       if ((frames % 120 == 0) && image_index < (signed)(image_file_list->size - 1))
@@ -622,6 +773,27 @@ void IMAGE_CORE_PREFIX(retro_run)(void)
 
    input     = realinput & ~previnput;
    previnput = realinput;
+
+   if (document)
+   {
+      unsigned page = document_page;
+      if ((input & (1<<RETRO_DEVICE_ID_JOYPAD_LEFT)) && page)
+         page--;
+      else if ((input & (1<<RETRO_DEVICE_ID_JOYPAD_RIGHT)) && page+1 < rpdf_pages(document))
+         page++;
+      if (page != document_page)
+      {
+         uint32_t *pixels = rpdf_render(document,page,&image_width,&image_height);
+         if (pixels)
+         {
+            free(image_buffer);
+            image_buffer = pixels;
+            document_page = page;
+            process_new_image = true;
+         }
+      }
+      goto display;
+   }
 
    if (input & (1<<RETRO_DEVICE_ID_JOYPAD_UP))
    {
@@ -707,6 +879,7 @@ void IMAGE_CORE_PREFIX(retro_run)(void)
    }
 #endif
 
+display:
    if (process_new_image)
    {
       /* RGBA > XRGB8888 */
@@ -716,7 +889,7 @@ void IMAGE_CORE_PREFIX(retro_run)(void)
       int x, y;
       uint32_t *buf = &image_buffer[0];
 
-      for (y = 0; y < image_height; y++)
+      for (y = 0; image_file_list && !document && y < image_height; y++)
       {
          for (x = 0; x < image_width; x++, buf++)
          {

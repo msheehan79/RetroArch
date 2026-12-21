@@ -243,6 +243,8 @@ ifeq ($(HAVE_RMP3), 1)
 endif
 
 OBJ += frontend/frontend_driver.o \
+       frontend/clipboard.o \
+       frontend/drivers/clipboard_desktop.o \
        retroarch.o \
        runloop.o \
        core_instance.o \
@@ -297,6 +299,7 @@ OBJ += \
        $(LIBRETRO_COMM_DIR)/compat/compat_strldup.o \
        $(LIBRETRO_COMM_DIR)/lists/file_list.o \
        $(LIBRETRO_COMM_DIR)/lists/dir_list.o \
+       $(LIBRETRO_COMM_DIR)/lists/retro_msort.o \
        $(LIBRETRO_COMM_DIR)/file/retro_dirent.o \
        $(LIBRETRO_COMM_DIR)/file/file_watch.o \
        $(LIBRETRO_COMM_DIR)/streams/stdin_stream.o \
@@ -342,10 +345,13 @@ OBJ += \
        gfx/video_driver.o \
        gfx/common/video_mode_select.o \
        gfx/video_views.o \
+       gfx/video_screen_prefs.o \
        gfx/gfx_display.o \
        gfx/gfx_animation.o \
        gfx/gfx_instrument.o \
        gfx/gfx_surface.o \
+       gfx/video_screen_images.o \
+       gfx/video_screen_shaders.o \
        gfx/gfx_thumbnail.o \
        gfx/gfx_thumbnail_match.o \
        gfx/gfx_thumbnail_results.o \
@@ -578,6 +584,15 @@ OBJ += $(LIBRETRO_COMM_DIR)/formats/image_texture.o $(LIBRETRO_COMM_DIR)/streams
 ifeq ($(HAVE_IMAGEVIEWER), 1)
    OBJ += cores/libretro-imageviewer/image_core.o
 endif
+ifneq ($(filter 1,$(HAVE_MENU) $(HAVE_IMAGEVIEWER)),)
+   HAVE_RPDF ?= 1
+   DEFINES += -DHAVE_RPDF=$(HAVE_RPDF)
+endif
+ifeq ($(HAVE_RPDF), 1)
+   OBJ += $(LIBRETRO_COMM_DIR)/formats/jbig2/rjbig2.o
+   OBJ += $(LIBRETRO_COMM_DIR)/formats/jpeg2000/rjp2.o
+   OBJ += $(LIBRETRO_COMM_DIR)/formats/pdf/rpdf.o
+endif
 
 ifeq ($(HAVE_D3D9), 1)
 	HAVE_HLSL = 1
@@ -641,6 +656,11 @@ ifeq ($(HAVE_SSE),1)
 endif
 
 # LibretroDB
+
+ifeq ($(HAVE_LIBRETRODB)$(HAVE_NETWORKING),11)
+   DEFINES += -DHAVE_ZIP_ASSETS
+   OBJ += $(LIBRETRO_COMM_DIR)/file/archive_mount.o
+endif
 
 ifeq ($(HAVE_LIBRETRODB), 1)
    OBJ += libretro-db/bintree.o \
@@ -978,6 +998,12 @@ DEFINES += -DHAVE_RLPCM -DHAVE_RDTS
 OBJ += $(LIBRETRO_COMM_DIR)/formats/lpcm/rlpcm.o \
        $(LIBRETRO_COMM_DIR)/formats/dts/rdts.o
 
+# The larger GPL core decoder/codebooks are optional on small-memory targets.
+ifeq ($(HAVE_RDTS_DECODER), 1)
+DEFINES += -DHAVE_RDTS_DECODER
+OBJ += $(LIBRETRO_COMM_DIR)/formats/dts/rdts_decode.o
+endif
+
 ifeq ($(HAVE_RWAV), 1)
 DEFINES += -DHAVE_RWAV
 OBJ += $(LIBRETRO_COMM_DIR)/formats/wav/rwav.o
@@ -1133,6 +1159,7 @@ ifeq ($(HAVE_MENU_COMMON), 1)
           menu/menu_media_controls.o \
           gfx/gfx_media_subtitle.o \
           tasks/task_subtitle.o \
+          $(LIBRETRO_COMM_DIR)/formats/subtitle/rsubtitle_ass.o \
           $(LIBRETRO_COMM_DIR)/formats/subtitle/rsubtitle_srt.o \
           $(LIBRETRO_COMM_DIR)/formats/subtitle/rsubtitle_vtt.o \
           menu/menu_media_browser.o \
@@ -1585,7 +1612,7 @@ ifeq ($(HAVE_QT), 1)
    HAVE_COMPANION_CORE = 1
 endif
 ifeq ($(HAVE_COMPANION_CORE), 1)
-   OBJ += ui/companion/companion_core.o ui/companion/companion_thumbs.o ui/companion/companion_dock.o
+   OBJ += ui/companion/companion_core.o ui/companion/companion_thumbs.o ui/companion/companion_dock.o ui/companion/companion_controls.o ui/companion/companion_cheats.o
 endif
 
 # Video
@@ -2612,12 +2639,20 @@ endif
 
 ifeq ($(HAVE_RJPEG), 1)
    DEFINES += -DHAVE_RJPEG
+endif
+ifneq ($(filter 1,$(HAVE_RJPEG) $(HAVE_RPDF)),)
    OBJ += $(LIBRETRO_COMM_DIR)/formats/jpeg/rjpeg.o
 endif
 
 ifeq ($(HAVE_RBMP), 1)
    DEFINES += -DHAVE_RBMP
    OBJ += $(LIBRETRO_COMM_DIR)/formats/bmp/rbmp.o
+endif
+
+# Colour spaces to sRGB, for rpng, rjpeg, rbmp and rwebp: once whichever
+# is built
+ifneq ($(filter 1,$(HAVE_RPNG) $(HAVE_RJPEG) $(HAVE_RBMP) $(HAVE_RWEBP) $(HAVE_RPDF)),)
+   OBJ += $(LIBRETRO_COMM_DIR)/formats/image/image_cms.o
 endif
 
 ifeq ($(HAVE_RWEBP), 1)
@@ -2653,7 +2688,9 @@ ifeq ($(HAVE_RFLV), 1)
 endif
 
 ifeq ($(HAVE_RMP4), 1)
-   DEFINES += -DHAVE_RMP4
+   OBJ += $(LIBRETRO_COMM_DIR)/formats/mp4/rmp4_wmv.o
+   DEFINES += -DHAVE_RMP4 -DHAVE_RMPEG4 -DHAVE_RWMV3
+   OBJ += $(LIBRETRO_COMM_DIR)/formats/mpeg4/rmpeg4_video.o
    OBJ += $(LIBRETRO_COMM_DIR)/formats/mp4/rmp4.o \
           $(LIBRETRO_COMM_DIR)/formats/mp4/rmp4_video.o \
           $(LIBRETRO_COMM_DIR)/formats/mp4/rmp4_audio.o \
@@ -2693,6 +2730,16 @@ ifeq ($(HAVE_RMPEG1), 1)
    OBJ += $(LIBRETRO_COMM_DIR)/formats/mpeg1/rmpeg1_ps.o \
           $(LIBRETRO_COMM_DIR)/formats/mpeg1/rmpeg1_video.o \
           $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd.o \
+          $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd_decoder.o \
+          $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd_css.o \
+          $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd_keycheck.o \
+          $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd_vm.o \
+          $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd_nav.o \
+          $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd_overlay.o \
+          $(LIBRETRO_COMM_DIR)/streams/rdvd_css_disc.o \
+          $(LIBRETRO_COMM_DIR)/streams/rdvd_disc.o \
+          $(LIBRETRO_COMM_DIR)/formats/cdfs/cdfs.o \
+          $(LIBRETRO_COMM_DIR)/streams/cdfs_file.o \
           $(LIBRETRO_COMM_DIR)/streams/rdvd_stream.o \
           $(LIBRETRO_COMM_DIR)/streams/rdvd_vfs.o
    # MPEG-1 audio is layer II, which rmp3 already decodes; a consumer that
@@ -2702,6 +2749,28 @@ endif
 ifeq ($(HAVE_WEBMPLAYER), 1)
    DEFINES += -DHAVE_WEBMPLAYER
    OBJ += cores/libretro-media/media_core.o
+endif
+
+ifeq ($(HAVE_RMP3), 1)
+ifneq ($(filter 1,$(HAVE_MENU) $(HAVE_WEBMPLAYER)),)
+   DEFINES += -DHAVE_RAVI
+   OBJ += $(LIBRETRO_COMM_DIR)/formats/avi/ravi.o \
+          $(LIBRETRO_COMM_DIR)/formats/avi/ravi_file.o
+   ifneq ($(HAVE_RMP4), 1)
+      OBJ += $(LIBRETRO_COMM_DIR)/formats/mpeg4/rmpeg4_video.o
+   endif
+endif
+endif
+
+ifeq ($(HAVE_RMPEG1)$(HAVE_THREADS), 11)
+ifneq ($(filter 1,$(HAVE_WEBMPLAYER) $(HAVE_MENU)),)
+   DEFINES += -DHAVE_RDVDPLAYER
+   OBJ += $(LIBRETRO_COMM_DIR)/media/dvd_media.o
+   ifeq ($(HAVE_MENU)$(HAVE_AUDIOMIXER), 11)
+      DEFINES += -DHAVE_MENU_DVD
+      OBJ += gfx/gfx_dvd_player.o
+   endif
+endif
 endif
 
 OBJ += $(LIBRETRO_COMM_DIR)/formats/bmp/rbmp_encode.o \
@@ -2721,6 +2790,14 @@ ifeq ($(HAVE_V4L2),1)
    ifeq ($(HAVE_VIDEOPROCESSOR),1)
       DEFINES += -DHAVE_VIDEOPROCESSOR
       OBJ += cores/libretro-video-processor/video_processor_v4l2.o
+      # ALSA capture waits for its last reader even without frontend threads.
+      ifeq ($(HAVE_ALSA),1)
+         ifneq ($(HAVE_THREADS),1)
+            OBJ += $(LIBRETRO_COMM_DIR)/rthreads/rthreads.o \
+                   $(LIBRETRO_COMM_DIR)/rthreads/retro_eventcount.o
+            LIBS += -lpthread
+         endif
+      endif
    endif
    DEFINES += -DHAVE_V4L2
    LIBS += $(V4L2_LIBS)
@@ -2950,12 +3027,15 @@ ifeq ($(HAVE_NETWORKING), 1)
    ifeq ($(HAVE_CHEEVOS), 1)
       DEFINES += -DHAVE_CHEEVOS -DRC_CLIENT_SUPPORTS_HASH
       INCLUDE_DIRS += -Ideps/rcheevos/include
+      ifneq ($(HAVE_RMPEG1), 1)
+         OBJ += $(LIBRETRO_COMM_DIR)/formats/cdfs/cdfs.o \
+                $(LIBRETRO_COMM_DIR)/streams/cdfs_file.o
+      endif
 
       OBJ += cheevos/cheevos.o \
              cheevos/cheevos_client.o \
              cheevos/cheevos_menu.o \
              cheevos/cheevos_badge.o \
-             $(LIBRETRO_COMM_DIR)/formats/cdfs/cdfs.o $(LIBRETRO_COMM_DIR)/streams/cdfs_file.o \
              deps/rcheevos/src/rc_client.o \
              deps/rcheevos/src/rc_compat.o \
              deps/rcheevos/src/rc_libretro.o \
@@ -3166,7 +3246,7 @@ ifeq ($(HAVE_COCOA), 1)
    # HAVE_COCOA_COMMON is only known here, after the companion-core
    # block above ran; add the shared core if Qt/Win32 did not already.
    ifneq ($(HAVE_COMPANION_CORE), 1)
-      OBJ += ui/companion/companion_core.o ui/companion/companion_thumbs.o ui/companion/companion_dock.o
+      OBJ += ui/companion/companion_core.o ui/companion/companion_thumbs.o ui/companion/companion_dock.o ui/companion/companion_controls.o ui/companion/companion_cheats.o
       HAVE_COMPANION_CORE = 1
    endif
    # RetroArchPlaylistManager uses Obj-C lightweight generics and
@@ -3502,4 +3582,9 @@ ifeq ($(HAVE_RECORD_VULKAN), 1)
    OBJ += $(filter-out $(OBJ),$(VULKAN_RECORD_OBJ))
    $(addprefix $(OBJDIR)/,$(LIBRETRO_COMM_DIR)/gfx/shaders/rslc_front.o \
       $(LIBRETRO_COMM_DIR)/gfx/shaders/rslc_ir.o $(LIBRETRO_COMM_DIR)/gfx/shaders/rslc_emit.o): DEFINES += -DRSLC_EXTENDED -DRSLC_NO_DXBC
+endif
+
+# Optional emergency alphabet for builds without usable font assets.
+ifeq ($(HAVE_STROKE_FALLBACK), 1)
+   DEFINES += -DHAVE_STROKE_FALLBACK
 endif

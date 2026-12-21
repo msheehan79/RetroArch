@@ -1,8 +1,9 @@
 /* rvorbis - Ogg Vorbis decoder (stb_vorbis-derived), memory-resident.
  *
- * Two interfaces in <formats/rvorbis.h> share the decode core.  The
- * pull interface opens a whole file from memory, queries the stream
- * info, pulls interleaved frames and seeks by sample.  The stream
+ * Whole-file, streaming and packet interfaces in <formats/rvorbis.h>
+ * share the decode core. The pull interface opens a whole file from
+ * memory, queries its info, pulls interleaved frames and seeks by sample.
+ * The stream
  * interface (rvorbis_stream_*) decodes from a sliding window instead:
  * the caller presents what bytes it has, rvorbis_stream_process
  * consumes from the front and reports how much, and NEED_IN asks for
@@ -28,7 +29,7 @@
  *                 overlap-add in vorbis_finish_frame.
  *
  * What it implements: Ogg-encapsulated Vorbis I, all residue types and
- * floor type 1, sample-accurate seeking, and interleaved f32 output.
+ * floor type 1, sample-accurate seeking, and interleaved s16/f32 output.
  *
  * Chained Ogg streams - several complete logical bitstreams one after
  * another - play through, link after link, on the streaming interface
@@ -46,16 +47,17 @@
  * such streams are refused with a dedicated error), chained streams on
  * the whole-file interface (rvorbis_open_memory decodes the first link,
  * and its length and seeks answer for that link alone), multiplexed Ogg
- * streams (the first logical stream is decoded), raw unencapsulated
- * Vorbis packets, file/callback I/O (memory only), and encoding.
+ * streams (the first logical stream is decoded), file/callback I/O
+ * (memory only), and encoding. Raw container-delimited packets decode
+ * through rvorbis_open_packets and the packet API.
  */
 /* Two complete pipelines, selected at runtime by which read the mixer
  * calls: rvorbis_get_samples_float_interleaved drives the float
  * pipeline (float MDCT and windowing, SIMD where available, native
  * float out), and rvorbis_get_samples_s16_interleaved drives the s16
  * pipeline (Q28 fixed-point inverse MDCT and windowing straight to the
- * s16 quantisation at the interleave copy).  Uniform Q28 samples with
- * Q27 coefficients: measured maxima across the corpus (including
+ * s16 quantisation at the interleave copy). Uniform Q28 samples with
+ * Q31 coefficients: measured maxima across the corpus (including
  * full-scale square waves) stay below 1.7 at every point of the MDCT,
  * so the +-8 range of Q28 leaves ample headroom with no inter-stage
  * rescaling. */
@@ -6087,6 +6089,11 @@ rvorbis * rvorbis_open_packets(const unsigned char *id_header, int id_len,
          /* Nothing to pump: there is no stream to read the first
           * frame out of ahead of the caller feeding it. */
          f->first_frame_pending = 0;
+         /* Detach the parsed setup before its owner releases it. Keep
+          * an empty, valid cursor until the first audio packet arrives. */
+         f->stream = f->stream_start = f->stream_end = f->segments;
+         f->stream_len = f->packet_left = 0;
+         f->packet_ready = 0;
          return f;
       }
    }
@@ -6349,7 +6356,7 @@ static int rvs_pkt_reserve(rvorbis_stream_t *s, size_t need)
       return 1;
    if (need > RVS_MAX_PACKET)
       return 0;
-   cap = s->pkt_cap ? s->pkt_cap : 4096;
+   cap = s->pkt_cap ? s->pkt_cap : 512;
    while (cap < need)
       cap <<= 1;
    if (cap > RVS_MAX_PACKET)
@@ -6588,6 +6595,17 @@ static int rvs_wanted(const rvorbis_stream_t *s, uint8_t first)
    return !(first & 1);
 }
 
+/* Packet mode computes laces in next_segment(), leaving the decoder's
+ * page table available for split input. A packet shorter than 255 bytes
+ * cannot span pages, so its final size is known on the first fragment.
+ * Longer packets stay in heap storage across continuation pages. */
+static uint8_t *rvs_inline_packet(rvorbis_stream_t *s, size_t size)
+{
+   if (s->opened)
+      return size < sizeof(s->dec->segments) ? s->dec->segments : NULL;
+   return !s->have_id && size == RVS_ID_LEN ? s->id : NULL;
+}
+
 /* One packet, read where it lies: the input window when the whole of it
  * is there, else what was gathered.  Returns 0 on a hard failure. */
 static int rvs_packet(rvorbis_stream_t *s, const uint8_t *p, size_t n)
@@ -6605,7 +6623,8 @@ static int rvs_packet(rvorbis_stream_t *s, const uint8_t *p, size_t n)
    {
       if (!s->have_id && rvs_is_id(p, n))
       {
-         memcpy(s->id, p, RVS_ID_LEN);
+         if (p != s->id)
+            memcpy(s->id, p, RVS_ID_LEN);
          s->have_id     = 1;
          s->serial      = s->cur_serial;
          s->have_serial = 1;
@@ -6624,6 +6643,10 @@ static int rvs_packet(rvorbis_stream_t *s, const uint8_t *p, size_t n)
             s->error = RVORBIS_STREAM_ERROR;
             return 0;
          }
+         /* Setup can dwarf every subsequent audio packet. */
+         free(s->pkt);
+         s->pkt = NULL;
+         s->pkt_cap = 0;
          s->opened   = 1;
          s->channels = rvorbis_get_info(s->dec).channels;
 
@@ -6862,37 +6885,31 @@ int rvorbis_stream_process(rvorbis_stream_t *s, size_t *read, size_t *wrote)
             {
                if (!s->seg_left && !s->pkt_ends)
                {
-                  unsigned lace;
+                  unsigned lace, run = 0;
                   if (s->seg_idx >= s->nsegs)
                      break;
-                  /* A packet that begins and ends on this page and is
-                   * all in the window is decoded where it lies. */
-                  if (!s->pkt_len && !s->discard && !s->skip_page)
+                  /* Consecutive laces of one packet share a contiguous
+                   * page body. Consume the run once, even across calls. */
+                  do
                   {
-                     unsigned k = s->seg_idx;
-                     size_t   n = 0;
-                     do
+                     lace = s->hdr[27 + s->seg_idx++];
+                     run += lace;
+                  } while (lace == 255 && s->seg_idx < s->nsegs);
+                  if (!s->pkt_len && !s->discard && !s->skip_page
+                        && lace < 255 && run <= s->in_size - s->in_pos)
+                  {
+                     const uint8_t *p = s->in + s->in_pos;
+                     s->in_pos += run;
+                     if (!rvs_packet(s, p, run))
                      {
-                        lace = s->hdr[27 + k++];
-                        n   += lace;
-                     } while (lace == 255 && k < s->nsegs);
-                     if (lace < 255 && n <= s->in_size - s->in_pos)
-                     {
-                        const uint8_t *p = s->in + s->in_pos;
-                        s->in_pos  += n;
-                        s->seg_idx  = k;
-                        if (!rvs_packet(s, p, n))
-                        {
-                           ret = RVORBIS_STREAM_ERROR;
-                           goto out;
-                        }
-                        if (s->state == RVS_DONE || s->pending > 0)
-                           break;
-                        continue;
+                        ret = RVORBIS_STREAM_ERROR;
+                        goto out;
                      }
+                     if (s->state == RVS_DONE || s->pending > 0)
+                        break;
+                     continue;
                   }
-                  lace        = s->hdr[27 + s->seg_idx++];
-                  s->seg_left = lace;
+                  s->seg_left = run;
                   s->pkt_ends = (lace < 255);
                }
                if (s->seg_left)
@@ -6911,13 +6928,16 @@ int rvorbis_stream_process(rvorbis_stream_t *s, size_t *read, size_t *wrote)
                      s->in_pos += take;
                   else
                   {
-                     if (!rvs_pkt_reserve(s, s->pkt_len + take))
+                     size_t need = s->pkt_len + s->seg_left;
+                     uint8_t *slot = rvs_inline_packet(s, need);
+                     if (!slot && !rvs_pkt_reserve(s, need))
                      {
                         s->error = RVORBIS_STREAM_ERROR;
                         ret      = RVORBIS_STREAM_ERROR;
                         goto out;
                      }
-                     memcpy(s->pkt + s->pkt_len, s->in + s->in_pos, take);
+                     memcpy((slot ? slot : s->pkt) + s->pkt_len,
+                           s->in + s->in_pos, take);
                      s->pkt_len += take;
                      s->in_pos  += take;
                   }
@@ -6938,7 +6958,8 @@ int rvorbis_stream_process(rvorbis_stream_t *s, size_t *read, size_t *wrote)
                   }
                   else if (!s->skip_page)
                   {
-                     if (!rvs_packet(s, s->pkt, s->pkt_len))
+                     const uint8_t *slot = rvs_inline_packet(s, s->pkt_len);
+                     if (!rvs_packet(s, slot ? slot : s->pkt, s->pkt_len))
                      {
                         ret = RVORBIS_STREAM_ERROR;
                         goto out;

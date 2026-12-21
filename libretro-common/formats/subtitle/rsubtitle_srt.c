@@ -20,7 +20,15 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+/*
+ * What it implements: SRT subtitle parsing into timed text cues.
+ *
+ * What it does not implement: subtitle rendering, SRT writing or
+ * styled-text layout.
+ */
+
 #include <stdlib.h>
+#include "rsubtitle_ass_workspace.h"
 #include <string.h>
 #include <formats/rsubtitle_srt.h>
 #include <formats/rsubtitle_vtt.h>
@@ -51,8 +59,39 @@ enum vtt_line_kind
    VTT_SIGNATURE, VTT_SKIP, VTT_STYLE, VTT_REGION
 };
 
+struct ass_named_style
+{
+   const char *name;
+   rsubtitle_ass_style_t style;
+};
+
+struct ass_event_data
+{
+   const char *script;
+   char *plain;
+   uint32_t primary;
+   rsubtitle_ass_style_t style;
+};
+
+struct ass_font_data
+{
+   char *name;
+   uint8_t *data;
+   size_t size;
+};
+
 struct rsubtitle_srt
 {
+   retro_atomic_int_t references;
+   struct ass_workspace workspace;
+   struct ass_font_data *fonts;
+   size_t font_bytes;
+   unsigned font_count, font_bits, font_value, font_active;
+   unsigned ass_x, ass_y, ass_face, ass_size, ass_secondary, ass_flags[4];
+   char *ass_header;
+   struct ass_named_style *ass_names;
+   struct ass_event_data *ass_styles;
+   unsigned ass_count, ass_name, ass_color, ass_align, ass_style_field;
    char *data;
    const char *vtt_identifier, *vtt_settings;
    rsubtitle_srt_t *vtt_header;
@@ -76,6 +115,7 @@ struct rsubtitle_srt
    size_t vtt_region_cursor, vtt_region_lookup;
    size_t vtt_css_cursor;
    enum srt_stage stage;
+   unsigned ass, ass_start, ass_end, ass_text;
    unsigned line_kind, vtt, vtt_cue_seen, vtt_metadata, vtt_flags;
    int vtt_regions_done, vtt_region_started;
    int vtt_css_done, vtt_css_started;
@@ -229,6 +269,14 @@ static int srt_append(rsubtitle_srt_t *track,
          if (!next)
             return 0;
          track->vtt_cues = (rsubtitle_vtt_entry_t*)next;
+      }
+      if (track->ass_styles)
+      {
+         next = realloc(track->ass_styles, capacity * sizeof(*track->ass_styles));
+         if (!next) return 0;
+         track->ass_styles = (struct ass_event_data*)next;
+         memset(track->ass_styles + track->capacity, 0,
+               (capacity - track->capacity) * sizeof(*track->ass_styles));
       }
       track->capacity = capacity;
    }
@@ -637,6 +685,52 @@ static int srt_prepare_index(rsubtitle_srt_t *track)
    return 1;
 }
 
+#include "rsubtitle_ass_internal.h"
+
+rsubtitle_srt_t *rsubtitle_ass_begin(char *data, size_t size)
+{
+   rsubtitle_srt_t *track = rsubtitle_srt_begin(data, size);
+   if (track)
+   {
+      track->ass = 1;
+      retro_atomic_int_init(&track->references, 1);
+      retro_atomic_int_init(&track->workspace.busy, 0);
+   }
+   return track;
+}
+
+rsubtitle_srt_t *rsubtitle_ass_begin_cues(char *data, size_t size,
+      rsubtitle_srt_span_t *spans, size_t count)
+{
+   rsubtitle_srt_t *track = rsubtitle_srt_begin_cues(data, size, spans, count);
+   if (track)
+   {
+      track->ass = 1;
+      retro_atomic_int_init(&track->references, 1);
+      retro_atomic_int_init(&track->workspace.busy, 0);
+   }
+   return track;
+}
+
+int rsubtitle_ass_take_header(rsubtitle_srt_t *track, char *header, size_t size)
+{
+   if (!track || !track->ass || track->stage != SRT_CUES || track->scan
+         || track->span_cursor || track->ass_header || !header || size < 2
+         || size - 1 > RSUBTITLE_SRT_MAX_INPUT - track->size || header[size - 1])
+   {
+      free(header);
+      return 0;
+   }
+   track->ass_header = header;
+   size--;
+   if (!header[size - 1]) size--;
+   track->written = size;
+   if (size >= 3 && !memcmp(header, "\xef\xbb\xbf", 3))
+      track->scan = track->line_begin = 3;
+   track->stage = SRT_LINES;
+   return 1;
+}
+
 static int vtt_time(const char **cursor, int64_t *time_us)
 {
    const char *p = *cursor, *start = p;
@@ -922,6 +1016,7 @@ static int srt_cues_step(rsubtitle_srt_t *track)
    {
       free(track->spans);
       track->spans = NULL;
+      if (track->ass) ass_release_styles(track);
       free(track->vtt_spans);
       track->vtt_spans = NULL;
       return srt_prepare_index(track);
@@ -951,7 +1046,8 @@ static int srt_cues_step(rsubtitle_srt_t *track)
       track->scan += length;
       return 1;
    }
-   if (!srt_append(track, &track->pending))
+   if (!(track->ass ? ass_dialogue(track, track->data + span->offset, 1)
+         : srt_append(track, &track->pending)))
       return 0;
    track->span_cursor++;
    track->scan = 0;
@@ -1235,7 +1331,8 @@ int rsubtitle_srt_iterate(rsubtitle_srt_t *track, size_t work)
             }
             break;
          case SRT_LINES:
-            if (!(track->vtt ? vtt_lines_step(track) : srt_lines_step(track)))
+            if (!(track->ass ? ass_lines_step(track)
+                  : track->vtt ? vtt_lines_step(track) : srt_lines_step(track)))
                track->stage = SRT_ERROR;
             break;
          case SRT_VTT_REGIONS:
@@ -1316,14 +1413,37 @@ rsubtitle_srt_t *rsubtitle_srt_take(char *data, size_t size)
    return track;
 }
 
+struct ass_workspace *rsubtitle_ass_workspace(rsubtitle_srt_t *track)
+{
+   return &track->workspace;
+}
+
+rsubtitle_srt_t *rsubtitle_ass_retain(rsubtitle_srt_t *track)
+{
+   if (!track || !track->ass || track->stage != SRT_READY) return NULL;
+   retro_atomic_fetch_add_int(&track->references, 1);
+   return track;
+}
+
 void rsubtitle_srt_free(rsubtitle_srt_t *track)
 {
-   if (!track)
+   size_t i;
+   if (!track || (track->ass && retro_atomic_fetch_sub_int(&track->references, 1) != 1))
       return;
+   if (track->workspace.destroy)
+      track->workspace.destroy(track->workspace.canvas);
+   if (track->ass_styles)
+      for (i = 0; i < track->count; i++) free(track->ass_styles[i].plain);
+   /* Sidecar fonts live inside data. Packet tracks own each allocation. */
+   if (track->span_count && track->fonts)
+      for (i = 0; i < track->font_count; i++) free(track->fonts[i].data);
+   free(track->fonts);
    rsubtitle_srt_free(track->vtt_header);
    rsubtitle_vtt_text_free(track->vtt_text);
    rsubtitle_vtt_regions_free(track->vtt_regions);
    rsubtitle_vtt_css_tree_free(track->vtt_css);
+   ass_release_styles(track);
+   free(track->ass_styles);
    free(track->vtt_spans);
    free(track->vtt_cues);
    free(track->vtt_blocks);

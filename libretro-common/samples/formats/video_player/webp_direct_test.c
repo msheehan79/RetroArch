@@ -14,6 +14,7 @@
 #include <formats/rvp8.h>
 #include <formats/video_player.h>
 #include <retro_atomic.h>
+#include <retro_endianness.h>
 #include <retro_timers.h>
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
 static const unsigned char odd[] = {
@@ -1021,9 +1022,12 @@ static void alpha8_rows(int argb)
       { alpha8_p8, sizeof(alpha8_p8), 64, 40, 3, 24 },
    };
    unsigned char want[64 * 40];
-   unsigned i, x, y;
+   unsigned i, x, y, filter;
    for (i = 0; i < sizeof(fx) / sizeof(fx[0]); i++)
+   for (filter = 0; filter < (i == 0 ? 4u : 1u); filter++)
    {
+      unsigned char filtered[sizeof(alpha8_q4)];
+      const unsigned char *file = fx[i].file;
       struct rwebp_rows rows;
       struct rows_seen  seen;
       rwebp_t  *ref = rwebp_alloc(), *r = rwebp_alloc();
@@ -1037,8 +1041,20 @@ static void alpha8_rows(int argb)
             for (x = 0; x < fx[i].w; x++)
                want[y * fx[i].w + x] = (unsigned char)
                   ((x + 2 * y) % 4 * 85);
+      if (filter)
+      {
+         /* Treat the packed palette values as filtered residuals. */
+         CHECK(fx[i].w == ALPHA_W && fx[i].h == ALPHA_H);
+         memcpy(filtered, alpha8_q4, sizeof(filtered));
+         CHECK(!memcmp(filtered + 30, "ALPH", 4) && filtered[38] == 1);
+         filtered[38] |= (unsigned char)(filter << 2);
+         file = filtered;
+         for (y = 0; y < ALPHA_H; y++)
+            for (x = 0; x < ALPHA_W; x++)
+               want[y * ALPHA_W + x] += (unsigned char)alpha_pred(filter, want, x, y);
+      }
       CHECK(ref && r);
-      rwebp_set_buf_ptr(ref, (void*)fx[i].file, fx[i].len);
+      rwebp_set_buf_ptr(ref, (void*)file, fx[i].len);
       do rc = rwebp_process_image(ref, (void**)&img, 0, &w, &h, !argb);
       while (rc == IMAGE_PROCESS_NEXT);
       CHECK(rc == IMAGE_PROCESS_END && img && w == fx[i].w && h == fx[i].h);
@@ -1052,7 +1068,7 @@ static void alpha8_rows(int argb)
       rows.size = still_size_any;
       rows.done = still_row;
       rows.user = &seen;
-      rwebp_set_buf_ptr(r, (void*)fx[i].file, fx[i].len);
+      rwebp_set_buf_ptr(r, (void*)file, fx[i].len);
       CHECK(rwebp_set_rows(r, &rows));
       do rc = rwebp_process_image(r, (void**)&got, 0, &rw, &rh, !argb);
       while (rc == IMAGE_PROCESS_NEXT);
@@ -1062,6 +1078,25 @@ static void alpha8_rows(int argb)
       rwebp_free(ref); rwebp_free(r);
    }
 }
+
+/* 17x9 constant BGRA, no transforms, one symbol per Huffman tree. */
+static const unsigned char ll_native[] = {
+   0x52, 0x49, 0x46, 0x46, 0x1a, 0x00, 0x00, 0x00, 0x57, 0x45,
+   0x42, 0x50, 0x56, 0x50, 0x38, 0x4c, 0x0d, 0x00, 0x00, 0x00,
+   0x2f, 0x10, 0x00, 0x02, 0x00, 0x68, 0x49, 0xb7, 0xda, 0xda,
+   0xff, 0x02, 0x00, 0x00,
+};
+
+/* 19x517, four colours. The packed rows span three inverse-transform
+ * slices, with a partial byte at each right edge. */
+static const unsigned char ll_pal_tall[] = {
+   0x52, 0x49, 0x46, 0x46, 0x38, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50,
+   0x56, 0x50, 0x38, 0x4c, 0x2c, 0x00, 0x00, 0x00, 0x2f, 0x12, 0x00, 0x81,
+   0x00, 0x1f, 0x30, 0x16, 0x23, 0x33, 0xc9, 0xf3, 0x1f, 0x2d, 0x22, 0x50,
+   0x08, 0xc9, 0x0a, 0x65, 0xd0, 0x57, 0xe1, 0x49, 0x24, 0x91, 0x5c, 0x8a,
+   0x91, 0xbc, 0x1c, 0x9a, 0x88, 0xfe, 0x2f, 0xc2, 0x12, 0xea, 0x34, 0xc9,
+   0x50, 0xfe, 0x80, 0x0d,
+};
 
 /* Lossless stills (cwebp -lossless): 17x9 with alpha and predictor
  * transforms (ll_pred), 17x9 in a 4-colour palette packed four indices
@@ -1266,6 +1301,8 @@ struct ll_seen
 {
    const uint32_t *want;
    unsigned w, next;
+   uintptr_t first;
+   unsigned direct;
    int bad;
 };
 
@@ -1279,6 +1316,11 @@ static void ll_row(void *user, unsigned y, const uint8_t *px)
 {
    struct ll_seen *seen = (struct ll_seen*)user;
    unsigned x;
+   size_t at = (size_t)y * seen->w % (1u << 20);
+   if (!y)
+      seen->first = (uintptr_t)px;
+   if ((uintptr_t)px == seen->first + at * 4)
+      seen->direct++;
    if (y != seen->next++)
       seen->bad = 1;
    for (x = 0; x < seen->w && !seen->bad; x++)
@@ -1298,13 +1340,22 @@ static void ll_row(void *user, unsigned y, const uint8_t *px)
  * order; declined, the image as without */
 static void lossless_rows(int argb)
 {
-   static const struct { const unsigned char *file; size_t len; unsigned w, h; }
+   unsigned char wrapped[sizeof(ll_native)];
+   unsigned dims = (1501u - 1) | ((704u - 1) << 14);
+   const struct { const unsigned char *file; size_t len; unsigned w, h; }
    fx[] = {
+      { ll_native, sizeof(ll_native), 17, 9 },
+      { wrapped, sizeof(wrapped), 1501, 704 },
       { ll_pred, sizeof(ll_pred),   17,   9 },
+      { ll_pal_tall, sizeof(ll_pal_tall), 19, 517 },
       { ll_pal4, sizeof(ll_pal4),   17,   9 },
       { ll_ring, sizeof(ll_ring), 1500, 800 },
    };
    unsigned i;
+   /* The same constant stream with one row straddling the history ring. */
+   memcpy(wrapped, ll_native, sizeof(wrapped));
+   for (i = 0; i < 4; i++)
+      wrapped[21 + i] = (unsigned char)(dims >> (8 * i));
    for (i = 0; i < sizeof(fx) / sizeof(fx[0]); i++)
    {
       int refuse;
@@ -1321,6 +1372,18 @@ static void lossless_rows(int argb)
          do rc = rwebp_process_image(ref, (void**)&img, 0, &w, &h, !argb);
          while (rc == IMAGE_PROCESS_NEXT);
          CHECK(rc == IMAGE_PROCESS_END && img && w == fx[i].w && h == fx[i].h);
+         if (fx[i].file == ll_pal_tall)
+         {
+            unsigned x, y;
+            for (y = 0; y < h; y++)
+               for (x = 0; x < w; x++)
+               {
+                  unsigned red = ((x + y) % 4) * 50;
+                  uint32_t expected = 0xff001600u | (argb
+                        ? (red << 16) | 201u : (201u << 16) | red);
+                  CHECK(img[y * w + x] == expected);
+               }
+         }
          memset(&seen, 0, sizeof(seen));
          seen.want = img;
          seen.w    = refuse ? 0 : fx[i].w;
@@ -1336,7 +1399,15 @@ static void lossless_rows(int argb)
             CHECK(got && !seen.next && img
                   && !memcmp(got, img, (size_t)rw * rh * 4));
          else
+         {
             CHECK(!got && seen.next == fx[i].h && !seen.bad);
+#ifndef MSB_FIRST
+            if (argb && fx[i].file == ll_native)
+               CHECK(seen.direct == fx[i].h);
+            if (argb && fx[i].file == wrapped)
+               CHECK(seen.direct == fx[i].h - 1);
+#endif
+         }
          free(img); free(got);
          rwebp_free(ref); rwebp_free(r);
       }

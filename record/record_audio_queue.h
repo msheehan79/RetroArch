@@ -14,6 +14,11 @@ enum record_audio_queue_result
  * hard byte budget including per-packet headers, not a rounded ring limit. */
 record_audio_queue_t *record_audio_queue_new(unsigned channels,
       size_t max_frames,size_t capacity_bytes);
+/* Same packet budget. On a successful double mapping both peek functions
+ * borrow across wraps and retain payload capacity until ack. Otherwise
+ * fall back to the ordinary queue. */
+record_audio_queue_t *record_audio_queue_new_mirrored(unsigned channels,
+      size_t max_frames,size_t capacity_bytes);
 /* Immutable format; zero for NULL. */
 unsigned record_audio_queue_channels(const record_audio_queue_t *queue);
 /* Producer: no allocation/wait. BUSY copies nothing and advances no clock.
@@ -21,6 +26,11 @@ unsigned record_audio_queue_channels(const record_audio_queue_t *queue);
  * and complete packets are required; no silent trimming or replacement. */
 int record_audio_queue_push(record_audio_queue_t *queue,const int16_t *samples,
       size_t frames,uint64_t timestamp);
+/* Same packet and clock rules. Convert directly into queue storage.
+ * The converter receives a sample count and may run twice on a wrap. */
+int record_audio_queue_push_float(record_audio_queue_t *queue,const float *samples,
+      size_t frames,uint64_t timestamp,
+      void (*convert)(int16_t *,const float *,size_t));
 /* Producer, after its last push returns. Idempotent; no pushes after close. */
 bool record_audio_queue_finish(record_audio_queue_t *queue);
 /* Worker: borrowed samples remain unchanged through repeated peeks/BUSY at

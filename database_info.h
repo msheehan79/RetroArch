@@ -157,9 +157,25 @@ typedef struct
 database_info_list_t *database_info_list_new(const char *rdb_path,
       const char *query);
 
+/* Browse rows own only their name and original position for stable ties. */
+typedef struct
+{
+   char *name;
+   size_t index;
+} database_info_name_t;
+
+typedef struct
+{
+   database_info_name_t *list;
+   size_t count;
+   bool needs_sort;
+   struct rmsgpack_string_pool *pool;
+} database_info_names_t;
+
 /* One-slot cache of the most recent async database scan result
  * (see tasks/task_database_info.c). The cache retains ownership
  * of the returned list - callers must not free it. */
+const database_info_names_t *menu_dbinfo_cache_names(const char *path);
 database_info_list_t *menu_dbinfo_cache_get(const char *path,
       const char *query);
 bool menu_dbinfo_cache_has(const char *path, const char *query);
@@ -199,6 +215,13 @@ bool database_info_crc_index_may_hold_archive(
  * wrong database degrades to the query path instead of answering with
  * another system's records.  Pass NULL to skip the check. */
 database_info_list_t *database_info_list_new_crc(
+      database_info_crc_index_t *idx, const char *rdb_path,
+      uint32_t crc, uint32_t archive_crc, unsigned fields);
+
+/* As above with a caller-owned result container. Pass an unused list.
+ * True includes an empty result on a miss. False requests query fallback.
+ * Release the contents with database_info_list_free(). */
+bool database_info_list_lookup_crc(database_info_list_t *list,
       database_info_crc_index_t *idx, const char *rdb_path,
       uint32_t crc, uint32_t archive_crc, unsigned fields);
 
@@ -288,7 +311,36 @@ database_info_list_t *database_info_list_read_end(
 
 void database_info_list_read_abort(database_info_list_read_t *r);
 
+/* Compact unfiltered browse. Use the same read_step and read_abort.
+ * names_free releases the entire returned list, including its wrapper. */
+database_info_list_read_t *database_info_names_read_begin(const char *path);
+database_info_names_t *database_info_names_read_end(database_info_list_read_t *r);
+void database_info_names_free(database_info_names_t *names);
+
 void database_info_list_free(database_info_list_t *list);
+
+/* Puts a list's records into a new order, in place: the index at
+ * @order + j * @stride (a size_t) is the record that belongs at j, and
+ * becomes (size_t)-1 once j holds it. Each record moves once, cycle by
+ * cycle, @budget_cb (NULL: none) asked every batch of moves whether to
+ * go on; true once all are in place. @r starts zeroed. Stopped inside a
+ * cycle, one record is out of the list in @r: before the list is used
+ * or freed without finishing, _reorder_abort() puts it back, so each
+ * record is in the list once, if not in order. */
+typedef struct database_info_reorder
+{
+   database_info_t held;
+   size_t start;
+   size_t at;
+   bool in_cycle;
+} database_info_reorder_t;
+
+bool database_info_list_reorder_step(database_info_list_t *list,
+      database_info_reorder_t *r, size_t *order, size_t stride,
+      bool (*budget_cb)(void *userdata), void *userdata);
+
+void database_info_list_reorder_abort(database_info_list_t *list,
+      database_info_reorder_t *r);
 
 database_info_handle_t *database_info_dir_init(const char *dir,
       enum database_type type, char* file_exts,

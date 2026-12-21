@@ -197,6 +197,11 @@ static void test_flags(void)
    memset(&f, 0, sizeof(f));
    memset(tw, 0, sizeof(tw));
    f.pos     = VIDEO_POS_PACK(10, 10);
+   f.buttons = INPUT_POINTER_MENU_CLICK;
+   input_pointer_frames_set(&f, NULL, 1, INPUT_POINTERS_MOUSE_3_TOUCHES);
+   CHECK( rd(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_LEFT) == 0
+      &&  rd(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED) == 0,
+         "a completed menu click leaves the core mouse and pointer released");
    f.buttons = INPUT_POINTER_LEFT;
 
    /* PRESSED_INSIDE: right of the viewport, left of the screen, in */
@@ -460,12 +465,13 @@ struct was_pointer
 
 static struct was_pointer was_main[16], was_second[16];
 static unsigned was_count, was_second_count;
-static struct input_pointer now_main[16], now_second[16];
+static struct android_main_pointers now_main;
+static struct android_second_pointer now_second[16];
 static unsigned now_count, now_second_count;
 static input_video_window_t now_window;
 static bool mouse_used;
 
-/* android_pointer_set(), before the publication and with it */
+/* Main display positions before and after pointer publication */
 static void finger_place(unsigned i, int x, int y)
 {
    struct video_viewport vp;
@@ -477,8 +483,9 @@ static void finger_place(unsigned i, int x, int y)
       video_driver_translate_coord_viewport(&vp, x, y,
             &was_main[i].pos, &was_main[i].full_pos, true);
    }
-   now_main[i].pos    = VIDEO_POS_PACK(x, y);
-   now_main[i].placed = true;
+   now_main.pos[i] = VIDEO_POS_PACK(x, y);
+   if (now_main.placed <= i)
+      now_main.placed = i + 1;
 }
 
 /* A touch event with @n fingers at @xy: each placed, as the driver's
@@ -501,8 +508,7 @@ static void finger_up(unsigned i)
 {
    memmove(&was_main[i], &was_main[i + 1],
          (16 - i - 1) * sizeof(was_main[0]));
-   memmove(&now_main[i], &now_main[i + 1],
-         (16 - i - 1) * sizeof(now_main[0]));
+   android_main_pointer_up(&now_main, i);
    if (was_count)
       was_count--;
    if (now_count)
@@ -522,7 +528,7 @@ static void second_place(unsigned i, int x, int y)
       was_second[i].pos = VIDEO_POS_PACK(-0x8000, -0x8000);
    was_second[i].full_pos = VIDEO_POS_PACK(-0x8000, -0x8000);
    now_second[i].pos        = VIDEO_POS_PACK(x, y);
-   now_second[i].placed     = true;
+   now_second[i].id         = (int32_t)i;
    now_window.window        = 1;
    now_window.generation    = 5;
    if (i == was_second_count)
@@ -634,8 +640,7 @@ static unsigned android_compare(const char *what)
    unsigned bad = 0;
 
    memset(&p, 0, sizeof(p));
-   p.main_slots    = now_main;
-   p.slots         = 16;
+   p.main_slots    = &now_main;
    p.main_count    = now_count;
    p.second        = now_second;
    p.second_count  = now_second_count;
@@ -718,7 +723,7 @@ static void test_android_answers(void)
 
    memset(was_main, 0, sizeof(was_main));
    memset(was_second, 0, sizeof(was_second));
-   memset(now_main, 0, sizeof(now_main));
+   memset(&now_main, 0, sizeof(now_main));
    memset(now_second, 0, sizeof(now_second));
    memset(&now_window, 0, sizeof(now_window));
    was_count = was_second_count = 0;
@@ -739,7 +744,12 @@ static void test_android_answers(void)
    fingers_move(3, three);
    CHECK(!android_compare("three fingers"),
          "Android, three fingers, one off the viewport: every answer as before");
+   now_main.contact[2] = 0x12345678u;
+   now_main.angle[2]   = -17;
    finger_up(1);
+   CHECK(now_main.contact[1] == 0x12345678u && now_main.angle[1] == -17
+         && !now_main.contact[2] && !now_main.angle[2],
+         "Android, size and angle follow the shifted finger and clear at the tail");
    CHECK(!android_compare("the middle one up"),
          "Android, the middle finger up: the slots above shift down, as before");
    finger_place(0, -150, 120);
@@ -1667,6 +1677,18 @@ int main(void)
    CHECK(input_pointer_viewport() && vp_asked == 2,
          "and afresh after the next poll");
 
+   /* A hover at slot 0 and a press in the last slot of a sparse list. */
+   {
+      uint32_t sparse[32] = {0};
+      input_pointer_frames_set(f, NULL, 1, INPUT_POINTERS_TOUCH_SLOTS);
+      input_pointer_touches_set(sparse, NULL, 32, 0x80000001u, 0x80000000u);
+      CHECK(input_touch_slot(31, false) == 31 && input_touch_slot(32, false) == -1
+            && input_pointer_count(0, false) == 1 && input_pointer_count(0, true) == 0,
+            "sparse touches keep slot indices and count only the press");
+      input_pointer_frames_clear();
+      CHECK(input_pointer_count(0, false) == 0,
+            "a poll without a touch report keeps no old presses");
+   }
    test_flags();
    test_android_answers();
    test_android_gun_fingers();

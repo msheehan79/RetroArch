@@ -27,7 +27,7 @@ struct record_stream_vt
    rflv_mux_t *mux;
    record_vt_packet_t *view;
    int16_t *input;
-   size_t input_frames, staged, frame_bytes, fifo_bytes;
+   size_t input_frames, staged, frame_bytes, fifo_frames;
    size_t source_frames, source_at;
    retro_atomic_int_t audio_closed, failed;
    enum vt_stream_producer producer;
@@ -111,9 +111,14 @@ static record_stream_vt_t *vt_stream_new(record_gpu_worker_vt_t *worker,
          goto failed;
       mux.audio_timescale = config->audio_rate;
       p->frame_bytes = config->channels * sizeof(int16_t);
-      p->fifo_bytes = config->audio_fifo_frames * p->frame_bytes;
-      if (!source && !retro_spsc_init(&p->audio, p->fifo_bytes))
-         goto failed;
+      if (!source)
+      {
+         size_t bytes = config->audio_fifo_frames * p->frame_bytes;
+         if (!retro_spsc_init(&p->audio, bytes))
+            goto failed;
+         p->audio.capacity = bytes;
+         p->fifo_frames = config->audio_fifo_frames;
+      }
    }
    else
    {
@@ -155,18 +160,16 @@ record_stream_vt_t *record_stream_vt_new_resampled(record_gpu_worker_vt_t *worke
 
 int record_stream_vt_audio(record_stream_vt_t *p, const int16_t *samples, size_t frames)
 {
-   size_t bytes, used;
+   size_t bytes;
    if (!p || !p->aac || p->source || !samples || !frames
-         || frames > p->fifo_bytes / p->frame_bytes
+         || frames > p->fifo_frames
          || retro_atomic_load_acquire_int(&p->audio_closed)
          || retro_atomic_load_acquire_int(&p->failed))
       return RECORD_STREAM_VT_ERROR;
    bytes = frames * p->frame_bytes;
-   used = p->audio.capacity - retro_spsc_write_avail(&p->audio);
-   if (used > p->fifo_bytes || bytes > p->fifo_bytes - used)
-      return RECORD_STREAM_VT_BUSY;
-   return retro_spsc_write(&p->audio, samples, bytes) == bytes
-      ? RECORD_STREAM_VT_PROGRESS : RECORD_STREAM_VT_ERROR;
+   /* Treat the whole batch as one indivisible unit for retry. */
+   return retro_spsc_write_frames(&p->audio, samples, 1, bytes)
+      ? RECORD_STREAM_VT_PROGRESS : RECORD_STREAM_VT_BUSY;
 }
 
 bool record_stream_vt_audio_finish(record_stream_vt_t *p)
@@ -253,7 +256,7 @@ static int vt_stream_convert(record_stream_vt_t *p)
 static int vt_stream_audio(record_stream_vt_t *p)
 {
    record_at_audio_packet_t packet;
-   size_t frames, bytes;
+   size_t frames = 0, bytes;
    int result, closed;
    if (p->audio_end)
       return RECORD_STREAM_VT_BUSY;
@@ -286,17 +289,21 @@ static int vt_stream_audio(record_stream_vt_t *p)
    closed = 0;
    if (!p->prepared)
    {
+      bool available;
       if (p->source)
       {
          if (vt_stream_source(p, &frames, &closed) == RECORD_STREAM_VT_ERROR)
             return vt_stream_fail(p, RECORD_STREAM_VT_ERROR_AUDIO);
+         available = frames != 0;
       }
       else
       {
          closed = retro_atomic_load_acquire_int(&p->audio_closed);
-         frames = retro_spsc_read_avail(&p->audio) / p->frame_bytes;
+         /* An outstanding input loan can accept a short read directly.
+          * Avoid acquiring a new loan for an empty FIFO. */
+         available = p->input || retro_spsc_read_avail(&p->audio);
       }
-      if (!p->input && !frames)
+      if (!p->input && !available)
       {
          if (!closed)
             return RECORD_STREAM_VT_BUSY;
@@ -313,26 +320,30 @@ static int vt_stream_audio(record_stream_vt_t *p)
          if (result != RECORD_AT_AUDIO_PROGRESS || !p->input_frames || p->input_frames > 1024)
             return vt_stream_fail(p, RECORD_STREAM_VT_ERROR_AUDIO);
       }
-      if (frames > p->input_frames - p->staged)
-         frames = p->input_frames - p->staged;
-      bytes = frames * p->frame_bytes;
-      if (bytes)
+      if (!p->source)
       {
-         if (p->source)
+         bytes = retro_spsc_read(&p->audio,
+               (uint8_t*)p->input + p->staged * p->frame_bytes,
+               (p->input_frames - p->staged) * p->frame_bytes);
+         /* The FIFO contains only whole mono or stereo S16 frames. */
+         frames = bytes / sizeof(int16_t);
+         if (p->frame_bytes == 2 * sizeof(int16_t))
+            frames >>= 1;
+      }
+      else if (frames)
+      {
+         if (frames > p->input_frames - p->staged)
+            frames = p->input_frames - p->staged;
+         bytes = frames * p->frame_bytes;
+         memcpy((uint8_t*)p->input + p->staged * p->frame_bytes,
+               (const uint8_t*)p->source_data + p->source_at * p->frame_bytes, bytes);
+         p->source_at += frames;
+         if (p->source_at == p->source_frames)
          {
-            memcpy((uint8_t*)p->input + p->staged * p->frame_bytes,
-                  (const uint8_t*)p->source_data + p->source_at * p->frame_bytes, bytes);
-            p->source_at += frames;
-            if (p->source_at == p->source_frames)
-            {
-               if (!record_audio_queue_ack(p->source))
-                  return vt_stream_fail(p, RECORD_STREAM_VT_ERROR_AUDIO);
-               p->source_data = NULL;
-            }
+            if (!record_audio_queue_ack(p->source))
+               return vt_stream_fail(p, RECORD_STREAM_VT_ERROR_AUDIO);
+            p->source_data = NULL;
          }
-         else if (retro_spsc_read(&p->audio,
-                  (uint8_t*)p->input + p->staged * p->frame_bytes, bytes) != bytes)
-            return vt_stream_fail(p, RECORD_STREAM_VT_ERROR_AUDIO);
       }
       p->staged += frames;
       if (p->staged < p->input_frames && !closed)

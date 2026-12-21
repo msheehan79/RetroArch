@@ -40,14 +40,37 @@
 
 /* No memalign on Windows; the host needs no alignment from it. The
  * macro also renames glibc's declaration, to the same signature. */
+static int test_count_allocations;
+static unsigned test_allocations;
+static size_t test_alignment, test_bytes;
+
 static void *harness_memalign(size_t alignment, size_t len)
 {
-   (void)alignment;
+   if (test_count_allocations)
+   {
+      test_allocations++;
+      test_alignment = alignment;
+      test_bytes = len;
+   }
    return malloc(len);
 }
 #define memalign(a, n) harness_memalign(a, n)
 
+/* Count queue exchanges only in the single-threaded idle test. */
+#include <queues/mpsc_stack.h>
+static int test_count_drains;
+static unsigned test_drains;
+
+static mpsc_stack_node_t *harness_stack_drain(mpsc_stack_t *stack)
+{
+   if (test_count_drains)
+      test_drains++;
+   return mpsc_stack_drain(stack);
+}
+
+#define mpsc_stack_drain harness_stack_drain
 #include "input/drivers_hid/wiiu_hid.c"
+#undef mpsc_stack_drain
 
 #define ATTACH_THREADS 2
 #define CYCLES         300
@@ -169,11 +192,14 @@ static char                     *thread_argv;
 static void                     *thread_stack;
 static OSThread                 *thread_os;
 
+static int test_thread_failure;
 BOOL OSCreateThread(OSThread *thread, OSThreadEntryPointFn entry,
       int32_t argc, char *argv, void *stack, uint32_t stack_size,
       int32_t priority, OSThreadAttributes attributes)
 {
    (void)stack_size; (void)priority; (void)attributes;
+   if (test_thread_failure)
+      return FALSE;
    thread_os    = thread;
    thread_entry = entry;
    thread_argc  = argc;
@@ -333,11 +359,22 @@ static void *ios_main(void *arg)
    }
 }
 
+static unsigned test_descriptor_calls;
 int32_t HIDGetDescriptor(uint32_t handle, uint8_t type, uint8_t index,
       uint16_t lang, uint8_t *buf, uint32_t len, HIDCallback cb, void *user)
 {
-   (void)handle; (void)type; (void)index; (void)lang; (void)buf;
-   (void)len; (void)cb; (void)user;
+   (void)handle; (void)type; (void)index; (void)lang; (void)user;
+   if (test_count_allocations)
+   {
+      unsigned i;
+      test_descriptor_calls++;
+      if (test_descriptor_calls == 2)
+         return -1;
+      CHECK(!cb && len == 46 && ((uintptr_t)buf & 3) == 0);
+      for (i = 2; i < len; i += 2)
+         buf[i] = 'A' + (i - 2) / 2;
+      return len;
+   }
    return 0;
 }
 int32_t HIDGetReport(uint32_t h, uint8_t t, uint8_t id, uint8_t *b,
@@ -351,8 +388,106 @@ int32_t HIDSetIdle(uint32_t h, uint8_t i, uint8_t d, HIDCallback cb, void *u)
 int32_t HIDSetProtocol(uint32_t h, uint8_t i, uint8_t p, HIDCallback cb,
       void *u)
 { (void)h; (void)i; (void)p; (void)cb; (void)u; return 0; }
+static unsigned test_writes;
 int32_t HIDWrite(uint32_t h, uint8_t *b, uint32_t l, HIDCallback cb, void *u)
-{ (void)h; (void)b; (void)l; (void)cb; (void)u; return 0; }
+{
+   (void)h; (void)b; (void)l; (void)cb; (void)u;
+   test_writes++;
+   return 0;
+}
+
+static void test_device_events(void)
+{
+   HIDDevice dev;
+   wiiu_attach_event *event;
+   wiiu_hid_event_t *detach_event;
+   memset(&dev, 0, sizeof(dev));
+   dev.handle = 17;
+   wiiu_hid_init_lists();
+   test_count_drains = 1;
+   wiiu_handle_attach_events(NULL);
+   wiiu_hid_free_retired();
+   wiiu_hid_process_adapters(NULL);
+   test_count_drains = 0;
+   CHECK(test_drains == 0);
+   test_allocations = 0;
+   test_count_allocations = 1;
+   wiiu_attach_callback(NULL, &dev, HID_DEVICE_ATTACH);
+   event = (wiiu_attach_event *)mpsc_stack_drain(&hid_events);
+   CHECK(test_allocations == 0 && test_descriptor_calls == 1);
+   CHECK(event && !strcmp((const char *)event->device_name,
+            "ABCDEFGHIJKLMNOPQRSTUV"));
+   if (event)
+      wiiu_hid_release_event(&event->header);
+   wiiu_attach_callback(NULL, &dev, HID_DEVICE_DETACH);
+   detach_event = (wiiu_hid_event_t *)mpsc_stack_drain(&hid_events);
+   CHECK(detach_event && detach_event->handle == dev.handle
+         && detach_event->type == HID_DEVICE_DETACH);
+   CHECK(test_allocations == 0 && test_descriptor_calls == 1);
+   wiiu_hid_release_event(detach_event);
+
+   /* A second outstanding disconnect must keep its own handle. */
+   wiiu_attach_callback(NULL, &dev, HID_DEVICE_DETACH);
+   dev.handle++;
+   wiiu_attach_callback(NULL, &dev, HID_DEVICE_DETACH);
+   CHECK(test_allocations == 1 && test_bytes == sizeof(wiiu_hid_event_t));
+   detach_event = (wiiu_hid_event_t *)mpsc_stack_drain(&hid_events);
+   CHECK(detach_event && detach_event->handle == 18 && detach_event->node.next);
+   while (detach_event)
+   {
+      wiiu_hid_event_t *next_event = (wiiu_hid_event_t *)detach_event->node.next;
+      if (next_event)
+         CHECK(next_event->handle == 17);
+      wiiu_hid_release_event(detach_event);
+      detach_event = next_event;
+   }
+   /* A failed lookup must not inherit the previous device name. */
+   wiiu_attach_callback(NULL, &dev, HID_DEVICE_ATTACH);
+   event = (wiiu_attach_event *)mpsc_stack_drain(&hid_events);
+   CHECK(event && !event->device_name[0] && test_allocations == 1);
+   if (event)
+      wiiu_hid_release_event(&event->header);
+   test_count_allocations = 0;
+}
+
+static void test_adapter_buffers(void)
+{
+   wiiu_attach_event event;
+   wiiu_adapter_t *adapter;
+   uint8_t payload[65];
+   memset(&event, 0, sizeof(event));
+   event.max_packet_size_rx = 65;
+   event.max_packet_size_tx = 33;
+   test_count_allocations = 1;
+   adapter = wiiu_hid_new_adapter(&event);
+   test_count_allocations = 0;
+   CHECK(adapter && test_allocations == 1 && test_alignment == 64);
+   if (!adapter)
+      return;
+   CHECK(adapter->rx_size == 128 && adapter->tx_size == 64);
+   if (test_allocations == 1)
+   {
+      CHECK(adapter->rx_buffer >= (uint8_t *)(adapter + 1));
+      CHECK((adapter->rx_buffer - (uint8_t *)adapter) % 64 == 0);
+      CHECK(adapter->tx_buffer == adapter->rx_buffer + 128);
+      CHECK(adapter->tx_buffer + 64 == (uint8_t *)adapter + test_bytes);
+   }
+   memset(payload, 0x5a, sizeof(payload));
+   adapter->rx_buffer[127] = 0x71;
+   wiiu_hid_send_control(adapter, payload, 64);
+   CHECK(test_writes == 1 && adapter->tx_buffer[63] == 0x5a);
+   wiiu_hid_send_control(adapter, payload, 1);
+   CHECK(test_writes == 2 && adapter->tx_buffer[0] == 0x5a
+         && !adapter->tx_buffer[1] && !adapter->tx_buffer[63]);
+   wiiu_hid_send_control(adapter, payload, sizeof(payload));
+   CHECK(test_writes == 2 && !adapter->tx_buffer[63]);
+   CHECK(wiiu_hid_set_report(adapter, 0, 0, payload, 0) == -1);
+   CHECK(wiiu_hid_get_report(adapter, 0, 0, NULL, 1) == -1);
+   CHECK(wiiu_hid_prepare_report(adapter, 0x5a, payload, 1));
+   CHECK(!adapter->tx_buffer[0]);
+   CHECK(adapter->rx_buffer[127] == 0x71);
+   wiiu_hid_delete_adapter(adapter);
+}
 
 /* ---- the pads ---- */
 #define PAD_LIVE       0x11
@@ -478,15 +613,70 @@ void pad_connection_pad_refresh(joypad_connection_t *joyconn,
    (void)input_driver;
 }
 
+static unsigned test_pad_holds, test_pad_releases, test_button_reads;
+
 bool pad_connection_acquire(joypad_connection_t *joyconn)
 {
-   (void)joyconn;
-   return false;
+   if (!joyconn->connected)
+      return false;
+   test_pad_holds++;
+   return true;
 }
 
 void pad_connection_release(joypad_connection_t *joyconn)
 {
-   (void)joyconn;
+   test_pad_releases++;
+}
+
+static void test_state_buttons(void *data, input_bits_t *buttons)
+{
+   CHECK(test_pad_holds == test_pad_releases + 1);
+   test_button_reads++;
+   BIT256_SET_PTR(buttons, 255);
+}
+
+static int16_t test_state_axis(void *data, unsigned axis)
+{
+   CHECK(test_pad_holds == test_pad_releases + 1);
+   return axis == 1 ? -16384 : 16384;
+}
+
+static void test_bound_state(void)
+{
+   wiiu_hid_t hid = {0};
+   pad_connection_interface_t iface = {0};
+   joypad_connection_t *slot = &joypad_state.pads[0];
+   rarch_joypad_info_t info = {0};
+   uint16_t keys[RARCH_FIRST_CUSTOM_BIND];
+   uint32_t axes[RARCH_FIRST_CUSTOM_BIND];
+   unsigned i;
+   int16_t state;
+
+   iface.get_buttons = test_state_buttons;
+   iface.get_axis = test_state_axis;
+   slot->connected = true;
+   slot->iface = &iface;
+   slot->connection = &hid;
+   for (i = 0; i < RARCH_FIRST_CUSTOM_BIND; i++)
+   {
+      keys[i] = NO_BTN;
+      axes[i] = AXIS_NONE;
+   }
+   axes[0] = AXIS_POS(0);
+   axes[1] = AXIS_NEG(1);
+   state = wiiu_hid_joypad_state(&hid, &info, keys, axes, 0);
+   CHECK(state == 3 && !test_button_reads);
+   CHECK(test_pad_holds == 1 && test_pad_releases == 1);
+   keys[0] = 0;
+   keys[2] = 255;
+   state = wiiu_hid_joypad_state(&hid, &info, keys, axes, 0);
+   CHECK(state == 7 && test_button_reads == 1);
+   CHECK(test_pad_holds == 2 && test_pad_releases == 2);
+   slot->connected = false;
+   slot->iface = NULL;
+   slot->connection = NULL;
+   CHECK(!wiiu_hid_joypad_state(&hid, &info, keys, axes, 0));
+   CHECK(test_pad_holds == test_pad_releases);
 }
 
 /* ---- the attaching threads ---- */
@@ -561,11 +751,31 @@ int main(void)
    test_pad_iface.deinit         = test_pad_deinit;
    test_pad_iface.packet_handler = test_pad_packet;
    joypad_state.max_slot         = 1;
+   test_adapter_buffers();
+   test_device_events();
+   test_bound_state();
 
+   test_thread_failure = 1;
+   CHECK(wiiu_hid_init() == NULL && !the_client);
+   test_thread_failure = 0;
    frontend_thread = pthread_self();
    CHECK(pthread_create(&ios_thread, NULL, ios_main, NULL) == 0);
 
+   test_allocations = 0;
+   test_count_allocations = 1;
    hid = (wiiu_hid_t *)wiiu_hid_init();
+   test_count_allocations = 0;
+   CHECK(test_allocations == 1 && test_alignment == 64);
+   if (hid && test_allocations == 1)
+   {
+      CHECK(hid->client == the_client);
+      CHECK((uint8_t *)hid->client >= (uint8_t *)(hid + 1));
+      CHECK((uint8_t *)thread_os >= (uint8_t *)(hid->client + 1));
+      CHECK((uint8_t *)hid->polling_thread_stack >= (uint8_t *)(thread_os + 1));
+      CHECK((uint8_t *)thread_stack == (uint8_t *)hid + test_bytes);
+      CHECK((uint8_t *)thread_stack ==
+            (uint8_t *)hid->polling_thread_stack + 0x8000);
+   }
    CHECK(hid != NULL);
    if (!hid)
       return 1;

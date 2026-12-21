@@ -35,6 +35,7 @@
 #include <TargetConditionals.h>
 #include <lists/string_list.h>
 
+#include <limits.h>
 #include <stdlib.h>
 #include <math.h>
 
@@ -183,7 +184,7 @@ typedef OSStatus (*ca_hw_listener_t)(UInt32, void*);
 typedef OSStatus (*ca_obj_addlis_t)(ca_obj_id_t, const ca_addr_t*, ca_obj_listener_t, void*);
 typedef OSStatus (*ca_obj_remlis_t)(ca_obj_id_t, const ca_addr_t*, ca_obj_listener_t, void*);
 typedef OSStatus (*ca_hw_addlis_t)(UInt32, ca_hw_listener_t, void*);
-typedef OSStatus (*ca_hw_remlis_t)(UInt32, ca_hw_listener_t, void*);
+typedef OSStatus (*ca_hw_remlis_t)(UInt32, ca_hw_listener_t);
 
 static struct
 {
@@ -301,10 +302,37 @@ static bool ca_prop_has(ca_obj_id_t id, const ca_addr_t *addr, bool is_stream)
 #include <AudioToolbox/AudioToolbox.h>
 
 
+#if !TARGET_OS_IPHONE && (defined(HAVE_RAC3) || defined(HAVE_COREAUDIO_AC3)) && MAC_OS_X_VERSION_MIN_REQUIRED >= 1050
+#define CORE_AUDIO_HAS_DIGITAL 1
+#include <unistd.h>
+#include <formats/rac3.h>
+#include <formats/iec61937.h>
+typedef struct
+{
+   AudioStreamID stream;
+   AudioDeviceIOProcID proc;
+   AudioStreamBasicDescription original;
+   UInt32 index;
+   unsigned rate;
+   bool hog, restore, mixing, listening;
+   retro_atomic_int_t invalid;
+   rac3_encoder_t *encoder;
+   size_t frame_capacity;
+   uint8_t *bursts;
+   size_t capacity, partial, offset;
+   uint8_t pause[IEC61937_PAUSE_BURST_BYTES];
+   unsigned pause_offset;
+   bool rendered_audio; /* Callback-owned. Initial carrier priming is expected. */
+} coreaudio_digital_t;
+#endif
+
 typedef struct coreaudio
 {
    /* What the writer waits on between render callbacks; see
     * coreaudio_signal() and coreaudio_wait(). */
+#ifdef CORE_AUDIO_HAS_DIGITAL
+   coreaudio_digital_t digital;
+#endif
    semaphore_t sema;
    bool        sema_alive;
    /* Writers currently inside coreaudio_wait(); the callback signals
@@ -313,15 +341,11 @@ typedef struct coreaudio
 
    /* Lock-free ring buffer */
    float *buffer;
-   size_t capacity;           /* Power of 2 for fast masking */
-   /* Samples the ring is allowed to hold: the setting, which the
-    * power-of-two capacity is only the container for. Free space,
-    * buffer_size() and the wait are counted against this. */
-   size_t usable;
+   size_t usable;             /* Allocated samples, in complete frames */
    size_t write_ptr;          /* Only touched by main thread */
    size_t read_ptr;           /* Only touched by audio callback */
    retro_atomic_size_t filled; /* Samples currently in buffer */
-   /* Samples the device has asked the render callback for, since the
+   /* Frames the device has asked the render callback for, since the
     * unit started. Written only by the callback, read by the frontend
     * through coreaudio_frames_consumed(). */
    retro_atomic_size_t consumed;
@@ -464,6 +488,12 @@ static void coreaudio_wait_free(coreaudio_t *dev)
 
 /* Lock-free ring buffer operations */
 
+static INLINE size_t rb_advance(size_t cursor, size_t count, size_t capacity)
+{
+   size_t next = cursor + count;
+   return next >= capacity ? next - capacity : next;
+}
+
 static INLINE size_t rb_write_avail(coreaudio_t *dev)
 {
    size_t filled = retro_atomic_load_acquire_size(&dev->filled);
@@ -472,27 +502,29 @@ static INLINE size_t rb_write_avail(coreaudio_t *dev)
 
 static void rb_write(coreaudio_t *dev, const float *data, size_t count)
 {
-   size_t first = dev->capacity - dev->write_ptr;
+   size_t first = dev->usable - dev->write_ptr;
    if (first > count)
       first = count;
 
    memcpy(dev->buffer + dev->write_ptr, data, first * sizeof(float));
-   memcpy(dev->buffer, data + first, (count - first) * sizeof(float));
+   if (count > first)
+      memcpy(dev->buffer, data + first, (count - first) * sizeof(float));
 
-   dev->write_ptr = (dev->write_ptr + count) & (dev->capacity - 1);
+   dev->write_ptr = rb_advance(dev->write_ptr, count, dev->usable);
    retro_atomic_fetch_add_size(&dev->filled, count);
 }
 
 static void rb_read(coreaudio_t *dev, float *data, size_t count)
 {
-   size_t first = dev->capacity - dev->read_ptr;
+   size_t first = dev->usable - dev->read_ptr;
    if (first > count)
       first = count;
 
    memcpy(data, dev->buffer + dev->read_ptr, first * sizeof(float));
-   memcpy(data + first, dev->buffer, (count - first) * sizeof(float));
+   if (count > first)
+      memcpy(data + first, dev->buffer, (count - first) * sizeof(float));
 
-   dev->read_ptr = (dev->read_ptr + count) & (dev->capacity - 1);
+   dev->read_ptr = rb_advance(dev->read_ptr, count, dev->usable);
    retro_atomic_fetch_sub_size(&dev->filled, count);
 }
 
@@ -575,6 +607,387 @@ static void coreaudio_wait(coreaudio_t *dev, size_t want_samples, unsigned ms)
 static void coreaudio_listen_default_output(coreaudio_t *dev, bool on);
 #endif
 
+#ifdef CORE_AUDIO_HAS_DIGITAL
+/* Exclusive AC-3 output through the macOS HAL. */
+static bool ca_digital_get(AudioObjectID id, AudioObjectPropertySelector key,
+      AudioObjectPropertyScope scope, void *value, UInt32 bytes)
+{
+   AudioObjectPropertyAddress addr = {key, scope, 0};
+   UInt32 size = bytes;
+   return AudioObjectGetPropertyData(id, &addr, 0, NULL, &size, value) == noErr
+         && size == bytes;
+}
+
+static bool ca_digital_set(AudioObjectID id, AudioObjectPropertySelector key,
+      const void *value, UInt32 bytes)
+{
+   AudioObjectPropertyAddress addr = {key, kAudioObjectPropertyScopeGlobal, 0};
+   return AudioObjectSetPropertyData(id, &addr, 0, NULL, bytes, value) == noErr;
+}
+
+static void *ca_digital_array(AudioObjectID id, AudioObjectPropertySelector key,
+      AudioObjectPropertyScope scope, UInt32 stride, UInt32 *count)
+{
+   AudioObjectPropertyAddress addr = {key, scope, 0};
+   UInt32 size, actual;
+   void *array;
+   *count = 0;
+   if (AudioObjectGetPropertyDataSize(id, &addr, 0, NULL, &size) || !size)
+      return NULL;
+   array = malloc(size);
+   actual = size;
+   if (!array || AudioObjectGetPropertyData(id, &addr, 0, NULL, &actual, array)
+         || actual > size || actual % stride)
+   {
+      free(array);
+      return NULL;
+   }
+   *count = actual / stride;
+   return array;
+}
+
+static bool ca_digital_carrier(const AudioStreamBasicDescription *f, unsigned rate)
+{
+   return (f->mFormatID == kAudioFormat60958AC3 || f->mFormatID == 0x49414333u /* IAC3 */)
+         && f->mChannelsPerFrame == 2 && f->mSampleRate == rate && !(f->mFormatFlags & kAudioFormatFlagIsBigEndian)
+         && f->mFramesPerPacket && (uint64_t)f->mFramesPerPacket * 4 == f->mBytesPerPacket;
+}
+
+static bool ca_digital_select(coreaudio_t *dev, unsigned rate,
+      AudioStreamBasicDescription *carrier)
+{
+   UInt32 streams, i;
+   AudioStreamID *ids = ca_digital_array(dev->device_id, kAudioDevicePropertyStreams,
+         kAudioDevicePropertyScopeOutput, sizeof(*ids), &streams);
+   const unsigned rates[] = { rate, 48000, 44100, 32000 };
+   unsigned best = (sizeof(rates) / sizeof(rates[0]));
+   for (i = 0; i < streams; ++i)
+   {
+      UInt32 n, j;
+      AudioStreamRangedDescription *formats = ca_digital_array(ids[i],
+            kAudioStreamPropertyAvailablePhysicalFormats, kAudioObjectPropertyScopeGlobal,
+            sizeof(*formats), &n);
+      for (j = 0; j < n; ++j)
+      {
+         unsigned r;
+         AudioStreamBasicDescription f = formats[j].mFormat;
+         if (f.mFormatID == kAudioFormatLinearPCM && f.mChannelsPerFrame >= dev->channels)
+         {
+            free(formats);
+            free(ids);
+            return false;
+         }
+         for (r = 0; r < best; r++)
+         {
+            if (formats[j].mSampleRateRange.mMinimum > rates[r] ||
+                  formats[j].mSampleRateRange.mMaximum < rates[r])
+               continue;
+            f.mSampleRate = rates[r];
+            if (ca_digital_carrier(&f, rates[r]))
+            {
+               *carrier = f;
+               dev->digital.stream = ids[i];
+               dev->digital.index = i;
+               best = r;
+               break;
+            }
+         }
+      }
+      free(formats);
+   }
+   free(ids);
+   return best < (sizeof(rates) / sizeof(rates[0]));
+}
+
+static OSStatus ca_digital_changed(AudioObjectID id, UInt32 count,
+      const AudioObjectPropertyAddress *addresses, void *data)
+{
+   coreaudio_t *dev = (coreaudio_t*)data;
+   AudioStreamBasicDescription current;
+   (void)count; (void)addresses;
+   if (ca_digital_get(id, kAudioStreamPropertyVirtualFormat,
+            kAudioObjectPropertyScopeGlobal, &current, sizeof(current))
+         && ca_digital_carrier(&current, dev->digital.rate))
+      return noErr;
+   retro_atomic_store_release_int(&dev->digital.invalid, 1);
+   if (dev->reinit_request)
+      retro_atomic_store_release_int(dev->reinit_request, 1);
+   return noErr;
+}
+
+static OSStatus ca_digital_render(AudioDeviceID id, const AudioTimeStamp *now,
+      const AudioBufferList *in, const AudioTimeStamp *input_time,
+      AudioBufferList *out, const AudioTimeStamp *output_time, void *data)
+{
+   coreaudio_t *dev = (coreaudio_t*)data;
+   size_t block = 1536 * dev->channels;
+   size_t room, at = 0;
+   bool underrun = false;
+   uint8_t *dst;
+   (void)id; (void)now; (void)in; (void)input_time; (void)output_time;
+   if (!out || dev->digital.index >= out->mNumberBuffers)
+   {
+      retro_atomic_fetch_add_size(&dev->format_errors, 1);
+      return noErr;
+   }
+   dst = (uint8_t*)out->mBuffers[dev->digital.index].mData;
+   room = out->mBuffers[dev->digital.index].mDataByteSize;
+   if (!room)
+      return noErr;
+   if (!dst || room % 4)
+   {
+      /* A carrier frame is four bytes. Silence the supplied storage and
+       * leave the queued burst at its current frame boundary. */
+      if (dst)
+         memset(dst, 0, room);
+      retro_atomic_fetch_add_size(&dev->format_errors, 1);
+      return noErr;
+   }
+   if (retro_atomic_load_acquire_int(&dev->digital.invalid))
+   {
+      memset(dst, 0, room);
+      return noErr;
+   }
+   while (at < room)
+   {
+      size_t filled = retro_atomic_load_acquire_size(&dev->filled);
+      size_t contiguous = dev->digital.capacity - dev->read_ptr;
+      size_t take, completed;
+      if (filled < block || dev->digital.pause_offset)
+      {
+         /* Complete a split pause burst before starting queued audio. */
+         take = IEC61937_PAUSE_BURST_BYTES - dev->digital.pause_offset;
+         if (take > room - at)
+            take = room - at;
+         memcpy(dst + at, dev->digital.pause + dev->digital.pause_offset, take);
+         dev->digital.pause_offset = (unsigned)((dev->digital.pause_offset + take)
+               % IEC61937_PAUSE_BURST_BYTES);
+         at += take;
+         if (filled < block)
+         {
+            underrun = dev->digital.rendered_audio;
+            continue;
+         }
+         if (at == room)
+            break;
+         /* Only this callback consumes queued audio. The complete blocks
+          * observed before finishing the pause are still available. */
+      }
+      /* Adjacent published bursts share one span up to the ring wrap.
+       * Keep the partially consumed slot reserved until its last byte. */
+      take = (filled / block) * IEC61937_AC3_BURST_BYTES;
+      if (take > contiguous)
+         take = contiguous;
+      take -= dev->digital.offset;
+      if (take > room - at)
+         take = room - at;
+      memcpy(dst + at, dev->digital.bursts + dev->read_ptr + dev->digital.offset, take);
+      at += take;
+      dev->digital.rendered_audio = true;
+      dev->digital.offset += take;
+      completed = dev->digital.offset / IEC61937_AC3_BURST_BYTES;
+      if (completed)
+      {
+         size_t released = completed * IEC61937_AC3_BURST_BYTES;
+         dev->digital.offset -= released;
+         dev->read_ptr = rb_advance(dev->read_ptr, released, dev->digital.capacity);
+         retro_atomic_fetch_sub_size(&dev->filled, completed * block);
+         coreaudio_signal(dev);
+      }
+   }
+   if (underrun)
+      retro_atomic_fetch_add_size(&dev->underruns, 1);
+   retro_atomic_fetch_add_size(&dev->consumed, room / 4);
+   return noErr;
+}
+
+static bool ca_digital_wait_format(AudioStreamID stream, const AudioStreamBasicDescription *want)
+{
+   unsigned i;
+   for (i = 0; i < 50; i++)
+   {
+      AudioStreamBasicDescription got;
+      if (ca_digital_get(stream, kAudioStreamPropertyPhysicalFormat,
+               kAudioObjectPropertyScopeGlobal, &got, sizeof(got))
+            && got.mFormatID == want->mFormatID && got.mSampleRate == want->mSampleRate
+            && got.mChannelsPerFrame == want->mChannelsPerFrame
+            && got.mFormatFlags == want->mFormatFlags
+            && got.mBytesPerPacket == want->mBytesPerPacket
+            && got.mFramesPerPacket == want->mFramesPerPacket
+            && got.mBytesPerFrame == want->mBytesPerFrame
+            && got.mBitsPerChannel == want->mBitsPerChannel)
+         return true;
+      usleep(10000);
+   }
+   return false;
+}
+
+static void ca_digital_close(coreaudio_t *dev)
+{
+   pid_t owner = -1;
+   if (dev->digital.proc)
+   {
+      AudioDeviceStop(dev->device_id, dev->digital.proc);
+      AudioDeviceDestroyIOProcID(dev->device_id, dev->digital.proc);
+   }
+   if (dev->digital.listening)
+   {
+      AudioObjectPropertyAddress addr = { kAudioStreamPropertyVirtualFormat,
+            kAudioObjectPropertyScopeGlobal, 0 };
+      AudioObjectRemovePropertyListener(dev->digital.stream, &addr, ca_digital_changed, dev);
+   }
+   if (dev->digital.restore &&
+         (!ca_digital_set(dev->digital.stream, kAudioStreamPropertyPhysicalFormat,
+               &dev->digital.original, sizeof(dev->digital.original)) ||
+          !ca_digital_wait_format(dev->digital.stream, &dev->digital.original)))
+      RARCH_WARN("[CoreAudio] Could not restore the output stream format.\n");
+   if (dev->digital.mixing)
+   {
+      UInt32 enabled = 1;
+      ca_digital_set(dev->device_id, kAudioDevicePropertySupportsMixing, &enabled, sizeof(enabled));
+   }
+   if (dev->digital.hog)
+      ca_digital_set(dev->device_id, kAudioDevicePropertyHogMode, &owner, sizeof(owner));
+   rac3_encoder_free(dev->digital.encoder);
+   memset(&dev->digital, 0, sizeof(dev->digital));
+}
+
+static bool ca_digital_open(coreaudio_t *dev, unsigned rate, unsigned latency)
+{
+   AudioStreamBasicDescription carrier, client;
+   pid_t owner, self = getpid();
+   UInt32 size = sizeof(dev->device_id);
+   uint32_t layout = dev->channels > 6 ? AUDIO_LAYOUT_5POINT1 : dev->layout;
+   /* RAC3 names its only surround pair SL/SR. The back-pair frontend
+    * layouts carry those samples in the same two interleaved slots. */
+   uint32_t enc_layout = layout;
+   unsigned channels = audio_layout_channels(layout);
+   size_t pcm_bytes;
+   uint64_t slots;
+   if (layout == AUDIO_LAYOUT_5POINT1 || layout == AUDIO_LAYOUT_QUAD)
+      enc_layout = (layout & ~(AUDIO_SPEAKER_BACK_LEFT | AUDIO_SPEAKER_BACK_RIGHT))
+            | AUDIO_SPEAKER_SIDE_LEFT | AUDIO_SPEAKER_SIDE_RIGHT;
+   if (dev->channels <= 2 || !channels
+         || AudioUnitGetProperty(dev->dev, kAudioOutputUnitProperty_CurrentDevice,
+               kAudioUnitScope_Global, 0, &dev->device_id, &size)
+         || !ca_digital_select(dev, rate, &carrier))
+      return false;
+   dev->digital.rate = rate = (unsigned)carrier.mSampleRate;
+   slots = ((uint64_t)latency * rate + 1535999) / 1536000;
+   if (slots < 2)
+      slots = 2;
+   if (slots > SIZE_MAX / (1536 * channels * sizeof(float)))
+      return false;
+   if (!ca_digital_get(dev->device_id, kAudioDevicePropertyHogMode,
+            kAudioObjectPropertyScopeGlobal, &owner, sizeof(owner)) || owner != -1
+         || !ca_digital_set(dev->device_id, kAudioDevicePropertyHogMode, &self, sizeof(self)))
+      return false;
+   dev->digital.hog = true;
+   if (!ca_digital_get(dev->device_id, kAudioDevicePropertyHogMode,
+            kAudioObjectPropertyScopeGlobal, &owner, sizeof(owner)))
+      goto error;
+   if (owner != self)
+   {
+      dev->digital.hog = false;
+      goto error;
+   }
+   {
+      UInt32 mixing, disabled = 0;
+      if (ca_digital_get(dev->device_id, kAudioDevicePropertySupportsMixing,
+               kAudioObjectPropertyScopeGlobal, &mixing, sizeof(mixing)) && mixing)
+      {
+         if (!ca_digital_set(dev->device_id, kAudioDevicePropertySupportsMixing,
+                  &disabled, sizeof(disabled)))
+            goto error;
+         dev->digital.mixing = true;
+      }
+   }
+   if (!ca_digital_get(dev->digital.stream, kAudioStreamPropertyPhysicalFormat,
+            kAudioObjectPropertyScopeGlobal, &dev->digital.original, sizeof(carrier)))
+      goto error;
+   if (!ca_digital_carrier(&dev->digital.original, rate))
+   {
+      if (!ca_digital_set(dev->digital.stream, kAudioStreamPropertyPhysicalFormat,
+               &carrier, sizeof(carrier)))
+         goto error;
+      /* An accepted set can take effect even if its readback times out. */
+      dev->digital.restore = true;
+      if (!ca_digital_wait_format(dev->digital.stream, &carrier))
+         goto error;
+   }
+   {
+      AudioObjectPropertyAddress addr = { kAudioStreamPropertyVirtualFormat,
+            kAudioObjectPropertyScopeGlobal, 0 };
+      retro_atomic_int_init(&dev->digital.invalid, 0);
+      if (AudioObjectAddPropertyListener(dev->digital.stream, &addr, ca_digital_changed, dev))
+         goto error;
+      dev->digital.listening = true;
+   }
+   if (!ca_digital_get(dev->digital.stream, kAudioStreamPropertyVirtualFormat,
+               kAudioObjectPropertyScopeGlobal, &client, sizeof(client))
+         || !ca_digital_carrier(&client, rate))
+      goto error;
+   iec61937_pause_burst(IEC61937_PAUSE_BURST_BYTES / 4, dev->digital.pause,
+         sizeof(dev->digital.pause));
+   dev->digital.capacity = (size_t)slots * IEC61937_AC3_BURST_BYTES;
+   dev->digital.encoder = rac3_encoder_new(rate, enc_layout, channels >= 5 ? 640 : 448);
+   if (!dev->digital.encoder)
+      goto error;
+   dev->digital.frame_capacity = rac3_encoder_frame_bytes(dev->digital.encoder);
+   pcm_bytes = 1536 * channels * sizeof(float);
+   /* One allocation owns the PCM staging block, queued bursts and encoder
+    * output, in that order. The wrapper swaps words into the queue. */
+   if (dev->digital.capacity > SIZE_MAX - pcm_bytes - dev->digital.frame_capacity)
+      goto error;
+   dev->buffer = (float*)malloc(pcm_bytes + dev->digital.capacity + dev->digital.frame_capacity);
+   if (!dev->buffer)
+      goto error;
+   dev->digital.bursts = (uint8_t*)dev->buffer + pcm_bytes;
+   if (AudioDeviceCreateIOProcID(dev->device_id, ca_digital_render, dev, &dev->digital.proc))
+      goto error;
+   dev->channels = channels;
+   dev->layout = layout;
+   dev->usable = (size_t)slots * 1536 * channels;
+   dev->period_pull = 1536;
+   return true;
+error:
+   ca_digital_close(dev);
+   free(dev->buffer);
+   dev->buffer = NULL;
+   return false;
+}
+
+/* Source and queue accounting are in frontend float samples. Only complete
+ * bursts become readable; the callback releases a slot after its final byte. */
+static bool ca_digital_commit(coreaudio_t *dev, const float *src, size_t count)
+{
+   size_t block = 1536 * dev->channels;
+   size_t used = dev->digital.partial;
+   if (used || count != block || (uintptr_t)src % sizeof(float))
+   {
+      if (src != dev->buffer + used)
+         memcpy(dev->buffer + used, src, count * sizeof(float));
+      src = dev->buffer;
+   }
+   if (used + count == block)
+   {
+      uint8_t *frame = dev->digital.bursts + dev->digital.capacity;
+      size_t bytes = rac3_encode_frame(dev->digital.encoder, src, frame,
+            dev->digital.frame_capacity);
+      if (!bytes || !iec61937_wrap_ac3(frame, bytes, 0,
+               dev->digital.bursts + dev->write_ptr, IEC61937_AC3_BURST_BYTES))
+         return false;
+      dev->write_ptr = rb_advance(dev->write_ptr, IEC61937_AC3_BURST_BYTES,
+            dev->digital.capacity);
+      dev->digital.partial = 0;
+   }
+   else
+      dev->digital.partial += count;
+   retro_atomic_fetch_add_size(&dev->filled, count);
+   return true;
+}
+#endif
+
 static void coreaudio_free(void *data)
 {
    coreaudio_t *dev = (coreaudio_t*)data;
@@ -643,6 +1056,10 @@ static void coreaudio_free(void *data)
    coreaudio_listen_default_output(dev, false);
 #endif
 
+#ifdef CORE_AUDIO_HAS_DIGITAL
+   if (dev->digital.encoder)
+      ca_digital_close(dev);
+#endif
    if (dev->dev_alive)
    {
       AudioOutputUnitStop(dev->dev);
@@ -665,7 +1082,9 @@ static OSStatus coreaudio_audio_write_cb(void *userdata,
 {
    size_t avail;
    float *outbuf;
-   size_t frames_needed;
+   uint64_t requested_samples;
+   size_t output_frames = number_frames;
+   size_t samples_needed;
    size_t have_bytes;
    coreaudio_t *dev = (coreaudio_t*)userdata;
 
@@ -741,6 +1160,10 @@ static OSStatus coreaudio_audio_write_cb(void *userdata,
       }
    }
 
+   /* A render period elapses even when the supplied buffers are short
+    * or the ring underruns. Track device time in native frame units. */
+   retro_atomic_fetch_add_size(&dev->consumed, number_frames);
+
    if (!io_data || io_data->mNumberBuffers < 1)
       return noErr;
 
@@ -780,69 +1203,55 @@ static OSStatus coreaudio_audio_write_cb(void *userdata,
     * to infer it, which happens to agree for the interleaved format
     * this driver sets up and is a different question - a buffer is
     * allowed to be larger than the request. */
-   frames_needed = (size_t)number_frames * dev->channels;
-   have_bytes    = io_data->mBuffers[0].mDataByteSize;
-   if (frames_needed * sizeof(float) > have_bytes)
+   requested_samples = (uint64_t)number_frames * dev->channels;
+   have_bytes        = io_data->mBuffers[0].mDataByteSize;
+   if (requested_samples > have_bytes / sizeof(float))
    {
-      frames_needed = have_bytes / sizeof(float);
-      frames_needed -= frames_needed % dev->channels;
+      output_frames = have_bytes / sizeof(float) / dev->channels;
+      samples_needed = output_frames * dev->channels;
       /* Never consume a partial frame or leave its bytes uninitialized. */
-      memset((uint8_t*)outbuf + frames_needed * sizeof(float), 0,
-            have_bytes - frames_needed * sizeof(float));
-      if (!frames_needed && action_flags)
+      memset((uint8_t*)outbuf + samples_needed * sizeof(float), 0,
+            have_bytes - samples_needed * sizeof(float));
+      if (!samples_needed && action_flags)
          *action_flags |= kAudioUnitRenderAction_OutputIsSilence;
       retro_atomic_fetch_add_size(&dev->format_errors, 1);
    }
-   avail         = retro_atomic_load_acquire_size(&dev->filled);
+   else
+      samples_needed = (size_t)requested_samples;
+   if (!samples_needed)
+      return noErr;
 
-   if (avail < frames_needed)
+   avail = retro_atomic_load_acquire_size(&dev->filled);
+
+   if (avail < samples_needed)
    {
-      /* Underrun: what there is, and silence after it.
-       *
-       * The silence flag says the buffer holds nothing but silence,
-       * and a unit is entitled to skip a buffer that says so. Setting
-       * it for a partial underrun therefore threw away the samples
-       * just read into the buffer: a period that should have been
-       * mostly audio became one of silence entirely, every time the
-       * ring ran a little short. It is set only when there was
-       * nothing at all.
-       *
-       * And ored in, not assigned: the flags are the unit's, and it
-       * may have set some of its own on the way in. */
-      /* And whole frames out, for the same reason: a short read that
-       * ends mid-frame leaves the ring's read cursor offset from its
-       * write cursor by a sample, which never comes back. */
-      avail -= avail % dev->channels;
-      if (avail > 0)
-         rb_read(dev, outbuf, avail);
-      memset(outbuf + avail, 0, (frames_needed - avail) * sizeof(float));
+      size_t have = avail / dev->channels;
+      size_t shortfall = output_frames - have;
+
+      /* Consume complete frames and silence the missing tail. Mark the
+       * entire buffer silent only if it contains no queued audio. */
+      avail = have * dev->channels;
+      memset(outbuf + avail, 0, (samples_needed - avail) * sizeof(float));
       if (!avail && action_flags)
          *action_flags |= kAudioUnitRenderAction_OutputIsSilence;
       retro_atomic_fetch_add_size(&dev->underruns, 1);
-      {
-         /* Whole frames both: avail was rounded down above, and
-          * frames_needed is a multiple of the channel count. */
-         size_t shortfall = (frames_needed - avail) / dev->channels;
-         size_t have      = avail / dev->channels;
-         if (shortfall > 0xFFFF)
-            shortfall = 0xFFFF;
-         if (have > 0xFFFF)
-            have = 0xFFFF;
-         if (shortfall > ((unsigned)retro_atomic_load_acquire_int(
-                     &dev->worst_short) >> 16))
-            retro_atomic_store_release_int(&dev->worst_short,
-                  (int)((shortfall << 16) | have));
-      }
+      if (shortfall > 0xFFFF)
+         shortfall = 0xFFFF;
+      if (have > 0xFFFF)
+         have = 0xFFFF;
+      if (shortfall > ((unsigned)retro_atomic_load_acquire_int(
+                  &dev->worst_short) >> 16))
+         retro_atomic_store_release_int(&dev->worst_short,
+               (int)((shortfall << 16) | have));
    }
    else
-      rb_read(dev, outbuf, frames_needed);
+      avail = samples_needed;
 
-   /* What the device took, silence included: an underrun still consumes
-    * a period of device time, and it is device time this measures. */
-   retro_atomic_fetch_add_size(&dev->consumed, frames_needed);
-
-   /* Wake writer if it might be waiting */
-   coreaudio_signal(dev);
+   if (avail)
+   {
+      rb_read(dev, outbuf, avail);
+      coreaudio_signal(dev);
+   }
 
    return noErr;
 }
@@ -919,15 +1328,15 @@ static bool coreaudio_hal_device_string(AudioDeviceID id,
  * when the device is renamed. The UID does neither. A setting saved
  * before this carries a name, which is why the name is still tried;
  * one saved after carries the UID. */
-static void coreaudio_choose_output_device(coreaudio_t *dev, const char* device)
+static bool coreaudio_choose_output_device(coreaudio_t *dev, const char* device)
 {
    UInt32 i, device_count = 0, pass;
    AudioDeviceID *devices;
 
    if (string_is_empty(device))
-      return;
+      return false;
    if (!(devices = coreaudio_hal_devices(&device_count)))
-      return;
+      return false;
 
    for (pass = 0; pass < 3; pass++)
    {
@@ -947,12 +1356,19 @@ static void coreaudio_choose_output_device(coreaudio_t *dev, const char* device)
 
          if (got && string_is_equal(s, device))
          {
-            AudioUnitSetProperty(dev->dev, kAudioOutputUnitProperty_CurrentDevice,
-                  kAudioUnitScope_Global, 0, &devices[i], sizeof(AudioDeviceID));
+            OSStatus status = AudioUnitSetProperty(dev->dev,
+                  kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global,
+                  0, &devices[i], sizeof(AudioDeviceID));
+            free(devices);
+            if (status != noErr)
+            {
+               RARCH_WARN("[CoreAudio] Could not select output device \"%s\"; using the default.\n",
+                     device);
+               return false;
+            }
             RARCH_LOG("[CoreAudio] Output device \"%s\" matched by %s.\n",
                   device, pass == 0 ? "UID" : "name");
-            free(devices);
-            return;
+            return true;
          }
       }
    }
@@ -960,8 +1376,15 @@ static void coreaudio_choose_output_device(coreaudio_t *dev, const char* device)
    RARCH_WARN("[CoreAudio] No output device matches \"%s\"; using the default.\n",
          device);
    free(devices);
+   return false;
 }
 #endif
+
+/* The frontend stores sample rates as nonzero unsigned integers. */
+static bool coreaudio_rate_valid(double rate)
+{
+   return rate >= 1.0 && rate <= UINT_MAX;
+}
 
 /* Query the actual hardware sample rate */
 static unsigned coreaudio_get_hardware_sample_rate(AudioUnit dev)
@@ -974,7 +1397,7 @@ static unsigned coreaudio_get_hardware_sample_rate(AudioUnit dev)
    if (AudioUnitGetProperty(dev, kAudioUnitProperty_StreamFormat,
             kAudioUnitScope_Output, 0, &hw_desc, &size) == noErr)
    {
-      if (hw_desc.mSampleRate > 0)
+      if (size == sizeof(hw_desc) && coreaudio_rate_valid(hw_desc.mSampleRate))
          return (unsigned)hw_desc.mSampleRate;
    }
 #else
@@ -995,7 +1418,8 @@ static unsigned coreaudio_get_hardware_sample_rate(AudioUnit dev)
          prop.mElement  = CA_ELEMENT_MAIN;
          size = sizeof(nominal_rate);
 
-         if (ca_prop_get(device_id, &prop, &size, &nominal_rate, false) == noErr && nominal_rate > 0)
+         if (ca_prop_get(device_id, &prop, &size, &nominal_rate, false) == noErr &&
+               size == sizeof(nominal_rate) && coreaudio_rate_valid(nominal_rate))
             return (unsigned)nominal_rate;
       }
    }
@@ -1004,10 +1428,43 @@ static unsigned coreaudio_get_hardware_sample_rate(AudioUnit dev)
    return 0; /* Failed to determine, caller should use fallback */
 }
 
+static UInt32 coreaudio_max_frames_per_slice(AudioUnit unit)
+{
+   UInt32 frames = 0;
+   UInt32 size = sizeof(frames);
+   if (AudioUnitGetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice,
+            kAudioUnitScope_Global, 0, &frames, &size) != noErr ||
+         size != sizeof(frames))
+      return 0;
+   return frames;
+}
+
+static uint64_t coreaudio_latency_frames(unsigned latency_ms, unsigned rate)
+{
+   if (latency_ms < 8)
+      latency_ms = 8;
+   return (uint64_t)latency_ms * rate / 1000;
+}
+
+/* The frontend can adopt the negotiated rate. The render callback needs
+ * the requested packed, interleaved float representation at every width. */
+static bool coreaudio_pcm_matches(const AudioStreamBasicDescription *got,
+      const AudioStreamBasicDescription *want)
+{
+   return coreaudio_rate_valid(got->mSampleRate) && got->mFormatID == want->mFormatID
+         && got->mFormatFlags == want->mFormatFlags
+         && got->mBitsPerChannel == want->mBitsPerChannel
+         && got->mChannelsPerFrame == want->mChannelsPerFrame
+         && got->mBytesPerFrame == want->mBytesPerFrame
+         && got->mFramesPerPacket == want->mFramesPerPacket
+         && got->mBytesPerPacket == want->mBytesPerPacket;
+}
+
 static void *coreaudio_init(const char *device,
       unsigned rate, unsigned latency,
       unsigned *new_rate)
 {
+   uint64_t buffer_frames;
    size_t buffer_samples;
    UInt32 i_size;
    AudioStreamBasicDescription real_desc;
@@ -1056,16 +1513,42 @@ static void *coreaudio_init(const char *device,
       goto error;
 
 #if !TARGET_OS_IPHONE
-   if (device)
-      coreaudio_choose_output_device(dev, device);
-   /* No device named means this follows the system's default, and a
-    * default that moves while content runs leaves the frontend on
-    * hardware the user has just stopped using. */
-   dev->follows_default = string_is_empty(device);
+   dev->follows_default = !coreaudio_choose_output_device(dev, device);
    coreaudio_listen_default_output(dev, dev->follows_default);
 #endif
 
    dev->dev_alive                = true;
+
+#ifdef CORE_AUDIO_HAS_DIGITAL
+   {
+      unsigned enc_rate = rate == 32000 || rate == 44100 ? rate : 48000;
+      unsigned pcm_channels = dev->channels;
+      uint32_t pcm_layout = dev->layout;
+      dev->reinit_request = &audio_state_get_ptr()->reinit_request;
+      if (ca_digital_open(dev, enc_rate, latency))
+      {
+         retro_atomic_size_init(&dev->filled, 0);
+         retro_atomic_size_init(&dev->consumed, 0);
+         retro_atomic_size_init(&dev->underruns, 0);
+         retro_atomic_size_init(&dev->format_errors, 0);
+         retro_atomic_int_init(&dev->ct_ppm, AUDIO_CLOCK_PPM_NONE);
+         retro_atomic_int_init(&dev->ct_scalar_ppm, AUDIO_CLOCK_PPM_NONE);
+         if (AudioDeviceStart(dev->device_id, dev->digital.proc) == noErr)
+         {
+            dev->unit_running = dev->want_running = true;
+            dev->output_rate = *new_rate = dev->digital.rate;
+            RARCH_LOG("[CoreAudio] AC-3 over IEC 61937: %u channels, %u Hz.\n",
+                  dev->channels, *new_rate);
+            return dev;
+         }
+         ca_digital_close(dev);
+         free(dev->buffer);
+         dev->buffer = NULL;
+         dev->channels = pcm_channels;
+         dev->layout = pcm_layout;
+      }
+   }
+#endif
 
    /* Query actual hardware sample rate to avoid double resampling */
    {
@@ -1092,49 +1575,38 @@ static void *coreaudio_init(const char *device,
    if (!is_little_endian())
       stream_desc.mFormatFlags  |= kAudioFormatFlagIsBigEndian;
 
-   /* Interleaved float stereo on the input bus; the unit mixes or
-    * downmixes to whatever the hardware has. RemoteIO has been seen to
-    * refuse the first set and take the second, so one retry. */
-   if (     AudioUnitSetProperty(dev->dev, kAudioUnitProperty_StreamFormat,
-            kAudioUnitScope_Input, 0, &stream_desc, sizeof(stream_desc)) != noErr
-         && AudioUnitSetProperty(dev->dev, kAudioUnitProperty_StreamFormat,
-            kAudioUnitScope_Input, 0, &stream_desc, sizeof(stream_desc)) != noErr)
-      goto error;
-
-   /* Check returned audio format. */
-   i_size = sizeof(real_desc);
-   if (AudioUnitGetProperty(dev->dev, kAudioUnitProperty_StreamFormat,
-            kAudioUnitScope_Input, 0, &real_desc, &i_size) != noErr)
-      goto error;
-
-   if (real_desc.mChannelsPerFrame != stream_desc.mChannelsPerFrame)
+   /* RemoteIO may accept the requested format on a second attempt.
+    * A rejected multichannel set and a mismatched readback both
+    * require renegotiating the client stream as stereo. */
+   for (;;)
    {
-      if (dev->channels > 2)
+      OSStatus status = AudioUnitSetProperty(dev->dev, kAudioUnitProperty_StreamFormat,
+            kAudioUnitScope_Input, 0, &stream_desc, sizeof(stream_desc));
+      if (status != noErr)
+         status = AudioUnitSetProperty(dev->dev, kAudioUnitProperty_StreamFormat,
+               kAudioUnitScope_Input, 0, &stream_desc, sizeof(stream_desc));
+      if (status == noErr)
       {
-         RARCH_WARN("[CoreAudio] The output unit would not take a %u-channel stream (layout 0x%03x); opening stereo.\n",
-               dev->channels, dev->layout);
-         dev->layout   = AUDIO_LAYOUT_STEREO;
-         dev->channels = 2;
-         stream_desc.mChannelsPerFrame = 2;
-         stream_desc.mBytesPerPacket   = 2 * sizeof(float);
-         stream_desc.mBytesPerFrame    = 2 * sizeof(float);
-         if (AudioUnitSetProperty(dev->dev, kAudioUnitProperty_StreamFormat,
-                  kAudioUnitScope_Input, 0, &stream_desc, sizeof(stream_desc)) != noErr)
-            goto error;
          i_size = sizeof(real_desc);
          if (AudioUnitGetProperty(dev->dev, kAudioUnitProperty_StreamFormat,
-                  kAudioUnitScope_Input, 0, &real_desc, &i_size) != noErr)
+                  kAudioUnitScope_Input, 0, &real_desc, &i_size) != noErr ||
+               i_size != sizeof(real_desc))
             goto error;
+         if (coreaudio_pcm_matches(&real_desc, &stream_desc))
+            break;
       }
-      if (real_desc.mChannelsPerFrame != stream_desc.mChannelsPerFrame)
+      if (dev->channels <= 2)
          goto error;
+
+      RARCH_WARN("[CoreAudio] The output unit would not take a %u-channel stream (layout 0x%03x); opening stereo.\n",
+            dev->channels, dev->layout);
+      dev->layout   = AUDIO_LAYOUT_STEREO;
+      dev->channels = 2;
+      stream_desc.mChannelsPerFrame = 2;
+      stream_desc.mBytesPerPacket   = 2 * sizeof(float);
+      stream_desc.mBytesPerFrame    = 2 * sizeof(float);
    }
-   if (real_desc.mBitsPerChannel != stream_desc.mBitsPerChannel)
-      goto error;
-   if (real_desc.mFormatFlags != stream_desc.mFormatFlags)
-      goto error;
-   if (real_desc.mFormatID != stream_desc.mFormatID)
-      goto error;
+
 
    RARCH_LOG("[CoreAudio] Using output sample rate of %.1f Hz.\n",
          (float)real_desc.mSampleRate);
@@ -1178,9 +1650,7 @@ static void *coreaudio_init(const char *device,
          kAudioUnitScope_Input, 0, &cb, sizeof(cb)) != noErr)
       goto error;
 
-   /* Enforce minimum latency to prevent buffer issues */
-   if (latency < 8)
-      latency = 8;
+   buffer_frames = coreaudio_latency_frames(latency, *new_rate);
 
 #if !TARGET_OS_IPHONE
    /* The HAL's IO buffer: how much the render callback is asked for at
@@ -1198,7 +1668,8 @@ static void *coreaudio_init(const char *device,
     * either way, so what was actually taken is read back and logged
     * rather than assumed. */
    {
-      UInt32 period    = (UInt32)((latency * (*new_rate)) / 1000 / 4);
+      UInt32 period    = buffer_frames / 4 > UINT32_MAX
+            ? UINT32_MAX : (UInt32)(buffer_frames / 4);
       UInt32 wanted    = period;
       UInt32 got       = 0;
       UInt32 size      = sizeof(got);
@@ -1291,12 +1762,8 @@ static void *coreaudio_init(const char *device,
       }
       if (!dev->max_pull_frames)
       {
-         UInt32 slice = 0;
-         UInt32 ssize = sizeof(slice);
-         if (     AudioUnitGetProperty(dev->dev,
-                  kAudioUnitProperty_MaximumFramesPerSlice,
-                  kAudioUnitScope_Global, 0, &slice, &ssize) == noErr
-               && slice)
+         UInt32 slice = coreaudio_max_frames_per_slice(dev->dev);
+         if (slice)
             dev->max_pull_frames = (size_t)slice;
          RARCH_WARN("[CoreAudio] Neither the unit nor the device would say what buffer size it settled on; sizing the ring against the unit's %u-frame slice ceiling.\n",
                (unsigned)dev->max_pull_frames);
@@ -1316,9 +1783,6 @@ static void *coreaudio_init(const char *device,
 
    if (AudioUnitInitialize(dev->dev) != noErr)
       goto error;
-
-   /* Calculate buffer size in samples (stereo) */
-   buffer_samples   = (latency * (*new_rate)) / 1000;
 
 #if !TARGET_OS_IPHONE
    /* Never fewer than four of the device's periods. The latency
@@ -1341,29 +1805,28 @@ static void *coreaudio_init(const char *device,
     * whose largest pull is bigger than its period it is the wrong
     * multiple of the wrong number. */
    {
-      size_t floor_frames = dev->period_frames * 4;
-      if (dev->max_pull_frames * 2 > floor_frames)
-         floor_frames = dev->max_pull_frames * 2;
-      if (floor_frames && buffer_samples < floor_frames)
+      uint64_t floor_frames = (uint64_t)dev->period_frames * 4;
+      if ((uint64_t)dev->max_pull_frames * 2 > floor_frames)
+         floor_frames = (uint64_t)dev->max_pull_frames * 2;
+      if (buffer_frames < floor_frames)
       {
-         RARCH_LOG("[CoreAudio] A %u-frame period and pulls of up to %u need a larger buffer than the %u ms setting gives; using %u frames.\n",
+         RARCH_LOG("[CoreAudio] A %u-frame period and pulls of up to %u need a larger buffer than the %u ms setting gives; using %llu frames.\n",
                (unsigned)dev->period_frames, (unsigned)dev->max_pull_frames,
-               latency, (unsigned)floor_frames);
-         buffer_samples = floor_frames;
+               latency, (unsigned long long)floor_frames);
+         buffer_frames = floor_frames;
       }
    }
 #endif
 
-   buffer_samples  *= dev->channels;
+   if (!dev->channels || buffer_frames > SIZE_MAX / sizeof(float) / dev->channels)
+      goto error;
+   buffer_samples = (size_t)buffer_frames * dev->channels;
 
-   /* Round up to next power of 2 for fast modulo via masking; the ring
-    * holds the setting, not the container. */
-   dev->capacity = 1;
-   while (dev->capacity < buffer_samples)
-      dev->capacity <<= 1;
+   /* End the ring on a frame boundary so every writable frame can be
+    * lent, including the final frame before the cursor wraps. */
    dev->usable = buffer_samples;
-
-   dev->buffer = (float *)calloc(dev->capacity, sizeof(float));
+   /* Only published samples are read. The callback supplies underrun silence. */
+   dev->buffer = (float *)malloc((buffer_samples ? buffer_samples : 1) * sizeof(float));
    if (!dev->buffer)
       goto error;
 
@@ -1509,11 +1972,19 @@ static void coreaudio_run(coreaudio_t *dev, bool force)
 {
    if (!dev->want_running || dev->unit_running || dev->is_paused)
       return;
-   if (     !force
-         && retro_atomic_load_acquire_size(&dev->filled)
-               < dev->period_pull * dev->channels
-         && rb_write_avail(dev))
+   if (!force)
+   {
+      size_t filled = retro_atomic_load_acquire_size(&dev->filled);
+      if (filled < dev->usable && filled < dev->period_pull * dev->channels)
+         return;
+   }
+#ifdef CORE_AUDIO_HAS_DIGITAL
+   if (dev->digital.proc)
+   {
+      dev->unit_running = AudioDeviceStart(dev->device_id, dev->digital.proc) == noErr;
       return;
+   }
+#endif
    if (AudioOutputUnitStart(dev->dev) == noErr)
       dev->unit_running = true;
 }
@@ -1525,6 +1996,10 @@ static bool coreaudio_unit_stalled(coreaudio_t *dev)
 {
    UInt32 running = 0;
    UInt32 size    = sizeof(running);
+#ifdef CORE_AUDIO_HAS_DIGITAL
+   if (dev->digital.proc)
+      return !dev->unit_running;
+#endif
    if (!dev->unit_running)
       return false;
    return AudioUnitGetProperty(dev->dev,
@@ -1538,59 +2013,60 @@ static ssize_t coreaudio_write(void *data, const void *buf_, size_t len)
    const float *buf   = (const float *)buf_;
    size_t samples     = len / sizeof(float);
    size_t written     = 0;
+   bool waited        = false;
    /* Bound consecutive waits without progress. */
    int laps           = 8;
 
+   /* Available space and published transfers are whole frames. Drop a
+    * trailing fragment before deciding whether more room is needed. */
+   samples -= samples % dev->channels;
    while (!dev->is_paused && samples > 0)
    {
       size_t avail    = rb_write_avail(dev);
       size_t to_write = (avail < samples) ? avail : samples;
 
-      /* Whole frames only. The ring is counted in samples and the
-       * free space in it is whatever the callback happened to leave,
-       * so without this a write can end half way through a frame -
-       * and from then on every frame in the ring straddles two of the
-       * source's, with left in right's place for the rest of the
-       * session. On correlated stereo that also cancels, which is
-       * heard as a buzz over something much quieter than it should
-       * be.
-       *
-       * This was here to be found for as long as the write path
-       * existed; what uncovered it was the int16 fast path being
-       * switched off, which moved every core onto this function
-       * instead of only the float ones. */
-      to_write -= to_write % dev->channels;
-
       if (to_write > 0)
       {
-         rb_write(dev, buf, to_write);
+#ifdef CORE_AUDIO_HAS_DIGITAL
+         if (dev->digital.encoder)
+         {
+            size_t span = 1536 * dev->channels - dev->digital.partial;
+            if (to_write > span)
+               to_write = span;
+            if (!ca_digital_commit(dev, buf, to_write))
+               return written ? (ssize_t)(written * sizeof(float)) : -1;
+         }
+         else
+#endif
+            rb_write(dev, buf, to_write);
          buf     += to_write;
          written += to_write;
          samples -= to_write;
          laps     = 8;
       }
 
-      /* Whatever went in may be enough to start on. */
-      coreaudio_run(dev, false);
-
-      if (dev->nonblock)
-         break;
-
-      if (samples > 0)
+#ifdef CORE_AUDIO_HAS_DIGITAL
+      /* A commit stops at a burst boundary. Let the next iteration
+       * sample queue space once before deciding whether to wait. */
+      if (dev->digital.encoder && to_write && samples)
+         continue;
+#endif
+      if (!samples || dev->nonblock)
       {
-         /* If the audio unit has stopped (e.g. audio session interrupted
-          * by a phone call), bail out - the callback will never drain.
-          * There is more to write than fits, so start now whether a
-          * period has accumulated or not: nothing else will drain it. */
-         coreaudio_run(dev, true);
-         if (coreaudio_unit_stalled(dev))
-            break;
-         if (--laps < 0)
-            break;
-         /* Brief timeout as safety net for the race where the unit
-          * stops during the wait; we'll re-check on the next iteration. */
-         coreaudio_wait(dev, dev->channels, 100);
+         coreaudio_run(dev, false);
+         break;
       }
+
+      /* Only a running unit can make space for the remaining frames. */
+      coreaudio_run(dev, true);
+      /* After the first wait, a successful write means the render
+       * callback freed space. Check the unit only if progress stalls. */
+      if ((!waited || !to_write) && coreaudio_unit_stalled(dev))
+         break;
+      if (--laps < 0)
+         break;
+      coreaudio_wait(dev, dev->channels, 100);
+      waited = true;
    }
 
    return written * sizeof(float);
@@ -1623,7 +2099,12 @@ static bool coreaudio_stop(void *data)
          dev->is_paused = true;
          return true;
       }
-      dev->is_paused = (AudioOutputUnitStop(dev->dev) == noErr) ? true : false;
+#ifdef CORE_AUDIO_HAS_DIGITAL
+      if (dev->digital.proc)
+         dev->is_paused = AudioDeviceStop(dev->device_id, dev->digital.proc) == noErr;
+      else
+#endif
+         dev->is_paused = (AudioOutputUnitStop(dev->dev) == noErr) ? true : false;
       if (dev->is_paused)
       {
          dev->unit_running = false;
@@ -1700,6 +2181,7 @@ static size_t coreaudio_wait_writable(void *data, size_t len)
 {
    coreaudio_t *dev = (coreaudio_t*)data;
    size_t want      = len / sizeof(float) + (len % sizeof(float) != 0);
+   size_t previous_avail = SIZE_MAX;
    int    laps      = 8;
 
    if (!dev || !dev->channels)
@@ -1712,6 +2194,12 @@ static size_t coreaudio_wait_writable(void *data, size_t len)
     * Above that there is no wait that could end in a yes, so the
     * ceiling is the ring rather than half of it, and the free space
     * returned says what was really there. */
+#ifdef CORE_AUDIO_HAS_DIGITAL
+   /* Only the producer can complete a partial AC-3 block. Waiting for
+    * its space as well would stall both sides of an empty burst queue. */
+   if (dev->digital.encoder && want > dev->usable - dev->digital.partial)
+      want = dev->usable - dev->digital.partial;
+#endif
    if (want > dev->usable)
       want = dev->usable;
 
@@ -1727,10 +2215,13 @@ static size_t coreaudio_wait_writable(void *data, size_t len)
       /* About to sleep on room that only the device can make, so it has
        * to be running by now whatever the ring holds. */
       coreaudio_run(dev, true);
-      if (coreaudio_unit_stalled(dev))
+      /* A larger free span means the callback drained the FIFO.
+       * Query the unit on entry or when a wait makes no progress. */
+      if (avail > previous_avail)
+         laps = 8;
+      else if (coreaudio_unit_stalled(dev))
          break;
-      /* Each wait is bounded; this bounds the loop, for a unit that
-       * reports running but never renders. */
+      previous_avail = avail;
       if (--laps < 0)
          break;
       coreaudio_wait(dev, want, 100);
@@ -1791,10 +2282,7 @@ static void coreaudio_device_list_free(void *data, void *array_list_data)
  * WASAPI pump and the ASIO callback do it, and unlike ALSA, which has a
  * queue to subtract. Silence during an underrun counts: the period
  * elapsed whether or not there was audio for it, and this measures
- * elapsed device time rather than delivered audio.
- *
- * The ring is counted in samples, so the interleaved stereo the output
- * bus is fixed to makes a frame two of them. */
+ * elapsed device time rather than delivered audio. */
 /* The device clock, for the statistics overlay. What the HAL reports
  * itself where it does, since it is computed by something with better
  * information than this fit has; the fit otherwise. */
@@ -1854,7 +2342,7 @@ static size_t coreaudio_frames_consumed(void *data)
    }
 #endif
 
-   return retro_atomic_load_acquire_size(&dev->consumed) / dev->channels;
+   return retro_atomic_load_acquire_size(&dev->consumed);
 }
 
 /* What this driver counted for itself: the frames each render
@@ -1867,7 +2355,7 @@ static size_t coreaudio_frames_consumed_fallback(void *data)
    coreaudio_t *dev = (coreaudio_t*)data;
    if (!dev)
       return 0;
-   return retro_atomic_load_acquire_size(&dev->consumed) / dev->channels;
+   return retro_atomic_load_acquire_size(&dev->consumed);
 }
 
 /* The lend pair: the ring the render callback drains, handed out to
@@ -1876,19 +2364,41 @@ static size_t coreaudio_frames_consumed_fallback(void *data)
 static size_t coreaudio_write_begin(void *data, size_t len, void **region)
 {
    coreaudio_t *dev = (coreaudio_t*)data;
-   size_t span;
+   size_t span, room;
    *region = NULL;
    if (!dev || dev->is_paused || !dev->channels)
       return 0;
-   span = dev->capacity - dev->write_ptr;
-   if (span > rb_write_avail(dev))
-      span = rb_write_avail(dev);
+#ifdef CORE_AUDIO_HAS_DIGITAL
+   if (dev->digital.encoder)
+      span = 1536 * dev->channels - dev->digital.partial;
+   else
+#endif
+      span = dev->usable - dev->write_ptr;
+   room = rb_write_avail(dev);
+   /* A full queue can survive stop/start. With no span to commit, the
+    * nonblocking lend path must restart the device here to make room. */
+   if (!room)
+   {
+      coreaudio_run(dev, false);
+      return 0;
+   }
+   if (span > room)
+      span = room;
+   /* Both FIFO limits end on frame boundaries. Only a shorter caller
+    * request can leave the lend ending partway through a frame. */
    if (span > len / sizeof(float))
+   {
       span = len / sizeof(float);
-   span -= span % dev->channels;
+      span -= span % dev->channels;
+   }
    if (!span)
       return 0;
-   *region = dev->buffer + dev->write_ptr;
+#ifdef CORE_AUDIO_HAS_DIGITAL
+   if (dev->digital.encoder)
+      *region = dev->buffer + dev->digital.partial;
+   else
+#endif
+      *region = dev->buffer + dev->write_ptr;
    return span * sizeof(float);
 }
 
@@ -1896,13 +2406,24 @@ static ssize_t coreaudio_write_end(void *data, size_t len)
 {
    coreaudio_t *dev = (coreaudio_t*)data;
    size_t samples   = len / sizeof(float);
-   samples         -= samples % dev->channels;
-   if (samples)
+   if (samples < dev->channels)
+      return 0;
+   samples -= samples % dev->channels;
+#ifdef CORE_AUDIO_HAS_DIGITAL
+   if (dev->digital.encoder)
    {
-      dev->write_ptr = (dev->write_ptr + samples) & (dev->capacity - 1);
-      retro_atomic_fetch_add_size(&dev->filled, samples);
-      coreaudio_run(dev, false);
+      if (samples > 1536 * dev->channels - dev->digital.partial ||
+            samples > rb_write_avail(dev) ||
+            !ca_digital_commit(dev, dev->buffer + dev->digital.partial, samples))
+         return -1;
    }
+   else
+#endif
+   {
+      dev->write_ptr = rb_advance(dev->write_ptr, samples, dev->usable);
+      retro_atomic_fetch_add_size(&dev->filled, samples);
+   }
+   coreaudio_run(dev, false);
    return (ssize_t)(samples * sizeof(float));
 }
 
@@ -1929,7 +2450,10 @@ audio_driver_t audio_coreaudio = {
    coreaudio_device_clock_ppm,
    NULL, /* thread_grant */
    coreaudio_write_begin,
-   coreaudio_write_end
+   coreaudio_write_end,
+   NULL, /* presentation_position */
+   NULL, /* set_pass_bytes */
+   true  /* lend_complete */
 };
 
 
@@ -1964,40 +2488,35 @@ static OSStatus coreaudio_output_default_listener_old(UInt32 selector, void *dat
    return noErr;
 }
 
-static void coreaudio_listen_default_output(coreaudio_t *dev, bool on)
+static void coreaudio_set_default_listener(UInt32 selector, bool on, bool *listening,
+      ca_obj_listener_t listener, ca_hw_listener_t legacy_listener, void *data)
 {
    ca_addr_t prop;
-   if (!dev || on == dev->listening_default)
+   OSStatus status;
+   if (on == *listening)
       return;
    ca_prop_resolve();
-   prop.mSelector = kAudioHardwarePropertyDefaultOutputDevice;
+   prop.mSelector = selector;
    prop.mScope    = CA_SCOPE_GLOBAL;
    prop.mElement  = CA_ELEMENT_MAIN;
-
    if (ca_prop.obj_addlis && ca_prop.obj_remlis)
-   {
-      if (on)
-         ca_prop.obj_addlis(CA_SYSTEM_OBJECT, &prop,
-               coreaudio_output_default_listener, dev);
-      else
-         ca_prop.obj_remlis(CA_SYSTEM_OBJECT, &prop,
-               coreaudio_output_default_listener, dev);
-   }
-   else if (on)
-   {
-      if (!ca_prop.hw_addlis)
-         return;
-      ca_prop.hw_addlis(prop.mSelector,
-            coreaudio_output_default_listener_old, dev);
-   }
+      status = on ? ca_prop.obj_addlis(CA_SYSTEM_OBJECT, &prop, listener, data)
+                  : ca_prop.obj_remlis(CA_SYSTEM_OBJECT, &prop, listener, data);
+   else if (ca_prop.hw_addlis && ca_prop.hw_remlis)
+      status = on ? ca_prop.hw_addlis(selector, legacy_listener, data)
+                  : ca_prop.hw_remlis(selector, legacy_listener);
    else
-   {
-      if (!ca_prop.hw_remlis)
-         return;
-      ca_prop.hw_remlis(prop.mSelector,
+      return;
+   if (status == noErr)
+      *listening = on;
+}
+
+static void coreaudio_listen_default_output(coreaudio_t *dev, bool on)
+{
+   if (dev)
+      coreaudio_set_default_listener(kAudioHardwarePropertyDefaultOutputDevice, on,
+            &dev->listening_default, coreaudio_output_default_listener,
             coreaudio_output_default_listener_old, dev);
-   }
-   dev->listening_default = on;
 }
 #endif /* !TARGET_OS_IPHONE */
 
@@ -2017,6 +2536,7 @@ static void coreaudio_listen_default_output(coreaudio_t *dev, bool on)
  * The reader blocks on the condition the callback signals, timed, in
  * blocking mode.
  * ===================================================================== */
+#include <pthread.h>
 #include <retro_spsc.h>
 #include <rthreads/rthreads.h>
 #include <rthreads/retro_eventcount.h>
@@ -2040,26 +2560,29 @@ typedef struct coreaudio_mic
     * producer never fills past it. */
    retro_spsc_t ring;
    size_t ring_size;
+   size_t cached_room; /* Producer-only lower bound on logical free bytes. */
    bool ring_init;
    /* The reader's park, notified by the capture callback after each
-    * slice it writes (and on the ones it cannot: a full ring still
-    * moves the epoch, so a parked reader re-checks). An eventcount,
+    * slice it publishes. An eventcount,
     * as in sdl2_audio's mic: the callback's notify is an atomic bump
     * and a load with no reader parked - no lock ever on the capture
     * thread - and the reader's timed waits re-check the ring inside
     * the prepare/commit window, so a slice landing between the check
     * and the park costs nothing rather than one timeout. */
    retro_eventcount_t park;
+   pthread_mutex_t control_lock;
+   bool capture_requested;
    AudioStreamBasicDescription format;
    retro_atomic_int_t running;
    retro_atomic_int_t initialized;
    void *cb_buf;
-   size_t cb_buf_size;
+   UInt32 max_frames_per_slice;
    unsigned sample_rate;
    bool use_float;
 #if !TARGET_OS_IPHONE
    AudioDeviceID device;
    bool follow_default;
+   bool listening_default;
    retro_atomic_int_t device_changed;
 #endif
 } coreaudio_mic_t;
@@ -2085,6 +2608,8 @@ static void coreaudio_mic_set_format(coreaudio_mic_t *mic, bool use_float)
    f->mFormatFlags      = use_float
       ? (kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked)
       : (kLinearPCMFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked);
+   if (!is_little_endian())
+      f->mFormatFlags |= kAudioFormatFlagIsBigEndian;
    f->mFramesPerPacket  = 1;
    f->mChannelsPerFrame = 1; /* mono */
    f->mBitsPerChannel   = use_float ? 32 : 16;
@@ -2094,15 +2619,18 @@ static void coreaudio_mic_set_format(coreaudio_mic_t *mic, bool use_float)
 }
 
 /* The input callback, on the real-time thread. */
-/* Discard whatever is buffered, from the consumer side: skipping
- * read_avail() bytes is safe against a live producer, unlike
- * retro_spsc_clear(), which requires both sides quiesced.  Every
- * caller has stopped the unit first anyway; this just does not
- * depend on AudioOutputUnitStop() having joined the IO thread. */
+/* Skip clamps the discard to published bytes. An in-flight render's
+ * unpublished reservation stays valid. */
 static void coreaudio_mic_drain(coreaudio_mic_t *mic)
 {
    if (mic && mic->ring_init)
-      retro_spsc_skip(&mic->ring, retro_spsc_read_avail(&mic->ring));
+      retro_spsc_skip(&mic->ring, mic->ring.capacity);
+}
+
+/* Capture uses packed mono int16 or float, so a frame is 2 or 4 bytes. */
+static INLINE size_t coreaudio_mic_whole_bytes(const coreaudio_mic_t *mic, size_t bytes)
+{
+   return bytes & ~((size_t)mic->format.mBytesPerFrame - 1);
 }
 
 static OSStatus coreaudio_mic_input_cb(void *ref,
@@ -2111,7 +2639,8 @@ static OSStatus coreaudio_mic_input_cb(void *ref,
 {
    coreaudio_mic_t *mic = (coreaudio_mic_t*)ref;
    AudioBufferList list;
-   size_t bytes;
+   size_t bytes, got = 0;
+   void *span = NULL;
 
    (void)bus;
    (void)io_data;
@@ -2119,34 +2648,70 @@ static OSStatus coreaudio_mic_input_cb(void *ref,
    if (!mic || !retro_atomic_load_acquire_int(&mic->running))
       return noErr;
 
+   if (!frames)
+      return noErr;
+   /* A replacement input can request a larger slice than at open.
+    * Only the FIFO can supply storage for it. */
+   if (frames > mic->max_frames_per_slice &&
+         (uint64_t)frames * mic->format.mBytesPerFrame > UINT32_MAX)
+      return noErr;
    bytes = (size_t)frames * mic->format.mBytesPerFrame;
-   /* A slice larger than the buffer sized from MaximumFramesPerSlice
-    * is dropped rather than allocated for on this thread. */
-   if (!bytes || bytes > mic->cb_buf_size)
+
+   /* The entire render must fit in free storage. Only the prefix
+    * published below counts toward the configured latency limit. */
+   retro_spsc_write_reserve(&mic->ring, &span, bytes);
+   if (!span && frames > mic->max_frames_per_slice)
       return noErr;
 
    list.mNumberBuffers              = 1;
    list.mBuffers[0].mNumberChannels = mic->format.mChannelsPerFrame;
    list.mBuffers[0].mDataByteSize   = (UInt32)bytes;
-   list.mBuffers[0].mData           = mic->cb_buf;
+   list.mBuffers[0].mData           = span ? span : mic->cb_buf;
 
    if (AudioUnitRender(mic->unit, flags, ts, 1, frames, &list) == noErr
          && list.mBuffers[0].mData && list.mBuffers[0].mDataByteSize)
    {
-      size_t got = list.mBuffers[0].mDataByteSize;
-      size_t room, excess;
+      void *offered = span ? span : mic->cb_buf;
+      if (list.mBuffers[0].mData != offered)
+      {
+         /* A returned subspan can hold only the bytes after its offset,
+          * even if the unit leaves the original byte count in the list. */
+         uintptr_t offset = (uintptr_t)list.mBuffers[0].mData - (uintptr_t)offered;
+         if (offset < bytes)
+            bytes -= offset;
+      }
+      got = list.mBuffers[0].mDataByteSize;
       if (got > bytes)
          got = bytes;
-      /* Lock-free: the ring is SPSC and this thread is its only
-       * producer.  Room is measured against ring_size, not the
-       * rounded-up physical capacity. */
-      room   = retro_spsc_write_avail(&mic->ring);
-      excess = mic->ring.capacity - mic->ring_size;
-      room          = room > excess ? room - excess : 0;
-      if (room >= got)
-         retro_spsc_write(&mic->ring, list.mBuffers[0].mData, got);
-      retro_eventcount_notify(&mic->park);
+      got = coreaudio_mic_whole_bytes(mic, got);
+      if (mic->ring.capacity != mic->ring_size)
+      {
+         if (mic->cached_room < got)
+         {
+            size_t room   = retro_spsc_write_avail(&mic->ring);
+            size_t excess = mic->ring.capacity - mic->ring_size;
+            mic->cached_room = room > excess ? room - excess : 0;
+         }
+         if (got > mic->cached_room)
+            got = mic->cached_room;
+         mic->cached_room -= got;
+      }
    }
+
+   if (span)
+   {
+      /* The unit may return a different data pointer. The reservation
+       * still covers the accepted prefix, so publish it directly. */
+      if (got && list.mBuffers[0].mData != span)
+         memmove(span, list.mBuffers[0].mData, got);
+      retro_spsc_write_end(&mic->ring, got);
+   }
+   else if (got)
+      /* Both cursors and the physical capacity are frame aligned, so
+       * even a short FIFO write accepts only complete samples. */
+      got = retro_spsc_write(&mic->ring, list.mBuffers[0].mData, got);
+   if (got)
+      retro_eventcount_notify(&mic->park);
    /* Always noErr: an error return can stop the callbacks for good. */
    return noErr;
 }
@@ -2202,33 +2767,39 @@ static AudioDeviceID coreaudio_mic_default_device(void)
  * tries the UID first and the name second. */
 static AudioDeviceID coreaudio_mic_find_device(const char *uid_or_name)
 {
-   UInt32 i, count = 0, pass;
+   UInt32 i, count = 0, inputs = 0;
    AudioDeviceID found = CA_OBJECT_UNKNOWN;
    AudioDeviceID *devices;
+   char value[256];
 
    if (string_is_empty(uid_or_name) || string_is_equal(uid_or_name, "default"))
       return CA_OBJECT_UNKNOWN;
    if (!(devices = coreaudio_hal_devices(&count)))
       return CA_OBJECT_UNKNOWN;
 
-   for (pass = 0; pass < 2 && found == CA_OBJECT_UNKNOWN; pass++)
+   for (i = 0; i < count; i++)
    {
-      for (i = 0; i < count; i++)
+      AudioDeviceID id = devices[i];
+      if (!coreaudio_mic_device_has_input(id))
+         continue;
+      if (coreaudio_mic_device_string(id, kAudioDevicePropertyDeviceUID,
+               value, sizeof(value)) && string_is_equal(value, uid_or_name))
       {
-         char s[256];
-         if (!coreaudio_mic_device_has_input(devices[i]))
-            continue;
-         if (     coreaudio_mic_device_string(devices[i],
-                  pass == 0 ? kAudioDevicePropertyDeviceUID
-                            : kAudioDevicePropertyDeviceNameCFString,
-                  s, sizeof(s))
-               && string_is_equal(s, uid_or_name))
+         found = id;
+         break;
+      }
+      /* Reuse the list for the name fallback; input capability was
+       * already checked while looking up UIDs. */
+      devices[inputs++] = id;
+   }
+   if (found == CA_OBJECT_UNKNOWN)
+      for (i = 0; i < inputs; i++)
+         if (coreaudio_mic_device_string(devices[i], kAudioDevicePropertyDeviceNameCFString,
+                  value, sizeof(value)) && string_is_equal(value, uid_or_name))
          {
             found = devices[i];
             break;
          }
-      }
-   }
 
    free(devices);
    if (found == CA_OBJECT_UNKNOWN)
@@ -2266,32 +2837,9 @@ static OSStatus coreaudio_mic_default_listener_old(UInt32 selector, void *data)
 
 static void coreaudio_mic_listen_default(coreaudio_mic_t *mic, bool on)
 {
-   ca_addr_t prop;
-   ca_prop_resolve();
-   prop.mSelector = kAudioHardwarePropertyDefaultInputDevice;
-   prop.mScope    = CA_SCOPE_GLOBAL;
-   prop.mElement  = CA_ELEMENT_MAIN;
-
-   if (ca_prop.obj_addlis && ca_prop.obj_remlis)
-   {
-      if (on)
-         ca_prop.obj_addlis(CA_SYSTEM_OBJECT, &prop,
-               coreaudio_mic_default_listener, mic);
-      else
-         ca_prop.obj_remlis(CA_SYSTEM_OBJECT, &prop,
-               coreaudio_mic_default_listener, mic);
-      return;
-   }
-
-   if (on)
-   {
-      if (ca_prop.hw_addlis)
-         ca_prop.hw_addlis(prop.mSelector,
-               coreaudio_mic_default_listener_old, mic);
-   }
-   else if (ca_prop.hw_remlis)
-      ca_prop.hw_remlis(prop.mSelector,
-            coreaudio_mic_default_listener_old, mic);
+   coreaudio_set_default_listener(kAudioHardwarePropertyDefaultInputDevice, on,
+         &mic->listening_default, coreaudio_mic_default_listener,
+         coreaudio_mic_default_listener_old, mic);
 }
 
 /* Move a mic that follows the default onto the new default, keeping
@@ -2299,15 +2847,15 @@ static void coreaudio_mic_listen_default(coreaudio_mic_t *mic, bool on)
  * the unit's own converter covers any difference to the new hardware. */
 static void coreaudio_mic_reconnect(coreaudio_mic_t *mic)
 {
-   AudioDeviceID dev = coreaudio_mic_default_device();
-   bool was_running;
-
-   if (dev == CA_OBJECT_UNKNOWN || dev == mic->device)
+   AudioDeviceID dev;
+   dev = coreaudio_mic_default_device();
+   if (dev == CA_OBJECT_UNKNOWN || (dev == mic->device &&
+         retro_atomic_load_acquire_int(&mic->initialized) &&
+         (!mic->capture_requested || retro_atomic_load_acquire_int(&mic->running))))
       return;
    RARCH_LOG("[CoreAudio] Default input device changed; reconnecting.\n");
 
-   was_running = retro_atomic_load_acquire_int(&mic->running) != 0;
-   if (was_running)
+   if (retro_atomic_load_acquire_int(&mic->running))
       AudioOutputUnitStop(mic->unit);
    retro_atomic_store_release_int(&mic->running, 0);
    if (retro_atomic_load_acquire_int(&mic->initialized))
@@ -2316,20 +2864,31 @@ static void coreaudio_mic_reconnect(coreaudio_mic_t *mic)
       retro_atomic_store_release_int(&mic->initialized, 0);
    }
 
-   mic->device = dev;
+   /* Old input is obsolete even if configuring the new device fails. */
+   coreaudio_mic_drain(mic);
    if (AudioUnitSetProperty(mic->unit, kAudioOutputUnitProperty_CurrentDevice,
             kAudioUnitScope_Global, 0, &dev, sizeof(dev)) != noErr)
       return;
-   AudioUnitSetProperty(mic->unit, kAudioUnitProperty_StreamFormat,
-         kAudioUnitScope_Output, 1, &mic->format, sizeof(mic->format));
+   if (AudioUnitSetProperty(mic->unit, kAudioUnitProperty_StreamFormat,
+            kAudioUnitScope_Output, 1, &mic->format, sizeof(mic->format)) != noErr)
+      return;
    if (AudioUnitInitialize(mic->unit) != noErr)
       return;
+   mic->device = dev;
    retro_atomic_store_release_int(&mic->initialized, 1);
 
-   coreaudio_mic_drain(mic);
-
-   if (was_running && AudioOutputUnitStart(mic->unit) == noErr)
+   if (mic->capture_requested && AudioOutputUnitStart(mic->unit) == noErr)
       retro_atomic_store_release_int(&mic->running, 1);
+}
+
+static void coreaudio_mic_reconnect_if_changed(coreaudio_mic_t *mic)
+{
+   if (!retro_atomic_load_acquire_int(&mic->device_changed))
+      return;
+   pthread_mutex_lock(&mic->control_lock);
+   retro_atomic_store_release_int(&mic->device_changed, 0);
+   coreaudio_mic_reconnect(mic);
+   pthread_mutex_unlock(&mic->control_lock);
 }
 #endif /* !TARGET_OS_IPHONE */
 
@@ -2352,6 +2911,17 @@ static void coreaudio_mic_free(void *driver_context)
    free(drv);
 }
 
+/* A single read can return at most the logical FIFO capacity and
+ * INT_MAX bytes, rounded down to complete mono int16 or float samples. */
+static size_t coreaudio_mic_read_size(const coreaudio_mic_t *mic, size_t len)
+{
+   if (len > mic->ring_size)
+      len = mic->ring_size;
+   if (len > INT_MAX)
+      len = INT_MAX;
+   return coreaudio_mic_whole_bytes(mic, len);
+}
+
 /* Sleeps until the capture fifo holds len bytes, then says how many it
  * holds. The same bounded wait coreaudio_mic_read() does - one slice of
  * the render callback's period - without the copy, so a unit that has
@@ -2363,17 +2933,27 @@ static size_t coreaudio_mic_wait_readable(void *driver_context,
    coreaudio_mic_t *mic = (coreaudio_mic_t*)mic_context;
    size_t avail;
 
+   (void)driver_context;
    if (!mic || !mic->ring_init)
       return 0;
 
+#if !TARGET_OS_IPHONE
+   /* The worker only calls read after this reports captured samples.
+    * A disconnected input may never produce another one. */
+   coreaudio_mic_reconnect_if_changed(mic);
+#endif
+
    avail = retro_spsc_read_avail(&mic->ring);
-   if (avail < len)
+   if (avail < coreaudio_mic_read_size(mic, len))
    {
       int key = retro_eventcount_prepare_wait(&mic->park);
-      if (retro_spsc_read_avail(&mic->ring) != avail)
+      size_t ready = retro_spsc_read_avail(&mic->ring);
+      if (ready != avail)
+      {
          retro_eventcount_cancel_wait(&mic->park);
-      else
-         retro_eventcount_commit_wait_timeout(&mic->park, key, 10000);
+         return ready;
+      }
+      retro_eventcount_commit_wait_timeout(&mic->park, key, 10000);
       avail = retro_spsc_read_avail(&mic->ring);
    }
    return avail;
@@ -2383,37 +2963,33 @@ static int coreaudio_mic_read(void *driver_context, void *mic_context,
       void *buf, size_t len)
 {
    coreaudio_mic_t *mic = (coreaudio_mic_t*)mic_context;
-   size_t avail, n;
+   size_t n;
 
    (void)driver_context;
    if (!mic || !mic->ring_init || !buf)
       return -1;
 
 #if !TARGET_OS_IPHONE
-   /* A pending default-device change, before the lock is taken. */
-   if (retro_atomic_load_acquire_int(&mic->device_changed))
-   {
-      retro_atomic_store_release_int(&mic->device_changed, 0);
-      coreaudio_mic_reconnect(mic);
-   }
+   coreaudio_mic_reconnect_if_changed(mic);
 #endif
 
-   avail = retro_spsc_read_avail(&mic->ring);
-   n     = avail < len ? avail : len;
+   len = coreaudio_mic_read_size(mic, len);
+   if (!len)
+      return 0;
+
+   n = retro_spsc_read(&mic->ring, buf, len);
    if (!n)
    {
-      /* Blocking: one slice's worth of wait for the callback, timed,
-       * with the ring re-checked inside the window. */
       int key = retro_eventcount_prepare_wait(&mic->park);
-      if (retro_spsc_read_avail(&mic->ring))
+      n = retro_spsc_read(&mic->ring, buf, len);
+      if (n)
          retro_eventcount_cancel_wait(&mic->park);
       else
+      {
          retro_eventcount_commit_wait_timeout(&mic->park, key, 10000);
-      avail = retro_spsc_read_avail(&mic->ring);
-      n     = avail < len ? avail : len;
+         n = retro_spsc_read(&mic->ring, buf, len);
+      }
    }
-   if (n)
-      retro_spsc_read(&mic->ring, buf, n);
    return (int)n;
 }
 
@@ -2489,8 +3065,9 @@ static void *coreaudio_mic_open(void *driver_context, const char *device,
    ca_component_desc_t desc = {0};
    AURenderCallbackStruct cb;
    void *comp;
-   UInt32 one = 1, zero = 0, max_frames = 4096, max_frames_size = sizeof(max_frames);
-   size_t fifo_size;
+   UInt32 one = 1, zero = 0, max_frames;
+   uint64_t fifo_frames;
+   size_t fifo_size, scratch_bytes;
 
    if (!drv)
       return NULL;
@@ -2504,6 +3081,11 @@ static void *coreaudio_mic_open(void *driver_context, const char *device,
    if (!(mic = (coreaudio_mic_t*)calloc(1, sizeof(*mic))))
       return NULL;
 
+   if (pthread_mutex_init(&mic->control_lock, NULL) != 0)
+   {
+      free(mic);
+      return NULL;
+   }
    retro_atomic_int_init(&mic->running, 0);
    retro_atomic_int_init(&mic->initialized, 0);
    mic->sample_rate = rate;
@@ -2555,6 +3137,7 @@ static void *coreaudio_mic_open(void *driver_context, const char *device,
    {
       RARCH_WARN("[CoreAudio] Input device %u refused; using the default.\n",
             (unsigned)mic->device);
+      mic->follow_default = true;
       mic->device = CA_OBJECT_UNKNOWN;
    }
    {
@@ -2574,7 +3157,8 @@ static void *coreaudio_mic_open(void *driver_context, const char *device,
       AudioStreamBasicDescription hw = {0};
       UInt32 size = sizeof(hw);
       if (AudioUnitGetProperty(mic->unit, kAudioUnitProperty_StreamFormat,
-               kAudioUnitScope_Input, 1, &hw, &size) == noErr && hw.mSampleRate > 0)
+               kAudioUnitScope_Input, 1, &hw, &size) == noErr &&
+               size == sizeof(hw) && coreaudio_rate_valid(hw.mSampleRate))
       {
          mic->sample_rate         = (unsigned)hw.mSampleRate;
          mic->format.mSampleRate  = hw.mSampleRate;
@@ -2584,6 +3168,14 @@ static void *coreaudio_mic_open(void *driver_context, const char *device,
    if (AudioUnitSetProperty(mic->unit, kAudioUnitProperty_StreamFormat,
             kAudioUnitScope_Output, 1, &mic->format, sizeof(mic->format)) != noErr)
       goto error;
+
+#if TARGET_OS_IPHONE || (defined(MAC_OS_X_VERSION_MAX_ALLOWED) && MAC_OS_X_VERSION_MAX_ALLOWED >= 1060)
+   /* Every capture pull supplies storage, either a FIFO span or our
+    * wrap buffer. Ask the unit to omit its own output buffer. Units
+    * that reject the hint can keep their default allocation. */
+   AudioUnitSetProperty(mic->unit, kAudioUnitProperty_ShouldAllocateBuffer,
+         kAudioUnitScope_Output, 1, &zero, sizeof(zero));
+#endif
 
    cb.inputProc       = coreaudio_mic_input_cb;
    cb.inputProcRefCon = mic;
@@ -2606,18 +3198,34 @@ static void *coreaudio_mic_open(void *driver_context, const char *device,
 
    /* The render buffer, sized from what the unit may hand over per
     * slice, so the callback allocates nothing. */
-   AudioUnitGetProperty(mic->unit, kAudioUnitProperty_MaximumFramesPerSlice,
-         kAudioUnitScope_Global, 0, &max_frames, &max_frames_size);
-   mic->cb_buf_size = (size_t)max_frames * mic->format.mBytesPerFrame;
-   if (!(mic->cb_buf = calloc(1, mic->cb_buf_size)))
+   max_frames = coreaudio_max_frames_per_slice(mic->unit);
+   if (!max_frames)
+      max_frames = 4096;
+   /* AudioBuffer.mDataByteSize must represent a complete render. */
+   if ((uint64_t)max_frames * mic->format.mBytesPerFrame > UINT32_MAX)
+      goto error;
+   mic->max_frames_per_slice = max_frames;
+   scratch_bytes = (size_t)max_frames * mic->format.mBytesPerFrame;
+   /* Size the logical FIFO in complete frames. Zero latency requests
+    * the default 100 ms buffer; a shorter request still fits one frame. */
+   fifo_frames = (uint64_t)(latency ? latency : 100) * mic->sample_rate / 1000;
+   if (!fifo_frames)
+      fifo_frames = 1;
+   if (fifo_frames > SIZE_MAX / mic->format.mBytesPerFrame)
+      goto error;
+   fifo_size = (size_t)fifo_frames * mic->format.mBytesPerFrame;
+   mic->ring_size = fifo_size;
+   /* A mirrored FIFO lets AudioUnitRender write a slice across the wrap.
+    * The queue falls back to ordinary storage when mirroring is unavailable. */
+   if (!(mic->ring_init = retro_spsc_init_mirrored(&mic->ring, fifo_size)))
       goto error;
 
-   fifo_size = (size_t)latency * mic->sample_rate * mic->format.mBytesPerFrame / 1000;
-   if (!fifo_size)
-      fifo_size = (size_t)mic->sample_rate * mic->format.mBytesPerFrame / 10;
-   mic->ring_size = fifo_size;
-   if (!(mic->ring_init = retro_spsc_init(&mic->ring, fifo_size)))
-      goto error;
+   /* At most fifo_size bytes are published. If even a full queue leaves
+    * one maximum slice free, a mirrored ring can lend every render its
+    * entire destination, including across the physical wrap. */
+   if (!mic->ring.mirror || mic->ring.capacity - fifo_size < scratch_bytes)
+      if (!(mic->cb_buf = malloc(scratch_bytes)))
+         goto error;
 
 #if !TARGET_OS_IPHONE
    if (mic->follow_default)
@@ -2665,6 +3273,7 @@ static void coreaudio_mic_close(void *driver_context, void *mic_context)
    if (mic->ring_init)
       retro_spsc_free(&mic->ring);
    retro_eventcount_free(&mic->park);
+   pthread_mutex_destroy(&mic->control_lock);
    if (drv && drv->mic == mic)
       drv->mic = NULL;
    free(mic);
@@ -2680,32 +3289,49 @@ static bool coreaudio_mic_alive(const void *driver_context, const void *mic_cont
 static bool coreaudio_mic_start(void *driver_context, void *mic_context)
 {
    coreaudio_mic_t *mic = (coreaudio_mic_t*)mic_context;
+   bool success = false;
    (void)driver_context;
-   if (!mic || !mic->unit || !retro_atomic_load_acquire_int(&mic->initialized))
+   if (!mic || !mic->unit)
       return false;
-   if (retro_atomic_load_acquire_int(&mic->running))
-      return true;
-   coreaudio_mic_drain(mic);
-   if (AudioOutputUnitStart(mic->unit) != noErr)
+   pthread_mutex_lock(&mic->control_lock);
+   if (retro_atomic_load_acquire_int(&mic->initialized))
    {
-      RARCH_ERR("[CoreAudio] Failed to start the microphone.\n");
-      return false;
+      if (retro_atomic_load_acquire_int(&mic->running))
+         success = true;
+      else
+      {
+         coreaudio_mic_drain(mic);
+         if (AudioOutputUnitStart(mic->unit) == noErr)
+         {
+            retro_atomic_store_release_int(&mic->running, 1);
+            success = true;
+         }
+         else
+            RARCH_ERR("[CoreAudio] Failed to start the microphone.\n");
+      }
    }
-   retro_atomic_store_release_int(&mic->running, 1);
-   return true;
+   if (success)
+      mic->capture_requested = true;
+   pthread_mutex_unlock(&mic->control_lock);
+   return success;
 }
 
 static bool coreaudio_mic_stop(void *driver_context, void *mic_context)
 {
    coreaudio_mic_t *mic = (coreaudio_mic_t*)mic_context;
-   OSStatus status;
+   OSStatus status = noErr;
    (void)driver_context;
-   if (!mic || !mic->unit || !retro_atomic_load_acquire_int(&mic->running))
+   if (!mic || !mic->unit)
       return true;
-   status = AudioOutputUnitStop(mic->unit);
-   /* Not running from here on either way. */
-   retro_atomic_store_release_int(&mic->running, 0);
-   coreaudio_mic_drain(mic);
+   pthread_mutex_lock(&mic->control_lock);
+   mic->capture_requested = false;
+   if (retro_atomic_load_acquire_int(&mic->running))
+   {
+      status = AudioOutputUnitStop(mic->unit);
+      retro_atomic_store_release_int(&mic->running, 0);
+      coreaudio_mic_drain(mic);
+   }
+   pthread_mutex_unlock(&mic->control_lock);
    return status == noErr;
 }
 

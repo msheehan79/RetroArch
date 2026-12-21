@@ -50,11 +50,23 @@ unsigned gfx_thumbnail_result_type_of(const char *dir);
 /* @src with & * / : ` " < > ? \ | as '_', as the thumbnail
  * repository names files. Returns the length written. */
 size_t gfx_thumbnail_scrub_name(char *s, size_t len, const char *src);
+/* Replace characters in a writable NUL-terminated name without resizing it. */
+void gfx_thumbnail_scrub_name_in_place(char *s);
+/* A filename span of at most capacity - 1 bytes (capacity > 0).
+ * Borrows src if the span needs no edits. Consume it by length. */
+const char *gfx_thumbnail_name_span(const char *src, char *scratch,
+      size_t capacity, size_t *length);
+
 /* The thumbnails/<system> folder for a db_name: "MAME" for any
  * "MAME...", else the first of "A|B" without its extension. */
 size_t gfx_thumbnail_system_name(char *s, size_t len, const char *db_name);
-/* The extensions the menu shows, ".png" first; NULL-terminated. */
-extern const char *const gfx_thumbnail_image_exts[];
+/* Include the dot in the length. A zero length ends the list. */
+struct gfx_thumbnail_extension
+{
+   char suffix[6];
+   unsigned char len;
+};
+extern const struct gfx_thumbnail_extension gfx_thumbnail_image_exts[];
 /* Whether the menu shows a file named @name in a thumbnail folder:
  * no path separator, and an extension it shows. */
 bool gfx_thumbnail_name_allowed(const char *name, bool allow_non_png);
@@ -134,6 +146,10 @@ bool gfx_thumbnail_results_install(const char *playlist_path,
  * @save, once nothing for it is @busy. */
 bool gfx_thumbnail_results_take(gfx_thumbnail_results_save_t *save,
       gfx_thumbnail_results_busy_t busy, void *userdata);
+/* Store one owned filename for every selected artwork type in this record. */
+bool gfx_thumbnail_results_note_types(const char *playlist_path,
+      const char *content_path, const char *label, const char *system,
+      unsigned types, const char *name);
 bool gfx_thumbnail_results_note(const char *playlist_path,
       const char *content_path, const char *label, const char *system,
       unsigned type, const char *name);

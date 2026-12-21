@@ -29,6 +29,11 @@
 
 RETRO_BEGIN_DECLS
 
+/* Internal font request, never opened as a file. */
+#define FONT_DRIVER_PARTICLES ":builtin:particles"
+#define FONT_DRIVER_PARTICLE_FACE 1u
+
+
 /* Moves @atlas's samples into storage the consumer makes with @storage
  * - memory it can sample them from in place - and keeps them there as
  * the atlas grows, each buffer it moves out of handed to
@@ -115,6 +120,7 @@ typedef struct font_rasterizer
     * VIDEO_SCALE_PACK's layout, whose rows are @pitch samples apart,
     * covering the whole cell, and fills dims, draw_offset_x/y
     * and advance_x/y of @glyph, leaving its atlas offset alone.
+    * On entry, zero glyph dimensions indicate an already clear cell.
     * Returns false when nothing can be drawn for @gi; nothing is then
     * drawn from the cell until another glyph is put in it. */
    bool (*render_glyph)(void *face, uint32_t code, unsigned gi,
@@ -151,6 +157,12 @@ typedef struct font_rasterizer
  * (no @owner) declines the lend. Dropped from any thread. */
 void *font_driver_data_hold(void *owner);
 void font_driver_data_drop(void *hold);
+
+/* Load the bytes of up to two menu faces during video bring-up. No
+ * renderer calls are made on the worker. End after menu font creation. */
+typedef struct font_preload font_preload_t;
+font_preload_t *font_driver_preload_begin(const char *first, const char *second);
+void font_driver_preload_end(font_preload_t *job);
 
 /* NOTE: All functions are required to be implemented for font_renderer_driver */
 
@@ -219,6 +231,7 @@ typedef struct font_data
    bool is_threaded;
    /* A raster block is bound: text is gathered and drawn at flush */
    bool block_bound;
+   bool bloom;
    /* The threading_hint font_driver_init_first() was called with, so
     * a rebuild reaches the backend on the same thread as creation. */
    bool threading_hint;
@@ -268,6 +281,13 @@ int font_renderer_create_default(
       void **handle,
       const char *font_path, unsigned font_size,
       enum font_atlas_format fmt);
+
+/* Renderers that upload the atlas on first draw can populate it
+ * on demand instead of rasterizing every printable ASCII glyph. */
+int font_renderer_create_with_preload(
+      const font_renderer_driver_t **drv,
+      void **handle, const char *font_path, unsigned font_size,
+      enum font_atlas_format fmt, bool preload_ascii);
 
 void font_driver_render_msg(void *data,
       const char *msg, size_t msg_len,
@@ -450,6 +470,12 @@ font_data_t *font_driver_init_first(
       bool threading_hint,
       bool is_threaded,
       const font_renderer_t *backend);
+
+/* A padded, soft coverage mask with the original metrics. NULL on backends
+ * without the shared glyph cache; callers keep their crisp font as fallback. */
+font_data_t *font_driver_init_first_bloom(void *video_data,
+      const char *font_path, float font_size, bool threading_hint,
+      bool is_threaded, const font_renderer_t *backend);
 
 void font_driver_init_osd(
       void *video_data,

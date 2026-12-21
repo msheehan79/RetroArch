@@ -20,12 +20,11 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
-#ifndef LIBCO_H
-#define LIBCO_H
-
-#include <retro_common_api.h>
-
-#ifdef LIBCO_C
+/* Outside the guard: a unity build includes this header before the
+ * backend defines LIBCO_C */
+#if defined(LIBCO_C) && !defined(LIBCO_THREAD_LOCAL)
+  #define LIBCO_THREAD_LOCAL
+  #undef thread_local
   #ifdef LIBCO_MP
     #ifdef _MSC_VER
       #define thread_local __declspec(thread)
@@ -36,6 +35,11 @@
     #define thread_local
   #endif
 #endif
+
+#ifndef LIBCO_H
+#define LIBCO_H
+
+#include <retro_common_api.h>
 
 RETRO_BEGIN_DECLS
 
@@ -60,6 +64,22 @@ cothread_t co_active(void);
  * Returns: cothread if successful, otherwise NULL.
  */
 cothread_t co_create(unsigned int, void (*)(void));
+
+/**
+ * co_derive:
+ * @memory             : the cothread's block, context and stack, aligned
+ *                       to 1024 bytes
+ * @size               : the block's size in bytes
+ * @funcptr            : thread entry function callback
+ *
+ * Create a co_thread in memory the caller owns, as co_create lays out
+ * its own: the caller keeps the block for the cothread's life and
+ * releases it after, and never passes the cothread to co_delete.
+ *
+ * Returns: cothread if successful; NULL where the backend cannot (an
+ * OS fiber, a console's thread) or the block is too small.
+ */
+cothread_t co_derive(void*, unsigned int, void (*)(void));
 
 /**
  * co_delete:

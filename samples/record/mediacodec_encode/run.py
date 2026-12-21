@@ -19,7 +19,7 @@ compiler = shlex.split(os.environ.get("CC", "cc"))
 flags = ["-O1", "-g1", "-std=c89", "-pedantic", "-Wall", "-Wextra", "-Werror",
          "-Wno-long-long", "-Wframe-larger-than=2048", "-DHAVE_DYLIB",
          "-DRECORD_MEDIACODEC_TEST", "-I" + str(here),
-         "-I" + str(root / "libretro-common/include"),
+         "-I" + str(root / "libretro-common/include"), "-I" + str(root / "audio"),
          "-I" + str(java_home / "include"), "-I" + str(java_home / "include" / platform)]
 if "clang" in subprocess.check_output(compiler + ["--version"], text=True).lower():
     flags += ["-Wno-c99-extensions"]
@@ -30,11 +30,12 @@ with tempfile.TemporaryDirectory(prefix="mediacodec-encode-") as directory:
     # Compile the actual shipping hook and ownership functions without unrelated
     # legacy audio functions, which have different historical stack budgets.
     shipping_audio = (root / "audio/audio_driver.c").read_text(encoding="utf-8")
-    audio_fragment = []
-    for signature in ("static INLINE int32_t audio_float_to_s16_sat(",
-                      "static float audio_driver_pause_read(",
-                      "static void audio_driver_pause_write(",
-                      "static void audio_driver_pause_track(",
+    audio_fragment = ['#include "audio_sample_convert.h"']
+    # History runs after the tap and belongs to the separate pause tests.
+    audio_fragment.append("#define audio_driver_pause_history(st, buf, frames, fp, stride) ((void)0)")
+    for signature in ("static INLINE int16_t audio_driver_resume_s16(",
+                      "static void audio_driver_pause_track_from(",
+                      "static INLINE void audio_driver_pause_track(",
                       "void audio_driver_state_lock(void)\n{",
                       "void audio_driver_state_unlock(void)\n{",
                       "int audio_driver_record_tap_install(",
@@ -69,6 +70,7 @@ with tempfile.TemporaryDirectory(prefix="mediacodec-encode-") as directory:
                 command += [str(root / "record/record_aac_probe.c")]
         if source == "session_test.c":
             command += ["-DHAVE_THREADS",
+                        str(root / "libretro-common/audio/conversion/float_to_s16.c"),
                         str(root / "record/record_audio_queue.c"),
                         str(root / "libretro-common/queues/retro_spsc.c")]
             if os.name != "nt":

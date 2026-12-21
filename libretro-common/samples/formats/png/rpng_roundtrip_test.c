@@ -921,6 +921,24 @@ static void test_stepped_identical(const char *path, enum rpng_pixfmt fmt,
             (int)fmt, w, h, bottom_up ? "bottom-up" : "top-down",
             with_hdr ? " hdr" : "", steps);
 
+   /* Memory output writes IDAT payloads straight into the result. */
+   if (fmt == RPNG_PIXFMT_BGR24 || fmt == RPNG_PIXFMT_RGB48)
+   {
+      uint64_t bytes = 0;
+      uint8_t *png = fmt == RPNG_PIXFMT_BGR24
+            ? rpng_save_image_bgr24_hdr_string(base, w, h, pitch,
+                  with_hdr ? &hdr : NULL, &bytes)
+            : rpng_save_image_rgb48_hdr_string((const uint16_t*)base,
+                  w, h, pitch, with_hdr ? &hdr : NULL, &bytes);
+      if (!a || !png || bytes != alen || memcmp(a, png, alen))
+      {
+         printf("[ERROR] memory PNG differs from stream fmt %d %ux%u\n",
+               (int)fmt, w, h);
+         failures++;
+      }
+      free(png);
+   }
+
    /* Abandoned after a few rows: freed, no file left half-open */
    {
       intfstream_t *intf_s = intfstream_open_file(path2,
@@ -943,6 +961,44 @@ out:
    free(b);
    free(src);
    remove(path2);
+}
+
+/* Compare borrowed, unaligned RGBA rows against a converted source.
+ * The zero row selects None. Its preceding byte belongs to the caller. */
+static void test_rgba_borrow(const char *path)
+{
+   uint8_t src[3 * 17 + 1], saved[sizeof(src)];
+   uint32_t argb[12];
+   uint8_t *a = NULL, *b = NULL;
+   size_t alen = 0, blen = 0;
+   unsigned x, y, steps = 0;
+   memset(src, 0xa5, sizeof(src));
+   for (y = 0; y < 3; y++)
+      for (x = 0; x < 4; x++)
+      {
+         uint8_t *p = src + 1 + (2 - y) * 17 + x * 4;
+         uint32_t v = y ? 0xff123456u + x : 0;
+         argb[y * 4 + x] = v;
+         p[0] = (uint8_t)(v >> 16);
+         p[1] = (uint8_t)(v >> 8);
+         p[2] = (uint8_t)v;
+         p[3] = (uint8_t)(v >> 24);
+      }
+   memcpy(saved, src, sizeof(src));
+   if (encode_to(path, (const uint8_t*)argb, 4, 3, 16,
+            RPNG_PIXFMT_ARGB32, NULL, false, NULL))
+      a = read_whole(path, &alen);
+   if (encode_to(path, src + 35, 4, 3, -17,
+            RPNG_PIXFMT_RGBA32, NULL, true, &steps))
+      b = read_whole(path, &blen);
+   if (!a || !b || alen != blen || memcmp(a, b, alen)
+         || memcmp(src, saved, sizeof(src)))
+   {
+      printf("[ERROR] borrowed RGBA changed the source or encoded bytes\n");
+      failures++;
+   }
+   free(a);
+   free(b);
 }
 
 int main(int argc, char *argv[])
@@ -1061,6 +1117,12 @@ int main(int argc, char *argv[])
                fmts[fi].fmt == RPNG_PIXFMT_RGB48);
       }
    }
+
+   /* One row can span several IDAT chunks. */
+   test_stepped_identical(path, RPNG_PIXFMT_BGR24, 3, 65537, 2, false, true);
+   test_stepped_identical(path, RPNG_PIXFMT_RGB48, 6, 65537, 2, true, true);
+   test_stepped_identical(path, RPNG_PIXFMT_RGBA32, 4, 65537, 2, true, false);
+   test_rgba_borrow(path);
 
    /* Best-effort cleanup; not fatal if it fails. */
    remove(path);

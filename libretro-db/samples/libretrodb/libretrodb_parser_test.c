@@ -72,6 +72,8 @@
 #include <string.h>
 #include <stdint.h>
 
+#include <streams/file_stream.h>
+#include <vfs/vfs_implementation.h>
 #include "../../libretrodb.h"
 #include "../../rmsgpack_dom.h"
 #include "../../query.h"
@@ -494,6 +496,7 @@ static void case_index(const char *dir)
             uint8_t count; int payload; int expect_found;
             const char *what; } cases[] = {
       { "crc", 4, 12, 1,   12, 1, "index well formed"          },
+      { "crc", 4, 24, 1,   12, 0, "truncated index extent"     },
       { "crc", 4, 12, 200, 12, 0, "index count exceeds payload" },
       { "crc", 4,  0, 50,   0, 0, "index payload empty"         },
       { "crc", 0, 64,  8,  64, 0, "index key_size zero"         },
@@ -739,35 +742,118 @@ static void case_query_slices(const char *dir)
       free(exact);
    }
 
+   {
+      const char *err = NULL;
+      void *q = libretrodb_query_compile(db, "{'a':}", 6, &err);
+      check(!q && err, "missing query value", "closing brace after colon");
+      if (q)
+         libretrodb_query_free((libretrodb_query_t*)q);
+   }
    libretrodb_close(db);
    libretrodb_free(db);
 }
 
-/* Build an index over a database with unique keys, then look an
- * entry up through it.  This is the only path that reaches
- * bintree_insert() and binsearch(), and until now nothing exercised
- * the two together. */
+static unsigned index_writes;
+static int64_t RETRO_CALLCONV index_piece(struct retro_vfs_file_handle *f,
+      const void *data, uint64_t len)
+{
+   if (++index_writes == 11)
+      return 0;
+   return retro_vfs_file_write_impl((libretro_vfs_implementation_file*)f,
+         data, len > 31 ? 31 : len);
+}
+
+static uint8_t index_loan[72000];
+static unsigned loan_limit, index_bytes, index_loans;
+static bool stall_index;
+
+static int64_t RETRO_CALLCONV lend_index(struct retro_vfs_file_handle *f,
+      uint64_t len, const uint8_t **ptr)
+{
+   if (len != sizeof(index_loan) || !loan_limit)
+      return -1;
+   index_loans++;
+   *ptr = index_loan;
+   return retro_vfs_file_read_impl((libretro_vfs_implementation_file*)f,
+         index_loan, loan_limit);
+}
+
+static int64_t RETRO_CALLCONV read_index_piece(struct retro_vfs_file_handle *f,
+      void *dst, uint64_t len)
+{
+   if (index_loans && len > 256)
+   {
+      memset(index_loan, 0xff, sizeof(index_loan));
+      if (stall_index)
+         return 0;
+      len = 257;
+   }
+   index_bytes += (unsigned)len;
+   return retro_vfs_file_read_impl((libretro_vfs_implementation_file*)f, dst, len);
+}
+
+static void check_index_loans(libretrodb_t *db)
+{
+   struct retro_vfs_interface v = {0};
+   struct retro_vfs_interface_info info = {7, &v};
+   struct rmsgpack_dom_value out;
+   unsigned char key[4] = {0, 0, 3, 232}; /* entry 1000 */
+   struct rmsgpack_dom_value field;
+   struct rmsgpack_dom_value *crc;
+   unsigned i;
+   field.type = RDT_STRING;
+   field.val.string.buff = (char*)"crc";
+   field.val.string.len = 3;
+   v.view = lend_index;
+   v.read = read_index_piece;
+   filestream_vfs_init(&info);
+   for (i = 0; i < 4; i++)
+   {
+      int rv;
+      index_bytes = index_loans = 0;
+      loan_limit = i == 0 ? sizeof(index_loan) : i == 1 ? 12012 : 12005;
+      stall_index = i == 3;
+      rv = libretrodb_find_entry(db, "crc", key, &out);
+      crc = rv == 0 ? rmsgpack_dom_value_map_value(&out, &field) : NULL;
+      check(index_loans == 1 && (stall_index ? rv < 0 :
+               crc && crc->type == RDT_BINARY && crc->val.binary.len == 4 &&
+               !memcmp(crc->val.binary.buff, key, 4) &&
+               index_bytes < (i < 2 ? 256u : 60200u)),
+            "index loan", i == 0 ? "full" : i == 1 ? "resident prefix" :
+            stall_index ? "stalled suffix" : "split offset and short reads");
+      if (rv == 0)
+         rmsgpack_dom_value_free(&out);
+   }
+   info.iface = NULL;
+   filestream_vfs_init(&info);
+}
+
+/* Build from descending keys. Fail after a partial payload, retry
+ * with short writes and verify both a middle and the first record. */
 static void case_index_round_trip(const char *dir)
 {
    char   path[512];
    buf_t  body, meta;
    int    i;
-   const int records = 600;
+   const int records = 6000;
+   struct retro_vfs_interface v = {0};
+   struct retro_vfs_interface_info info = {FILESTREAM_REQUIRED_VFS_VERSION, &v};
    libretrodb_t *db;
 
    memset(&body, 0, sizeof(body));
    memset(&meta, 0, sizeof(meta));
 
-   for (i = 0; i < records; i++)
+   for (i = records - 1; i >= 0; i--)
    {
       char name[32];
       uint8_t crc[4];
       sprintf(name, "G%05d", i);
       crc[0] = (uint8_t)(i >> 24); crc[1] = (uint8_t)(i >> 16);
       crc[2] = (uint8_t)(i >> 8);  crc[3] = (uint8_t)i;
-      bfixmap(&body, 2);
+      bfixmap(&body, 3);
       bfixstr(&body, "name"); bfixstr(&body, name);
       bfixstr(&body, "crc");  bbin(&body, crc, 4);
+      bfixstr(&body, "dup");  bbin(&body, crc, 1);
    }
    bnil(&body);
    meta_count(&meta, 1);
@@ -784,8 +870,16 @@ static void case_index_round_trip(const char *dir)
       libretrodb_free(db);
       return;
     }
+   v.write = index_piece;
+   filestream_vfs_init(&info);
+   check(libretrodb_create_index(db, "dup", "dup") < 0 && !index_writes,
+         "duplicate keys", "rejected before appending");
+   check(libretrodb_create_index(db, "crc", "crc") < 0 && index_writes == 11,
+         "index write failure", "stalled after partial payload");
    check(libretrodb_create_index(db, "crc", "crc") == 0,
          "index creation", "built over unique keys");
+   info.iface = NULL;
+   filestream_vfs_init(&info);
    libretrodb_close(db);
    libretrodb_free(db);
 
@@ -823,6 +917,17 @@ static void case_index_round_trip(const char *dir)
       }
       check(ok, "index lookup", ok ? "resolved to the right record"
                                    : "wrong or missing record");
+      key[2] = (uint8_t)((records - 1) >> 8);
+      key[3] = (uint8_t)(records - 1);
+      ok = libretrodb_find_entry(db, "crc", key, &out) == 0;
+      check(ok && out.type == RDT_MAP && out.val.map.len == 3,
+            "first indexed record", "cursor starts after database header");
+      if (ok)
+         rmsgpack_dom_value_free(&out);
+      memset(key, 0xff, sizeof(key));
+      check(libretrodb_find_entry(db, "crc", key, &out) < 0,
+            "missing index key", "above the last entry");
+      check_index_loans(db);
       libretrodb_close(db);
    }
    else
@@ -1146,6 +1251,83 @@ static void case_name_field(const char *dir)
          ok ? "non-string and too long: absent, key kept" : "wrong");
 }
 
+/* A seekable output with two-byte writes. Fail each operation that
+ * can leave metadata or a header incomplete. */
+static uint8_t output[32];
+static unsigned pos, fault;
+static int empty_db(void *ctx, struct rmsgpack_dom_value *item)
+{
+   return 1;
+}
+
+static int64_t RETRO_CALLCONV output_tell(struct retro_vfs_file_handle *f)
+{
+   if ((fault == 1 && !pos) || (fault == 3 && pos))
+      return -1;
+   return pos;
+}
+
+static int64_t RETRO_CALLCONV output_seek(struct retro_vfs_file_handle *f,
+      int64_t offset, int origin)
+{
+   if (origin == RETRO_VFS_SEEK_POSITION_CURRENT)
+      return fault == 2 ? -1 : (int64_t)(pos += (unsigned)offset);
+   return fault == 6 ? -1 : (int64_t)(pos = (unsigned)offset);
+}
+
+static int64_t RETRO_CALLCONV output_write(struct retro_vfs_file_handle *f,
+      const void *data, uint64_t len)
+{
+   if ((fault == 4 && pos == 20) || (fault == 5 && pos == 24)
+         || (fault == 7 && pos == 8))
+      return 0;
+   if (len > 2)
+      len = 2;
+   if (pos + len > sizeof(output))
+      return -1;
+   memcpy(output + pos, data, (size_t)len);
+   pos += (unsigned)len;
+   return (int64_t)len;
+}
+
+static void case_create(const char *dir)
+{
+   static const uint8_t expected[] = {
+      'R','A','R','C','H','D','B',0, 0,0,0,0,0,0,0,17,
+      0xc0,0x81,0xa5,'c','o','u','n','t',0xcc,0
+   };
+   struct retro_vfs_interface v = {0};
+   struct retro_vfs_interface_info info = {FILESTREAM_REQUIRED_VFS_VERSION, &v};
+   char path[512];
+   int ok = 1;
+   sprintf(path, "%s/create_test.rdb", dir);
+   v.write = output_write;
+   v.tell = output_tell;
+   v.seek = output_seek;
+   filestream_vfs_init(&info);
+   for (fault = 0; fault <= 7; fault++)
+   {
+      intfstream_t *fd = intfstream_open_file(path, RETRO_VFS_FILE_ACCESS_WRITE, 0);
+      int rv;
+      if (!fd)
+      {
+         ok = 0;
+         break;
+      }
+      pos = 0;
+      memset(output, 0xff, sizeof(output));
+      rv = libretrodb_create(fd, empty_db, NULL);
+      if (fault ? rv >= 0 : (rv < 0 || memcmp(output, expected, sizeof(expected))))
+         ok = 0;
+      intfstream_close(fd);
+      free(fd);
+   }
+   info.iface = NULL;
+   filestream_vfs_init(&info);
+   remove(path);
+   check(ok, "database creation", "short writes and failed tell, seek, write");
+}
+
 int main(int argc, char **argv)
 {
    const char *dir = (argc > 1) ? argv[1] : "/tmp";
@@ -1157,6 +1339,7 @@ int main(int argc, char **argv)
 
    printf("libretrodb parser regression test (dir: %s)\n\n", dir);
 
+   case_create(dir);
    case_metadata(dir);
    case_nesting(dir);
    case_truncation(dir);

@@ -283,13 +283,62 @@ static unsigned char *decode_all(const unsigned char *jpg, size_t n,
    return s.rgba;
 }
 
+static void test_optimized(unsigned w, unsigned h, bool c422, unsigned kind,
+      unsigned quality)
+{
+   static rjpeg_encoder_t e;
+   static rjpeg_huffman_workspace_t work;
+   picture_t p;
+   struct rjpeg_encode_source src;
+   size_t cap = rjpeg_encode_bound(w, h);
+   uint8_t *ref = (uint8_t*)malloc(cap), *buf = (uint8_t*)malloc(cap);
+   unsigned mode;
+   make(&p, w, h, c422, kind);
+   rjpeg_encoder_init(&e, quality);
+   memset(&src, 0, sizeof(src));
+   src.block = plane_block;
+   src.user = &p;
+   src.sampling = c422 ? RJPEG_ENCODE_422 : RJPEG_ENCODE_420;
+   for (mode = 0; mode < 6; mode++)
+   {
+      unsigned prog = mode & 1;
+      unsigned aw = 0, ah = 0, bw = 0, bh = 0;
+      uint8_t *a, *b;
+      size_t n, m;
+      src.grey = mode >= 4;
+      src.restart_interval = mode >= 2 ? 3 : 0;
+      n = (prog ? rjpeg_encode_progressive_blocks : rjpeg_encode_blocks)(
+            &e, ref, cap, w, h, &src);
+      m = rjpeg_encode_optimized_blocks(&e, &work, prog, buf, cap, w, h, &src);
+      CHECK(n && m && m < n);
+      a = n ? decode_all(ref, n, &aw, &ah) : NULL;
+      b = m ? decode_all(buf, m, &bw, &bh) : NULL;
+      CHECK(a && b && aw == w && ah == h && bw == w && bh == h
+            && !memcmp(a, b, (size_t)w * h * 4));
+      free(a);
+      free(b);
+      if (mode < 2)
+      {
+         printf("%ux%u %s optimized %lu -> %lu bytes\n", w, h,
+               prog ? "progressive" : "baseline", (unsigned long)n, (unsigned long)m);
+         CHECK(m && rjpeg_encode_optimized(&e, &work, prog, ref, m, w, h,
+                  src.sampling, p.y, w, p.cb, p.cw, p.cr, p.cw) == m
+               && !memcmp(ref, buf, m));
+      }
+      CHECK(m && !rjpeg_encode_optimized_blocks(&e, &work, prog, buf, m-1, w, h, &src));
+   }
+   release(&p);
+   free(ref);
+   free(buf);
+}
+
 static void test_blocks(unsigned w, unsigned h, bool c422, unsigned quality,
       double min_grey_psnr)
 {
    static rjpeg_encoder_t e;
    picture_t      p;
    struct rjpeg_encode_source src;
-   size_t         cap = rjpeg_encode_bound(w, h), n, nb, nr, ng;
+   size_t         cap = rjpeg_encode_bound(w, h), n, nb, nr, ng, np;
    unsigned char *out = (unsigned char*)malloc(cap);
    unsigned char *blk = (unsigned char*)malloc(cap);
    unsigned char *rst = (unsigned char*)malloc(cap + 4096);
@@ -317,6 +366,18 @@ static void test_blocks(unsigned w, unsigned h, bool c422, unsigned quality,
    a = decode_all(out, n, &aw, &ah);
    b = nr ? decode_all(rst, nr, &bw, &bh) : NULL;
    CHECK(a && b && aw == bw && ah == bh && !memcmp(a, b, (size_t)aw * ah * 4));
+   free(b);
+
+   src.restart_interval = 0;
+   ng = rjpeg_encode_progressive(&e, blk, cap, w, h, src.sampling,
+         p.y, w, p.cb, p.cw, p.cr, p.cw);
+   CHECK(ng && rjpeg_encode_progressive_blocks(&e, rst, cap, w, h, &src) == ng
+         && !memcmp(blk, rst, ng));
+   CHECK(ng && !rjpeg_encode_progressive_blocks(&e, rst, ng - 1, w, h, &src));
+   src.restart_interval = 3;
+   ng = rjpeg_encode_progressive_blocks(&e, rst, cap + 4096, w, h, &src);
+   b = ng ? decode_all(rst, ng, &bw, &bh) : NULL;
+   CHECK(a && b && aw == bw && ah == bh && !memcmp(a, b, (size_t)aw * ah * 4));
    free(a);
    free(b);
 
@@ -337,6 +398,10 @@ static void test_blocks(unsigned w, unsigned h, bool c422, unsigned quality,
       se /= (double)w * h;
       psnr = se > 0 ? 10 * log10(255.0 * 255.0 / se) : 99;
    }
+   np = rjpeg_encode_progressive_blocks(&e, blk, cap, w, h, &src);
+   b = np ? decode_all(blk, np, &bw, &bh) : NULL;
+   CHECK(a && b && aw == bw && ah == bh && !memcmp(a, b, (size_t)aw * ah * 4));
+   free(b);
    free(a);
    printf("%ux%u %s q%u blocks: same bytes %s, restart %lu bytes, grey %lu bytes PSNR %.2f\n",
          w, h, c422 ? "4:2:2" : "4:2:0", quality, nb == n ? "yes" : "no",
@@ -368,6 +433,11 @@ int main(int argc, char **argv)
    test_blocks(333, 197, true,  75, 36.0);
    test_blocks( 17,   9, false, 90, 30.0);
    test_blocks(  1,   1, true,  90, 30.0);
+
+   test_optimized(352, 288, false, 0, 75);
+   test_optimized(333, 197, true, 0, 75);
+   test_optimized(1, 1, false, 0, 90);
+   test_optimized(130, 66, true, 1, 100);
 
    if (failures)
       printf("\n%u check(s) failed\n", failures);

@@ -68,24 +68,32 @@ enum config_file_flags
     * also skipped an O(n) walk to the end of the list; that walk is
     * gone, and what remains is one hash probe per set - about 11ms
     * across 203701 inserts. */
-   CONF_FILE_FLG_GUARANTEED_NO_DUPLICATES = (1 << 1)
+   CONF_FILE_FLG_GUARANTEED_NO_DUPLICATES = (1 << 1),
+   /* For short-lived save jobs. New entries can borrow strings from
+    * shared blocks, retained until teardown even after an unset. */
+   CONF_FILE_FLG_POOL_STRINGS = (1 << 2)
 };
 
 /* Per-entry ownership bits (struct config_entry_list::flags).
  * Entries parsed from a buffer the conf owns borrow their key and
  * value strings from it - the strings live exactly as long as the
  * conf, no per-entry allocation or copy is made, and the free paths
- * skip them.  Entries created or overwritten through config_set_*
- * own heap strings as before.  Treat key/value of entries with a
+ * skip them.  Setters own heap strings unless the config opts into
+ * CONF_FILE_FLG_POOL_STRINGS.  Treat key/value of entries with a
  * BORROWED bit as read-only storage. */
 #define CONF_ENTRY_FLG_KEY_BORROWED (1 << 0)
 #define CONF_ENTRY_FLG_VAL_BORROWED (1 << 1)
 /* Entry struct lives in a conf-owned pool block, not an individual
  * malloc: teardown releases the block, never the entry. */
 #define CONF_ENTRY_FLG_POOLED       (1 << 2)
+/* High five bits count spare bytes after an owned value's terminator.
+ * Clear them whenever the value buffer changes hands. */
+#define CONF_ENTRY_SPARE_SHIFT 3
+#define CONF_ENTRY_SPARE_MASK  0xf8u
 
 /* A text buffer owned by a config_file that entries borrow from.
- * 'io' is the interface the buffer came from (NULL: plain free). */
+ * 'io' is the interface the buffer came from (NULL: plain free).
+ * A NULL data pointer denotes an inline setter string block. */
 struct config_file_owned_buf
 {
    struct config_file_owned_buf *next;
@@ -157,6 +165,10 @@ typedef struct config_file_cb config_file_cb_t ;
 config_file_t *config_file_new(const char *path);
 
 config_file_t *config_file_new_alloc(void);
+
+/* Hint the expected total number of entries before a bulk write.
+ * Failure leaves the existing map and normal growth policy intact. */
+void config_file_reserve(config_file_t *conf, size_t entries);
 
 /**
  * config_file_initialize:
@@ -407,6 +419,11 @@ struct config_file_entry
    const struct config_entry_list *next;
 };
 
+/* As config_get_entry, with the length of the NUL-terminated key
+ * already known (not including its terminator). */
+struct config_entry_list *config_get_entry_len(
+      const config_file_t *conf, const char *key, size_t key_len);
+
 struct config_entry_list *config_get_entry(
       const config_file_t *conf, const char *key);
 
@@ -513,6 +530,11 @@ bool config_get_string(config_file_t *conf, const char *entry, char **in);
  * either way.
  **/
 char *config_take_string(config_file_t *conf, const char *key);
+
+/* As above, also returning the cached byte length. Zero means no
+ * value or unknown length (including values longer than UINT16_MAX). */
+char *config_take_string_cached(config_file_t *conf, const char *key,
+      uint16_t *cached_len);
 
 /* Extracts a string to a preallocated buffer. Avoid memory allocation. */
 bool config_get_array(config_file_t *conf, const char *entry, char *s, size_t len);

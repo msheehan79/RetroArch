@@ -24,7 +24,10 @@
 #define __LIBRETRO_SDK_DIR_LIST_H
 
 #include <retro_common_api.h>
+#include <retro_inline.h>
 #include <boolean.h>
+#include <stdint.h>
+#include <string.h>
 
 #include <lists/string_list.h>
 
@@ -46,6 +49,11 @@ RETRO_BEGIN_DECLS
  **/
 bool dir_list_append(struct string_list *list, const char *dir, const char *ext,
       bool include_dirs, bool include_hidden, bool include_compressed, bool recursive);
+
+/* True if an unfiltered, nonrecursive listing with directories included
+ * and hidden entries excluded would yield a row. Stops at the first one.
+ * An inaccessible directory has no visible entries. */
+bool dir_list_has_visible_entry(const char *dir);
 
 /**
  * dir_list_new:
@@ -100,6 +108,49 @@ dir_list_iter_t *dir_list_iter_new(const char *dir, const char *ext,
       bool include_dirs, bool include_hidden, bool include_compressed,
       bool recursive, struct string_list *list);
 
+/* Flat owned names with the same full-path length limit and optional
+ * stat keys as dir_list_iter_new(). The directory stays with the caller. */
+dir_list_iter_t *dir_list_iter_new_names(const char *dir, const char *ext,
+      bool include_dirs, bool include_hidden, bool include_compressed,
+      struct string_list *list);
+
+/* Non-recursive walk with a caller-owned destination. The name is valid
+ * only during emit(). Returning false fails the walk. No stat userdata. */
+typedef bool (*dir_list_emit_t)(void *ctx, const char *name, int type);
+dir_list_iter_t *dir_list_iter_new_sink(const char *dir, const char *ext,
+      bool include_dirs, bool include_hidden, bool include_compressed,
+      dir_list_emit_t emit, void *ctx);
+
+/* Optionally attach an owned int64_t to each entry's userdata during
+ * enumeration. Missing metadata leaves userdata NULL. */
+void dir_list_iter_collect_stat(dir_list_iter_t *iter, bool mtime);
+
+/* Opt-in flat name walks only. Successful stat keys follow the NUL in
+ * the name allocation. Use these accessors instead of reading attr.i
+ * directly. A negative attribute encodes the byte offset and file type
+ * without growing string_list_elem, including on 32-bit targets. */
+void dir_list_iter_collect_name_stat(dir_list_iter_t *iter, bool mtime);
+
+static INLINE int dir_list_name_type(int attr)
+{
+   return attr < 0 ? ((-1 - attr) & 7) : attr;
+}
+
+static INLINE bool dir_list_name_stat(const struct string_list_elem *elem, int64_t *key)
+{
+   int attr = elem->attr.i;
+   if (attr < 0)
+   {
+      /* The filename need not end on an aligned address. */
+      memcpy(key, elem->data + ((-1 - attr) >> 3), sizeof(*key));
+      return true;
+   }
+   if (!elem->userdata)
+      return false;
+   *key = *(const int64_t*)elem->userdata;
+   return true;
+}
+
 /**
  * dir_list_iter_step:
  * @iter          : iterator from dir_list_iter_new().
@@ -146,6 +197,10 @@ bool dir_list_initialize(struct string_list *list,
  * signature over struct string_list_elem). */
 typedef int (*dir_list_sort_cmp_t)(const void *a, const void *b);
 
+/* Compare two string_list_elem names case-insensitively, including
+ * extensions and ignoring file types. */
+int dir_list_compare_name(const void *a, const void *b);
+
 /**
  * dir_list_sort_cmp:
  * @dir_first  : sort directories before files?
@@ -178,6 +233,39 @@ dir_list_sort_cmp_t dir_list_sort_cmp(bool dir_first, bool ignore_ext);
 size_t dir_list_sort_shift(struct string_list *list);
 
 void dir_list_sort_unshift(struct string_list *list, size_t shift);
+
+/**
+ * dir_list_sort_keys_new:
+ *
+ * Case-folded copies of the entries' names (folded as
+ * dir_list_sort_cmp() compares, each extension's place noted), so that
+ * a sort through dir_list_sort_keys_cmp() compares bytes with
+ * strcmp()/memcmp() rather than folding both names at every compare.
+ * The same order as dir_list_sort_cmp(). Room for them is had here;
+ * dir_list_sort_keys_fill() makes them, pointing each entry's data at
+ * its key, with @budget_cb asked between batches whether to go on
+ * (NULL: all at once), and is true once every entry is keyed: sort
+ * only then. Folds what data points at, so after dir_list_sort_shift()
+ * if that is used.
+ *
+ * dir_list_sort_keys_free() points each keyed entry back at its name,
+ * in whatever order the sort has left the entries, and frees the
+ * keys; nothing may read or change the entries' data in between but
+ * the sort. dir_list_sort_keys_new() gives NULL (the list untouched)
+ * when the keys could not be had: sort with dir_list_sort_cmp() then.
+ **/
+typedef struct dir_list_sort_keys dir_list_sort_keys_t;
+dir_list_sort_keys_t *dir_list_sort_keys_new(struct string_list *list);
+/* When the order is known up front, store only the folded name or
+ * stem. Compare either form with dir_list_sort_keys_cmp(dir_first, false)
+ * since the key itself already excludes any ignored extension. */
+dir_list_sort_keys_t *dir_list_sort_keys_new_for_sort(struct string_list *list,
+      bool ignore_ext);
+bool dir_list_sort_keys_fill(struct string_list *list,
+      dir_list_sort_keys_t *keys, bool (*budget_cb)(void *ud), void *ud);
+void dir_list_sort_keys_free(struct string_list *list,
+      dir_list_sort_keys_t *keys);
+dir_list_sort_cmp_t dir_list_sort_keys_cmp(bool dir_first, bool ignore_ext);
 
 /**
  * dir_list_sort:

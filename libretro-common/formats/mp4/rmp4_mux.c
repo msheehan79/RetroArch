@@ -25,9 +25,17 @@
  * sample descriptions for PCM.
  *
  * Every box's size is worked out before it is written, from the counts
- * the tables hold, so the moov streams out through a small staging
- * buffer; the sizes are checked against what was written as each box
- * closes, and a mismatch fails the close. */
+ * the tables hold, so small moov fields share a staging buffer while
+ * large bodies go straight to the write callback. Sizes are checked as
+ * each box closes, and a mismatch fails the close. */
+
+/*
+ * What it implements: seekable MP4 recording of MPEG-4 Part 2, AVC,
+ * MJPEG, AAC and the PCM/u-law sample entries in rmp4_mux.h.
+ *
+ * What it does not implement: fragmented MP4, non-seekable output or
+ * media encoding.
+ */
 
 #include <stdlib.h>
 #include <string.h>
@@ -90,6 +98,15 @@ static void put(rmp4_mux_t *m, const void *data, size_t len)
 {
    const uint8_t *p = (const uint8_t*)data;
    m->pos += len;
+   if (len >= sizeof(m->stage))
+   {
+      /* Preserve field order, then lend the existing body for
+       * this synchronous write instead of copying it through stage. */
+      flush(m);
+      if (!m->failed && !m->io.write(m->io.user, data, len))
+         m->failed = true;
+      return;
+   }
    while (len)
    {
       size_t n = sizeof(m->stage) - m->fill;

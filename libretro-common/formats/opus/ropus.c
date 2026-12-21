@@ -23,7 +23,8 @@
 /* ropus.c -- standalone Opus audio decoder (RFC 6716).
  *
  * A single-file Opus decoder covering SILK, CELT and hybrid modes,
- * mono and stereo, at all frame sizes, decoding to 48 kHz.  Two
+ * mapping family 0 mono/stereo and family 1 up to eight channels, at
+ * all frame sizes, decoding to 48 kHz. Two
  * independent output pipelines are provided:
  *
  *   - ropus_decode_s16(): bit-exact with a libopus 1.4 FIXED_POINT
@@ -49,7 +50,16 @@
  *     encoders emit in-band redundancy at these boundaries (handled
  *     exactly), in which case libopus skips the crossfade too and the
  *     output remains bit-exact.
- *   - channel mapping family 0 only (mono/stereo, no multistream).
+ *   - mapping families 2, 3 and 255 are refused.
+ */
+
+/*
+ * What it implements: SILK, CELT and hybrid Opus decoding to 48 kHz
+ * s16 or float, with mapping family 0 and family 1 multistream output
+ * up to eight channels.
+ *
+ * What it does not implement: mapping families 2, 3 or 255, PLC/CNG/FEC
+ * or encoding; transition-crossfade limits are described above.
  */
 
 #include <stdio.h>
@@ -334,6 +344,9 @@ static int ropus_parse_size(const uint8_t *data, int len, int16_t *size)
    return 2;
 }
 
+/* A packet can span 120 ms, but its longest coded frame is 60 ms. */
+#define ROPUS_MAX_CODED_FRAME (48000 * 60 / 1000)
+
 static int ropus_toc_frame_size(int toc)
 {
    /* opus_packet_get_samples_per_frame, Fs = 48000 */
@@ -349,7 +362,7 @@ static int ropus_toc_frame_size(int toc)
    {
       audiosize = (toc >> 3) & 0x3;
       if (audiosize == 3)
-         audiosize = 48000 * 60 / 1000;
+         audiosize = ROPUS_MAX_CODED_FRAME;
       else
          audiosize = (48000 << audiosize) / 100;
    }
@@ -393,6 +406,10 @@ static int ropus_packet_parse(const uint8_t *data, int32_t len,
       case 1:
          count = 2;
          cbr = 1;
+         /* Self-delimited CBR carries an explicit size below. The
+          * remaining bytes also include the following streams. */
+         if (self_delim)
+            break;
          if (len & 0x1)
             return -1;
          last_size = len / 2;
@@ -449,6 +466,8 @@ static int ropus_packet_parse(const uint8_t *data, int32_t len,
          }
          else
          {
+            if (self_delim)
+               break;
             last_size = len / count;
             if (last_size * count != len)
                return -1;
@@ -523,9 +542,13 @@ static int ropus_packet_parse(const uint8_t *data, int32_t len,
 /* ==================================================================== */
 /* Tables extracted verbatim from libopus v1.4 (BSD).            */
 
+/* Short-block bin boundaries. The last band is the widest and is
+ * borrowed for lowband scratch until it is decoded. */
+#define ROPUS_LAST_BAND_START 78
+#define ROPUS_CODED_BINS      100
 static const int16_t ropus_eband5ms[] = {
 /*0  200 400 600 800  1k 1.2 1.4 1.6  2k 2.4 2.8 3.2  4k 4.8 5.6 6.8  8k 9.6 12k 15.6 */
-  0,  1,  2,  3,  4,  5,  6,  7,  8, 10, 12, 14, 16, 20, 24, 28, 34, 40, 48, 60, 78, 100
+  0,  1,  2,  3,  4,  5,  6,  7,  8, 10, 12, 14, 16, 20, 24, 28, 34, 40, 48, 60, ROPUS_LAST_BAND_START, ROPUS_CODED_BINS
 };
 
 static const uint8_t ropus_band_allocation[] = {
@@ -2252,12 +2275,22 @@ static const int16_t ropus_mdct_twiddles_q[1800] = {
 #define ROPUS_OVERLAP     120
 #define ROPUS_SHORT_MDCT  120
 #define ROPUS_MAXLM       3
-#define ROPUS_DECODE_BUFFER_SIZE 2048
-#define ROPUS_LPC_ORDER   24
 #define ROPUS_MAX_FINE_BITS 8
 #define ROPUS_BITRES      3
-#define ROPUS_MAX_PERIOD  1024
+/* Largest signalled pitch: (16 << 5) + 511 - 1 = 1022.
+ * The outer comb-filter tap reaches two samples further back. */
+#define ROPUS_CELT_HISTORY 1024
+/* The inverse transform writes N samples starting half an overlap in. */
+#define ROPUS_DECODE_BUFFER_SIZE (ROPUS_CELT_HISTORY + (ROPUS_SHORT_MDCT << ROPUS_MAXLM))
 #define ROPUS_COMBFILTER_MINPERIOD 15
+
+/* One row per synthesis channel, independent of packet channel changes.
+ * Format changes reset the decoder before reusing the rows. */
+typedef union
+{
+   float f[ROPUS_DECODE_BUFFER_SIZE + ROPUS_OVERLAP / 2];
+   int32_t q[ROPUS_DECODE_BUFFER_SIZE + ROPUS_OVERLAP / 2];
+} ropus_celt_history;
 
 static INLINE int ropus_imin(int a, int b) { return a < b ? a : b; }
 static INLINE int ropus_imax(int a, int b) { return a > b ? a : b; }
@@ -2690,15 +2723,25 @@ static int ropus_interp_bits2pulses(int start, int end, int skip_start,
    return codedBands;
 }
 
-static int ropus_compute_allocation(int start, int end, const int *offsets,
-      const int *cap, int alloc_trim, int *intensity, int *dual_stereo,
+/* Bit allocation finishes before the first spectrum is decoded. */
+typedef struct
+{
+   int cap[ROPUS_NBANDS], offsets[ROPUS_NBANDS];
+   int bits1[ROPUS_NBANDS], bits2[ROPUS_NBANDS];
+   int thresh[ROPUS_NBANDS], trim_offset[ROPUS_NBANDS];
+} ropus_celt_alloc_scratch;
+
+static int ropus_compute_allocation(int start, int end,
+      ropus_celt_alloc_scratch *work, int alloc_trim,
+      int *intensity, int *dual_stereo,
       int32_t total, int32_t *balance, int *pulses, int *ebits,
       int *fine_priority, int C, int LM, ropus_ec *ec)
 {
    int lo, hi, len, j, codedBands, skip_start;
    int skip_rsv, intensity_rsv, dual_stereo_rsv;
-   int bits1[ROPUS_NBANDS], bits2[ROPUS_NBANDS];
-   int thresh[ROPUS_NBANDS], trim_offset[ROPUS_NBANDS];
+   const int *cap = work->cap, *offsets = work->offsets;
+   int *bits1 = work->bits1, *bits2 = work->bits2;
+   int *thresh = work->thresh, *trim_offset = work->trim_offset;
    const int16_t *eBands = ropus_eband5ms;
 
    total = ropus_imax(total, 0);
@@ -2792,35 +2835,36 @@ static int ropus_compute_allocation(int start, int end, const int *offsets,
 /* ==================================================================== */
 typedef struct
 {
-   int channels;            /* CC: output channels (1 or 2)             */
-   int stream_channels;     /* C: coded channels                        */
-   int start, end;          /* band range (0..21 for CELT-only FB)      */
+   ropus_celt_history *decode_mem;
+   uint8_t channels, stream_channels;  /* synthesis and coded counts */
+   uint8_t start, end;                /* band range, 0..21 */
+   uint8_t postfilter_tapset, postfilter_tapset_old;
+   uint8_t log_index, error;
    uint32_t rng;            /* PRNG state carried across frames         */
-   int error;
    int postfilter_period, postfilter_period_old;
    float postfilter_gain, postfilter_gain_old;
-   int postfilter_tapset, postfilter_tapset_old;
    float preemph_memD[2];
-   int loss_duration;
-   /* decode_mem[ch]: DECODE_BUFFER_SIZE history + overlap scratch      */
-   float decode_mem[2][ROPUS_DECODE_BUFFER_SIZE + ROPUS_OVERLAP];
-   float lpc[2 * ROPUS_LPC_ORDER];
+   int history_pos;
    float oldEBands[2 * ROPUS_NBANDS];
-   float oldLogE[2 * ROPUS_NBANDS];
-   float oldLogE2[2 * ROPUS_NBANDS];
-   float backgroundLogE[2 * ROPUS_NBANDS];
+   float log_energy[2][2 * ROPUS_NBANDS];
 } ropus_celt;
 
-static void ropus_celt_init(ropus_celt *st, int channels)
+static void ropus_celt_init(ropus_celt *st, int channels,
+      ropus_celt_history *history)
 {
    int i;
    memset(st, 0, sizeof(*st));
+   st->decode_mem = history;
+   /* The inverse transform overwrites everything after the saved overlap. */
+   for (i = 0; i < channels; i++)
+      memset(history[i].f, 0, (ROPUS_CELT_HISTORY + ROPUS_OVERLAP / 2)
+            * sizeof(history[i].f[0]));
    st->channels = channels;
    st->stream_channels = channels;
    st->start = 0;
    st->end = ROPUS_NBANDS;
    for (i = 0; i < 2 * ROPUS_NBANDS; i++)
-      st->oldLogE[i] = st->oldLogE2[i] = -28.f;
+      st->log_energy[0][i] = st->log_energy[1][i] = -28.f;
 }
 
 /* Per-frame decode context shared between the front-end and synthesis. */
@@ -2838,20 +2882,18 @@ typedef struct
    int codedBands;
    int32_t balance;
    int tf_res[ROPUS_NBANDS];
-   int cap[ROPUS_NBANDS];
-   int offsets[ROPUS_NBANDS];
    int fine_quant[ROPUS_NBANDS];
    int pulses[ROPUS_NBANDS];
    int fine_priority[ROPUS_NBANDS];
    int anti_collapse_rsv;
    int shortBlocks;
-   int LM, N, C, CC, effEnd;
+   int LM, N;
 } ropus_celt_frame;
 
 /* The bitstream front-end of celt_decode_with_ec: everything up to and
  * including fine energy.  Returns 0 on success. */
 static int ropus_celt_front(ropus_celt *st, ropus_ec *dec, int len,
-      int frame_size, ropus_celt_frame *f)
+      int frame_size, ropus_celt_alloc_scratch *work, ropus_celt_frame *f)
 {
    int i, c, LM, M, N, spread_decision;
    int32_t total_bits, tell, bits;
@@ -2869,9 +2911,6 @@ static int ropus_celt_front(ropus_celt *st, ropus_ec *dec, int len,
 
    f->LM = LM;
    f->N = N;
-   f->C = C;
-   f->CC = st->channels;
-   f->effEnd = end;                        /* effEBands == nbEBands     */
 
    total_bits = len * 8;
    tell = ropus_ec_tell(dec);
@@ -2930,7 +2969,7 @@ static int ropus_celt_front(ropus_celt *st, ropus_ec *dec, int len,
       spread_decision = ropus_ec_dec_icdf(dec, ropus_spread_icdf, 5);
    f->spread_decision = spread_decision;
 
-   ropus_init_caps(f->cap, LM, C);
+   ropus_init_caps(work->cap, LM, C);
 
    dynalloc_logp = 6;
    total_bits <<= ROPUS_BITRES;
@@ -2944,7 +2983,7 @@ static int ropus_celt_front(ropus_celt *st, ropus_ec *dec, int len,
       dynalloc_loop_logp = dynalloc_logp;
       boost = 0;
       while (tell + (dynalloc_loop_logp << ROPUS_BITRES) < total_bits
-            && boost < f->cap[i])
+            && boost < work->cap[i])
       {
          int flag = ropus_ec_dec_bit_logp(dec, dynalloc_loop_logp);
          tell = ropus_ec_tell_frac(dec);
@@ -2954,7 +2993,7 @@ static int ropus_celt_front(ropus_celt *st, ropus_ec *dec, int len,
          total_bits -= quanta;
          dynalloc_loop_logp = 1;
       }
-      f->offsets[i] = boost;
+      work->offsets[i] = boost;
       if (boost > 0)
          dynalloc_logp = ropus_imax(2, dynalloc_logp - 1);
    }
@@ -2968,8 +3007,8 @@ static int ropus_celt_front(ropus_celt *st, ropus_ec *dec, int len,
       && bits >= ((LM + 2) << ROPUS_BITRES) ? (1 << ROPUS_BITRES) : 0;
    bits -= f->anti_collapse_rsv;
 
-   f->codedBands = ropus_compute_allocation(start, end, f->offsets,
-      f->cap, f->alloc_trim, &f->intensity, &f->dual_stereo, bits,
+   f->codedBands = ropus_compute_allocation(start, end, work,
+      f->alloc_trim, &f->intensity, &f->dual_stereo, bits,
       &f->balance, f->pulses, f->fine_quant, f->fine_priority, C, LM, dec);
 
    ropus_unquant_fine_energy(start, end, st->oldEBands,
@@ -3040,7 +3079,7 @@ static INLINE uint32_t ropus_lcg_rand(uint32_t seed)
    (ropus_pvq_u_row[ropus_imin(n, k)][ropus_imax(n, k)])
 #define ROPUS_PVQ_V(n, k) (ROPUS_PVQ_U(n, k) + ROPUS_PVQ_U(n, (k) + 1))
 
-static float ropus_cwrsi(int n, int k, uint32_t i, int *y)
+static float ropus_cwrsi(int n, int k, uint32_t i, float *y)
 {
    uint32_t p;
    int s, k0;
@@ -3116,7 +3155,7 @@ static float ropus_cwrsi(int n, int k, uint32_t i, int *y)
    return yy;
 }
 
-static float ropus_decode_pulses(int *y, int n, int k, ropus_ec *dec)
+static float ropus_decode_pulses(float *y, int n, int k, ropus_ec *dec)
 {
    return ropus_cwrsi(n, k, ropus_ec_dec_uint(dec, ROPUS_PVQ_V(n, k)), y);
 }
@@ -3124,7 +3163,7 @@ static float ropus_decode_pulses(int *y, int n, int k, ropus_ec *dec)
 /* ==================================================================== */
 /* PVQ vector reconstruction, float pipeline (celt/vq.c).               */
 /* ==================================================================== */
-static void ropus_normalise_residual(const int *iy, float *X, int N,
+static void ropus_normalise_residual(float *X, int N,
       float Ryy, float gain)
 {
    int i;
@@ -3135,22 +3174,22 @@ static void ropus_normalise_residual(const int *iy, float *X, int N,
       __m128 gv = _mm_set1_ps(g);
       for (; i + 4 <= N; i += 4)
          _mm_storeu_ps(&X[i], _mm_mul_ps(gv,
-            _mm_cvtepi32_ps(_mm_loadu_si128((const __m128i *)&iy[i]))));
+            _mm_loadu_ps(&X[i])));
    }
    for (; i < N; i++)
-      X[i] = g * iy[i];
+      X[i] = g * X[i];
 #elif defined(ROPUS_NEON)
    {
       float32x4_t gv = vdupq_n_f32(g);
       for (; i + 4 <= N; i += 4)
          vst1q_f32(&X[i], vmulq_f32(gv,
-            vcvtq_f32_s32(vld1q_s32(&iy[i]))));
+            vld1q_f32(&X[i])));
    }
    for (; i < N; i++)
-      X[i] = g * iy[i];
+      X[i] = g * X[i];
 #else
    do
-      X[i] = g * iy[i];
+      X[i] = g * X[i];
    while (++i < N);
 #endif
 }
@@ -3215,26 +3254,27 @@ static void ropus_exp_rotation(float *X, int len, int dir, int stride,
    }
 }
 
-static unsigned ropus_extract_collapse_mask(const int *iy, int N, int B)
+/* Both band formats represent the signed 16-bit pulses exactly.
+ * Test for nonzero pulses before scaling or rotating the band in place. */
+static INLINE unsigned ropus_extract_collapse_mask(const float *f,
+      const int16_t *q, int N, int B)
 {
-   unsigned collapse_mask;
-   int N0, i;
+   unsigned mask = 0;
+   int i, width;
    if (B <= 1)
       return 1;
-   N0 = (int)((uint32_t)N / B);
-   collapse_mask = 0;
-   i = 0;
-   do
+   width = N / B;
+   for (i = 0; i < B; i++)
    {
       int j;
-      unsigned tmp = 0;
-      j = 0;
-      do
-         tmp |= iy[i * N0 + j];
-      while (++j < N0);
-      collapse_mask |= (tmp != 0) << i;
-   } while (++i < B);
-   return collapse_mask;
+      for (j = i * width; j < (i + 1) * width; j++)
+         if (f ? f[j] != 0.f : q[j] != 0)
+         {
+            mask |= 1U << i;
+            break;
+         }
+   }
+   return mask;
 }
 
 static void ropus_renormalise_vector(float *X, int N, float gain)
@@ -3258,11 +3298,10 @@ static unsigned ropus_alg_unquant(float *X, int N, int K, int spread,
 {
    float Ryy;
    unsigned collapse_mask;
-   int iy[176];
-   Ryy = ropus_decode_pulses(iy, N, K, dec);
-   ropus_normalise_residual(iy, X, N, Ryy, gain);
+   Ryy = ropus_decode_pulses(X, N, K, dec);
+   collapse_mask = ropus_extract_collapse_mask(X, NULL, N, B);
+   ropus_normalise_residual(X, N, Ryy, gain);
    ropus_exp_rotation(X, N, -1, B, K, spread);
-   collapse_mask = ropus_extract_collapse_mask(iy, N, B);
    return collapse_mask;
 }
 
@@ -3291,44 +3330,42 @@ static const int ropus_ordery_table[] =
    15,  0,  8,  7, 12,  3, 11,  4, 14,  1,  9,  6, 13,  2, 10,  5,
 };
 
-static void ropus_deinterleave_hadamard(float *tmp, float *X, int N0,
-      int stride, int hadamard)
+static void ropus_deinterleave_hadamard(float *dst, const float *src,
+      int N0, int stride, int hadamard)
 {
-   int i, j, N = N0 * stride;
+   int i, j;
    if (hadamard)
    {
       const int *ordery = ropus_ordery_table + stride - 2;
       for (i = 0; i < stride; i++)
          for (j = 0; j < N0; j++)
-            tmp[ordery[i] * N0 + j] = X[j * stride + i];
+            dst[ordery[i] * N0 + j] = src[j * stride + i];
    }
    else
    {
       for (i = 0; i < stride; i++)
          for (j = 0; j < N0; j++)
-            tmp[i * N0 + j] = X[j * stride + i];
+            dst[i * N0 + j] = src[j * stride + i];
    }
-   memcpy(X, tmp, N * sizeof(*X));
 }
 
-static void ropus_interleave_hadamard(float *tmp, float *X, int N0,
-      int stride, int hadamard)
+static void ropus_interleave_hadamard(float *dst, const float *src,
+      int N0, int stride, int hadamard)
 {
-   int i, j, N = N0 * stride;
+   int i, j;
    if (hadamard)
    {
       const int *ordery = ropus_ordery_table + stride - 2;
       for (i = 0; i < stride; i++)
          for (j = 0; j < N0; j++)
-            tmp[j * stride + i] = X[ordery[i] * N0 + j];
+            dst[j * stride + i] = src[ordery[i] * N0 + j];
    }
    else
    {
       for (i = 0; i < stride; i++)
          for (j = 0; j < N0; j++)
-            tmp[j * stride + i] = X[i * N0 + j];
+            dst[j * stride + i] = src[i * N0 + j];
    }
-   memcpy(X, tmp, N * sizeof(*X));
 }
 
 static void ropus_stereo_merge(float *X, float *Y, float mid, int N)
@@ -3378,11 +3415,7 @@ typedef struct
    uint32_t seed;
    int avoid_split_noise;   /* unused at decode but kept for parity     */
    int disable_inv;
-   /* hadamard (de)interleave scratch, N <= 1024: decoder-owned so the
-    * 4 KiB float / 2 KiB Q14 tmp is not a quant_band stack frame on
-    * 8 KiB thread stacks.  Purely transient within one call, so one
-    * buffer serves the whole band recursion.  had_q is int16_t spelled
-    * out because the ropus_norm typedef appears later in the file. */
+   /* Hadamard permutations visit one band at a time. */
    float   *had_f;
    int16_t *had_q;
 } ropus_band_ctx;
@@ -3689,7 +3722,7 @@ static unsigned ropus_quant_band(ropus_band_ctx *ctx, float *X,
    if (tf_change > 0)
       recombine = tf_change;
    if (lowband_scratch && lowband
-         && (recombine || ((N_B & 1) == 0 && tf_change < 0) || rp_B0 > 1))
+         && (recombine || ((N_B & 1) == 0 && tf_change < 0)))
    {
       memcpy(lowband_scratch, lowband, N * sizeof(*lowband));
       lowband = lowband_scratch;
@@ -3717,16 +3750,23 @@ static unsigned ropus_quant_band(ropus_band_ctx *ctx, float *X,
    }
    rp_B0 = B;
    N_B0 = N_B;
-   if (rp_B0 > 1 && lowband)
-      ropus_deinterleave_hadamard(ctx->had_f, lowband,
-         N_B >> recombine, rp_B0 << recombine, longBlocks);
-
-   cm = ropus_quant_partition(ctx, X, N, b, B, lowband, LM, gain, fill);
-
-   /* resynthesis (always on for the decoder) */
    if (rp_B0 > 1)
-      ropus_interleave_hadamard(ctx->had_f, X, N_B >> recombine,
-         rp_B0 << recombine, longBlocks);
+   {
+      /* Borrow the unwritten band for the deinterleaved folding input.
+       * Once partition decoding finishes, interleave directly into X. */
+      float *band = ctx->had_f;
+      if (lowband)
+      {
+         ropus_deinterleave_hadamard(X, lowband,
+               N_B >> recombine, rp_B0 << recombine, longBlocks);
+         lowband = X;
+      }
+      cm = ropus_quant_partition(ctx, band, N, b, B, lowband, LM, gain, fill);
+      ropus_interleave_hadamard(X, band, N_B >> recombine,
+            rp_B0 << recombine, longBlocks);
+   }
+   else
+      cm = ropus_quant_partition(ctx, X, N, b, B, lowband, LM, gain, fill);
    N_B = N_B0;
    B = rp_B0;
    for (k = 0; k < time_divide; k++)
@@ -3871,14 +3911,12 @@ static void ropus_special_hybrid_folding(float *norm, float *norm2,
 
 /* quant_all_bands, decode specialization (encode=0, resynth=1).
  * X_ and Y_ are the per-channel normalized spectra (M*eBands[end] each).
- * _norm needs C * (M*eBands[nbEBands-1] - norm_offset) floats; caller
- * provides a buffer big enough for the worst case.                     */
+ * Both folding planes are available even for mono. */
 static void ropus_quant_all_bands(int start, int end, float *X_, float *Y_,
       uint8_t *collapse_masks, const int *pulses, int shortBlocks,
       int spread, int dual_stereo, int intensity, const int *tf_res,
       int32_t total_bits, int32_t balance, ropus_ec *ec, int LM,
-      int codedBands, uint32_t *seed, int disable_inv, float *_norm,
-      float *_had)
+      int codedBands, uint32_t *seed, int disable_inv, float *_norm)
 {
    int i;
    int32_t remaining_bits;
@@ -3905,7 +3943,6 @@ static void ropus_quant_all_bands(int start, int end, float *X_, float *Y_,
    ctx.seed = *seed;
    ctx.spread = spread;
    ctx.disable_inv = disable_inv;
-   ctx.had_f = _had;
    ctx.had_q = NULL;
    ctx.avoid_split_noise = B > 1;
    for (i = start; i < end; i++)
@@ -3983,6 +4020,11 @@ static void ropus_quant_all_bands(int start, int end, float *X_, float *Y_,
          for (j = 0; j < M * eBands[i] - norm_offset; j++)
             norm[j] = .5f * (norm[j] + norm2[j]);
       }
+      /* Deinterleaving consumes lowband_scratch before partitioning.
+       * On the last band, dual stereo consumes the first plane before
+       * writing it and then reads only the second. Joint stereo may
+       * decode the side first, so keep the mid plane intact. */
+      ctx.had_f = last ? (dual_stereo ? norm : norm2) : lowband_scratch;
       if (dual_stereo)
       {
          x_cm = ropus_quant_band(&ctx, X, N, b / 2, B,
@@ -5050,46 +5092,55 @@ static void ropus_mdct_backward(const float *in, float *out,
    }
 }
 
-/* Frame-decode scratch, one per decoder context (embedded in ropus_t
- * below).  These lived on the decode-frame and CELT-decode stacks:
- * pcm_silk alone is 11.5 KB, the float CELT norm buffers another
- * 19.2 KB, stacking to a worst-case decode depth near 50 KB on the
- * audio/task thread.  Per context and not static for the same reason
- * as sub_q/sub_f: the mixer runs several voices at once.  One scratch
- * per context serves every substream and every (sequential) CELT
- * call, main and redundancy alike. */
+/* The last band produces no folding history. Only denormalization
+ * expands the coded spectrum to the full 120 bins per short block. */
+#define ROPUS_MAX_CODED (ROPUS_CODED_BINS << ROPUS_MAXLM)
+#define ROPUS_MAX_NORM  (ROPUS_LAST_BAND_START << ROPUS_MAXLM)
+
+#define ROPUS_RESAMPLER_ORDER_FIR_12   8
+#define ROPUS_SILK_MAX_FRAME_LEN   320   /* 20 ms at 16 kHz             */
+#define ROPUS_SILK_MAX_LPC_ORDER   16
+#define ROPUS_SILK_SHELL_LEN       16
+#define ROPUS_SILK_LTP_MEM_MS      20
+
+/* Only the two channel planes span mid/side conversion. Prediction
+ * and pulse decoding run one channel at a time. */
 typedef struct
 {
-   int16_t pcm_silk[2880 * 2];
-   int16_t bl[960];
-   int16_t br[960];
+   int16_t buf[2][2 + ROPUS_SILK_MAX_FRAME_LEN];
+   int32_t sLTP_Q15[ROPUS_SILK_LTP_MEM_MS * 16 + ROPUS_SILK_MAX_FRAME_LEN];
+} ropus_silk_scratch;
+
+/* Per-context scratch shared by sequential substreams. Transitions keep
+ * redundant audio live across the main CELT call. */
+typedef struct
+{
    union
    {
       float   f[240 * 2];
       int16_t q[240 * 2];
    } redundant;
-   /* CELT band coefficients (C*N plus last-band lowband scratch) and
-    * the quant_all_bands norm scratch; the q view is int16_t spelled
-    * out because the ropus_norm (Q14) typedef appears later in the
-    * file than this struct must. */
+   /* SILK finishes resampling into PCM before any CELT call.
+    * The next substream starts only after both have finished. */
    union
    {
-      struct
-      {
-         float X[2 * 960 + 960];
-         float norm[2 * 960];
-         float freq[2 * 960];      /* IMDCT staging in celt_synthesis */
-         float had[1024];          /* quant_band hadamard interleave  */
-      } f;
-      struct
-      {
-         int16_t X[2 * 960 + 960];
-         int16_t norm[2 * 960];
-         int32_t freq[2 * 960];    /* ropus_sig (Q12), typedef'd later
-                                    * in the file than this struct     */
-         int16_t had[1024];        /* quant_band hadamard interleave  */
-      } q;
-   } celt;
+      ropus_silk_scratch silk;
+      ropus_celt_alloc_scratch alloc;
+      float   f[2 * ROPUS_MAX_CODED];
+      int16_t q[2 * ROPUS_MAX_CODED];
+   } bands;
+   /* SILK finishes LPC synthesis before resampling, then CELT starts. The
+    * folding planes are dead when synthesis writes one spectrum. */
+   union
+   {
+      float norm_f[2 * ROPUS_MAX_NORM];
+      int16_t norm_q[2 * ROPUS_MAX_NORM];
+      /* History followed by excitation, replaced in place by LPC output. */
+      int32_t lpc_Q14[ROPUS_SILK_MAX_LPC_ORDER + ROPUS_SILK_MAX_FRAME_LEN];
+      int16_t up2[2 * ROPUS_SILK_MAX_FRAME_LEN + ROPUS_RESAMPLER_ORDER_FIR_12];
+      float freq_f[960];
+      int32_t freq_q[960];
+   } stage;
 } ropus_frame_scratch;
 
 static void ropus_celt_synthesis(const float *X, float *out_syn[],
@@ -5097,10 +5148,9 @@ static void ropus_celt_synthesis(const float *X, float *out_syn[],
       const float *oldBandE, int start, int effEnd, int C, int CC,
       int isTransient, int LM, int silence)
 {
-   int c, i, b;
-   int M, B, N, NB, shift;
-   float *freq = scr->celt.f.freq;
-   N = ROPUS_SHORT_MDCT << LM;
+   int c, b;
+   int M, B, NB, shift;
+   float *freq = scr->stage.freq_f;
    M = 1 << LM;
    if (isTransient)
    {
@@ -5114,31 +5164,17 @@ static void ropus_celt_synthesis(const float *X, float *out_syn[],
       NB = ROPUS_SHORT_MDCT << LM;
       shift = ROPUS_MAXLM - LM;
    }
-   if (CC == 2 && C == 1)
+   /* Both inverse transforms read the same spectrum for mono input
+    * with stereo output. Only the synthesis histories differ. */
+   for (c = 0; c < CC; c++)
    {
-      float *freq2 = out_syn[1] + (ROPUS_OVERLAP / 2);
-      ropus_denormalise_bands(X, freq, oldBandE, start, effEnd, M, silence);
-      memcpy(freq2, freq, N * sizeof(float));
+      if (c < C)
+         ropus_denormalise_bands(X + c * M * ROPUS_CODED_BINS, freq,
+               oldBandE + c * ROPUS_NBANDS, start, effEnd, M, silence);
       for (b = 0; b < B; b++)
-         ropus_mdct_backward(&freq2[b], out_syn[0] + NB * b,
-            ropus_window120, ROPUS_OVERLAP, shift, B);
-      for (b = 0; b < B; b++)
-         ropus_mdct_backward(&freq[b], out_syn[1] + NB * b,
-            ropus_window120, ROPUS_OVERLAP, shift, B);
-   }
-   else
-   {
-      c = 0;
-      do
-      {
-         ropus_denormalise_bands(X + c * N, freq,
-            oldBandE + c * ROPUS_NBANDS, start, effEnd, M, silence);
-         for (b = 0; b < B; b++)
-            ropus_mdct_backward(&freq[b], out_syn[c] + NB * b,
+         ropus_mdct_backward(&freq[b], out_syn[c] + NB * b,
                ropus_window120, ROPUS_OVERLAP, shift, B);
-      } while (++c < CC);
    }
-   (void)i;
 }
 
 static const float ropus_pf_gains[3][3] =
@@ -5214,9 +5250,38 @@ static void ropus_comb_filter(float *y, float *x, int T0, int T1, int N,
    ropus_comb_filter_const(y + i, x + i, T1, N - i, g10, g11, g12);
 }
 
+/* The cursor marks the oldest comb-filter sample. Slide only when
+ * the next transform would run into the overlap scratch at the end. */
+static int ropus_celt_advance(void *data, size_t row, size_t elem,
+      int channels, int *cursor, int N, int old_period, int period, int pitch)
+{
+   int pos = *cursor;
+   if (pos + ROPUS_CELT_HISTORY + N > ROPUS_DECODE_BUFFER_SIZE)
+   {
+      int c;
+      /* The first short block uses the two saved periods. The new
+       * pitch starts one block later. Keep two extra taps and enough
+       * old samples for a full history after appending this frame. */
+      int reach = ropus_imax(old_period, period);
+      int keep, skip;
+      reach = ropus_imax(reach, pitch - ROPUS_SHORT_MDCT);
+      keep  = ropus_imax(reach + 2, ROPUS_CELT_HISTORY - N);
+      skip  = ROPUS_CELT_HISTORY - keep;
+      for (c = 0; c < channels; c++)
+      {
+         uint8_t *base = (uint8_t*)data + c * row + skip * elem;
+         memmove(base, base + pos * elem,
+               (keep + ROPUS_OVERLAP / 2) * elem);
+      }
+      pos = 0;
+   }
+   *cursor = pos + N;
+   return pos + ROPUS_CELT_HISTORY;
+}
+
 /* deemphasis, float, downsample==1 (48 kHz output).                    */
 static void ropus_deemphasis(float *in[], float *pcm, int N, int C,
-      float *mem)
+      float *mem, int accum)
 {
    if (C == 2)
    {
@@ -5230,8 +5295,10 @@ static void ropus_deemphasis(float *in[], float *pcm, int N, int C,
          float tmp1 = x1[j] + ROPUS_VERY_SMALL + m1;
          m0 = ROPUS_PREEMPH_COEF0 * tmp0;
          m1 = ROPUS_PREEMPH_COEF0 * tmp1;
-         pcm[2 * j]     = tmp0 * (1.f / ROPUS_CELT_SIG_SCALE);
-         pcm[2 * j + 1] = tmp1 * (1.f / ROPUS_CELT_SIG_SCALE);
+         tmp0 *= 1.f / ROPUS_CELT_SIG_SCALE;
+         tmp1 *= 1.f / ROPUS_CELT_SIG_SCALE;
+         pcm[2 * j]     = accum ? tmp0 + pcm[2 * j] : tmp0;
+         pcm[2 * j + 1] = accum ? tmp1 + pcm[2 * j + 1] : tmp1;
       }
       mem[0] = m0;
       mem[1] = m1;
@@ -5245,7 +5312,8 @@ static void ropus_deemphasis(float *in[], float *pcm, int N, int C,
       {
          float tmp = x[j] + ROPUS_VERY_SMALL + m;
          m = ROPUS_PREEMPH_COEF0 * tmp;
-         pcm[j] = tmp * (1.f / ROPUS_CELT_SIG_SCALE);
+         tmp *= 1.f / ROPUS_CELT_SIG_SCALE;
+         pcm[j] = accum ? tmp + pcm[j] : tmp;
       }
       mem[0] = m;
    }
@@ -5257,50 +5325,44 @@ static void ropus_deemphasis(float *in[], float *pcm, int N, int C,
 /* ==================================================================== */
 static int ropus_celt_decode(ropus_celt *st,
       ropus_frame_scratch *scr, const uint8_t *data, int len,
-      float *pcm, int frame_size, ropus_ec *dec)
+      float *pcm, int frame_size, ropus_ec *dec, int accum)
 {
-   int c, i, N, CC = st->channels, C = st->stream_channels;
+   int c, i, N, stride, CC = st->channels, C = st->stream_channels;
    int start = st->start, end = st->end;
 
    ropus_celt_frame f;
-   float *decode_mem[2];
    float *out_syn[2];
-   float *oldBandE, *oldLogE, *oldLogE2, *backgroundLogE;
+   float *oldBandE, *oldLogE, *oldLogE2;
    uint8_t collapse_masks[2 * ROPUS_NBANDS];
    int anti_collapse_on = 0;
-   float *X       = scr->celt.f.X;
-   float *normbuf = scr->celt.f.norm;
-   float max_background_increase;
+   float *X       = scr->bands.f;
+   float *normbuf = scr->stage.norm_f;
 
    (void)data;
-   memset(&f, 0, sizeof f);
    oldBandE = st->oldEBands;
-   oldLogE = st->oldLogE;
-   oldLogE2 = st->oldLogE2;
-   backgroundLogE = st->backgroundLogE;
+   oldLogE = st->log_energy[st->log_index];
+   oldLogE2 = st->log_energy[st->log_index ^ 1];
 
-   if (ropus_celt_front(st, dec, len, frame_size, &f))
+   if (ropus_celt_front(st, dec, len, frame_size, &scr->bands.alloc, &f))
       return -1;
    N = f.N;
+   stride = ROPUS_CODED_BINS << f.LM;
 
-   c = 0;
-   do
    {
-      decode_mem[c] = st->decode_mem[c];
-      out_syn[c] = decode_mem[c] + ROPUS_DECODE_BUFFER_SIZE - N;
-      /* history shift (libopus does this right after fine energy) */
-      memmove(decode_mem[c], decode_mem[c] + N,
-         (ROPUS_DECODE_BUFFER_SIZE - N + ROPUS_OVERLAP / 2)
-         * sizeof(float));
-   } while (++c < CC);
+      int offset = ropus_celt_advance(st->decode_mem, sizeof(*st->decode_mem),
+            sizeof(*out_syn[0]), CC, &st->history_pos, N,
+            st->postfilter_period_old, st->postfilter_period, f.postfilter_pitch);
+      out_syn[0] = st->decode_mem[0].f + offset;
+      out_syn[1] = CC == 2 ? st->decode_mem[1].f + offset : NULL;
+   }
 
-   memset(X, 0, sizeof scr->celt.f.X);
-   ropus_quant_all_bands(start, end, X, C == 2 ? X + N : NULL,
+   /* Partition decoding writes every active bin, including zero-fill
+    * partitions. Denormalization supplies silence outside these bands. */
+   ropus_quant_all_bands(start, end, X, C == 2 ? X + stride : NULL,
       collapse_masks, f.pulses, f.shortBlocks, f.spread_decision,
       f.dual_stereo, f.intensity, f.tf_res,
       (int32_t)len * (8 << ROPUS_BITRES) - f.anti_collapse_rsv,
-      f.balance, dec, f.LM, f.codedBands, &st->rng, 0, normbuf,
-      scr->celt.f.had);
+      f.balance, dec, f.LM, f.codedBands, &st->rng, 0, normbuf);
 
    if (f.anti_collapse_rsv > 0)
       anti_collapse_on = (int)ropus_ec_dec_bits(dec, 1);
@@ -5309,14 +5371,14 @@ static int ropus_celt_decode(ropus_celt *st,
       f.fine_priority, len * 8 - ropus_ec_tell(dec), dec, C);
 
    if (anti_collapse_on)
-      ropus_anti_collapse(X, collapse_masks, f.LM, C, N, start, end,
+      ropus_anti_collapse(X, collapse_masks, f.LM, C, stride, start, end,
          oldBandE, oldLogE, oldLogE2, f.pulses, st->rng);
 
    if (f.silence)
       for (i = 0; i < C * ROPUS_NBANDS; i++)
          oldBandE[i] = -28.f;
 
-   ropus_celt_synthesis(X, out_syn, scr, oldBandE, start, f.effEnd, C, CC,
+   ropus_celt_synthesis(X, out_syn, scr, oldBandE, start, end, C, CC,
       f.isTransient, f.LM, f.silence);
 
    c = 0;
@@ -5360,18 +5422,14 @@ static int ropus_celt_decode(ropus_celt *st,
 
    if (!f.isTransient)
    {
-      memcpy(oldLogE2, oldLogE, 2 * ROPUS_NBANDS * sizeof(float));
-      memcpy(oldLogE, oldBandE, 2 * ROPUS_NBANDS * sizeof(float));
+      /* Recycle the older slot. Both slots are cleared outside the
+       * active bands below, so the local pointers need no swap. */
+      memcpy(oldLogE2, oldBandE, sizeof(st->log_energy[0]));
+      st->log_index ^= 1;
    }
    else
       for (i = 0; i < 2 * ROPUS_NBANDS; i++)
          oldLogE[i] = ropus_minf(oldLogE[i], oldBandE[i]);
-
-   max_background_increase =
-      ropus_imin(160, st->loss_duration + (1 << f.LM)) * 0.001f;
-   for (i = 0; i < 2 * ROPUS_NBANDS; i++)
-      backgroundLogE[i] = ropus_minf(
-         backgroundLogE[i] + max_background_increase, oldBandE[i]);
 
    c = 0;
    do
@@ -5392,8 +5450,7 @@ static int ropus_celt_decode(ropus_celt *st,
 
    st->rng = dec->rng;
 
-   ropus_deemphasis(out_syn, pcm, N, CC, st->preemph_memD);
-   st->loss_duration = 0;
+   ropus_deemphasis(out_syn, pcm, N, CC, st->preemph_memD, accum);
    if (ropus_ec_tell(dec) > 8 * len)
       return -2;
    if (dec->error)
@@ -5665,7 +5722,7 @@ static void ropus_unquant_energy_finalise_q(int start, int end,
 }
 
 /* Fixed-point PVQ + band shaping (vq.c / bands.c FIXED_POINT).         */
-static int32_t ropus_cwrsi_q(int n, int k, uint32_t i, int *y)
+static int32_t ropus_cwrsi_q(int n, int k, uint32_t i, ropus_norm *y)
 {
    uint32_t p;
    int s, k0;
@@ -5739,12 +5796,12 @@ static int32_t ropus_cwrsi_q(int n, int k, uint32_t i, int *y)
    return yy;
 }
 
-static int32_t ropus_decode_pulses_q(int *y, int n, int k, ropus_ec *dec)
+static int32_t ropus_decode_pulses_q(ropus_norm *y, int n, int k, ropus_ec *dec)
 {
    return ropus_cwrsi_q(n, k, ropus_ec_dec_uint(dec, ROPUS_PVQ_V(n, k)), y);
 }
 
-static void ropus_normalise_residual_q(const int *iy, ropus_norm *X,
+static void ropus_normalise_residual_q(ropus_norm *X,
       int N, int32_t Ryy, int16_t gain)
 {
    int i, k;
@@ -5755,7 +5812,7 @@ static void ropus_normalise_residual_q(const int *iy, ropus_norm *X,
    g = (int16_t)ROPUS_MULT16_16_P15(ropus_celt_rsqrt_norm_q(t), gain);
    i = 0;
    do
-      X[i] = (ropus_norm)ropus_pshr32(ROPUS_MULT16_16(g, iy[i]), k + 1);
+      X[i] = (ropus_norm)ropus_pshr32(ROPUS_MULT16_16(g, X[i]), k + 1);
    while (++i < N);
 }
 
@@ -5850,11 +5907,10 @@ static unsigned ropus_alg_unquant_q(ropus_norm *X, int N, int K,
 {
    int32_t Ryy;
    unsigned collapse_mask;
-   int iy[176];
-   Ryy = ropus_decode_pulses_q(iy, N, K, dec);
-   ropus_normalise_residual_q(iy, X, N, Ryy, gain);
+   Ryy = ropus_decode_pulses_q(X, N, K, dec);
+   collapse_mask = ropus_extract_collapse_mask(NULL, X, N, B);
+   ropus_normalise_residual_q(X, N, Ryy, gain);
    ropus_exp_rotation_q(X, N, -1, B, K, spread);
-   collapse_mask = ropus_extract_collapse_mask(iy, N, B);
    return collapse_mask;
 }
 
@@ -5873,44 +5929,42 @@ static void ropus_haar1_q(ropus_norm *X, int N0, int stride)
       }
 }
 
-static void ropus_deinterleave_hadamard_q(ropus_norm *tmp, ropus_norm *X,
+static void ropus_deinterleave_hadamard_q(ropus_norm *dst, const ropus_norm *src,
       int N0, int stride, int hadamard)
 {
-   int i, j, N = N0 * stride;
+   int i, j;
    if (hadamard)
    {
       const int *ordery = ropus_ordery_table + stride - 2;
       for (i = 0; i < stride; i++)
          for (j = 0; j < N0; j++)
-            tmp[ordery[i] * N0 + j] = X[j * stride + i];
+            dst[ordery[i] * N0 + j] = src[j * stride + i];
    }
    else
    {
       for (i = 0; i < stride; i++)
          for (j = 0; j < N0; j++)
-            tmp[i * N0 + j] = X[j * stride + i];
+            dst[i * N0 + j] = src[j * stride + i];
    }
-   memcpy(X, tmp, N * sizeof(*X));
 }
 
-static void ropus_interleave_hadamard_q(ropus_norm *tmp, ropus_norm *X,
+static void ropus_interleave_hadamard_q(ropus_norm *dst, const ropus_norm *src,
       int N0, int stride, int hadamard)
 {
-   int i, j, N = N0 * stride;
+   int i, j;
    if (hadamard)
    {
       const int *ordery = ropus_ordery_table + stride - 2;
       for (i = 0; i < stride; i++)
          for (j = 0; j < N0; j++)
-            tmp[j * stride + i] = X[ordery[i] * N0 + j];
+            dst[j * stride + i] = src[ordery[i] * N0 + j];
    }
    else
    {
       for (i = 0; i < stride; i++)
          for (j = 0; j < N0; j++)
-            tmp[j * stride + i] = X[i * N0 + j];
+            dst[j * stride + i] = src[i * N0 + j];
    }
-   memcpy(X, tmp, N * sizeof(*X));
 }
 
 static void ropus_stereo_merge_q(ropus_norm *X, ropus_norm *Y,
@@ -6138,7 +6192,7 @@ static unsigned ropus_quant_band_q(ropus_band_ctx *ctx, ropus_norm *X,
    if (tf_change > 0)
       recombine = tf_change;
    if (lowband_scratch && lowband
-         && (recombine || ((N_B & 1) == 0 && tf_change < 0) || rp_B0 > 1))
+         && (recombine || ((N_B & 1) == 0 && tf_change < 0)))
    {
       memcpy(lowband_scratch, lowband, N * sizeof(*lowband));
       lowband = lowband_scratch;
@@ -6166,15 +6220,23 @@ static unsigned ropus_quant_band_q(ropus_band_ctx *ctx, ropus_norm *X,
    }
    rp_B0 = B;
    N_B0 = N_B;
-   if (rp_B0 > 1 && lowband)
-      ropus_deinterleave_hadamard_q(ctx->had_q, lowband,
-         N_B >> recombine, rp_B0 << recombine, longBlocks);
-
-   cm = ropus_quant_partition_q(ctx, X, N, b, B, lowband, LM, gain, fill);
-
    if (rp_B0 > 1)
-      ropus_interleave_hadamard_q(ctx->had_q, X, N_B >> recombine,
-         rp_B0 << recombine, longBlocks);
+   {
+      /* Borrow the unwritten band for the deinterleaved folding input.
+       * Once partition decoding finishes, interleave directly into X. */
+      ropus_norm *band = ctx->had_q;
+      if (lowband)
+      {
+         ropus_deinterleave_hadamard_q(X, lowband,
+               N_B >> recombine, rp_B0 << recombine, longBlocks);
+         lowband = X;
+      }
+      cm = ropus_quant_partition_q(ctx, band, N, b, B, lowband, LM, gain, fill);
+      ropus_interleave_hadamard_q(X, band, N_B >> recombine,
+            rp_B0 << recombine, longBlocks);
+   }
+   else
+      cm = ropus_quant_partition_q(ctx, X, N, b, B, lowband, LM, gain, fill);
    N_B = N_B0;
    B = rp_B0;
    for (k = 0; k < time_divide; k++)
@@ -6324,7 +6386,7 @@ static void ropus_quant_all_bands_q(int start, int end, ropus_norm *X_,
       int shortBlocks, int spread, int dual_stereo, int intensity,
       const int *tf_res, int32_t total_bits, int32_t balance,
       ropus_ec *ec, int LM, int codedBands, uint32_t *seed,
-      int disable_inv, ropus_norm *_norm, ropus_norm *_had)
+      int disable_inv, ropus_norm *_norm)
 {
    int i;
    int32_t remaining_bits;
@@ -6351,7 +6413,6 @@ static void ropus_quant_all_bands_q(int start, int end, ropus_norm *X_,
    ctx.spread = spread;
    ctx.disable_inv = disable_inv;
    ctx.had_f = NULL;
-   ctx.had_q = _had;
    ctx.avoid_split_noise = B > 1;
    for (i = start; i < end; i++)
    {
@@ -6429,6 +6490,8 @@ static void ropus_quant_all_bands_q(int start, int end, ropus_norm *X_,
          for (j = 0; j < M * eBands[i] - norm_offset; j++)
             norm[j] = (ropus_norm)((norm[j] + norm2[j]) >> 1);
       }
+      /* Same folding and partition lifetimes as the float path. */
+      ctx.had_q = last ? (dual_stereo ? norm : norm2) : lowband_scratch;
       if (dual_stereo)
       {
          x_cm = ropus_quant_band_q(&ctx, X, N, b / 2, B,
@@ -6956,7 +7019,7 @@ static void ropus_celt_synthesis_q(const ropus_norm *X, ropus_sig *out_syn[],
 {
    int c, b;
    int M, B, N, NB, shift;
-   ropus_sig *freq = scr->celt.q.freq;
+   ropus_sig *freq = scr->stage.freq_q;
    int i;
    N = ROPUS_SHORT_MDCT << LM;
    M = 1 << LM;
@@ -6972,30 +7035,16 @@ static void ropus_celt_synthesis_q(const ropus_norm *X, ropus_sig *out_syn[],
       NB = ROPUS_SHORT_MDCT << LM;
       shift = ROPUS_MAXLM - LM;
    }
-   if (CC == 2 && C == 1)
+   /* Both inverse transforms read the same spectrum for mono input
+    * with stereo output. Only the synthesis histories differ. */
+   for (c = 0; c < CC; c++)
    {
-      ropus_sig *freq2 = out_syn[1] + (ROPUS_OVERLAP / 2);
-      ropus_denormalise_bands_q(X, freq, oldBandE, start, effEnd, M,
-         silence);
-      memcpy(freq2, freq, N * sizeof(ropus_sig));
+      if (c < C)
+         ropus_denormalise_bands_q(X + c * M * ROPUS_CODED_BINS, freq,
+               oldBandE + c * ROPUS_NBANDS, start, effEnd, M, silence);
       for (b = 0; b < B; b++)
-         ropus_mdct_backward_q(&freq2[b], out_syn[0] + NB * b,
-            ropus_window120_q15, ROPUS_OVERLAP, shift, B);
-      for (b = 0; b < B; b++)
-         ropus_mdct_backward_q(&freq[b], out_syn[1] + NB * b,
-            ropus_window120_q15, ROPUS_OVERLAP, shift, B);
-   }
-   else
-   {
-      c = 0;
-      do
-      {
-         ropus_denormalise_bands_q(X + c * N, freq,
-            oldBandE + c * ROPUS_NBANDS, start, effEnd, M, silence);
-         for (b = 0; b < B; b++)
-            ropus_mdct_backward_q(&freq[b], out_syn[c] + NB * b,
+         ropus_mdct_backward_q(&freq[b], out_syn[c] + NB * b,
                ropus_window120_q15, ROPUS_OVERLAP, shift, B);
-      } while (++c < CC);
    }
    /* Saturate IMDCT output (fixed pipeline only). */
    c = 0;
@@ -7149,38 +7198,42 @@ static void ropus_deemphasis_q(ropus_sig *in[], int16_t *pcm, int N, int C,
 /* Fixed-point CELT decoder state.                                      */
 typedef struct
 {
-   int channels;
-   int stream_channels;
-   int start, end;
+   ropus_celt_history *decode_mem;
+   uint8_t channels, stream_channels;  /* synthesis and coded counts */
+   uint8_t start, end;                /* band range, 0..21 */
+   uint8_t postfilter_tapset, postfilter_tapset_old;
+   uint8_t log_index, error;
    uint32_t rng;
-   int error;
    int postfilter_period, postfilter_period_old;
    int16_t postfilter_gain, postfilter_gain_old;
-   int postfilter_tapset, postfilter_tapset_old;
    ropus_sig preemph_memD[2];
-   int loss_duration;
-   ropus_sig decode_mem[2][ROPUS_DECODE_BUFFER_SIZE + ROPUS_OVERLAP];
+   int history_pos;
    int16_t oldEBands[2 * ROPUS_NBANDS];
-   int16_t oldLogE[2 * ROPUS_NBANDS];
-   int16_t oldLogE2[2 * ROPUS_NBANDS];
-   int16_t backgroundLogE[2 * ROPUS_NBANDS];
+   int16_t log_energy[2][2 * ROPUS_NBANDS];
 } ropus_celt_q;
 
-static void ropus_celt_init_q(ropus_celt_q *st, int channels)
+static void ropus_celt_init_q(ropus_celt_q *st, int channels,
+      ropus_celt_history *history)
 {
    int i;
    memset(st, 0, sizeof(*st));
+   st->decode_mem = history;
+   /* The inverse transform overwrites everything after the saved overlap. */
+   for (i = 0; i < channels; i++)
+      memset(history[i].q, 0, (ROPUS_CELT_HISTORY + ROPUS_OVERLAP / 2)
+            * sizeof(history[i].q[0]));
    st->channels = channels;
    st->stream_channels = channels;
    st->start = 0;
    st->end = ROPUS_NBANDS;
    for (i = 0; i < 2 * ROPUS_NBANDS; i++)
-      st->oldLogE[i] = st->oldLogE2[i] = -(28 << ROPUS_DB_SHIFT);
+      st->log_energy[0][i] = st->log_energy[1][i] = -(28 << ROPUS_DB_SHIFT);
 }
 
 /* Fixed front-end: identical symbol flow; fixed energy + Q15 pf gain.  */
 static int ropus_celt_front_q(ropus_celt_q *st, ropus_ec *dec, int len,
-      int frame_size, ropus_celt_frame *f, int16_t *pf_gain_q)
+      int frame_size, ropus_celt_alloc_scratch *work, ropus_celt_frame *f,
+      int16_t *pf_gain_q)
 {
    int i, LM, M, N, spread_decision;
    int32_t total_bits, tell, bits;
@@ -7199,9 +7252,6 @@ static int ropus_celt_front_q(ropus_celt_q *st, ropus_ec *dec, int len,
 
    f->LM = LM;
    f->N = N;
-   f->C = C;
-   f->CC = st->channels;
-   f->effEnd = end;
 
    total_bits = len * 8;
    tell = ropus_ec_tell(dec);
@@ -7260,7 +7310,7 @@ static int ropus_celt_front_q(ropus_celt_q *st, ropus_ec *dec, int len,
       spread_decision = ropus_ec_dec_icdf(dec, ropus_spread_icdf, 5);
    f->spread_decision = spread_decision;
 
-   ropus_init_caps(f->cap, LM, C);
+   ropus_init_caps(work->cap, LM, C);
 
    dynalloc_logp = 6;
    total_bits <<= ROPUS_BITRES;
@@ -7274,7 +7324,7 @@ static int ropus_celt_front_q(ropus_celt_q *st, ropus_ec *dec, int len,
       dynalloc_loop_logp = dynalloc_logp;
       boost = 0;
       while (tell + (dynalloc_loop_logp << ROPUS_BITRES) < total_bits
-            && boost < f->cap[i])
+            && boost < work->cap[i])
       {
          int flag = ropus_ec_dec_bit_logp(dec, dynalloc_loop_logp);
          tell = ropus_ec_tell_frac(dec);
@@ -7284,7 +7334,7 @@ static int ropus_celt_front_q(ropus_celt_q *st, ropus_ec *dec, int len,
          total_bits -= quanta;
          dynalloc_loop_logp = 1;
       }
-      f->offsets[i] = boost;
+      work->offsets[i] = boost;
       if (boost > 0)
          dynalloc_logp = ropus_imax(2, dynalloc_logp - 1);
    }
@@ -7298,8 +7348,8 @@ static int ropus_celt_front_q(ropus_celt_q *st, ropus_ec *dec, int len,
       && bits >= ((LM + 2) << ROPUS_BITRES) ? (1 << ROPUS_BITRES) : 0;
    bits -= f->anti_collapse_rsv;
 
-   f->codedBands = ropus_compute_allocation(start, end, f->offsets,
-      f->cap, f->alloc_trim, &f->intensity, &f->dual_stereo, bits,
+   f->codedBands = ropus_compute_allocation(start, end, work,
+      f->alloc_trim, &f->intensity, &f->dual_stereo, bits,
       &f->balance, f->pulses, f->fine_quant, f->fine_priority, C, LM, dec);
 
    ropus_unquant_fine_energy_q(start, end, st->oldEBands,
@@ -7312,48 +7362,44 @@ static int ropus_celt_decode_q(ropus_celt_q *st,
       ropus_frame_scratch *scr, const uint8_t *data,
       int len, int16_t *pcm, int frame_size, ropus_ec *dec, int accum)
 {
-   int c, i, N, CC = st->channels, C = st->stream_channels;
+   int c, i, N, stride, CC = st->channels, C = st->stream_channels;
    int start = st->start, end = st->end;
 
    ropus_celt_frame f;
    int16_t pf_gain = 0;
-   ropus_sig *decode_mem[2];
    ropus_sig *out_syn[2];
-   int16_t *oldBandE, *oldLogE, *oldLogE2, *backgroundLogE;
+   int16_t *oldBandE, *oldLogE, *oldLogE2;
    uint8_t collapse_masks[2 * ROPUS_NBANDS];
    int anti_collapse_on = 0;
-   ropus_norm *X       = scr->celt.q.X;
-   ropus_norm *normbuf = scr->celt.q.norm;
-   int16_t max_background_increase;
+   ropus_norm *X       = scr->bands.q;
+   ropus_norm *normbuf = scr->stage.norm_q;
 
    (void)data;
-   memset(&f, 0, sizeof f);
    oldBandE = st->oldEBands;
-   oldLogE = st->oldLogE;
-   oldLogE2 = st->oldLogE2;
-   backgroundLogE = st->backgroundLogE;
+   oldLogE = st->log_energy[st->log_index];
+   oldLogE2 = st->log_energy[st->log_index ^ 1];
 
-   if (ropus_celt_front_q(st, dec, len, frame_size, &f, &pf_gain))
+   if (ropus_celt_front_q(st, dec, len, frame_size, &scr->bands.alloc,
+            &f, &pf_gain))
       return -1;
    N = f.N;
+   stride = ROPUS_CODED_BINS << f.LM;
 
-   c = 0;
-   do
    {
-      decode_mem[c] = st->decode_mem[c];
-      out_syn[c] = decode_mem[c] + ROPUS_DECODE_BUFFER_SIZE - N;
-      memmove(decode_mem[c], decode_mem[c] + N,
-         (ROPUS_DECODE_BUFFER_SIZE - N + ROPUS_OVERLAP / 2)
-         * sizeof(ropus_sig));
-   } while (++c < CC);
+      int offset = ropus_celt_advance(st->decode_mem, sizeof(*st->decode_mem),
+            sizeof(*out_syn[0]), CC, &st->history_pos, N,
+            st->postfilter_period_old, st->postfilter_period, f.postfilter_pitch);
+      out_syn[0] = st->decode_mem[0].q + offset;
+      out_syn[1] = CC == 2 ? st->decode_mem[1].q + offset : NULL;
+   }
 
-   memset(X, 0, sizeof scr->celt.q.X);
-   ropus_quant_all_bands_q(start, end, X, C == 2 ? X + N : NULL,
+   /* Partition decoding writes every active bin, including zero-fill
+    * partitions. Denormalization supplies silence outside these bands. */
+   ropus_quant_all_bands_q(start, end, X, C == 2 ? X + stride : NULL,
       collapse_masks, f.pulses, f.shortBlocks, f.spread_decision,
       f.dual_stereo, f.intensity, f.tf_res,
       (int32_t)len * (8 << ROPUS_BITRES) - f.anti_collapse_rsv,
-      f.balance, dec, f.LM, f.codedBands, &st->rng, 0, normbuf,
-      scr->celt.q.had);
+      f.balance, dec, f.LM, f.codedBands, &st->rng, 0, normbuf);
 
    if (f.anti_collapse_rsv > 0)
       anti_collapse_on = (int)ropus_ec_dec_bits(dec, 1);
@@ -7362,14 +7408,14 @@ static int ropus_celt_decode_q(ropus_celt_q *st,
       f.fine_priority, len * 8 - ropus_ec_tell(dec), dec, C);
 
    if (anti_collapse_on)
-      ropus_anti_collapse_q(X, collapse_masks, f.LM, C, N, start, end,
+      ropus_anti_collapse_q(X, collapse_masks, f.LM, C, stride, start, end,
          oldBandE, oldLogE, oldLogE2, f.pulses, st->rng);
 
    if (f.silence)
       for (i = 0; i < C * ROPUS_NBANDS; i++)
          oldBandE[i] = -(28 << ROPUS_DB_SHIFT);
 
-   ropus_celt_synthesis_q(X, out_syn, scr, oldBandE, start, f.effEnd, C, CC,
+   ropus_celt_synthesis_q(X, out_syn, scr, oldBandE, start, end, C, CC,
       f.isTransient, f.LM, f.silence);
 
    c = 0;
@@ -7413,19 +7459,14 @@ static int ropus_celt_decode_q(ropus_celt_q *st,
 
    if (!f.isTransient)
    {
-      memcpy(oldLogE2, oldLogE, 2 * ROPUS_NBANDS * sizeof(int16_t));
-      memcpy(oldLogE, oldBandE, 2 * ROPUS_NBANDS * sizeof(int16_t));
+      /* Recycle the older slot. Both slots are cleared outside the
+       * active bands below, so the local pointers need no swap. */
+      memcpy(oldLogE2, oldBandE, sizeof(st->log_energy[0]));
+      st->log_index ^= 1;
    }
    else
       for (i = 0; i < 2 * ROPUS_NBANDS; i++)
          oldLogE[i] = ropus_min16(oldLogE[i], oldBandE[i]);
-
-   max_background_increase =
-      (int16_t)(ropus_imin(160, st->loss_duration + (1 << f.LM)) * 1);
-   for (i = 0; i < 2 * ROPUS_NBANDS; i++)
-      backgroundLogE[i] = ropus_min16(
-         (int16_t)(backgroundLogE[i] + max_background_increase),
-         oldBandE[i]);
 
    c = 0;
    do
@@ -7447,7 +7488,6 @@ static int ropus_celt_decode_q(ropus_celt_q *st,
    st->rng = dec->rng;
 
    ropus_deemphasis_q(out_syn, pcm, N, CC, st->preemph_memD, accum);
-   st->loss_duration = 0;
    if (ropus_ec_tell(dec) > 8 * len)
       return -2;
    if (dec->error)
@@ -8204,39 +8244,6 @@ static const int16_t ropus_resampler_frac_FIR_12[ 12 ][ 4 ] = {
     {  -46,   425, -1375,  2996 },
 };
 
-static const int16_t ropus_resampler_3_4_COEFS[ 2 + 3 * 9 ] = {
-    -20694, -13867,
-       -49,     64,     17,   -157,    353,   -496,    163,  11047,  22205,
-       -39,      6,     91,   -170,    186,     23,   -896,   6336,  19928,
-       -19,    -36,    102,    -89,    -24,    328,   -951,   2568,  15909,
-};
-
-static const int16_t ropus_resampler_2_3_COEFS[ 2 + 2 * 9 ] = {
-    -14457, -14019,
-        64,    128,   -122,     36,    310,   -768,    584,   9267,  17733,
-        12,    128,     18,   -142,    288,   -117,   -865,   4123,  14459,
-};
-
-static const int16_t ropus_resampler_1_2_COEFS[ 2 + 12 ] = {
-       616, -14323,
-       -10,     39,     58,    -46,    -84,    120,    184,   -315,   -541,   1284,   5380,   9024,
-};
-
-static const int16_t ropus_resampler_1_3_COEFS[ 2 + 18 ] = {
-     16102, -15162,
-       -13,      0,     20,     26,      5,    -31,    -43,     -4,     65,     90,      7,   -157,   -248,    -44,    593,   1583,   2612,   3271,
-};
-
-static const int16_t ropus_resampler_1_4_COEFS[ 2 + 18 ] = {
-     22500, -15099,
-         3,    -14,    -20,    -15,      2,     25,     37,     25,    -16,    -71,   -107,    -79,     50,    292,    623,    982,   1288,   1464,
-};
-
-static const int16_t ropus_resampler_1_6_COEFS[ 2 + 18 ] = {
-     27540, -15257,
-        17,     12,      8,      1,    -10,    -22,    -30,    -32,    -22,      3,     44,    100,    168,    243,    317,    381,    429,    455,
-};
-
 /* NB/MB NLSF codebook (silk/tables_NLSF_CB_NB_MB.c). */
 
 static const uint8_t ropus_NLSF_CB1_NB_MB_Q8[ 320 ] = {
@@ -8386,12 +8393,8 @@ static const int16_t ropus_NLSF_CB1_NB_MB_Wght_Q9[ 320 ] = {
      2793, 3160, 2726, 2553, 2846, 2513, 2181, 2394, 2221, 2181
 };
 
-#define ROPUS_SILK_MAX_LPC_ORDER   16
 #define ROPUS_SILK_MAX_NB_SUBFR    4
-#define ROPUS_SILK_MAX_FRAME_LEN   320   /* 20 ms at 16 kHz             */
 #define ROPUS_SILK_MAX_FRAMES      3
-#define ROPUS_SILK_LTP_MEM_MS      20
-#define ROPUS_SILK_SHELL_LEN       16
 #define ROPUS_SILK_MAX_SHELL_BLOCKS 24   /* 320/16 + headroom (12kHz)   */
 #define ROPUS_SILK_MAX_PULSES      16
 #define ROPUS_NLSF_QUANT_MAX_AMP   4
@@ -8457,40 +8460,36 @@ typedef struct
 
 typedef struct
 {
-   int fs_kHz;
-   int frame_length, subfr_length, nb_subfr, ltp_mem_length;
-   int LPC_order;
-   int nFramesPerPacket, nFramesDecoded;
-   int VAD_flags[ROPUS_SILK_MAX_FRAMES];
-   int LBRR_flag, LBRR_flags[ROPUS_SILK_MAX_FRAMES];
-   int ec_prevSignalType;
+   /* At most 320 samples per frame and 80 per subframe. */
+   uint16_t frame_length, ltp_mem_length;
    int16_t ec_prevLagIndex;
-   int prevSignalType;
-   int lagPrev;
+   uint8_t fs_kHz, subfr_length, nb_subfr, LPC_order;
+   uint8_t nFramesDecoded;
+   uint8_t VAD_flags[ROPUS_SILK_MAX_FRAMES];
+   uint8_t ec_prevSignalType;
    int8_t LastGainIndex;
-   int first_frame_after_reset;
+   uint8_t first_frame_after_reset;
    ropus_silk_indices indices;
    const ropus_nlsf_cb *psNLSF_CB;
    const uint8_t *pitch_lag_low_bits_iCDF;
    const uint8_t *pitch_contour_iCDF;
    int16_t prevNLSF_Q15[ROPUS_SILK_MAX_LPC_ORDER];
    /* synthesis state */
-   int16_t outBuf[ROPUS_SILK_MAX_FRAME_LEN
-      + 20 * 16 /* ltp_mem at 16 kHz */];
-   int32_t sLPC_Q14_buf[ROPUS_SILK_MAX_LPC_ORDER];
-   int32_t exc_Q14[ROPUS_SILK_MAX_FRAME_LEN];
+   /* Only the first LPC order samples can straddle the history boundary. */
+   int16_t outBuf[ROPUS_SILK_LTP_MEM_MS * 16 + ROPUS_SILK_MAX_LPC_ORDER];
+   int32_t lpc_Q14[ROPUS_SILK_MAX_LPC_ORDER];
 } ropus_silk_state;
 
 /* silk decode_indices (silk/decode_indices.c) */
 static void ropus_silk_decode_indices(ropus_silk_state *st, ropus_ec *dec,
-      int FrameIndex, int decode_LBRR, int condCoding /*0 indep,2 cond*/)
+      int FrameIndex, int condCoding /*0 indep,2 cond*/)
 {
    int i, k, Ix;
    int decode_absolute_lagIndex, delta_lagIndex;
    int16_t ec_ix[ROPUS_SILK_MAX_LPC_ORDER];
    uint8_t pred_Q8[ROPUS_SILK_MAX_LPC_ORDER];
 
-   if (decode_LBRR || st->VAD_flags[FrameIndex])
+   if (st->VAD_flags[FrameIndex])
       Ix = ropus_ec_dec_icdf(dec, ropus_type_offset_VAD_iCDF, 8) + 2;
    else
       Ix = ropus_ec_dec_icdf(dec, ropus_type_offset_no_VAD_iCDF, 8);
@@ -8613,40 +8612,26 @@ static INLINE void ropus_silk_decode_split(int16_t *c1, int16_t *c2,
    }
 }
 
-static void ropus_silk_shell_decoder(int16_t *pulses0, ropus_ec *dec,
-      int pulses4)
+static void ropus_silk_shell_decoder(int16_t *p, ropus_ec *dec, int total)
 {
-   int16_t pulses3[2], pulses2[4], pulses1[8];
-   ropus_silk_decode_split(&pulses3[0], &pulses3[1], dec, pulses4,
-      ropus_shell_code_table3);
-   ropus_silk_decode_split(&pulses2[0], &pulses2[1], dec, pulses3[0],
-      ropus_shell_code_table2);
-   ropus_silk_decode_split(&pulses1[0], &pulses1[1], dec, pulses2[0],
-      ropus_shell_code_table1);
-   ropus_silk_decode_split(&pulses0[0], &pulses0[1], dec, pulses1[0],
-      ropus_shell_code_table0);
-   ropus_silk_decode_split(&pulses0[2], &pulses0[3], dec, pulses1[1],
-      ropus_shell_code_table0);
-   ropus_silk_decode_split(&pulses1[2], &pulses1[3], dec, pulses2[1],
-      ropus_shell_code_table1);
-   ropus_silk_decode_split(&pulses0[4], &pulses0[5], dec, pulses1[2],
-      ropus_shell_code_table0);
-   ropus_silk_decode_split(&pulses0[6], &pulses0[7], dec, pulses1[3],
-      ropus_shell_code_table0);
-   ropus_silk_decode_split(&pulses2[2], &pulses2[3], dec, pulses3[1],
-      ropus_shell_code_table2);
-   ropus_silk_decode_split(&pulses1[4], &pulses1[5], dec, pulses2[2],
-      ropus_shell_code_table1);
-   ropus_silk_decode_split(&pulses0[8], &pulses0[9], dec, pulses1[4],
-      ropus_shell_code_table0);
-   ropus_silk_decode_split(&pulses0[10], &pulses0[11], dec, pulses1[5],
-      ropus_shell_code_table0);
-   ropus_silk_decode_split(&pulses1[6], &pulses1[7], dec, pulses2[3],
-      ropus_shell_code_table1);
-   ropus_silk_decode_split(&pulses0[12], &pulses0[13], dec, pulses1[6],
-      ropus_shell_code_table0);
-   ropus_silk_decode_split(&pulses0[14], &pulses0[15], dec, pulses1[7],
-      ropus_shell_code_table0);
+   int i, j;
+   /* Each group stores its count in its first slot until split. Visit
+    * the left subtree first to preserve the entropy decoder order. */
+   ropus_silk_decode_split(p, p + 8, dec, total, ropus_shell_code_table3);
+   for (i = 0; i < 16; i += 8)
+   {
+      ropus_silk_decode_split(p + i, p + i + 4, dec, p[i],
+            ropus_shell_code_table2);
+      for (j = i; j < i + 8; j += 4)
+      {
+         ropus_silk_decode_split(p + j, p + j + 2, dec, p[j],
+               ropus_shell_code_table1);
+         ropus_silk_decode_split(p + j, p + j + 1, dec, p[j],
+               ropus_shell_code_table0);
+         ropus_silk_decode_split(p + j + 2, p + j + 3, dec, p[j + 2],
+               ropus_shell_code_table0);
+      }
+   }
 }
 
 static void ropus_silk_decode_pulses(ropus_ec *dec, int16_t *pulses,
@@ -9323,8 +9308,8 @@ static int32_t ropus_silk_div32_varq(int32_t a32, int32_t b32, int Qres)
 }
 
 /* silk_LPC_analysis_filter (LPC_analysis_filter.c, USE_CELT_FIR=0)     */
-static void ropus_silk_lpc_analysis_filter(int16_t *out, const int16_t *in,
-      const int16_t *B, int32_t len, int32_t d)
+static void ropus_silk_lpc_analysis_filter(int32_t *out_Q15, const int16_t *in,
+      const int16_t *B, int32_t len, int32_t d, int32_t inv_gain_Q31)
 {
    int j, ix;
    int32_t out32_Q12, out32;
@@ -9353,9 +9338,12 @@ static void ropus_silk_lpc_analysis_filter(int16_t *out, const int16_t *in,
       out32_Q12 = (int32_t)(((uint32_t)(int32_t)in_ptr[1] << 12)
          - (uint32_t)out32_Q12);
       out32 = ROPUS_SILK_RSHIFT_ROUND(out32_Q12, 12);
-      out[ix] = (int16_t)ROPUS_SILK_SAT16(out32);
+      /* Saturate before applying the gain, as for a stored Q0 residual. */
+      out_Q15[ix] = ROPUS_SILK_SMULWB(inv_gain_Q31,
+            (int16_t)ROPUS_SILK_SAT16(out32));
    }
-   memset(out, 0, d * sizeof(int16_t));
+   /* The first d samples are input context. Leave those output slots
+    * untouched when continuing a filter across the frame boundary. */
 }
 
 static const int16_t ropus_quant_offsets_Q10[2][2] =
@@ -9363,21 +9351,21 @@ static const int16_t ropus_quant_offsets_Q10[2][2] =
 
 /* silk_decode_core (decode_core.c), no-loss path.                      */
 static void ropus_silk_decode_core(ropus_silk_state *st, ropus_silk_ctrl *ctrl,
-      int16_t *xq, const int16_t *pulses, int32_t *prev_gain_Q16,
-      int16_t *sLTP, int32_t *sLTP_Q15)
+      int16_t *xq, int32_t *prev_gain_Q16,
+      int32_t *sLTP_Q15, int32_t *sLPC_Q14)
 {
-   int i, k, lag = 0, start_idx, sLTP_buf_idx;
+   int i, k, lag = 0, sLTP_buf_idx;
    int NLSF_interpolation_flag, signalType;
    const int16_t *A_Q12;
    int16_t *B_Q14;
    int16_t *pxq;
-   int16_t A_Q12_tmp[ROPUS_SILK_MAX_LPC_ORDER];
-   int32_t res_Q14[5 * 16];
-   int32_t sLPC_Q14[5 * 16 + ROPUS_SILK_MAX_LPC_ORDER];
+   const int16_t *pulses = xq;
+   int32_t *res_Q14 = sLPC_Q14 + ROPUS_SILK_MAX_LPC_ORDER;
    int32_t LTP_pred_Q13, LPC_pred_Q10, Gain_Q10;
    int32_t inv_gain_Q31, gain_adj_Q16, rand_seed, offset_Q10;
-   int32_t *pred_lag_ptr, *pexc_Q14, *pres_Q14;
+   int32_t *pred_lag_ptr;
 
+   memcpy(sLPC_Q14, st->lpc_Q14, sizeof(st->lpc_Q14));
    offset_Q10 = ropus_quant_offsets_Q10[st->indices.signalType >> 1]
       [(int)st->indices.quantOffsetType];
    NLSF_interpolation_flag = st->indices.NLSFInterpCoef_Q2 < 4 ? 1 : 0;
@@ -9386,28 +9374,23 @@ static void ropus_silk_decode_core(ropus_silk_state *st, ropus_silk_ctrl *ctrl,
    for (i = 0; i < st->frame_length; i++)
    {
       rand_seed = ROPUS_SILK_RAND(rand_seed);
-      st->exc_Q14[i] = (int32_t)((uint32_t)pulses[i] << 14);
-      if (st->exc_Q14[i] > 0)
-         st->exc_Q14[i] -= 80 << 4;      /* QUANT_LEVEL_ADJUST_Q10     */
-      else if (st->exc_Q14[i] < 0)
-         st->exc_Q14[i] += 80 << 4;
-      st->exc_Q14[i] += offset_Q10 << 4;
+      res_Q14[i] = (int32_t)((uint32_t)pulses[i] << 14);
+      if (res_Q14[i] > 0)
+         res_Q14[i] -= 80 << 4;      /* QUANT_LEVEL_ADJUST_Q10     */
+      else if (res_Q14[i] < 0)
+         res_Q14[i] += 80 << 4;
+      res_Q14[i] += offset_Q10 << 4;
       if (rand_seed < 0)
-         st->exc_Q14[i] = -st->exc_Q14[i];
+         res_Q14[i] = -res_Q14[i];
       rand_seed = ROPUS_SILK_ADD32_OVF(rand_seed, pulses[i]);
    }
 
-   memcpy(sLPC_Q14, st->sLPC_Q14_buf,
-      ROPUS_SILK_MAX_LPC_ORDER * sizeof(int32_t));
-   pexc_Q14 = st->exc_Q14;
    pxq = xq;
    sLTP_buf_idx = st->ltp_mem_length;
 
    for (k = 0; k < st->nb_subfr; k++)
    {
-      pres_Q14 = res_Q14;
       A_Q12 = ctrl->PredCoef_Q12[k >> 1];
-      memcpy(A_Q12_tmp, A_Q12, st->LPC_order * sizeof(int16_t));
       B_Q14 = &ctrl->LTPCoef_Q14[k * 5];
       signalType = st->indices.signalType;
       Gain_Q10 = ctrl->Gains_Q16[k] >> 6;
@@ -9430,20 +9413,33 @@ static void ropus_silk_decode_core(ropus_silk_state *st, ropus_silk_ctrl *ctrl,
          lag = ctrl->pitchL[k];
          if (k == 0 || (k == 2 && NLSF_interpolation_flag))
          {
-            start_idx = st->ltp_mem_length - lag
-               - st->LPC_order - 5 / 2;
-            if (k == 2)
-               memcpy(&st->outBuf[st->ltp_mem_length], xq,
-                  2 * st->subfr_length * sizeof(int16_t));
-            ropus_silk_lpc_analysis_filter(&sLTP[start_idx],
-               &st->outBuf[start_idx + k * st->subfr_length],
-               A_Q12, st->ltp_mem_length - start_idx, st->LPC_order);
+            int order = st->LPC_order;
+            int len   = lag + order + 5 / 2;
+            int done  = k * st->subfr_length;
+            int32_t *dst = sLTP_Q15 + (sLTP_buf_idx - len);
             if (k == 0)
                inv_gain_Q31 = (int32_t)((uint32_t)ROPUS_SILK_SMULWB(
                   inv_gain_Q31, ctrl->LTP_scale_Q14) << 2);
-            for (i = 0; i < lag + 5 / 2; i++)
-               sLTP_Q15[sLTP_buf_idx - i - 1] = ROPUS_SILK_SMULWB(
-                  inv_gain_Q31, sLTP[st->ltp_mem_length - i - 1]);
+            if (!done)
+               ropus_silk_lpc_analysis_filter(dst,
+                     st->outBuf + (st->ltp_mem_length - len),
+                     A_Q12, len, order, inv_gain_Q31);
+            else if (len <= done)
+               ropus_silk_lpc_analysis_filter(dst,
+                     xq + (done - len), A_Q12, len, order, inv_gain_Q31);
+            else
+            {
+               /* Rewhiten through the last window touching old history,
+                * then read the remaining windows directly from xq. */
+               int history = len - done;
+               memcpy(st->outBuf + st->ltp_mem_length, xq,
+                     order * sizeof(*xq));
+               ropus_silk_lpc_analysis_filter(dst,
+                     st->outBuf + (st->ltp_mem_length - history),
+                     A_Q12, history + order, order, inv_gain_Q31);
+               ropus_silk_lpc_analysis_filter(dst + history,
+                     xq, A_Q12, done, order, inv_gain_Q31);
+            }
          }
          else
          {
@@ -9471,73 +9467,68 @@ static void ropus_silk_decode_core(ropus_silk_state *st, ropus_silk_ctrl *ctrl,
             LTP_pred_Q13 = ROPUS_SILK_SMLAWB(LTP_pred_Q13,
                pred_lag_ptr[-4], B_Q14[4]);
             pred_lag_ptr++;
-            pres_Q14[i] = pexc_Q14[i]
-               + (int32_t)((uint32_t)LTP_pred_Q13 << 1);
+            res_Q14[i] += (int32_t)((uint32_t)LTP_pred_Q13 << 1);
             sLTP_Q15[sLTP_buf_idx] =
-               (int32_t)((uint32_t)pres_Q14[i] << 1);
+               (int32_t)((uint32_t)res_Q14[i] << 1);
             sLTP_buf_idx++;
          }
       }
-      else
-         pres_Q14 = pexc_Q14;
 
       for (i = 0; i < st->subfr_length; i++)
       {
          LPC_pred_Q10 = st->LPC_order >> 1;
          LPC_pred_Q10 = ROPUS_SILK_SMLAWB(LPC_pred_Q10,
-            sLPC_Q14[ROPUS_SILK_MAX_LPC_ORDER + i - 1], A_Q12_tmp[0]);
+            sLPC_Q14[ROPUS_SILK_MAX_LPC_ORDER + i - 1], A_Q12[0]);
          LPC_pred_Q10 = ROPUS_SILK_SMLAWB(LPC_pred_Q10,
-            sLPC_Q14[ROPUS_SILK_MAX_LPC_ORDER + i - 2], A_Q12_tmp[1]);
+            sLPC_Q14[ROPUS_SILK_MAX_LPC_ORDER + i - 2], A_Q12[1]);
          LPC_pred_Q10 = ROPUS_SILK_SMLAWB(LPC_pred_Q10,
-            sLPC_Q14[ROPUS_SILK_MAX_LPC_ORDER + i - 3], A_Q12_tmp[2]);
+            sLPC_Q14[ROPUS_SILK_MAX_LPC_ORDER + i - 3], A_Q12[2]);
          LPC_pred_Q10 = ROPUS_SILK_SMLAWB(LPC_pred_Q10,
-            sLPC_Q14[ROPUS_SILK_MAX_LPC_ORDER + i - 4], A_Q12_tmp[3]);
+            sLPC_Q14[ROPUS_SILK_MAX_LPC_ORDER + i - 4], A_Q12[3]);
          LPC_pred_Q10 = ROPUS_SILK_SMLAWB(LPC_pred_Q10,
-            sLPC_Q14[ROPUS_SILK_MAX_LPC_ORDER + i - 5], A_Q12_tmp[4]);
+            sLPC_Q14[ROPUS_SILK_MAX_LPC_ORDER + i - 5], A_Q12[4]);
          LPC_pred_Q10 = ROPUS_SILK_SMLAWB(LPC_pred_Q10,
-            sLPC_Q14[ROPUS_SILK_MAX_LPC_ORDER + i - 6], A_Q12_tmp[5]);
+            sLPC_Q14[ROPUS_SILK_MAX_LPC_ORDER + i - 6], A_Q12[5]);
          LPC_pred_Q10 = ROPUS_SILK_SMLAWB(LPC_pred_Q10,
-            sLPC_Q14[ROPUS_SILK_MAX_LPC_ORDER + i - 7], A_Q12_tmp[6]);
+            sLPC_Q14[ROPUS_SILK_MAX_LPC_ORDER + i - 7], A_Q12[6]);
          LPC_pred_Q10 = ROPUS_SILK_SMLAWB(LPC_pred_Q10,
-            sLPC_Q14[ROPUS_SILK_MAX_LPC_ORDER + i - 8], A_Q12_tmp[7]);
+            sLPC_Q14[ROPUS_SILK_MAX_LPC_ORDER + i - 8], A_Q12[7]);
          LPC_pred_Q10 = ROPUS_SILK_SMLAWB(LPC_pred_Q10,
-            sLPC_Q14[ROPUS_SILK_MAX_LPC_ORDER + i - 9], A_Q12_tmp[8]);
+            sLPC_Q14[ROPUS_SILK_MAX_LPC_ORDER + i - 9], A_Q12[8]);
          LPC_pred_Q10 = ROPUS_SILK_SMLAWB(LPC_pred_Q10,
-            sLPC_Q14[ROPUS_SILK_MAX_LPC_ORDER + i - 10], A_Q12_tmp[9]);
+            sLPC_Q14[ROPUS_SILK_MAX_LPC_ORDER + i - 10], A_Q12[9]);
          if (st->LPC_order == 16)
          {
             LPC_pred_Q10 = ROPUS_SILK_SMLAWB(LPC_pred_Q10,
                sLPC_Q14[ROPUS_SILK_MAX_LPC_ORDER + i - 11],
-               A_Q12_tmp[10]);
+               A_Q12[10]);
             LPC_pred_Q10 = ROPUS_SILK_SMLAWB(LPC_pred_Q10,
                sLPC_Q14[ROPUS_SILK_MAX_LPC_ORDER + i - 12],
-               A_Q12_tmp[11]);
+               A_Q12[11]);
             LPC_pred_Q10 = ROPUS_SILK_SMLAWB(LPC_pred_Q10,
                sLPC_Q14[ROPUS_SILK_MAX_LPC_ORDER + i - 13],
-               A_Q12_tmp[12]);
+               A_Q12[12]);
             LPC_pred_Q10 = ROPUS_SILK_SMLAWB(LPC_pred_Q10,
                sLPC_Q14[ROPUS_SILK_MAX_LPC_ORDER + i - 14],
-               A_Q12_tmp[13]);
+               A_Q12[13]);
             LPC_pred_Q10 = ROPUS_SILK_SMLAWB(LPC_pred_Q10,
                sLPC_Q14[ROPUS_SILK_MAX_LPC_ORDER + i - 15],
-               A_Q12_tmp[14]);
+               A_Q12[14]);
             LPC_pred_Q10 = ROPUS_SILK_SMLAWB(LPC_pred_Q10,
                sLPC_Q14[ROPUS_SILK_MAX_LPC_ORDER + i - 16],
-               A_Q12_tmp[15]);
+               A_Q12[15]);
          }
          sLPC_Q14[ROPUS_SILK_MAX_LPC_ORDER + i] = ropus_silk_add_sat32(
-            pres_Q14[i], ropus_silk_lshift_sat32(LPC_pred_Q10, 4));
+            res_Q14[i], ropus_silk_lshift_sat32(LPC_pred_Q10, 4));
          pxq[i] = (int16_t)ROPUS_SILK_SAT16(ROPUS_SILK_RSHIFT_ROUND(
             ROPUS_SILK_SMULWW(sLPC_Q14[ROPUS_SILK_MAX_LPC_ORDER + i],
                Gain_Q10), 8));
       }
-      memcpy(sLPC_Q14, &sLPC_Q14[st->subfr_length],
-         ROPUS_SILK_MAX_LPC_ORDER * sizeof(int32_t));
-      pexc_Q14 += st->subfr_length;
+      sLPC_Q14 += st->subfr_length;
+      res_Q14 += st->subfr_length;
       pxq += st->subfr_length;
    }
-   memcpy(st->sLPC_Q14_buf, sLPC_Q14,
-      ROPUS_SILK_MAX_LPC_ORDER * sizeof(int32_t));
+   memcpy(st->lpc_Q14, sLPC_Q14, sizeof(st->lpc_Q14));
 }
 
 /* ==================================================================== */
@@ -9548,109 +9539,26 @@ static const int16_t ropus_resampler_up2_hq_0[3] =
 static const int16_t ropus_resampler_up2_hq_1[3] =
    { 6854, 25769, 55542 - 65536 };
 
-#define ROPUS_RESAMPLER_ORDER_FIR_12   8
 #define ROPUS_RESAMPLER_MAX_BATCH_MS   10
 
 typedef struct
 {
    int32_t sIIR[6];
-   int16_t sFIR_i16[36];    /* covers FIR_12 (8) and down-FIR orders    */
-   int32_t sFIR_i32[36];
-   int16_t delayBuf[48];
-   int resampler_function;  /* 0 copy, 1 up2_HQ, 2 IIR_FIR, 3 down_FIR */
-   int batchSize;
+   int16_t sFIR_i16[ROPUS_RESAMPLER_ORDER_FIR_12];
+   int16_t delayBuf[7];
+   int Fs_in_kHz;
    int32_t invRatio_Q16;
-   int FIR_Order, FIR_Fracs;
-   int Fs_in_kHz, Fs_out_kHz;
    int inputDelay;
-   const int16_t *Coefs;
 } ropus_silk_resampler;
 
-static const int8_t ropus_delay_matrix_dec[3][5] =
+/* SILK decodes at 8, 12 or 16 kHz. All three paths double the input
+ * before interpolating to 48 kHz. Round the Q16 step upward. */
+static void ropus_silk_resampler_init(ropus_silk_resampler *S, int fs_kHz)
 {
-   { 4, 0, 2, 0, 0 },
-   { 0, 9, 4, 7, 4 },
-   { 0, 3, 12, 7, 7 }
-};
-
-static INLINE int ropus_rate_id(int32_t Fs_Hz)
-{
-   /* rateID(R) from resampler.c: ( ((R>>12) - (R>16000)) >> (R>24000) ) - 1
-      maps 8000->0,12000->1,16000->2,24000->3,48000->4                  */
-   return (((Fs_Hz >> 12) - (Fs_Hz > 16000)) >> (Fs_Hz > 24000)) - 1;
-}
-
-static int ropus_silk_resampler_init(ropus_silk_resampler *S,
-      int32_t Fs_Hz_in, int32_t Fs_Hz_out)
-{
-   int up2x;
    memset(S, 0, sizeof(*S));
-   S->inputDelay = ropus_delay_matrix_dec[ropus_rate_id(Fs_Hz_in)]
-      [ropus_rate_id(Fs_Hz_out)];
-   S->Fs_in_kHz = Fs_Hz_in / 1000;
-   S->Fs_out_kHz = Fs_Hz_out / 1000;
-   S->batchSize = S->Fs_in_kHz * ROPUS_RESAMPLER_MAX_BATCH_MS;
-   up2x = 0;
-   if (Fs_Hz_out > Fs_Hz_in)
-   {
-      if (Fs_Hz_out == Fs_Hz_in * 2)
-         S->resampler_function = 1;
-      else
-      {
-         S->resampler_function = 2;
-         up2x = 1;
-      }
-   }
-   else if (Fs_Hz_out < Fs_Hz_in)
-   {
-      S->resampler_function = 3;
-      if (Fs_Hz_out * 4 == Fs_Hz_in * 3)
-      {
-         S->FIR_Fracs = 3;
-         S->FIR_Order = 18;
-         S->Coefs = ropus_resampler_3_4_COEFS;
-      }
-      else if (Fs_Hz_out * 3 == Fs_Hz_in * 2)
-      {
-         S->FIR_Fracs = 2;
-         S->FIR_Order = 18;
-         S->Coefs = ropus_resampler_2_3_COEFS;
-      }
-      else if (Fs_Hz_out * 2 == Fs_Hz_in)
-      {
-         S->FIR_Fracs = 1;
-         S->FIR_Order = 24;
-         S->Coefs = ropus_resampler_1_2_COEFS;
-      }
-      else if (Fs_Hz_out * 3 == Fs_Hz_in)
-      {
-         S->FIR_Fracs = 1;
-         S->FIR_Order = 36;
-         S->Coefs = ropus_resampler_1_3_COEFS;
-      }
-      else if (Fs_Hz_out * 4 == Fs_Hz_in)
-      {
-         S->FIR_Fracs = 1;
-         S->FIR_Order = 36;
-         S->Coefs = ropus_resampler_1_4_COEFS;
-      }
-      else if (Fs_Hz_out * 6 == Fs_Hz_in)
-      {
-         S->FIR_Fracs = 1;
-         S->FIR_Order = 36;
-         S->Coefs = ropus_resampler_1_6_COEFS;
-      }
-      else
-         return -1;
-   }
-   else
-      S->resampler_function = 0;
-   S->invRatio_Q16 = (int32_t)((uint32_t)(
-      (int32_t)((uint32_t)Fs_Hz_in << (14 + up2x)) / Fs_Hz_out) << 2);
-   while (ROPUS_SILK_SMULWW(S->invRatio_Q16, Fs_Hz_out)
-         < (int32_t)((uint32_t)Fs_Hz_in << up2x))
-      S->invRatio_Q16++;
-   return 0;
+   S->Fs_in_kHz = fs_kHz;
+   S->inputDelay = fs_kHz == 8 ? 0 : (fs_kHz == 12 ? 4 : 7);
+   S->invRatio_Q16 = ((fs_kHz << 17) + 47) / 48;
 }
 
 static void ropus_resampler_up2_HQ(int32_t *S, int16_t *out,
@@ -9690,7 +9598,17 @@ static void ropus_resampler_up2_HQ(int32_t *S, int16_t *out,
    }
 }
 
-static int16_t *ropus_resampler_IIR_FIR_interpol(int16_t *out,
+/* Exactly one PCM pointer is active. Interleave as we resample, before
+ * hybrid CELT or a transition tail adds to the output. */
+typedef struct
+{
+   int16_t *q;
+   float *f;
+   int channels;
+   int duplicate;
+} ropus_silk_output;
+
+static int ropus_resampler_IIR_FIR_interpol(const ropus_silk_output *out, int pos,
       int16_t *buf, int32_t max_index_Q16, int32_t index_increment_Q16)
 {
    int32_t index_Q16, res_Q15, table_index;
@@ -9716,65 +9634,58 @@ static int16_t *ropus_resampler_IIR_FIR_interpol(int16_t *out,
          ropus_resampler_frac_FIR_12[11 - table_index][1]);
       res_Q15 = ROPUS_SILK_SMLABB(res_Q15, buf_ptr[7],
          ropus_resampler_frac_FIR_12[11 - table_index][0]);
-      *out++ = (int16_t)ROPUS_SILK_SAT16(ROPUS_SILK_RSHIFT_ROUND(res_Q15, 15));
+      {
+         int16_t sample = (int16_t)ROPUS_SILK_SAT16(
+               ROPUS_SILK_RSHIFT_ROUND(res_Q15, 15));
+         if (out->q)
+         {
+            out->q[pos] = sample;
+            if (out->duplicate)
+               out->q[pos + 1] = sample;
+         }
+         else
+         {
+            float value = sample * (1.f / 32768.f);
+            out->f[pos] = value;
+            if (out->duplicate)
+               out->f[pos + 1] = value;
+         }
+         pos += out->channels;
+      }
    }
-   return out;
+   return pos;
 }
 
-static void ropus_resampler_IIR_FIR(ropus_silk_resampler *S, int16_t *out,
+static void ropus_silk_resampler_run(ropus_silk_resampler *S,
+      int16_t *buf, const ropus_silk_output *out, int pos,
       const int16_t *in, int32_t inLen)
 {
-   int32_t nSamplesIn, max_index_Q16, index_increment_Q16;
-   int16_t buf[2 * 160 + ROPUS_RESAMPLER_ORDER_FIR_12];
-   memcpy(buf, S->sFIR_i16,
-      ROPUS_RESAMPLER_ORDER_FIR_12 * sizeof(int16_t));
-   index_increment_Q16 = S->invRatio_Q16;
-   for (;;)
+   int16_t *up = buf + ROPUS_RESAMPLER_ORDER_FIR_12;
+   int delay = S->inputDelay;
+   if (delay)
    {
-      nSamplesIn = ropus_imin(inLen, S->batchSize);
-      ropus_resampler_up2_HQ(S->sIIR,
-         &buf[ROPUS_RESAMPLER_ORDER_FIR_12], in, nSamplesIn);
-      max_index_Q16 = (int32_t)((uint32_t)nSamplesIn << (16 + 1));
-      out = ropus_resampler_IIR_FIR_interpol(out, buf, max_index_Q16,
-         index_increment_Q16);
-      in += nSamplesIn;
-      inLen -= nSamplesIn;
-      if (inLen > 0)
-         memcpy(buf, &buf[nSamplesIn << 1],
-            ROPUS_RESAMPLER_ORDER_FIR_12 * sizeof(int16_t));
-      else
-         break;
+      ropus_resampler_up2_HQ(S->sIIR, up, S->delayBuf, delay);
+      memcpy(S->delayBuf, in + inLen - delay, delay * sizeof(*in));
    }
-   memcpy(S->sFIR_i16, &buf[nSamplesIn << 1],
-      ROPUS_RESAMPLER_ORDER_FIR_12 * sizeof(int16_t));
-}
+   ropus_resampler_up2_HQ(S->sIIR, up + 2 * delay, in, inLen - delay);
 
-static int ropus_silk_resampler_run(ropus_silk_resampler *S, int16_t *out,
-      const int16_t *in, int32_t inLen)
-{
-   int nSamples = S->Fs_in_kHz - S->inputDelay;
-   memcpy(&S->delayBuf[S->inputDelay], in, nSamples * sizeof(int16_t));
-   switch (S->resampler_function)
+   /* Keep the original 1 ms and subsequent 10 ms phase resets. Each
+    * window borrows its FIR prefix from the preceding samples. */
+   if (pos >= 0)
    {
-      case 1:
-         ropus_resampler_up2_HQ(S->sIIR, out, S->delayBuf, S->Fs_in_kHz);
-         ropus_resampler_up2_HQ(S->sIIR, &out[S->Fs_out_kHz],
-            &in[nSamples], inLen - S->Fs_in_kHz);
-         break;
-      case 2:
-         ropus_resampler_IIR_FIR(S, out, S->delayBuf, S->Fs_in_kHz);
-         ropus_resampler_IIR_FIR(S, &out[S->Fs_out_kHz], &in[nSamples],
-            inLen - S->Fs_in_kHz);
-         break;
-      default:
-         memcpy(out, S->delayBuf, S->Fs_in_kHz * sizeof(int16_t));
-         memcpy(&out[S->Fs_out_kHz], &in[nSamples],
-            (inLen - S->Fs_in_kHz) * sizeof(int16_t));
-         break;
+      int offset = 0;
+      int batch = S->Fs_in_kHz;
+      memcpy(buf, S->sFIR_i16, sizeof(S->sFIR_i16));
+      while (offset < inLen)
+      {
+         pos = ropus_resampler_IIR_FIR_interpol(out, pos, buf + 2 * offset,
+               batch << 17, S->invRatio_Q16);
+         offset += batch;
+         batch = ropus_imin(inLen - offset,
+               S->Fs_in_kHz * ROPUS_RESAMPLER_MAX_BATCH_MS);
+      }
    }
-   memcpy(S->delayBuf, &in[inLen - S->inputDelay],
-      S->inputDelay * sizeof(int16_t));
-   return 0;
+   memcpy(S->sFIR_i16, buf + 2 * inLen, sizeof(S->sFIR_i16));
 }
 
 /* ==================================================================== */
@@ -9787,7 +9698,7 @@ static void ropus_silk_set_fs(ropus_silk_state *st, int fs_kHz,
    st->nb_subfr = nb_subfr;
    st->frame_length = 5 * nb_subfr * fs_kHz;
    st->subfr_length = 5 * fs_kHz;
-   st->ltp_mem_length = 20 * fs_kHz;
+   st->ltp_mem_length = ROPUS_SILK_LTP_MEM_MS * fs_kHz;
    if (fs_kHz == 16)
    {
       st->LPC_order = 16;
@@ -9906,92 +9817,76 @@ typedef struct
    ropus_silk_stereo sStereo;
    int nChannelsInternal;
    int prev_decode_only_middle;
-
-   /* Decode scratch, per state rather than per call: these were the
-    * decode-path stack frames (sLTP alone is 3.2 KiB with its Q15
-    * shadow) on the audio task thread, against the tree's 8 KiB
-    * floor.  All four are transient within one call -- buf spans the
-    * MS->LR step inside one ropus_silk2_decode, the others live
-    * within one channel's frame decode -- and channels decode
-    * sequentially, so one set serves both. */
-   int16_t scr_buf[2][2 + ROPUS_SILK_MAX_FRAME_LEN];
-   int16_t scr_pulses[ROPUS_SILK_MAX_FRAME_LEN + ROPUS_SILK_SHELL_LEN];
-   int16_t scr_sLTP[20 * 16];
-   int32_t scr_sLTP_Q15[20 * 16 + ROPUS_SILK_MAX_FRAME_LEN];
 } ropus_silk2;
 
 static void ropus_silk2_init(ropus_silk2 *s)
 {
-   int n;
-   memset(s, 0, sizeof(*s));
-   for (n = 0; n < 2; n++)
-   {
-      s->ch[n].lagPrev = 100;
-      s->ch[n].LastGainIndex = 10;
-      s->ch[n].first_frame_after_reset = 1;
-      s->prev_gain_Q16[n] = 65536;
-   }
+   /* Channel and resampler histories are initialized on first use. */
+   memset(&s->sStereo, 0, sizeof(s->sStereo));
    s->nChannelsInternal = 0;
+   s->prev_decode_only_middle = 0;
 }
 
-static void ropus_silk2_decode_frame_ch(ropus_silk2 *s, int n,
+static void ropus_silk2_decode_frame_ch(ropus_silk2 *s,
+      ropus_frame_scratch *scr, int n,
       ropus_ec *dec, int16_t *pOut, int condCoding)
 {
    ropus_silk_state *st = &s->ch[n];
    ropus_silk_ctrl ctrl;
-   int16_t *pulses = s->scr_pulses;
+   ropus_silk_scratch *work = &scr->bands.silk;
    int mv_len;
    memset(&ctrl, 0, sizeof ctrl);
-   ropus_silk_decode_indices(st, dec, st->nFramesDecoded, 0, condCoding);
-   ropus_silk_decode_pulses(dec, pulses, st->indices.signalType,
+   ropus_silk_decode_indices(st, dec, st->nFramesDecoded, condCoding);
+   /* Excitation consumes all pulses before synthesis writes PCM. The
+    * 320-sample channel plane also fits the padded 120-sample frame
+    * at 12 kHz, whose final shell ends at sample 128. */
+   ropus_silk_decode_pulses(dec, pOut, st->indices.signalType,
       st->indices.quantOffsetType, st->frame_length);
    ropus_silk_decode_parameters(st, &ctrl, condCoding);
-   ropus_silk_decode_core(st, &ctrl, pOut, pulses, &s->prev_gain_Q16[n],
-      s->scr_sLTP, s->scr_sLTP_Q15);
-   st->prevSignalType = st->indices.signalType;
+   ropus_silk_decode_core(st, &ctrl, pOut, &s->prev_gain_Q16[n],
+      work->sLTP_Q15, scr->stage.lpc_Q14);
    st->first_frame_after_reset = 0;
    mv_len = st->ltp_mem_length - st->frame_length;
    memmove(st->outBuf, &st->outBuf[st->frame_length],
       mv_len * sizeof(int16_t));
    memcpy(&st->outBuf[mv_len], pOut,
       st->frame_length * sizeof(int16_t));
-   st->lagPrev = ctrl.pitchL[st->nb_subfr - 1];
 }
 
 /* Decode one frame of a SILK packet (mono or stereo) to 48 kHz
- * interleaved-by-caller output: out48[ch] buffers.
+ * interleaved PCM.
  * Returns per-channel 48 kHz sample count or <0.                       */
-static int ropus_silk2_decode(ropus_silk2 *s, ropus_ec *dec,
-      int16_t *out48_l, int16_t *out48_r, int nch, int fs_kHz,
+static int ropus_silk2_decode(ropus_silk2 *s, ropus_frame_scratch *scr,
+      ropus_ec *dec,
+      const ropus_silk_output *out, int nch, int fs_kHz,
       int nb_subfr, int nFramesPerPacket, int newPacket)
 {
+   ropus_silk_scratch *work = &scr->bands.silk;
    int i, n, nOut, frame_length;
    int32_t MS_pred_Q13[2] = { 0, 0 };
    int decode_only_middle = 0, has_side;
-   int16_t (*buf)[2 + ROPUS_SILK_MAX_FRAME_LEN] = s->scr_buf;
+   int16_t (*buf)[2 + ROPUS_SILK_MAX_FRAME_LEN] = work->buf;
 
+   /* A newly coded side channel starts fresh on mono-to-stereo
+    * transitions, just as on the first SILK frame after a reset. */
+   for (n = s->nChannelsInternal; n < nch; n++)
+   {
+      memset(&s->ch[n], 0, sizeof(s->ch[n]));
+      s->ch[n].LastGainIndex = 10;
+      s->ch[n].first_frame_after_reset = 1;
+      s->prev_gain_Q16[n] = 65536;
+   }
    if (newPacket)
       for (n = 0; n < nch; n++)
          s->ch[n].nFramesDecoded = 0;
-   if (nch > s->nChannelsInternal && s->nChannelsInternal > 0)
-   {
-      /* mono -> stereo transition: reset side channel */
-      memset(&s->ch[1], 0, sizeof(s->ch[1]));
-      s->ch[1].lagPrev = 100;
-      s->ch[1].LastGainIndex = 10;
-      s->ch[1].first_frame_after_reset = 1;
-      s->prev_gain_Q16[1] = 65536;
-   }
    if (s->ch[0].nFramesDecoded == 0)
       for (n = 0; n < nch; n++)
       {
          if (s->ch[n].fs_kHz != fs_kHz || s->ch[n].nb_subfr != nb_subfr)
          {
             ropus_silk_set_fs(&s->ch[n], fs_kHz, nb_subfr);
-            ropus_silk_resampler_init(&s->resampler[n],
-               fs_kHz * 1000, 48000);
+            ropus_silk_resampler_init(&s->resampler[n], fs_kHz);
          }
-         s->ch[n].nFramesPerPacket = nFramesPerPacket;
       }
    s->nChannelsInternal = nch;
    frame_length = s->ch[0].frame_length;
@@ -10002,8 +9897,7 @@ static int ropus_silk2_decode(ropus_silk2 *s, ropus_ec *dec,
       {
          for (i = 0; i < nFramesPerPacket; i++)
             s->ch[n].VAD_flags[i] = ropus_ec_dec_bit_logp(dec, 1);
-         s->ch[n].LBRR_flag = ropus_ec_dec_bit_logp(dec, 1);
-         if (s->ch[n].LBRR_flag)
+         if (ropus_ec_dec_bit_logp(dec, 1)) /* LBRR */
             return -1;
       }
    }
@@ -10019,10 +9913,8 @@ static int ropus_silk2_decode(ropus_silk2 *s, ropus_ec *dec,
       if (decode_only_middle == 0 && s->prev_decode_only_middle == 1)
       {
          memset(s->ch[1].outBuf, 0, sizeof(s->ch[1].outBuf));
-         memset(s->ch[1].sLPC_Q14_buf, 0, sizeof(s->ch[1].sLPC_Q14_buf));
-         s->ch[1].lagPrev = 100;
+         memset(s->ch[1].lpc_Q14, 0, sizeof(s->ch[1].lpc_Q14));
          s->ch[1].LastGainIndex = 10;
-         s->ch[1].prevSignalType = 0;
          s->ch[1].first_frame_after_reset = 1;
       }
    }
@@ -10040,7 +9932,7 @@ static int ropus_silk2_decode(ropus_silk2 *s, ropus_ec *dec,
             condCoding = 1;   /* CODE_INDEPENDENTLY_NO_LTP_SCALING     */
          else
             condCoding = 2;
-         ropus_silk2_decode_frame_ch(s, n, dec, &buf[n][2], condCoding);
+         ropus_silk2_decode_frame_ch(s, scr, n, dec, &buf[n][2], condCoding);
       }
       else
          memset(&buf[n][2], 0, frame_length * sizeof(int16_t));
@@ -10059,11 +9951,11 @@ static int ropus_silk2_decode(ropus_silk2 *s, ropus_ec *dec,
    s->prev_decode_only_middle = decode_only_middle;
 
    nOut = frame_length * 48 / fs_kHz;
-   ropus_silk_resampler_run(&s->resampler[0], out48_l, &buf[0][1],
-      frame_length);
+   ropus_silk_resampler_run(&s->resampler[0], scr->stage.up2, out, 0,
+         &buf[0][1], frame_length);
    if (nch == 2)
-      ropus_silk_resampler_run(&s->resampler[1], out48_r, &buf[1][1],
-      frame_length);
+      ropus_silk_resampler_run(&s->resampler[1], scr->stage.up2, out,
+            out->channels == 2 ? 1 : -1, &buf[1][1], frame_length);
    return nOut;
 }
 
@@ -10088,12 +9980,13 @@ typedef struct
    ropus_silk2 silk;
 } ropus_dec_q;
 
-static void ropus_dec_q_init(ropus_dec_q *st, int channels)
+static void ropus_dec_q_init(ropus_dec_q *st, int channels,
+      ropus_celt_history *history)
 {
-   memset(st, 0, sizeof(*st));
+   st->prev_redundancy = 0;
    st->channels = channels;
    st->stream_channels = channels;
-   ropus_celt_init_q(&st->celt, channels);
+   ropus_celt_init_q(&st->celt, channels, history);
    ropus_silk2_init(&st->silk);
    st->prev_mode = -1;
 }
@@ -10102,7 +9995,7 @@ static void ropus_celt_reset_q(ropus_celt_q *st)
 {
    int start = st->start, end = st->end;
    int sc = st->stream_channels, ch = st->channels;
-   ropus_celt_init_q(st, ch);
+   ropus_celt_init_q(st, ch, st->decode_mem);
    st->start = start;
    st->end = end;
    st->stream_channels = sc;
@@ -10160,29 +10053,21 @@ static int ropus_decode_frame_q(ropus_dec_q *st,
       if (!celt_accum)
          return -10;                     /* frames < 10 ms in hybrid:  */
                                          /* unsupported (never emitted)*/
-      memset(pcm, 0, audiosize * st->channels * sizeof(int16_t));
       {
-         int16_t *bl = scr->bl;
-         int16_t *br = scr->br;
          int fr, done = 0;
          for (fr = 0; fr < nfp; fr++)
          {
-            int r = ropus_silk2_decode(&st->silk, &dec, bl, br,
+            ropus_silk_output out;
+            int r;
+            out.q         = pcm + done * st->channels;
+            out.f         = NULL;
+            out.channels  = st->channels;
+            out.duplicate = st->channels == 2 && stream_channels == 1;
+            r = ropus_silk2_decode(&st->silk, scr, &dec, &out,
                st->stream_channels, fs_khz, nb_subfr, nfp,
                newPacket && fr == 0);
             if (r <= 0)
                return -2;
-            if (st->stream_channels == 2 && st->channels == 2)
-               for (i = 0; i < r; i++)
-               {
-                  pcm[2 * (done + i)] = bl[i];
-                  pcm[2 * (done + i) + 1] = br[i];
-               }
-            else if (st->channels == 2)
-               for (i = 0; i < r; i++)
-                  pcm[2 * (done + i)] = pcm[2 * (done + i) + 1] = bl[i];
-            else
-               memcpy(pcm + done, bl, r * sizeof(int16_t));
             done += r;
          }
       }
@@ -10315,12 +10200,13 @@ typedef struct
    ropus_silk2 silk;
 } ropus_dec_f;
 
-static void ropus_dec_f_init(ropus_dec_f *st, int channels)
+static void ropus_dec_f_init(ropus_dec_f *st, int channels,
+      ropus_celt_history *history)
 {
-   memset(st, 0, sizeof(*st));
+   st->prev_redundancy = 0;
    st->channels = channels;
    st->stream_channels = channels;
-   ropus_celt_init(&st->celt, channels);
+   ropus_celt_init(&st->celt, channels, history);
    ropus_silk2_init(&st->silk);
    st->prev_mode = -1;
 }
@@ -10329,7 +10215,7 @@ static void ropus_celt_reset(ropus_celt *st)
 {
    int start = st->start, end = st->end;
    int sc = st->stream_channels, ch = st->channels;
-   ropus_celt_init(st, ch);
+   ropus_celt_init(st, ch, st->decode_mem);
    st->start = start;
    st->end = end;
    st->stream_channels = sc;
@@ -10359,8 +10245,7 @@ static int ropus_decode_frame_f(ropus_dec_f *st,
    int start_band = 0;
    int F2_5 = 120, F5 = 240, F20 = 960;
    float *redundant_audio = scr->redundant.f;
-   int16_t *pcm_silk = scr->pcm_silk;
-   int have_silk = 0, silk_n = 0;
+   int silk_n = 0;
    int celt_ret = 0;
 
    st->stream_channels = stream_channels;
@@ -10369,8 +10254,6 @@ static int ropus_decode_frame_f(ropus_dec_f *st,
    if (mode != ROPUS_MODE_CELT)
    {
       int fs_khz, nb_subfr;
-      int16_t *bl = scr->bl;
-      int16_t *br = scr->br;
       int fr;
       if (st->prev_mode == ROPUS_MODE_CELT)
          ropus_silk2_init(&st->silk);
@@ -10381,26 +10264,19 @@ static int ropus_decode_frame_f(ropus_dec_f *st,
       nb_subfr = audiosize == 480 ? 2 : 4;
       for (fr = 0; fr < nfp; fr++)
       {
-         int r = ropus_silk2_decode(&st->silk, &dec, bl, br,
+         ropus_silk_output out;
+         int r;
+         out.q         = NULL;
+         out.f         = pcm + silk_n * st->channels;
+         out.channels  = st->channels;
+         out.duplicate = st->channels == 2 && stream_channels == 1;
+         r = ropus_silk2_decode(&st->silk, scr, &dec, &out,
             st->stream_channels, fs_khz, nb_subfr, nfp,
             newPacket && fr == 0);
          if (r <= 0)
             return -2;
-         if (st->stream_channels == 2 && st->channels == 2)
-            for (i = 0; i < r; i++)
-            {
-               pcm_silk[2 * (silk_n + i)] = bl[i];
-               pcm_silk[2 * (silk_n + i) + 1] = br[i];
-            }
-         else if (st->channels == 2)
-            for (i = 0; i < r; i++)
-               pcm_silk[2 * (silk_n + i)]
-                  = pcm_silk[2 * (silk_n + i) + 1] = bl[i];
-         else
-            memcpy(pcm_silk + silk_n, bl, r * sizeof(int16_t));
          silk_n += r;
       }
-      have_silk = 1;
    }
 
    if (mode == ROPUS_MODE_HYBRID)
@@ -10443,7 +10319,7 @@ static int ropus_decode_frame_f(ropus_dec_f *st,
       st->celt.start = 0;
       ropus_ec_dec_init(&rdec, data + len, redundancy_bytes);
       ropus_celt_decode(&st->celt, scr, data + len, redundancy_bytes,
-         redundant_audio, F5, &rdec);
+         redundant_audio, F5, &rdec, 0);
    }
 
    st->celt.start = start_band;
@@ -10455,26 +10331,20 @@ static int ropus_decode_frame_f(ropus_dec_f *st,
             && !st->prev_redundancy)
          ropus_celt_reset(&st->celt);
       celt_ret = ropus_celt_decode(&st->celt, scr, data, len, pcm,
-         celt_frame_size, &dec);
+         celt_frame_size, &dec, mode == ROPUS_MODE_HYBRID);
    }
    else
    {
       static const uint8_t silence[2] = { 0xFF, 0xFF };
-      for (i = 0; i < audiosize * st->channels; i++)
-         pcm[i] = 0;
       if (st->prev_mode == ROPUS_MODE_HYBRID
             && !(redundancy && celt_to_silk && st->prev_redundancy))
       {
          ropus_ec sdec;
          st->celt.start = 0;
          ropus_ec_dec_init(&sdec, silence, 2);
-         ropus_celt_decode(&st->celt, scr, silence, 2, pcm, F2_5, &sdec);
+         ropus_celt_decode(&st->celt, scr, silence, 2, pcm, F2_5, &sdec, 1);
       }
    }
-
-   if (have_silk)
-      for (i = 0; i < silk_n * st->channels; i++)
-         pcm[i] = pcm[i] + (1.f / 32768.f) * pcm_silk[i];
 
    if (redundancy && !celt_to_silk)
    {
@@ -10483,7 +10353,7 @@ static int ropus_decode_frame_f(ropus_dec_f *st,
       st->celt.start = 0;
       ropus_ec_dec_init(&rdec, data + len, redundancy_bytes);
       ropus_celt_decode(&st->celt, scr, data + len, redundancy_bytes,
-         redundant_audio, F5, &rdec);
+         redundant_audio, F5, &rdec, 0);
       ropus_smooth_fade(pcm + st->channels * (audiosize - F2_5),
          redundant_audio + st->channels * F2_5,
          pcm + st->channels * (audiosize - F2_5), F2_5, st->channels);
@@ -10515,6 +10385,22 @@ static int ropus_decode_frame_f(ropus_dec_f *st,
 
 #include <formats/ropus.h>
 
+unsigned ropus_packet_frames(const void *pkt, size_t len)
+{
+   const uint8_t *d = (const uint8_t*)pkt;
+   unsigned count, frames;
+   if (!d || !len)
+      return 0;
+   switch (d[0] & 3)
+   {
+      case 0: count = 1; break;
+      case 3: count = len >= 2 ? (d[1] & 0x3f) : 0; break;
+      default: count = 2; break;
+   }
+   frames = count * ropus_toc_frame_size(d[0]);
+   return frames <= ROPUS_MAX_FRAME ? frames : 0;
+}
+
 /* An Opus stream above stereo is several streams (RFC 7845 s5.1.1):
  * nb_streams substreams, the first nb_coupled of them stereo and the
  * rest mono, decoded independently and then scattered to the output
@@ -10522,9 +10408,14 @@ static int ropus_decode_frame_f(ropus_dec_f *st,
  * substream, so it runs the same path with nb_streams == 1 and no
  * table.
  *
- * Each substream needs its own decoder state.  They are allocated for
- * the count the header states rather than a worst case, one pipeline's
- * worth being about 24 KB. */
+ * Each substream needs its own history, but only one output format
+ * is active between resets. Allocate both alternatives in place. */
+typedef union
+{
+   ropus_dec_q q;
+   ropus_dec_f f;
+} ropus_stream_state;
+
 struct ropus
 {
    int channels;            /* output channels                          */
@@ -10536,15 +10427,10 @@ struct ropus
    /* Output channel -> decoded channel, or 255 for a silent one.  The
     * identity for family 0. */
    uint8_t mapping[ROPUS_MAX_CHANNELS];
-   ropus_dec_q *q;          /* nb_streams of each                       */
-   ropus_dec_f *f;
-   /* One substream's output, before it is scattered.  Per context, not
-    * shared: the mixer runs several voices at once and a static here
-    * would have them writing over each other.  Only a multistream
-    * context needs it - a single stream decodes straight into the
-    * caller's buffer, as it always did. */
-   int16_t *sub_q;          /* 5760 * 2, or NULL                        */
-   float   *sub_f;
+   ropus_stream_state *streams;
+   /* One coded frame in the selected sample format. Single streams
+    * with identity mapping decode straight into the caller's buffer. */
+   void *sub;
    ropus_frame_scratch fscr;
 };
 
@@ -10631,29 +10517,27 @@ ropus_t *ropus_open(const void *head, size_t head_size)
       return NULL;
    }
 
-   o->q = (ropus_dec_q *)calloc((size_t)o->nb_streams, sizeof(*o->q));
-   o->f = (ropus_dec_f *)calloc((size_t)o->nb_streams, sizeof(*o->f));
-   if (o->nb_streams > 1)
+   o->streams = (ropus_stream_state *)malloc(
+         (size_t)o->nb_streams * sizeof(*o->streams)
+         + (size_t)(o->nb_streams + o->nb_coupled) * sizeof(ropus_celt_history));
+   if (!o->streams)
    {
-      o->sub_q = (int16_t *)calloc((size_t)ROPUS_MAX_FRAME * 2,
-            sizeof(int16_t));
-      o->sub_f = (float   *)calloc((size_t)ROPUS_MAX_FRAME * 2,
-            sizeof(float));
-   }
-   if (   !o->q || !o->f
-       || (o->nb_streams > 1 && (!o->sub_q || !o->sub_f)))
-   {
-      free(o->sub_q);
-      free(o->sub_f);
-      free(o->q);
-      free(o->f);
-      free(o);
+      ropus_close(o);
       return NULL;
    }
-   for (i = 0; i < o->nb_streams; i++)
+   for (i = 0; i < channels && o->mapping[i] == i; i++)
+      ;
+   if (o->nb_streams > 1 || channels != ropus_stream_channels(o, 0)
+         || i != channels)
    {
-      ropus_dec_q_init(&o->q[i], ropus_stream_channels(o, i));
-      ropus_dec_f_init(&o->f[i], ropus_stream_channels(o, i));
+      /* Coupled streams come first, so stream zero is the widest. */
+      size_t samples = (size_t)ROPUS_MAX_CODED_FRAME * ropus_stream_channels(o, 0);
+      o->sub = malloc(samples * sizeof(float));
+      if (!o->sub)
+      {
+         ropus_close(o);
+         return NULL;
+      }
    }
    return o;
 }
@@ -10662,10 +10546,8 @@ void ropus_close(ropus_t *o)
 {
    if (o)
    {
-      free(o->sub_q);
-      free(o->sub_f);
-      free(o->q);
-      free(o->f);
+      free(o->sub);
+      free(o->streams);
    }
    free(o);
 }
@@ -10682,13 +10564,28 @@ unsigned ropus_preskip(const ropus_t *o)
 
 void ropus_reset(ropus_t *o)
 {
+   /* The next decode initializes the selected union member afresh. */
+   o->fmt = ROPUS_FMT_NONE;
+}
+
+static int ropus_select_format(ropus_t *o, int fmt)
+{
    int i;
+   if (o->fmt != ROPUS_FMT_NONE)
+      return o->fmt == fmt;
    for (i = 0; i < o->nb_streams; i++)
    {
-      ropus_dec_q_init(&o->q[i], ropus_stream_channels(o, i));
-      ropus_dec_f_init(&o->f[i], ropus_stream_channels(o, i));
+      int channels = ropus_stream_channels(o, i);
+      /* The history rows follow the state array in decoded channel order. */
+      ropus_celt_history *history = (ropus_celt_history*)(o->streams
+            + o->nb_streams) + ropus_stream_base(o, i);
+      if (fmt == ROPUS_FMT_S16)
+         ropus_dec_q_init(&o->streams[i].q, channels, history);
+      else
+         ropus_dec_f_init(&o->streams[i].f, channels, history);
    }
-   o->fmt = ROPUS_FMT_NONE;
+   o->fmt = fmt;
+   return 1;
 }
 
 /* TOC -> mode / bandwidth-index / silk-frames-per-frame.               */
@@ -10717,8 +10614,7 @@ static void ropus_toc_props(uint8_t toc, int *mode, int *bw, int *nfp)
    }
 }
 
-/* Decode one Opus packet to interleaved 48 kHz s16.  out must hold
- * 5760 * channels samples (120 ms).  Returns frames or < 0.            */
+/* Decode one Opus packet to interleaved 48 kHz s16. Returns frames or < 0. */
 int ropus_decode_s16(ropus_t *o, const void *pkt, size_t len,
       int16_t *out, size_t out_samples)
 {
@@ -10726,9 +10622,9 @@ int ropus_decode_s16(ropus_t *o, const void *pkt, size_t len,
    const uint8_t *d = (const uint8_t *)pkt;
    int32_t left = (int32_t)len;
    int mode, bw, nfp, fr, s, total = 0;
-   if (o->fmt == ROPUS_FMT_F32)
+   pk.sizes[0] = 0;
+   if (!ropus_select_format(o, ROPUS_FMT_S16))
       return ROPUS_ERR_FMT;
-   o->fmt = ROPUS_FMT_S16;
 
    /* Each substream is a packet in its own right, laid end to end.
     * All but the last are self-delimited so their extent is known
@@ -10739,28 +10635,35 @@ int ropus_decode_s16(ropus_t *o, const void *pkt, size_t len,
       int      base = ropus_stream_base(o, s);
       int32_t  used = 0;
       int      got  = 0;
-      int      c;
-      /* One stream: its channels are the output's, so decode there
-       * directly and skip the scatter entirely. */
-      int16_t *sub  = o->sub_q ? o->sub_q : out;
+      int16_t *sub = (int16_t *)o->sub;
       if (ropus_packet_parse(d, left, &pk, s < o->nb_streams - 1,
                &used) < 0)
          return ROPUS_ERR_PACKET;
-      /* What this packet can write to out, whether the frames land
-       * there directly (one substream) or through the scatter below
-       * (several).  Checked before anything is written, and on every
-       * substream, they all having to agree on the span anyway. */
       if ((size_t)pk.nframes * (size_t)pk.frame_size
             * (size_t)o->channels > out_samples)
          return ROPUS_ERR_ROOM;
       ropus_toc_props(d[0], &mode, &bw, &nfp);
       for (fr = 0; fr < pk.nframes; fr++)
       {
-         int r = ropus_decode_frame_q(&o->q[s], &o->fscr, pk.frames[fr],
-            pk.sizes[fr], sub + got * sch, pk.frame_size, mode, bw,
+         int16_t *dst = out + got * o->channels;
+         int r = ropus_decode_frame_q(&o->streams[s].q, &o->fscr, pk.frames[fr],
+            pk.sizes[fr], sub ? sub : dst, pk.frame_size, mode, bw,
             (d[0] & 4) ? 2 : 1, nfp, 1);
          if (r <= 0)
             return ROPUS_ERR_DECODE;
+         if (sub)
+         {
+            int c;
+            for (c = 0; c < o->channels; c++)
+            {
+               int m = o->mapping[c];
+               int i;
+               if (m < base || m >= base + sch)
+                  continue;
+               for (i = 0; i < r; i++)
+                  dst[i * o->channels + c] = sub[i * sch + (m - base)];
+            }
+         }
          got += r;
       }
       /* Every substream of a packet codes the same span; a stream
@@ -10769,18 +10672,6 @@ int ropus_decode_s16(ropus_t *o, const void *pkt, size_t len,
          total = got;
       else if (got != total)
          return ROPUS_ERR_DECODE;
-      /* Scatter this substream's channels to whichever output
-       * channels the table points at them. */
-      if (sub != out)
-         for (c = 0; c < o->channels; c++)
-         {
-            int m = o->mapping[c];
-            int i;
-            if (m == 255 || m < base || m >= base + sch)
-               continue;
-            for (i = 0; i < total; i++)
-               out[i * o->channels + c] = sub[i * sch + (m - base)];
-         }
       d    += used;
       left -= used;
    }
@@ -10816,9 +10707,9 @@ int ropus_decode_f32(ropus_t *o, const void *pkt, size_t len,
    const uint8_t *d = (const uint8_t *)pkt;
    int32_t left = (int32_t)len;
    int mode, bw, nfp, fr, s, total = 0;
-   if (o->fmt == ROPUS_FMT_S16)
+   pk.sizes[0] = 0;
+   if (!ropus_select_format(o, ROPUS_FMT_F32))
       return ROPUS_ERR_FMT;
-   o->fmt = ROPUS_FMT_F32;
 
    /* See the s16 path: substreams end to end, all but the last
     * self-delimited, scattered by the mapping table. */
@@ -10828,42 +10719,41 @@ int ropus_decode_f32(ropus_t *o, const void *pkt, size_t len,
       int      base = ropus_stream_base(o, s);
       int32_t  used = 0;
       int      got  = 0;
-      int      c;
-      float   *sub  = o->sub_f ? o->sub_f : out;
+      float *sub = (float *)o->sub;
       if (ropus_packet_parse(d, left, &pk, s < o->nb_streams - 1,
                &used) < 0)
          return ROPUS_ERR_PACKET;
-      /* What this packet can write to out, whether the frames land
-       * there directly (one substream) or through the scatter below
-       * (several).  Checked before anything is written, and on every
-       * substream, they all having to agree on the span anyway. */
       if ((size_t)pk.nframes * (size_t)pk.frame_size
             * (size_t)o->channels > out_samples)
          return ROPUS_ERR_ROOM;
       ropus_toc_props(d[0], &mode, &bw, &nfp);
       for (fr = 0; fr < pk.nframes; fr++)
       {
-         int r = ropus_decode_frame_f(&o->f[s], &o->fscr, pk.frames[fr],
-            pk.sizes[fr], sub + got * sch, pk.frame_size, mode, bw,
+         float *dst = out + got * o->channels;
+         int r = ropus_decode_frame_f(&o->streams[s].f, &o->fscr, pk.frames[fr],
+            pk.sizes[fr], sub ? sub : dst, pk.frame_size, mode, bw,
             (d[0] & 4) ? 2 : 1, nfp, 1);
          if (r <= 0)
             return ROPUS_ERR_DECODE;
+         if (sub)
+         {
+            int c;
+            for (c = 0; c < o->channels; c++)
+            {
+               int m = o->mapping[c];
+               int i;
+               if (m < base || m >= base + sch)
+                  continue;
+               for (i = 0; i < r; i++)
+                  dst[i * o->channels + c] = sub[i * sch + (m - base)];
+            }
+         }
          got += r;
       }
       if (s == 0)
          total = got;
       else if (got != total)
          return ROPUS_ERR_DECODE;
-      if (sub != out)
-         for (c = 0; c < o->channels; c++)
-         {
-            int m = o->mapping[c];
-            int i;
-            if (m == 255 || m < base || m >= base + sch)
-               continue;
-            for (i = 0; i < total; i++)
-               out[i * o->channels + c] = sub[i * sch + (m - base)];
-         }
       d    += used;
       left -= used;
    }

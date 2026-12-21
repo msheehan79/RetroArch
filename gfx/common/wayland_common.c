@@ -37,6 +37,7 @@
 #endif
 
 #include "wayland_common.h"
+#include "wayland_resize.h"
 #include "../gfx/video_driver.h"
 #include "../../frontend/frontend_driver.h"
 #include "../../verbosity.h"
@@ -146,6 +147,11 @@ static void xdg_configure_apply(gfx_ctx_wayland_data_t *wl)
       wl->activated = true;
    wl->suspended  = wl->cfg_pending.suspended;
 
+   if (     floating
+         && wl_configure_names_splash(width, height, SPLASH_WINDOW_WIDTH,
+            SPLASH_WINDOW_HEIGHT, &wl->splash_recorded))
+      width = 0;
+
    if (width == 0 || height == 0)
    {
       width  = VIDEO_SCALE_W(wl->floating_dims);
@@ -231,8 +237,13 @@ static void libdecor_frame_handle_configure_common(struct libdecor_frame *frame,
    if (wl->fullscreen == wl->fullscreen_requested)
       wl->fullscreen_pending = false;
 
-   if (!wl->libdecor_configuration_get_content_size(configuration, frame,
-         &width, &height))
+   if (     !wl->libdecor_configuration_get_content_size(configuration,
+            frame, &width, &height)
+         || (     !wl->fullscreen
+               && !wl->maximized
+               && wl_configure_names_splash(width, height,
+                  SPLASH_WINDOW_WIDTH, SPLASH_WINDOW_HEIGHT,
+                  &wl->splash_recorded)))
    {
       width  = VIDEO_SCALE_W(wl->floating_dims);
       height = VIDEO_SCALE_H(wl->floating_dims);
@@ -450,7 +461,34 @@ void gfx_ctx_wl_get_video_size_common(void *data, unsigned *dims)
       if (!oi)
          return;
 
-      *dims = oi->dims;
+      /* The mode is in pixels and untransformed; callers take this as
+       * the surface's size, so it goes through xdg_output's logical
+       * size, else mode / scale with the output's rotation */
+      if (oi->logical_dims)
+         *dims = oi->logical_dims;
+      else
+      {
+         unsigned w = VIDEO_SCALE_W(oi->dims);
+         unsigned h = VIDEO_SCALE_H(oi->dims);
+         if (oi->rotated)
+         {
+            unsigned t = w;
+            w          = h;
+            h          = t;
+         }
+         if (wl->fractional_scale && wl->pending_fractional_scale_num)
+         {
+            unsigned num = wl->pending_fractional_scale_num;
+            w = (w * FRACTIONAL_SCALE_V1_DEN + num / 2) / num;
+            h = (h * FRACTIONAL_SCALE_V1_DEN + num / 2) / num;
+         }
+         else if (oi->scale > 1)
+         {
+            w /= oi->scale;
+            h /= oi->scale;
+         }
+         *dims = VIDEO_SCALE_PACK(w, h);
+      }
    }
    else
       *dims = wl_scaled_dims(wl->dims, wl->fractional_scale != NULL,
@@ -561,6 +599,7 @@ void gfx_ctx_wl_destroy_resources_common(gfx_ctx_wayland_data_t *wl)
       wayland_seat_release(wl->seat);
    if (wl->xdg_shell)
       xdg_wm_base_destroy(wl->xdg_shell);
+   wayland_clipboard_destroy(wl);
    if (wl->data_device)
    {
       if (wl_data_device_get_version(wl->data_device)
@@ -582,6 +621,8 @@ void gfx_ctx_wl_destroy_resources_common(gfx_ctx_wayland_data_t *wl)
    {
       display_output_t *od = wl_container_of(wl->all_outputs.next, od, link);
       output_info_t    *oi = od->output;
+      if (oi->xdg_output)
+         zxdg_output_v1_destroy(oi->xdg_output);
       wayland_output_release(oi->output);
       wl_list_remove(&od->link);
       free(oi->make);
@@ -598,6 +639,8 @@ void gfx_ctx_wl_destroy_resources_common(gfx_ctx_wayland_data_t *wl)
       wp_viewporter_destroy(wl->viewporter);
    if (wl->fractional_scale_manager)
       wp_fractional_scale_manager_v1_destroy(wl->fractional_scale_manager);
+   if (wl->xdg_output_manager)
+      zxdg_output_manager_v1_destroy(wl->xdg_output_manager);
    wl_present_destroy(&wl->present);
    wl_frame_destroy(&wl->frame);
    if (wl->compositor)
@@ -1179,6 +1222,7 @@ bool gfx_ctx_wl_init_common(
    wl->pending_fractional_scale_num = FRACTIONAL_SCALE_V1_DEN;
    wl->floating_dims                = VIDEO_SCALE_PACK(
          SPLASH_WINDOW_WIDTH, SPLASH_WINDOW_HEIGHT);
+   wl->splash_recorded              = true;
 
    if (!wl->input.dpy)
    {
@@ -2492,8 +2536,7 @@ bool wl_video_window_create(void *owner,
    retro_atomic_store_release_size(&ids->surface,
          (size_t)(uintptr_t)state->surface);
 
-   snprintf(title, sizeof(title), "RetroArch - Screen %u",
-         video_window_title_screen(request) + 1);
+   video_window_title(request, title, sizeof(title));
 #ifdef HAVE_LIBDECOR_H
    if (wl->libdecor)
    {

@@ -262,6 +262,29 @@ static void run_case(const struct ticker_case *c, enum gfx_animation_ticker_type
       t.dst_str_len   = sizeof(dst);
       t.x_offset      = &x_offset;
       t.dst_str_width = &width;
+      if (!idx)
+      {
+         const char *text = NULL;
+         t.field_width = 100000;
+         dst[0] = '!';
+         CHECK(!gfx_animation_ticker_smooth_view(&t, &text)
+               && text == t.src_str && dst[0] == '!' && !x_offset,
+               "fitting label borrows source without writing scratch");
+         t.dst_str_len = 2;
+         gfx_animation_ticker_smooth_view(&t, &text);
+         CHECK(text == dst && strlen(dst) < 2, "short scratch preserves truncation");
+         t.dst_str_len = sizeof(dst);
+         t.field_width = field;
+         gfx_animation_ticker_smooth_view(&t, &text);
+         CHECK(text == dst, "scrolling label uses scratch");
+         t.field_width = 100000;
+         t.src_str = "Menu";
+         CHECK(!gfx_animation_ticker_smooth_view(&t, &text)
+               && text == t.src_str && !x_offset && width == (unsigned)x_at(text, 4),
+               "short title after scrolling uses its own width and origin");
+         t.src_str = c->label;
+         t.field_width = field;
+      }
       gfx_animation_ticker_smooth(&t);
 
       draw(dst);
@@ -417,6 +440,27 @@ static void run_stepped_case(const struct ticker_case *c,
       t.str       = c->label;
       t.s         = dst;
       t.s_len     = sizeof(dst);
+      if (!idx)
+      {
+         const char *text = NULL;
+         t.len = chars;
+         dst[0] = '!';
+         CHECK(!gfx_animation_ticker_view(&t, &text)
+               && text == t.str && dst[0] == '!', "selected stepped label borrows source");
+         t.selected = false;
+         CHECK(!gfx_animation_ticker_view(&t, &text)
+               && text == t.str && dst[0] == '!', "idle stepped label borrows source");
+         t.s_len = 1;
+         gfx_animation_ticker_view(&t, &text);
+         CHECK(text == dst && !dst[0], "stepped output respects byte capacity");
+         t.s_len = sizeof(dst);
+         t.len = chars / 2;
+         gfx_animation_ticker_view(&t, &text);
+         CHECK(text == dst, "clipped stepped label uses scratch");
+         t.selected = true;
+         gfx_animation_ticker_view(&t, &text);
+         CHECK(text == dst, "moving stepped label uses scratch");
+      }
       gfx_animation_ticker(&t);
 
       draw(dst);
@@ -794,6 +838,181 @@ int main(void)
    {
       run_case(&cases[i], TICKER_TYPE_BOUNCE);
       run_case(&cases[i], TICKER_TYPE_LOOP);
+   }
+
+   {
+      gfx_animation_ctx_ticker_t t = {0};
+      gfx_animation_ctx_ticker_smooth_t smooth = {0};
+      const char *text;
+      char dst[128];
+      unsigned width, offset;
+      t.s = dst;
+      t.s_len = sizeof(dst);
+      t.str = "ABCDEF long filename (USA).sfc";
+      t.len = 2;
+      gfx_animation_ticker_filename(&t, &text);
+      CHECK(!strcmp(text, "AB"), "tiny field cannot fit dots");
+      t.len = 12;
+      gfx_animation_ticker_filename(&t, &text);
+      CHECK(text == dst && !strcmp(text, "ABCDEF lo..."), "last prefix-only filename width");
+      t.len = 13;
+      gfx_animation_ticker_filename(&t, &text);
+      CHECK(text == dst && !strcmp(text, "ABCDE...).sfc"), "filename retains extension");
+      t.str = "ABCDEF long filename " "\xc3\xa9" ".ab";
+      gfx_animation_ticker_filename(&t, &text);
+      CHECK(!strcmp(text, "ABCDEF..." "\xc3\xa9" ".ab"), "whole UTF-8 suffix");
+      smooth.src_str = t.str;
+      smooth.dst_str = dst;
+      smooth.dst_str_len = sizeof(dst);
+      smooth.dst_str_width = &width;
+      smooth.x_offset = &offset;
+      smooth.glyph_width = 8;
+      smooth.field_width = 104;
+      gfx_animation_ticker_smooth_filename(&smooth, &text);
+      CHECK(!strcmp(text, "ABCDEF..." "\xc3\xa9" ".ab") && width == 104 && !offset,
+            "fixed width filename");
+      smooth.field_width = 1024;
+      gfx_animation_ticker_smooth_filename(&smooth, &text);
+      CHECK(text == t.str, "fitting bitmap filename borrows source");
+      smooth.font = &font;
+      smooth.font_scale = 1.0f;
+      smooth.src_str = "ABCDEF long filename (USA).sfc";
+      smooth.field_width = x_at(smooth.src_str, 18);
+      gfx_animation_ticker_smooth_filename(&smooth, &text);
+      CHECK(text == dst && strstr(text, "...") && strstr(text, ".sfc")
+            && width <= smooth.field_width && width == (unsigned)x_at(text, strlen(text)),
+            "proportional filename fits and reports actual width");
+
+      smooth.selected = true;
+      smooth.type_enum = TICKER_TYPE_LOOP;
+      smooth.field_width = 1;
+      strcpy(dst, "previous row");
+      gfx_animation_ticker_smooth_view(&smooth, &text);
+      CHECK(text == dst && !*text && !width,
+            "a proportional loop too narrow for a glyph clears the previous row");
+      smooth.type_enum = TICKER_TYPE_BOUNCE;
+      smooth.spacer = "";
+      smooth.field_width = 48;
+      CHECK(gfx_animation_ticker_smooth_filename(&smooth, &text)
+            && !strcmp(text, "ABCDEF l") && width == 48,
+            "proportional bounce ignores unused empty spacer");
+      smooth.font = NULL;
+      CHECK(gfx_animation_ticker_smooth_filename(&smooth, &text)
+            && !strcmp(text, "ABCDEF") && width == 48,
+            "fixed bounce ignores unused empty spacer");
+      smooth.type_enum = TICKER_TYPE_LOOP;
+      smooth.spacer = NULL;
+      smooth.idx = (strlen(smooth.src_str) - 2) * 8;
+      smooth.field_width = 80;
+      gfx_animation_ticker_smooth_filename(&smooth, &text);
+      CHECK(!strcmp(text, "fc" TICKER_SPACER_DEFAULT "ABC") && width == 80 && !offset,
+            "fixed loop joins the filename tail, spacer and head");
+      smooth.spacer = " \xe2\x80\xa2 ";
+      gfx_animation_ticker_smooth_filename(&smooth, &text);
+      CHECK(!strcmp(text, "fc \xe2\x80\xa2 ABCDE") && width == 80 && !offset,
+            "fixed loop preserves multibyte spacer");
+      smooth.spacer = NULL;
+      smooth.idx = 1;
+      smooth.field_width = 3;
+      strcpy(dst, "stale");
+      gfx_animation_ticker_smooth_filename(&smooth, &text);
+      CHECK(!*text && !width, "partial glyph cannot wrap the remaining field width");
+      smooth.idx = 0;
+      strcpy(dst, "stale");
+      gfx_animation_ticker_smooth_filename(&smooth, &text);
+      CHECK(!*text && !width, "empty fixed-width loop frame clears stale text");
+   }
+
+   /* Reuse one input buffer across cache eviction and layout growth.
+    * Alternate odd and even glyph counts, then revisit the last key. */
+   {
+      gfx_animation_ctx_ticker_smooth_t t = {0};
+      unsigned width, offset;
+      char label[96], dst[96];
+      const char *text;
+      t.font = &font;
+      t.font_scale = 1.0f;
+      t.src_str = label;
+      t.dst_str = dst;
+      t.dst_str_len = sizeof(dst);
+      t.dst_str_width = &width;
+      t.x_offset = &offset;
+      t.field_width = 1024;
+      for (i = 0; i < 512; i++)
+      {
+         /* Revisit the loop after other filenames have displaced the
+          * separator. Keep the same ticker context across lookups. */
+         if (i % 128 == 0)
+         {
+            strcpy(label, "Adventure Island.rom");
+            t.selected = true;
+            t.type_enum = TICKER_TYPE_LOOP;
+            t.idx = x_at(label, strlen(label));
+            t.field_width = x_at(TICKER_SPACER_DEFAULT, strlen(TICKER_SPACER_DEFAULT));
+            gfx_animation_ticker_smooth_filename(&t, &text);
+            CHECK(!strcmp(text, TICKER_SPACER_DEFAULT) && width == t.field_width && !offset,
+                  "loop separator survives width cache eviction");
+            t.selected = false;
+            t.field_width = 3 * x_at(".", 1);
+            gfx_animation_ticker_smooth_filename(&t, &text);
+            CHECK(!strcmp(text, "...") && width == t.field_width && !offset,
+                  "ellipsis survives width cache eviction");
+            t.field_width = 1;
+            gfx_animation_ticker_smooth_filename(&t, &text);
+            CHECK(!*text && !width && !offset, "no room for proportional ellipsis");
+            t.font = NULL;
+            t.glyph_width = 8;
+            width = 99;
+            gfx_animation_ticker_smooth_filename(&t, &text);
+            CHECK(!*text && !width && !offset, "no room for fixed ellipsis");
+            t.font = &font;
+            t.field_width = 1024;
+         }
+         snprintf(label, sizeof(label), "Game %03u%s.rom", (unsigned)i, i & 1 ? "x" : "");
+         gfx_animation_ticker_smooth_filename(&t, &text);
+         CHECK(text == label && width == (unsigned)x_at(label, strlen(label)) && !offset,
+               "filename width survives cache eviction");
+         snprintf(label, sizeof(label), SHIN LAMED " %03u%s", (unsigned)i, i & 1 ? "x" : "");
+         gfx_animation_ticker_smooth_filename(&t, &text);
+         CHECK(text == label && width == (unsigned)x_at(label, strlen(label)) && !offset,
+               "bidirectional layout after cache eviction");
+      }
+      gfx_animation_ticker_smooth_filename(&t, &text);
+      CHECK(text == label && width == (unsigned)x_at(label, strlen(label)),
+            "cached bidirectional filename remains valid");
+      /* Exercise two-, three- and four-byte glyphs both inside the
+       * filename and at the end of the measured span. */
+      {
+         static const char *names[] = {
+            "A\xc3\xa9" "B\xe6\x97\xa5" "C\xf0\x9f\x8e\xae.rom",
+            "Game \xc3\xa9", "Game \xe6\x97\xa5", "Game \xf0\x9f\x8e\xae"
+         };
+         for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+         {
+            strcpy(label, names[i]);
+            gfx_animation_ticker_smooth_filename(&t, &text);
+            CHECK(text == label && width == (unsigned)x_at(label, strlen(label)) && !offset,
+                  "mixed UTF-8 filename advances");
+         }
+      }
+      /* Cycle equal-sized names through every set. The test font
+       * returns a negative advance at negative scale. A failed refill
+       * must leave neither a stale key nor a dangling allocation. */
+      for (i = 0; i < 1024; i++)
+      {
+         snprintf(label, sizeof(label), "Track %04u.rom", (unsigned)i);
+         if (i % 8 == 7)
+         {
+            t.font_scale = -1.0f;
+            gfx_animation_ticker_smooth_filename(&t, &text);
+            CHECK(text == dst && !*text && !offset, "failed width measurement clears output");
+            t.font_scale = 1.0f;
+         }
+         gfx_animation_ticker_smooth_filename(&t, &text);
+         CHECK(text == label && width == (unsigned)x_at(label, strlen(label)) && !offset,
+               "filename width after cache refill");
+      }
+      gfx_animation_deinit();
    }
 
    check_caret();

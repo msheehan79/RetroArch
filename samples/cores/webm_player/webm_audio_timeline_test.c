@@ -77,6 +77,20 @@ static int timeline_allocation_failure(void)
          || p.atimes != times || *sizes != 7 || times->pts != 123) failed = 1;
    timeline_fail_allocation = 0;
    if (media_audio_read(&p, output, 1, &got) != AUDIO_PROCESS_ERROR_END || got) failed = 1;
+#ifdef HAVE_RDTS_DECODER
+   p.atype = AUDIO_TYPE_DTS; p.atime_failed = 0;
+   p.aoffsets = (size_t*)malloc(sizeof(*p.aoffsets));
+   if (!p.aoffsets) { free(sizes); free(times); return 1; }
+   p.aoffsets[0] = 42;
+   {
+      size_t *old = p.aoffsets;
+      timeline_fail_allocation = 3; timeline_allocation_count = 0;
+      if (media_audio_packet_reserve(&p) || !p.atime_failed || p.aoffsets != old
+            || p.asizes != sizes || p.atimes != times || p.aoffsets[0] != 42) failed = 1;
+      timeline_fail_allocation = 0;
+   }
+   free(p.aoffsets);
+#endif
    free(sizes); free(times);
    printf("Metadata allocation failure: retained tables and stopped reader %s\n", failed ? "FAIL" : "PASS");
    return failed;
@@ -124,11 +138,13 @@ static int timeline_packet_measure(void)
       void *decoder = audio_transfer_new(p->atype);
       uint64_t count = 0;
       uint32_t hash = 2166136261u;
-      int16_t pcm[512];
+      static int16_t pcm[256 * 8];
+      unsigned source_channels = 0;
       int status = AUDIO_PROCESS_NEXT, queried = 0;
-      if (!decoder || !audio_transfer_set_demuxed_ptr(decoder, p->atype,
-               setup, setup_size, p->apkts, p->apkts_used, p->asizes, p->anpkts)
-            || !audio_transfer_start(decoder, p->atype))
+      if (!decoder || !media_audio_bind(p, decoder, setup, setup_size)
+            || !audio_transfer_start(decoder, p->atype)
+            || !audio_transfer_info(decoder, p->atype, &source_channels, NULL, NULL)
+            || !source_channels || source_channels > 8)
       {
          if (decoder) audio_transfer_free(decoder, p->atype);
          return 1;
@@ -137,15 +153,15 @@ static int timeline_packet_measure(void)
       {
          size_t got = 0;
          status = audio_transfer_read_s16(decoder, p->atype, pcm, 256, &got);
-         for (i = 0; i < got * p->ach; i++) hash = (hash ^ (uint16_t)pcm[i]) * 16777619u;
+         for (i = 0; i < got * source_channels; i++) hash = (hash ^ (uint16_t)pcm[i]) * 16777619u;
          if (!pass && getenv("EXPECT_START_TRIM"))
          {
             uint64_t trim = source_trim;
             for (i = 0; i < got; i++)
                if (count + i >= trim && reference_head_count < 4096)
                {
-                  reference_head[reference_head_count*2] = pcm[i*p->ach];
-                  reference_head[reference_head_count*2+1] = pcm[i*p->ach+(p->ach>1)];
+                  reference_head[reference_head_count*2] = pcm[i*source_channels];
+                  reference_head[reference_head_count*2+1] = pcm[i*source_channels+(source_channels>1)];
                   reference_head_count++;
                }
          }
@@ -156,7 +172,7 @@ static int timeline_packet_measure(void)
             for (i = 0; i < p->anpkts; i++)
             {
                int frames = audio_transfer_demuxed_packet_frames(decoder, p->atype,
-                     p->apkts + offset, p->asizes[i], i);
+                     media_audio_packet_data(p, i, offset), p->asizes[i], i);
                if (frames < 0) { audio_transfer_free(decoder, p->atype); return 1; }
                predicted += (unsigned)frames;
                offset += p->asizes[i];
@@ -201,6 +217,16 @@ int main(int argc, char **argv)
    retro_set_audio_sample_batch(timeline_audio); retro_set_input_poll(timeline_poll);
    retro_set_input_state(timeline_input); retro_init();
    if (!retro_load_game(&game)) { retro_deinit(); return 2; }
+#ifdef HAVE_RDTS_DECODER
+   if (getenv("EXPECT_DTS_CHANNELS"))
+   {
+      unsigned channels = (unsigned)atoi(getenv("EXPECT_DTS_CHANNELS"));
+      if (media_player.atype != AUDIO_TYPE_DTS || !media_player.actx
+            || media_player.dts_channels != (channels > 2 ? channels : 0)
+            || media_player.apkts || media_player.aark.base || !media_player.aoffsets)
+      { retro_unload_game(); retro_deinit(); return 1; }
+   }
+#endif
    failed = timeline_allocation_failure();
    /* Force a real table replacement while a decoder borrows its sizes. */
    media_player.anpkts_cap = media_player.anpkts;
@@ -249,7 +275,7 @@ int main(int argc, char **argv)
                (unsigned long)first_signal, reference_onset);
       }
       if (reference) fclose(reference);
-      if (getenv("EXPECT_START_TRIM"))
+      if (getenv("EXPECT_START_TRIM") || getenv("EXPECT_DTS_CHANNELS"))
       {
          unsigned peak = 0;
          uint64_t error = 0;

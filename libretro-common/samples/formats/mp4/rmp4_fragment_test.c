@@ -45,6 +45,9 @@ static void *rmp4_test_realloc(void *ptr, size_t size)
 #undef realloc
 #endif
 
+#include "../../../formats/mp4/rsvq1.h"
+#include "../../../formats/mp4/rqdm2.h"
+
 static int failures;
 
 #define CHECK(cond, ...) do { if (!(cond)) { \
@@ -71,6 +74,106 @@ static void box_end(buf_t *w, size_t at)
    w->b[at] = sz >> 24; w->b[at + 1] = sz >> 16;
    w->b[at + 2] = sz >> 8; w->b[at + 3] = sz;
 }
+
+#ifdef RMP4_TEST_ALLOCATOR
+/* mp4creator writes MPEG audio and video without DecoderSpecificInfo.
+ * The sample entry alone cannot distinguish these from AAC or Part 2. */
+static void test_quicktime_fields(void)
+{
+   rmp4_itrack t;
+   buf_t w = {{0},0};
+   size_t entry, field;
+   memset(&t, 0, sizeof(t));
+   t.pub.type = RMP4_TRACK_VIDEO;
+   put32(&w, 0); put32(&w, 1);
+   entry = box(&w, "mjpa");
+   putz(&w, 24); put32(&w, (720u << 16) | 576); putz(&w, 50);
+   field = box(&w, "fiel");
+   put8(&w, 2); put8(&w, 1);
+   box_end(&w, field); box_end(&w, entry);
+   rmp4_parse_stsd(&t, w.b, w.n);
+   CHECK(t.pub.codec == RMP4_CODEC_MJPA && t.pub.height == 576,
+         "MJPA top field first");
+   w.b[w.n - 1] = 6;
+   t.pub.codec = RMP4_CODEC_UNKNOWN;
+   rmp4_parse_stsd(&t, w.b, w.n);
+   CHECK(t.pub.codec == RMP4_CODEC_UNKNOWN, "MJPA unsupported field order");
+
+   memset(&t, 0, sizeof(t));
+   t.pub.type = RMP4_TRACK_AUDIO;
+   w.n = 0;
+   put32(&w, 0); put32(&w, 1);
+   entry = box(&w, "sowt");
+   putz(&w, 16); put32(&w, (2u << 16) | 16);
+   put32(&w, 0); put32(&w, 48000u << 16);
+   box_end(&w, entry);
+   rmp4_parse_stsd(&t, w.b, w.n);
+   CHECK(t.pub.codec == RMP4_CODEC_PCM && t.pub.pcm_bits == 16
+         && !t.pub.pcm_big_endian && t.pub.channels == 2
+         && t.pub.sample_rate == 48000, "QuickTime little-endian PCM");
+}
+
+static void test_quicktime_aac(void)
+{
+   rmp4_itrack t;
+   buf_t w;
+   size_t entry, wave, esds;
+   memset(&t, 0, sizeof(t));
+   t.pub.type = RMP4_TRACK_AUDIO;
+   w.n = 0;
+   put32(&w, 0); put32(&w, 1);
+   entry = box(&w, "mp4a");
+   putz(&w, 8); put32(&w, 0x10000); putz(&w, 16);
+   put32(&w, 1024); putz(&w, 12);
+   wave = box(&w, "wave");
+   put32(&w, 12); put32(&w, 0x66726d61); put32(&w, 0x6d703461);
+   esds = box(&w, "esds");
+   put32(&w, 0);
+   put8(&w, 3); put8(&w, 22); putz(&w, 3);
+   put8(&w, 4); put8(&w, 17); put8(&w, 0x40);
+   put8(&w, 0x15); putz(&w, 11);
+   put8(&w, 5); put8(&w, 2); put8(&w, 0x12); put8(&w, 0x10);
+   box_end(&w, esds);
+   box_end(&w, wave);
+   box_end(&w, entry);
+   rmp4_parse_stsd(&t, w.b, w.n);
+   CHECK(t.pub.codec == RMP4_CODEC_AAC && t.pub.codec_private_size == 2
+         && !memcmp(t.pub.codec_private, "\x12\x10", 2),
+         "QuickTime version 1 mp4a with wave/esds");
+}
+
+static void test_mpeg_entries(void)
+{
+   static const unsigned types[] = { 0x6a, 0x61, 0x20, 0x6b, 0x69, 0x40 };
+   unsigned i;
+   for (i = 0; i < sizeof(types) / sizeof(types[0]); i++)
+   {
+      int video = i < 3;
+      rmp4_itrack t;
+      buf_t w;
+      size_t entry, esds;
+      memset(&t, 0, sizeof(t));
+      t.pub.type = video ? RMP4_TRACK_VIDEO : RMP4_TRACK_AUDIO;
+      w.n = 0;
+      put32(&w, 0); put32(&w, 1);
+      entry = box(&w, video ? "mp4v" : "mp4a");
+      putz(&w, video ? 78 : 28);
+      esds = box(&w, "esds");
+      put32(&w, 0);
+      put8(&w, 3); put8(&w, 18); putz(&w, 3);
+      put8(&w, 4); put8(&w, 13); put8(&w, types[i]);
+      put8(&w, video ? 0x11 : 0x15); putz(&w, 11);
+      box_end(&w, esds);
+      box_end(&w, entry);
+      rmp4_parse_stsd(&t, w.b, w.n);
+      CHECK(t.pub.object_type == types[i] && t.pub.codec ==
+            (types[i] == 0x20 ? RMP4_CODEC_MPEG4_VIDEO :
+             types[i] == 0x40 ? RMP4_CODEC_UNKNOWN :
+             video ? RMP4_CODEC_MPEG_VIDEO : RMP4_CODEC_MPEG_AUDIO),
+            "MPEG object type %x", types[i]);
+   }
+}
+#endif
 
 /* ftyp + moov for one audio track (ID 1, timescale 1000) with an empty
  * sample table and trex defaults of @dflt_size bytes, @dflt_dur ticks */
@@ -165,6 +268,235 @@ static void test_long_fragment(void)
 
 /* A released metadata page can disappear while decoder configuration must
  * remain usable by a later seek or backend replacement. */
+static void test_2vuy(void)
+{
+   buf_t w;
+   size_t config_pos;
+   rmp4_t *m;
+   const rmp4_track *track;
+   memset(&w, 0, sizeof(w));
+   head_private(&w, 0, 10, "2vuy", "free", &config_pos);
+   m = rmp4_open_memory(w.b, w.n);
+   CHECK(m != NULL, "2vuy: metadata fixture opens");
+   if (!m) return;
+   track = rmp4_get_track(m, 0);
+   CHECK(track && track->codec == RMP4_CODEC_UYVY, "2vuy: packed 4:2:2");
+   rmp4_close(m);
+}
+
+static void test_flv(void)
+{
+   static const uint8_t flv[] = {
+      'F','L','V',1,5,0,0,0,9,0,0,0,0,
+      8,0,0,3,0,0,0,0,0,0,0,0x2b,0xff,0xf3,0,0,0,14,
+      9,0,0,15,0,0,40,0,0,0,0,0x12,
+      0,0,132,0,8,8,2,39,255,255,255,255,255,254,0,0,0,26
+   };
+   size_t lo, hi;
+   int more;
+   rmp4_t *m = rmp4_open_memory_avail(flv, sizeof(flv), 16, &more, &lo, &hi);
+   CHECK(!m && more && !lo && hi == sizeof(flv), "FLV incomplete index");
+   m = rmp4_open_memory(flv, sizeof(flv));
+   CHECK(m && rmp4_num_tracks(m) == 2, "FLV track count");
+   if (!m) return;
+   CHECK(rmp4_get_track(m, 0)->codec == RMP4_CODEC_SPARK
+         && rmp4_get_track(m, 0)->width == 16
+         && rmp4_track_sample_key(m, 0, 0) == 1
+         && rmp4_track_pts(m, 0, NULL)[0] == 40000000, "FLV Spark picture");
+   CHECK(rmp4_track_sample_span(m, 1, 0, &lo, &hi)
+         && lo == 25 && hi == 27, "FLV MP3 payload");
+   rmp4_close(m);
+}
+
+static void test_qdm2(void)
+{
+   /* Type 18, frequency 1, level 17, phase 0, then two eight-hop
+    * skips. The adjacent bins cancel at t=0 and add at t=128. */
+   static const uint8_t tone[] = {3, 4, 18, 2, 34, 0};
+   static const uint8_t bad[] = {3, 4, 18, 3, 34, 0};
+   static const uint8_t checksum[] = {2, 6, 0, 0, 18, 2, 34, 0};
+   size_t n;
+   rqdm2 *q = qd_open();
+   CHECK(q, "QDM2 allocation");
+   if (!q) return;
+   for (n = 0; n < sizeof(tone); n++)
+      CHECK(!qd_decode(q, tone, n), "QDM2 truncated packet");
+   CHECK(!qd_decode(q, bad, sizeof(bad)), "QDM2 subpacket length");
+   CHECK(!qd_decode(q, checksum, sizeof(checksum)), "QDM2 checksum");
+   CHECK(qd_decode(q, tone, sizeof(tone)), "QDM2 tone");
+   CHECK(q->pcm[256] == 0 && q->pcm[320] == 107 && q->pcm[384] == -215,
+         "QDM2 inverse transform and overlap");
+   qd_reset(q, 9);
+   CHECK(q->next == 7 && qd_decode(q, tone, sizeof(tone))
+         && q->pcm[384] == -215, "QDM2 seek preroll");
+   free(q);
+}
+
+static void test_svq1(void)
+{
+   /* Custom 16x16 size, three unsplit mean-only blocks at 128,
+    * followed by a P picture with all three blocks skipped. */
+   static const uint8_t intra[] = {
+      0,0,0x80,0,7,1,0,0x10,0x14,0x95,0x25,0x49
+   };
+   static const uint8_t skip[] = {0,0,0x80,5,0x38};
+   buf_t w = {{0},0};
+   size_t config_pos, i;
+   rmp4_t *m;
+   svq1_t *v;
+   head_private(&w, 0, 10, "SVQ1", "free", &config_pos);
+   m = rmp4_open_memory(w.b, w.n);
+   CHECK(m && rmp4_get_track(m, 0)
+         && rmp4_get_track(m, 0)->codec == RMP4_CODEC_SVQ1, "SVQ1 entry");
+   if (m) rmp4_close(m);
+
+   v = svq1_open(16, 16);
+   CHECK(v, "SVQ1 allocation");
+   if (!v) return;
+   CHECK(!svq1_decode(v, skip, sizeof(skip)), "SVQ1 missing reference");
+   CHECK(svq1_decode(v, intra, sizeof(intra)), "SVQ1 intra");
+   for (i = 0; i < sizeof(intra); i++)
+      CHECK(!svq1_decode(v, intra, i), "SVQ1 truncated frame");
+   CHECK(svq1_decode(v, skip, sizeof(skip)), "SVQ1 skipped blocks");
+   if (v->frame)
+      for (i = 0; i < v->size; i++)
+         CHECK(v->frame[i] == 128, "SVQ1 reference preserved");
+   svq1_free(v);
+}
+
+#ifdef HAVE_RMPEG1
+/* A cut m1s sample with a picture start code split between two PES
+ * packets, with an audio payload in between. */
+static void test_mpeg_ps(void)
+{
+   static const uint8_t bytes[] = {
+      0,0,1,0xba,0x21,0,3,0x19,0x41,0x80,0x1b,0x91,
+      0,0,1,0xe0,0,17,15, 0,0,1,0xb3,0x16,1,0x20,0x83,
+      0,0,1,0,0,8,0,0,
+      0,0,1,0xc0,0,5,15, 0xff,0xfd,0xb0,0,
+      0,0,1,0xe0,0,11,15, 1,0,0,16, 0,0,1,0,0,16
+   };
+   buf_t w = {{0},0};
+   size_t moov, trak, mdia, minf, stbl, b, off, lo, hi;
+   int more;
+   rmp4_t *m;
+   rmp4_packet packet;
+   const rmp4_track *audio;
+   moov = box(&w,"moov");
+   b = box(&w,"mvhd");
+   putz(&w,12); put32(&w,90000); put32(&w,900000); putz(&w,4); box_end(&w,b);
+   trak = box(&w,"trak");
+   mdia = box(&w,"mdia");
+   b = box(&w,"mdhd");
+   putz(&w,12); put32(&w,90000); putz(&w,8); box_end(&w,b);
+   b = box(&w,"hdlr");
+   putz(&w,8); put4cc(&w,"MPEG"); box_end(&w,b);
+   minf = box(&w,"minf");
+   stbl = box(&w,"stbl");
+   b = box(&w,"stsd");
+   put32(&w,0); put32(&w,1); put32(&w,16);
+   put4cc(&w,"m1s "); putz(&w,8); box_end(&w,b);
+   b = box(&w,"stsz");
+   put32(&w,0); put32(&w,100000); put32(&w,1); box_end(&w,b);
+   b = box(&w,"stco");
+   put32(&w,0); put32(&w,1);
+   off = w.n + 12;
+   put32(&w,(uint32_t)off); box_end(&w,b);
+   box_end(&w,stbl); box_end(&w,minf); box_end(&w,mdia);
+   box_end(&w,trak); box_end(&w,moov);
+   put32(&w,100008); put4cc(&w,"mdat");
+   memcpy(w.b+w.n, bytes, sizeof(bytes));
+   w.n += sizeof(bytes);
+   m = rmp4_open_memory_avail(w.b,w.n,off,&more,&lo,&hi);
+   CHECK(!m && more && lo == off && hi == w.n, "PS window request");
+   rmp4_close(m);
+   m = rmp4_open_memory(w.b,w.n);
+   CHECK(m && rmp4_num_tracks(m) == 2, "PS track count");
+   if (!m) return;
+   audio = rmp4_get_track(m,1);
+   CHECK(audio && audio->codec == RMP4_CODEC_MPEG_AUDIO &&
+         audio->sample_rate == 44100 && audio->channels == 2 &&
+         audio->index_end == w.n, "PS layer II metadata");
+   CHECK(rmp4_duration_ns(m) == 80000000, "PS truncated duration");
+   CHECK(rmp4_read_packet(m,&packet) == 1 && packet.track == 0 &&
+         packet.keyframe && packet.size == 14, "PS sequence and I picture");
+   CHECK(rmp4_read_packet(m,&packet) == 1 && packet.track == 0 &&
+         packet.size == 6 && !memcmp(packet.data,"\0\0\1\0\0\20",6),
+         "PS split picture");
+   CHECK(rmp4_read_packet(m,&packet) == 1 && packet.track == 1 &&
+         packet.size == 4 && packet.data == w.b+off+42, "PS audio span");
+   CHECK(!rmp4_read_packet(m,&packet), "PS drops cut tail");
+   rmp4_close(m);
+
+   /* The sector address 00:01:00 looks like a picture prefix.
+    * Keep it outside the PES parser even when a picture spans sectors. */
+   w.n = off + 35;
+   putz(&w, off + 2328 - w.n);
+   put8(&w, 0);
+   memset(w.b+w.n, 255, 10); w.n += 10;
+   put8(&w, 0); put32(&w, 0x00010002);
+   putz(&w, 8);
+   memcpy(w.b+w.n, bytes, 12); w.n += 12;
+   memcpy(w.b+w.n, bytes+35, sizeof(bytes)-35); w.n += sizeof(bytes)-35;
+   m = rmp4_open_memory(w.b,w.n);
+   CHECK(m && rmp4_num_tracks(m) == 2 && rmp4_duration_ns(m) == 80000000 &&
+         rmp4_read_packet(m,&packet) == 1 && packet.size == 14 &&
+         rmp4_read_packet(m,&packet) == 1 && packet.size == 6 &&
+         !memcmp(packet.data,"\0\0\1\0\0\20",6), "PS VCD sector gap");
+   rmp4_close(m);
+}
+#endif
+
+
+static void test_asf_sample(void)
+{
+   /* Two video objects share a packet. The second continues in
+    * another packet. Each MOV sample ends at its own last payload. */
+   static const uint8_t sample[] = {
+      0x82,0,0,9,0x5d,0,0,0,0,0,0,0,0x82,
+      0x82,1,0,0,0,0,8,2,0,0,0,0,0,0,0,2,0,10,11,
+      2,2,0,0,0,0,8,3,0,0,0,0,0,0,0,1,0,12,
+      0x82,0,0,9,0x5d,0,0,0,0,0,0,0,0x81,
+      2,2,1,0,0,0,8,3,0,0,0,0,0,0,0,2,0,13,14
+   };
+   rmp4_track t;
+   uint8_t out[3];
+   memset(&t, 0, sizeof(t));
+   t.asf_stream = 2;
+   t.asf_packet_size = 50;
+   CHECK(rmp4_asf_object(&t, sample, 32, out, sizeof(out)) == 2
+         && out[0] == 10 && out[1] == 11, "first ASF object");
+   CHECK(rmp4_asf_object(&t, sample, sizeof(sample), out, sizeof(out)) == 3
+         && out[0] == 12 && out[1] == 13 && out[2] == 14, "split ASF object");
+   CHECK(!rmp4_asf_object(&t, sample, sizeof(sample)-1, out, sizeof(out)),
+         "incomplete ASF payload");
+   CHECK(!rmp4_asf_object(&t, sample, sizeof(sample), out, 2),
+         "ASF output capacity");
+}
+
+static void test_raw_depth(void)
+{
+   buf_t w;
+   size_t config_pos;
+   unsigned depth;
+   for (depth = 8; depth <= 24; depth += 8)
+   {
+      rmp4_t *m;
+      const rmp4_track *track;
+      memset(&w, 0, sizeof(w));
+      head_private(&w, 0, 10, "raw ", "free", &config_pos);
+      /* Depth precedes the colour table ID and child box header. */
+      w.b[config_pos - 11] = (uint8_t)depth;
+      m = rmp4_open_memory(w.b, w.n);
+      CHECK(m != NULL, "raw: metadata fixture opens");
+      if (!m) return;
+      track = rmp4_get_track(m, 0);
+      CHECK(track && track->codec == (depth == 16
+            ? RMP4_CODEC_RGB555BE : RMP4_CODEC_UNKNOWN), "raw depth %u", depth);
+      rmp4_close(m);
+   }
+}
+
 static void test_private(const char *sample, const char *config,
       enum rmp4_codec codec)
 {
@@ -331,6 +663,18 @@ static void test_long_track(void)
       m->buf = bytes; m->len = m->avail = count; m->num_tracks = 1;
       CHECK(rmp4_build_samples(&m->trk[0], &tables, count),
             "long track: build %u samples", count);
+      m->trk[0].pub.type = RMP4_TRACK_VIDEO;
+      m->movie_timescale = 1000;
+      m->movie_duration = 1;
+      CHECK(rmp4_duration_ns(m) == (int64_t)count * 1000000000 / 30,
+            "one-tick movie duration: use stts");
+      m->movie_duration = 0;
+      m->trk[0].play_edit_known = 1;
+      m->trk[0].pub.presentation_duration_ns = 2000000000;
+      m->trk[0].pub.presentation_delay_ns = 500000000;
+      CHECK(rmp4_duration_ns(m) == 2500000000LL, "respect track edits");
+      m->movie_duration = 3000;
+      CHECK(rmp4_duration_ns(m) == 3000000000LL, "retain movie duration");
       pts = rmp4_track_pts(m, 0, &stored);
       CHECK(pts && stored == count, "long track: retain all %u samples, got %u", count, stored);
       bytes[count - 2] = 17; bytes[count - 1] = 29;
@@ -341,6 +685,22 @@ static void test_long_track(void)
       CHECK(rmp4_read_packet(m, &packet) == 1 && packet.size == 1
             && packet.data[0] == 29, "long track: playback continues after seek");
       CHECK(rmp4_read_packet(m, &packet) == 0, "long track: actual end of track");
+      rmp4_close(m);
+      /* A cut MOV still advertises the full movie and edit duration.
+       * Only 143 video samples fit, even if fewer bytes are resident. */
+      m = (rmp4_t*)calloc(1, sizeof(*m));
+      if (!m) { free(bytes); failures++; return; }
+      m->num_tracks = 1;
+      m->movie_timescale = 1000;
+      m->movie_duration = 352933;
+      m->trk[0].pub.type = RMP4_TRACK_VIDEO;
+      m->trk[0].timescale = 30;
+      m->trk[0].play_edit_known = 1;
+      m->trk[0].pub.presentation_duration_ns = 352933000000LL;
+      CHECK(rmp4_build_samples(&m->trk[0], &tables, 143)
+            && m->trk[0].count == 143
+            && rmp4_duration_ns(m) == 4766666666LL,
+            "cut MOV: seek timeline ends at the last complete sample");
       rmp4_close(m);
       free(bytes);
    }
@@ -735,6 +1095,9 @@ int main(void)
    test_text_fragment();
    test_long_fragment();
 #ifdef RMP4_TEST_ALLOCATOR
+   test_quicktime_fields();
+   test_mpeg_entries();
+   test_quicktime_aac();
    test_long_track();
    test_track_selection();
    test_text_timing();
@@ -742,6 +1105,15 @@ int main(void)
 #endif
    test_wrap();
    test_countless();
+   test_2vuy();
+   test_svq1();
+   test_flv();
+   test_qdm2();
+   test_raw_depth();
+   test_asf_sample();
+#ifdef HAVE_RMPEG1
+   test_mpeg_ps();
+#endif
    test_private("avc1", "avcC", RMP4_CODEC_H264);
    test_private("hvc1", "hvcC", RMP4_CODEC_H265);
    test_private("av01", "av1C", RMP4_CODEC_AV1);

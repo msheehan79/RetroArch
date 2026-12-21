@@ -52,6 +52,7 @@
 #include "driver.h"
 #include "audio/audio_driver.h"
 #include "gfx/video_driver.h"
+#include "gfx/video_screen_images.h"
 #ifdef HAVE_THREADS
 #include "gfx/video_thread_wrapper.h"
 #endif
@@ -539,11 +540,16 @@ void runahead_secondary_core_destroy(void *data)
    runahead_copy_reset(true);
 
    if (!*lib_handle_p)
+   {
+      video_screen_images_free_owner(VIDEO_SCREEN_IMAGES_SECOND);
       return;
+   }
 
    /* unload game from core */
    if (runloop_st->secondary_core.retro_unload_game)
       runloop_st->secondary_core.retro_unload_game();
+   /* After the unload: the core may hold a lend until then */
+   video_screen_images_free_owner(VIDEO_SCREEN_IMAGES_SECOND);
    runloop_st->core_poll_type_override = POLL_TYPE_OVERRIDE_DONTCARE;
 
    /* deinit */
@@ -1551,8 +1557,10 @@ static bool runloop_environment_secondary_core_hook(
       return true;
    }
 
+   video_screen_images_set_caller(VIDEO_SCREEN_IMAGES_SECOND);
    result                         = runloop_environment_inst(
          CORE_INSTANCE_SHADOW_SLOT, cmd, data);
+   video_screen_images_set_caller(VIDEO_SCREEN_IMAGES_MAIN);
 
    if (runloop_st->flags & RUNLOOP_FLAG_HAS_VARIABLE_UPDATE)
    {
@@ -2283,6 +2291,7 @@ static bool runahead_run_impl(void *data,
    {
       /* TODO: multiple savestates for higher performance
        * when not using secondary core */
+      video_screen_images_show_main();
       for (frame_number = 0; frame_number <= runahead_count; frame_number++)
       {
          last_frame      = frame_number == runahead_count;
@@ -2390,6 +2399,7 @@ static bool runahead_run_impl(void *data,
 
 force_input_dirty:
    serialization_phase_value = RETRO_EXECUTION_PHASE_RETAINED;
+   video_screen_images_show_main();
    advanced = core_run();
    runloop_st->flags |=  RUNLOOP_FLAG_RUNAHEAD_FORCE_INPUT_DIRTY;
    return advanced;
@@ -2481,6 +2491,91 @@ static bool preempt_slab_alloc(void **buffer, unsigned frames, size_t state_size
 }
 /* ===== END preempt slab ===== */
 
+/* ===== BEGIN preempt rewind history ===== */
+static void preempt_state_free(preempt_t *preempt)
+{
+#ifdef HAVE_REWIND
+   if (preempt->rewind_pool)
+   {
+      unsigned i;
+      for (i = 0; i < preempt->frames; i++)
+         state_manager_lease_release(&preempt->rewind_lease[i]);
+      state_manager_pool_release(preempt->rewind_pool);
+      preempt->rewind_pool = NULL;
+   }
+   else
+#endif
+      free(preempt->buffer[0]);
+   memset(preempt->buffer, 0, sizeof(preempt->buffer));
+}
+
+#ifdef HAVE_REWIND
+void preempt_rewind_init(void *data)
+{
+   runloop_state_t *runloop_st = (runloop_state_t*)data;
+   preempt_t *preempt = runloop_st->preempt_data;
+   struct state_manager_pool *pool;
+   if (!preempt || serialization_interface.release)
+      return;
+   pool = state_manager_reserve_leases(&runloop_st->rewind_st,
+         preempt->frames, preempt->state_size);
+   if (!pool)
+      return;
+   if (pool == preempt->rewind_pool)
+   {
+      state_manager_pool_release(pool);
+      return;
+   }
+   preempt_state_free(preempt);
+   preempt->rewind_pool = pool;
+   preempt->frame_count = 0;
+   preempt->start_ptr   = 0;
+   preempt->replay_ptr  = 0;
+}
+#endif
+
+static bool preempt_prepare_state(preempt_t *preempt, unsigned slot)
+{
+#ifdef HAVE_REWIND
+   if (preempt->rewind_pool)
+   {
+      struct state_manager_lease *lease = &preempt->rewind_lease[slot];
+      state_manager_lease_release(lease);
+      if (!state_manager_lease_acquire(preempt->rewind_pool,
+               lease, preempt->state_size))
+         return false;
+      preempt->buffer[slot] = lease->data;
+   }
+#else
+   (void)preempt;
+   (void)slot;
+#endif
+   return true;
+}
+
+static bool preempt_save_state(preempt_t *preempt, runloop_state_t *runloop_st)
+{
+   bool saved = false;
+   unsigned slot = preempt->start_ptr;
+   if (!preempt_prepare_state(preempt, slot))
+      return false;
+#ifdef HAVE_REWIND
+   if (!serialization_interface.release)
+   {
+      saved = state_manager_push_deferred_lend(&runloop_st->rewind_st,
+            preempt->buffer[slot], preempt->state_size,
+            preempt->rewind_pool ? &preempt->rewind_lease[slot] : NULL);
+      if (saved && preempt->rewind_pool)
+         preempt->buffer[slot] = preempt->rewind_lease[slot].data;
+   }
+#else
+   (void)runloop_st;
+#endif
+   return saved || serialization_save(preempt->buffer[slot], preempt->state_size,
+         &preempt->state_owned[slot]);
+}
+/* ===== END preempt rewind history ===== */
+
 static const char* preempt_allocate(runloop_state_t *runloop_st,
       const uint8_t frames)
 {
@@ -2497,6 +2592,11 @@ static const char* preempt_allocate(runloop_state_t *runloop_st,
    preempt->state_size = info_size;
    preempt->frames     = frames;
 
+#ifdef HAVE_REWIND
+   preempt_rewind_init(runloop_st);
+   if (preempt->rewind_pool)
+      return NULL;
+#endif
    if (!preempt_slab_alloc(preempt->buffer, frames, info_size))
       return msg_hash_to_str(MSG_PREEMPT_FAILED_TO_ALLOCATE);
 
@@ -2523,8 +2623,7 @@ void preempt_deinit(void *data)
          serialization_release_buffer(preempt->buffer[i], preempt->state_size,
                &preempt->state_owned[i]);
    }
-   /* buffer[0] owns the slab. */
-   free(preempt->buffer[0]);
+   preempt_state_free(preempt);
 
    free(preempt);
    runloop_st->preempt_data = NULL;
@@ -2779,9 +2878,10 @@ static bool preempt_run_impl(preempt_t *preempt, void *data)
 
       while (preempt->replay_ptr != preempt->start_ptr)
       {
-         if (!replay_save_failed && !serialization_save(
+         if (!replay_save_failed && (!preempt_prepare_state(preempt,
+                     preempt->replay_ptr) || !serialization_save(
                preempt->buffer[preempt->replay_ptr], preempt->state_size,
-               &preempt->state_owned[preempt->replay_ptr]))
+               &preempt->state_owned[preempt->replay_ptr])))
          {
             _msg = msg_hash_to_str(MSG_PREEMPT_FAILED_TO_SAVE_STATE);
             if (!serialization_interface.release)
@@ -2806,21 +2906,10 @@ static bool preempt_run_impl(preempt_t *preempt, void *data)
     * push left for this point serializes it for both; a managed state
     * is no rewind state, so a core that registered lifetime callbacks
     * has its push made after the frame. */
+   if (!preempt_save_state(preempt, runloop_st))
    {
-      bool saved = false;
-#ifdef HAVE_REWIND
-      if (!serialization_interface.release)
-         saved   = state_manager_push_deferred(&runloop_st->rewind_st,
-               preempt->buffer[preempt->start_ptr], preempt->state_size);
-#endif
-      if (     !saved
-            && !serialization_save(
-               preempt->buffer[preempt->start_ptr], preempt->state_size,
-               &preempt->state_owned[preempt->start_ptr]))
-      {
-         _msg = msg_hash_to_str(MSG_PREEMPT_FAILED_TO_SAVE_STATE);
-         goto error;
-      }
+      _msg = msg_hash_to_str(MSG_PREEMPT_FAILED_TO_SAVE_STATE);
+      goto error;
    }
 
    preempt->start_ptr = PREEMPT_NEXT_PTR(preempt->start_ptr);

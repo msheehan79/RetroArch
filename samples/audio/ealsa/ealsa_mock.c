@@ -78,13 +78,15 @@ struct m_ctl_elem_value
 static char refine_why_buf[128];
 static ealsa_mock_caps_t caps;
 static int      fds, next_fd = 5, started, paused, prepares, xrun_pending, nonblock_open;
-static int      frozen;
-static unsigned eintr_pending, polls;
+static int      frozen, fail_prepare;
+static size_t   xrun_at;
+static unsigned eintr_pending, interrupted_writes, scripted_polls, polls;
+static int poll_result;
 static unsigned took_rate, took_channels, took_period, took_buffer;
 static int      took_format = -1, committed;
 static size_t   queued, written;
 static struct m_sw_params sw_taken;
-static unsigned char first_bytes[256];
+static unsigned char first_bytes[65 * 8 * sizeof(float)];
 static size_t   first_len;
 static unsigned chmap_reads;
 
@@ -103,15 +105,26 @@ void ealsa_mock_reset(ealsa_mock_caps_t *c)
 {
    if (c) caps = *c; else caps_default();
    fds = started = paused = prepares = xrun_pending = nonblock_open = 0;
-   frozen = 0; eintr_pending = 0; polls = 0;
+   fail_prepare = 0; frozen = 0; eintr_pending = interrupted_writes = 0; scripted_polls = 0; polls = 0;
    took_rate = took_channels = took_period = took_buffer = 0;
    took_format = -1; committed = 0; queued = written = 0;
    first_len = 0; chmap_reads = 0;
    memset(&sw_taken, 0, sizeof(sw_taken));
 }
 void ealsa_mock_drain(size_t frames) { queued = frames >= queued ? 0 : queued - frames; }
-void ealsa_mock_inject_xrun(void) { xrun_pending = 1; }
+void ealsa_mock_inject_poll(int events_or_error, unsigned count)
+{
+   poll_result = events_or_error;
+   scripted_polls = count;
+}
+void ealsa_mock_inject_xruns(unsigned count, size_t after_frames)
+{
+   xrun_pending = count;
+   xrun_at = written + after_frames;
+}
+void ealsa_mock_fail_next_prepare(void) { fail_prepare = 1; }
 void ealsa_mock_freeze(int on) { frozen = on; }
+void ealsa_mock_interrupt_writes(unsigned n) { interrupted_writes = n; }
 void ealsa_mock_inject_eintr(unsigned n) { eintr_pending = n; }
 unsigned ealsa_mock_polls(void) { return polls; }
 size_t   ealsa_mock_queued(void)   { return queued; }
@@ -298,6 +311,7 @@ int ealsa_mock_ioctl(int fd, unsigned long req, void *arg)
          *(m_sframes_t*)arg = (m_sframes_t)queued;
          return 0;
       case M_IOCTL_PREPARE:
+         if (fail_prepare) { fail_prepare = 0; errno = EIO; return -1; }
          prepares++; started = 0; queued = 0;
          return 0;
       case M_IOCTL_START:
@@ -316,17 +330,35 @@ int ealsa_mock_ioctl(int fd, unsigned long req, void *arg)
          struct m_xferi *x = (struct m_xferi*)arg;
          size_t room;
          if (!committed) { errno = EBADFD; return -1; }
-         if (xrun_pending) { xrun_pending = 0; errno = EPIPE; return -1; }
+         if (interrupted_writes)
+         {
+            interrupted_writes--;
+            errno = EINTR;
+            return -1;
+         }
+         if (xrun_pending && written == xrun_at)
+         {
+            xrun_pending--;
+            errno = EPIPE;
+            return -1;
+         }
          if (paused || frozen) { errno = EAGAIN; return -1; }
          room = queued >= took_buffer ? 0 : took_buffer - queued;
          if (!room)        { errno = EAGAIN; return -1; }
          if (x->frames < room)
             room = x->frames;
-         if (!first_len)
+         if (xrun_pending && room > xrun_at - written)
+            room = xrun_at - written;
+         if (caps.max_write_frames && room > caps.max_write_frames)
+            room = caps.max_write_frames;
+         if (first_len < sizeof(first_bytes))
          {
             size_t fb = (took_format == M_FMT_FLOAT_LE ? 4 : 2) * took_channels;
-            first_len = room * fb < sizeof(first_bytes) ? room * fb : sizeof(first_bytes);
-            memcpy(first_bytes, x->buf, first_len);
+            size_t bytes = sizeof(first_bytes) - first_len;
+            if (room * fb < bytes)
+               bytes = room * fb;
+            memcpy(first_bytes + first_len, x->buf, bytes);
+            first_len += bytes;
          }
          queued    += room;
          written   += room;
@@ -352,6 +384,17 @@ int ealsa_mock_poll(void *fds_, unsigned n, int timeout)
       eintr_pending--;
       errno = EINTR;
       return -1;
+   }
+   if (scripted_polls)
+   {
+      scripted_polls--;
+      if (poll_result < 0)
+      {
+         errno = -poll_result;
+         return -1;
+      }
+      pfd->revents = (short)poll_result;
+      return 1;
    }
    if (!paused && !frozen && queued < took_buffer)
    {

@@ -40,9 +40,11 @@
 
 static JNIEnv *test_env;
 static int     failures;
+static unsigned env_lookups;
 
 static JNIEnv *get_env(void)
 {
+   env_lookups++;
    return test_env;
 }
 
@@ -157,8 +159,44 @@ int main(void)
          "copy from a file into a SAF document");
    check(copy(saf_src, "build/native_dst.bin") && same_as(data, "build/native_dst.bin"),
          "copy from a SAF document into a file");
+   env_lookups = 0;
    check(copy(saf_src, saf_dst2) && same_as(data, BACKING "primary_Tree_empty_copy2.bin"),
          "copy between SAF documents");
+   /* Paired stats, one parent check and one paired open. */
+   check(env_lookups == 3, "existing SAF parent is checked once");
+
+   {
+      char *renamed = retro_vfs_path_join_saf(TREE, "renamed.bin");
+      char *other   = retro_vfs_path_join_saf(TREE "2", "renamed.bin");
+      char *escape  = renamed ? strstr(renamed, "%2F") : NULL;
+      check(other && retro_vfs_file_rename_impl(saf_dst, other) == -1,
+            "rename rejects a longer tree with the same prefix");
+      check(renamed && retro_vfs_file_rename_impl(saf_dst, renamed) == 0,
+            "rename within the same serialized tree");
+      if (escape)
+         escape[2] = 'f';
+      check(escape && retro_vfs_file_rename_impl(renamed, saf_dst) == 0,
+            "rename accepts different escapes for the same tree");
+      free(other);
+      free(renamed);
+   }
+
+   {
+      char *nested = retro_vfs_path_join_saf(TREE, "new/copy.bin");
+      char *blocked = retro_vfs_path_join_saf(TREE, "src.bin/child.bin");
+      env_lookups = 0;
+      check(nested && copy(saf_src, nested) && env_lookups == 4
+            && same_as(data, BACKING "primary_Tree_new_copy.bin"),
+            "new SAF parent is verified after creation");
+      check(blocked && !copy(saf_src, blocked), "a file cannot serve as a SAF parent");
+      free(blocked);
+      free(nested);
+   }
+
+   env_lookups = 0;
+   check(!copy(saf_src, saf_dst2) && env_lookups == 1
+         && same_as(data, BACKING "primary_Tree_empty_copy2.bin"),
+         "paired stats protect an existing destination before opening");
 
    free(saf_src);
    free(saf_dst);

@@ -27,6 +27,7 @@
 #include <stddef.h>
 
 #include <retro_common_api.h>
+#include <retro_inline.h>
 
 #include <boolean.h>
 #include <formats/video_hw_frame.h>
@@ -102,8 +103,15 @@ enum image_type_enum
    IMAGE_TYPE_DDS,
    IMAGE_TYPE_WEBM,
    IMAGE_TYPE_MP4,
-   IMAGE_TYPE_GIF
+   IMAGE_TYPE_GIF,
+   IMAGE_TYPE_PDF,
+   IMAGE_TYPE_AVI
 };
+
+static INLINE bool image_type_is_movie(enum image_type_enum type)
+{
+   return type == IMAGE_TYPE_MP4 || type == IMAGE_TYPE_WEBM || type == IMAGE_TYPE_AVI;
+}
 
 #define IMAGE_MAX_MIPS 16
 
@@ -193,6 +201,12 @@ struct texture_compressed
 
 enum image_type_enum image_texture_get_type(const char *path);
 
+/* For a NUL-terminated path with known byte length (excluding NUL). */
+enum image_type_enum image_texture_get_type_len(const char *path, size_t len);
+
+/* Borrow a NUL-terminated extension without its leading dot. */
+enum image_type_enum image_texture_get_type_ext(const char *ext);
+
 /* ---- The still loader ----------------------------------------------
  * One decoder for every still the frontend or a core takes from a
  * file: the bytes are the caller's, read whole or still arriving, and
@@ -270,6 +284,10 @@ typedef struct
     * rather than its CPU decode; the caller then samples it as such or
     * decodes it later with image_texture_realize_rgba() */
    bool want_compressed;
+   /* Permit reduced progressive JPEG reconstruction for a capped
+    * row sink. Its source dimensions and filtering may then differ
+    * from a full decode followed by image_texture_scale. */
+   bool jpeg_thumbnail;
 } image_texture_request_t;
 
 typedef struct image_loader image_loader_t;
@@ -284,13 +302,14 @@ enum image_loader_state
 
 /* Whether a decode of @type may start on the first @avail bytes of
  * a file still being read: the header is resident for the decoders
- * that paint from a prefix (PNG, JPEG, TGA, BMP, the video stills),
- * the still's chunk is whole for WEBP. False means wait for the whole
- * file. */
+ * that paint from a prefix (PNG, JPEG, TGA, BMP, GIF, WebP and video
+ * stills). On false, retry after a refill or start with the whole file. */
 bool image_loader_ready(enum image_type_enum type,
       const void *buf, size_t avail);
 
-/* A loader for a still of @type. @req may be NULL for the ordinary
+/* A loader for a still of @type. JPEG/WebP EXIF orientation is applied
+ * after any row-sink reduction; returned dimensions match displayed pixels.
+ * Raw codec row APIs retain coded order. @req may be NULL for the ordinary
  * image. NULL when out of memory. */
 image_loader_t *image_loader_new(enum image_type_enum type,
       const image_texture_request_t *req);
@@ -313,6 +332,16 @@ struct image_row_sink
    bool  (*finish)(void *state, uint32_t **pixels, unsigned *width,
          unsigned *height);
    void  (*release)(void *state);
+};
+
+/* With a NULL begin, the sink is the first member of this type.
+ * A sink that owns its output may return dimensions and NULL pixels
+ * from finish, keeping the storage outside the texture_image. */
+struct image_row_sink_context
+{
+   struct image_row_sink sink;
+   void *(*begin_context)(void *user, unsigned width, unsigned height);
+   void *user;
 };
 
 /* Before image_loader_start: where the decoder has a row decode (PNG,
@@ -352,6 +381,30 @@ void image_loader_set_abort(image_loader_t *l,
  * @now NULL runs until the decode is done, aborts, or wants bytes. */
 enum image_loader_state image_loader_step(image_loader_t *l,
       int64_t (*now)(void), int64_t deadline);
+
+#if defined(HAVE_RJPEG) || defined(HAVE_RPNG) || defined(HAVE_RWEBP) \
+      || defined(HAVE_RBMP) || defined(HAVE_RTGA) || defined(HAVE_RGIF)
+#define IMAGE_LOADER_HAS_WINDOW 1
+bool image_loader_window_supported(enum image_type_enum type);
+
+/* Drive a fresh supported still loader over an exclusive zero-keep window.
+ * Keep the same window alive through loader teardown. RUNNING includes
+ * input waits, with one additional 64 KiB read per call at most
+ * during normal iteration. */
+struct data_transfer;
+enum image_loader_state image_loader_step_window(image_loader_t *l,
+      struct data_transfer *dt, int64_t (*now)(void), int64_t deadline);
+#endif
+
+#ifdef HAVE_RJPEG
+enum image_loader_state image_loader_step_jpeg_window(image_loader_t *l,
+      struct data_transfer *dt, int64_t (*now)(void), int64_t deadline);
+/* Let timed steps yield at progressive scan boundaries. Poll for
+ * previews after each step. Blocking loads continue uninterrupted. */
+void image_loader_enable_jpeg_previews(image_loader_t *l);
+/* At most once per stage. On success the caller owns the preview. */
+bool image_loader_jpeg_preview(image_loader_t *l, struct texture_image *img);
+#endif
 
 /* The decoded image, the loader's no more: @img's pixels or compressed
  * payload are the caller's to free with image_texture_free(). Only
@@ -439,6 +492,24 @@ bool image_texture_load_buffer_sink_ex(struct data_transfer *keep,
       bool (*should_abort)(void *ud), void *ud,
       unsigned cap, const struct image_row_sink *sink);
 
+/* As above, also returning the PNG animation verdict from the decoded bytes. */
+bool image_texture_load_buffer_sink_probe(struct data_transfer *keep,
+      bool *kept, struct texture_image *out_img,
+      enum image_type_enum type, const void *ptr, size_t len,
+      const image_texture_request_t *req,
+      bool (*should_abort)(void *ud), void *abort_ud, int *png_probe,
+      unsigned cap, const struct image_row_sink *sink);
+
+#ifdef IMAGE_LOADER_HAS_WINDOW
+/* Synchronously decode a borrowed window. The caller retains the
+ * transfer and releases it after this call. */
+bool image_texture_load_window_sink_probe(struct data_transfer *window,
+      struct texture_image *out_img, enum image_type_enum type,
+      const image_texture_request_t *req,
+      bool (*should_abort)(void *ud), void *ud, int *png_probe,
+      unsigned cap, const struct image_row_sink *sink);
+#endif
+
 /* Run @fn for every index below @n, across the cores at once where
  * there are threads: on Apple over the dispatch pool, elsewhere on
  * threads of its own with the caller working alongside, and in order
@@ -464,6 +535,19 @@ unsigned image_texture_load_set(const char *const *paths,
       struct texture_image *imgs, unsigned n,
       const image_texture_request_t *req);
 
+/* As above, also run @work once on the calling thread, potentially
+ * alongside the decoders. It must not access the set being decoded. */
+unsigned image_texture_load_set_with_work(const char *const *paths,
+      struct texture_image *imgs, unsigned n,
+      const image_texture_request_t *req, void (*work)(void*), void *ud);
+
+/* Decode the first min(head, n) images before invoking work once on
+ * the caller. Only this prefix may be used by work while the remaining
+ * images decode. Both parts share one directory snapshot. */
+void image_texture_load_set_split(const char *const *paths,
+      struct texture_image *imgs, unsigned n,
+      const image_texture_request_t *req, unsigned head,
+      void (*work)(void*), void *ud);
 
 void image_texture_free(struct texture_image *img);
 
@@ -485,8 +569,8 @@ void image_texture_narrow_10bit(struct texture_image *img);
  * and then their GB halves. ->width and ->height are rounded down to
  * multiples of 4, which the layout requires. Decoders always emit
  * linear images; only a consumer that hands the pixels to the GX
- * itself asks for this. False, with @img untouched, when the four-row
- * scratch cannot be allocated. */
+ * itself asks for this. False, with @img untouched, when scratch space
+ * (two rounded rows plus at most four texels) cannot be allocated. */
 bool image_texture_tile_gx(struct texture_image *img);
 
 /* Write @width x @height linear 32-bit texels, @src (ARGB8888 words,
@@ -595,7 +679,7 @@ void image_transfer_set_want_10bit(void *data, enum image_type_enum type,
       int want);
 
 /* Animation.  The whole-buffer form below is animated WEBP only; the
- * streaming form further down also covers APNG, WEBM and MP4.
+ * streaming form further down also covers APNG, GIF, WEBM and MP4.
  *
  * image_transfer_anim_new returns an opaque animation handle, or NULL
  * for still images / unsupported types, so a caller can try it first and
@@ -631,7 +715,7 @@ void *image_transfer_anim_stream_new(void *buf, size_t len,
  * image_transfer_anim_stream_set_avail as more arrives.  need_more (may
  * be NULL) is set when the header/index needed to open is not yet
  * resident and a larger prefix should be retried; NULL with it clear
- * is conclusive (a still, or malformed).  Every streaming type (APNG,
+ * is conclusive (a still, or malformed).  Every streaming type (APNG, GIF,
  * animated WEBP, WEBM, MP4) has a partial open; a type compiled out
  * returns NULL with need_more clear. */
 /* need_lo/need_hi (optional): a precise byte range that unblocks a
@@ -673,7 +757,7 @@ const uint32_t *image_transfer_anim_stream_next(void *stream,
 
 /* Ask the stream to emit ARGB words (non-zero) or the default R,G,B,A
  * memory order (zero) from the next frame on.  Returns true when the
- * stream type honours the request (WEBM, MP4, and animated WEBP - the
+ * stream type honours the request (GIF, WEBM, MP4, and animated WEBP - the
  * video streams bake the order in their blit, WEBP in its sub-frame
  * decode stores, converting its persistent canvas once if the order
  * changes mid-animation) so the caller can skip its own R/B swizzle
@@ -798,11 +882,8 @@ bool image_transfer_anim_stream_set_blit_pool(void *stream,
 
 /* For decoding a still from a file whose read is still in progress:
  * declare how many leading bytes of the buffer are valid.  Monotonic.
- * Honoured by PNG, JPEG, WEBM and MP4, which report the wall two
- * different ways: the video types return IMAGE_PROCESS_WAIT from their
- * process step, while PNG and JPEG stop iterating with
- * image_transfer_need_more() true.  A no-op for BMP, TGA, WEBP and
- * DDS, whose transfers must keep seeing fully-resident buffers. */
+ * PNG, JPEG, GIF, BMP, TGA, WebP, WebM and MP4 can wait for more
+ * bytes during iteration or processing. DDS requires a full buffer. */
 void image_transfer_set_avail(void *data, enum image_type_enum type,
       size_t avail);
 

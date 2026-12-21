@@ -24,7 +24,7 @@
  *   has image       and every desc still says it has an image, which
  *                   is what gets its geometry set. The pack is laid
  *                   out as the loader lays it out - images[] pointing
- *                   INTO the descs - because a pack with private
+ *                   INTO the page arrays - because a pack with private
  *                   image structs cannot see this go wrong;
  *   declined        a driver that answers load_textures with false
  *                   (the wrapper over a driver with no such path)
@@ -223,16 +223,13 @@ static input_overlay_t *pack_new(const video_overlay_interface_t *iface,
       ol->images  = (struct texture_image**)
          calloc(num_images, sizeof(*ol->images));
 
-   /* As the loader leaves it (task_overlay_load_image_texture): every
-    * desc with an image has a texture_image of its own, and the pack's
-    * unique image is not a struct apart but the ADDRESS of the first
-    * desc's that named the file - so images[] points into the pages,
-    * and whatever is done to images[u] is done to that desc. A pack
-    * built any other way hides exactly the bug the "has image" lane
-    * below is for. */
+   /* The first page slot naming a file owns its unique image. */
    for (i = 0; i < NUM_PAGES && num_images; i++)
    {
       struct overlay *o = &ol->overlays[i];
+      o->load_images_size = 2;
+      o->load_images      = (struct texture_image*)
+         calloc(2, sizeof(*o->load_images));
       o->size           = 2;
       o->descs          = (struct overlay_desc*)calloc(2, sizeof(*o->descs));
    }
@@ -243,7 +240,7 @@ static input_overlay_t *pack_new(const video_overlay_interface_t *iface,
       /* the first page entry that uses image i owns it */
       for (j = 0; j < NUM_PAGES * 2 && !img; j++)
          if (page_map[j / 2][j % 2] == i)
-            img = &ol->overlays[j / 2].descs[j % 2].image;
+            img = &ol->overlays[j / 2].load_images[j % 2];
       if (i == pack_bcn_image)
       {
          struct texture_image ref;
@@ -268,18 +265,13 @@ static input_overlay_t *pack_new(const video_overlay_interface_t *iface,
       ol->images[i] = img;
       img_sum[i]    = stub_checksum(img);
    }
-   /* A page's entry, and the image of every later desc that shares a
-    * file, is a copy of the unique image's struct: the same pixels by
-    * another name. */
+   /* Later entries share the unique image's pixels. */
    for (i = 0; i < NUM_PAGES && num_images; i++)
    {
       struct overlay *o   = &ol->overlays[i];
-      o->load_images_size = 2;
-      o->load_images      = (struct texture_image*)
-         calloc(2, sizeof(*o->load_images));
       for (j = 0; j < 2; j++)
       {
-         o->descs[j].image       = *ol->images[page_map[i][j]];
+         o->descs[j].flags |= OVERLAY_DESC_HAS_IMAGE;
          o->descs[j].image_index = j;
          o->load_images[j]       = *ol->images[page_map[i][j]];
       }
@@ -294,7 +286,7 @@ static void pack_free(input_overlay_t *ol)
    size_t i;
    input_overlay_release_textures(ol);
    for (i = 0; i < ol->num_images; i++)
-      image_texture_free(ol->images[i]);   /* a desc's: not freed itself */
+      image_texture_free(ol->images[i]);   /* page slot */
    free(ol->images);
    for (i = 0; i < ol->size; i++)
    {
@@ -357,7 +349,7 @@ static void lane_textures(void)
    CHECK(input_overlay_has_source(ol), "pixels go: an uploaded pack is not reusable");
 
    /* has image: the pixels went, and the struct they went from is the
-    * desc's own. Every desc must still say it has an image - that is
+    * page's own. Every desc must still say it has an image - that is
     * what decides whether its geometry is ever set; when it said no,
     * every image of the page was drawn over the whole screen - and
     * none may be left pointing at what was freed. */
@@ -367,9 +359,10 @@ static void lane_textures(void)
          for (d = 0; d < 2; d++)
          {
             struct overlay_desc *desc = &ol->overlays[pg].descs[d];
-            CHECK(OVERLAY_HAS_IMAGE(&desc->image),
+            CHECK((desc->flags & OVERLAY_DESC_HAS_IMAGE)
+                  && OVERLAY_HAS_IMAGE(&ol->overlays[pg].load_images[d]),
                   "has image: page %u desc %u no longer has one", pg, d);
-            CHECK(!desc->image.pixels,
+            CHECK(!ol->overlays[pg].load_images[d].pixels,
                   "has image: page %u desc %u points at freed pixels", pg, d);
          }
    }
@@ -551,6 +544,125 @@ static void lane_threaded_late(void)
          failures == before ? "pass" : "fail");
 }
 
+/* The wrapper queues a page of handles and does not wait. The pack
+ * keeps its pixels until it hears the page was taken, then they go;
+ * refused, the poll that hears it puts the page through load() with
+ * those pixels, and the pack stays on load() from then on. */
+extern int stub_overlay_answer;
+static void lane_threaded_queued(bool refused, bool released)
+{
+   const char *lane = released ? "threaded, queued and released"
+                    : refused  ? "threaded, queued and refused"
+                               : "threaded, queued";
+   unsigned i, before = failures;
+   input_overlay_t *ol;
+   drv_reset();
+   stub_thread_active    = true;
+   stub_thread_wins_race = true;
+   ol = pack_new(&iface_textures, NUM_IMAGES);
+
+   stub_overlay_answer = -1;
+   pack_show(ol, 0);
+   CHECK(input_overlay_load_page(ol) == INPUT_OVERLAY_PAGE_TEXTURES,
+         "%s: the page did not go as textures", lane);
+   CHECK(ol->flags & INPUT_OVERLAY_PAGE_QUEUED, "%s: not marked queued",
+         lane);
+   for (i = 0; i < NUM_IMAGES; i++)
+      CHECK(ol->images[i]->pixels != NULL,
+            "%s: image %u lost its pixels before the answer", lane, i);
+   CHECK(!input_overlay_promote_textures(ol),
+         "%s: a poll with no answer did something", lane);
+   CHECK(ol->flags & INPUT_OVERLAY_PAGE_QUEUED,
+         "%s: settled with no answer", lane);
+
+   stub_overlay_answer = refused ? 0 : 1;
+   drv_shown           = 0;
+   if (released)
+   {
+      /* The video driver goes with the page still queued: nothing is
+       * left to settle, and the pixels stay for the next upload. */
+      input_overlay_release_textures(ol);
+      CHECK(!input_overlay_promote_textures(ol),
+            "%s: a released pack settled a page", lane);
+      for (i = 0; i < NUM_IMAGES; i++)
+         CHECK(ol->images[i]->pixels != NULL,
+               "%s: image %u lost its pixels with its textures", lane, i);
+   }
+   else if (refused)
+   {
+      CHECK(input_overlay_promote_textures(ol),
+            "%s: the poll did not put the page through load()", lane);
+      CHECK(drv_loads == 1 && drv_null_pixels == 0,
+            "%s: load() was reached %u times, %u entries without pixels",
+            lane, drv_loads, drv_null_pixels);
+      check_page(lane, 0);
+      CHECK(ol->flags & INPUT_OVERLAY_TEXTURES_DECLINED,
+            "%s: the pack would offer textures again", lane);
+   }
+   else
+   {
+      CHECK(!input_overlay_promote_textures(ol),
+            "%s: a taken page was loaded again", lane);
+      CHECK(drv_loads == 0, "%s: load() was reached", lane);
+      for (i = 0; i < NUM_IMAGES; i++)
+         CHECK(!ol->images[i]->pixels,
+               "%s: image %u kept its pixels after the page was taken",
+               lane, i);
+   }
+   CHECK(!(ol->flags & INPUT_OVERLAY_PAGE_QUEUED),
+         "%s: still marked queued", lane);
+
+   stub_overlay_answer = 1;
+   pack_free(ol);
+   CHECK(stub_tex_live == 0, "%s: %u textures outlived the pack", lane,
+         stub_tex_live);
+   stub_thread_active = stub_thread_wins_race = false;
+   printf("[%s] %s lane\n", failures == before ? "pass" : "fail", lane);
+}
+
+/* Released with its uploads still out while a page is queued for the
+ * driver: the surfaces adopt the pixels, and what they are done with
+ * is kept until no page is queued - a queued load() reads them when it
+ * is handed on - and only then freed. */
+static void lane_threaded_retired(void)
+{
+   const char *lane = "threaded, released while a page is queued";
+   unsigned before  = failures;
+   input_overlay_t *ol;
+   uint32_t *kept, first;
+   drv_reset();
+   stub_thread_active    = true;
+   stub_thread_wins_race = false;
+   ol = pack_new(&iface_textures, NUM_IMAGES);
+
+   pack_show(ol, 0);
+   CHECK(input_overlay_load_page(ol) == INPUT_OVERLAY_PAGE_PIXELS,
+         "%s: the page did not go through load()", lane);
+   kept  = ol->images[0]->pixels;
+   first = kept ? kept[0] : 0;
+   stub_overlay_answer = -1;
+   input_overlay_release_textures(ol);
+   CHECK(kept && !ol->images[0]->pixels,
+         "%s: the in-flight upload's pixels were not adopted", lane);
+   /* The uploads complete; the surfaces are done with the pixels */
+   stub_video_thread_run();
+   video_thread_async_poll();
+   if (kept)
+      CHECK(kept[0] == first,
+            "%s: the pixels changed after their upload", lane);
+   CHECK(!input_overlay_retired_free(),
+         "%s: freed with a page still queued", lane);
+   stub_overlay_answer = 1;
+   CHECK(input_overlay_retired_free(),
+         "%s: kept with no page queued", lane);
+
+   pack_free(ol);
+   CHECK(stub_tex_live == 0, "%s: %u textures outlived the pack", lane,
+         stub_tex_live);
+   stub_thread_active = false;
+   printf("[%s] %s lane\n", failures == before ? "pass" : "fail", lane);
+}
+
 /* The handles come in late and then the driver beneath the wrapper
  * declines them, or the thread could not make them: the pack stays
  * on load() with its pixels and holds no texture for nothing. */
@@ -728,7 +840,6 @@ static const video_overlay_interface_t iface_atlas = {
 
 static void lane_two_frame_atlas(bool threaded)
 {
-   static int dummy_stream;
    unsigned before = failures;
    const char *lane = threaded ? "threaded, two-frame atlas"
                                : "two-frame atlas";
@@ -754,7 +865,7 @@ static void lane_two_frame_atlas(bool threaded)
    ol->anim_2frame_cur     = (uint8_t*)calloc(NUM_IMAGES, sizeof(uint8_t));
    ol->anim_2frame_pressed = (uint8_t*)calloc(NUM_IMAGES, sizeof(uint8_t));
    ol->anim_2frame_pix     = (uint32_t**)calloc(NUM_IMAGES, sizeof(uint32_t*));
-   ol->anim_stream[0]      = &dummy_stream; /* image 0 is a pair */
+   /* image 0 is a pair: composed at load, its stream closed */
    ol->anim_2frame[0]      = INPUT_OVERLAY_2FRAME_PAIR;
    stack = (uint32_t*)malloc((size_t)w * rows * sizeof(uint32_t));
    for (p = 0; p < (size_t)w * rows; p++)
@@ -812,6 +923,81 @@ static void lane_two_frame_atlas(bool threaded)
 #ifdef HAVE_THREADS
    stub_thread_active = stub_thread_wins_race = false;
 #endif
+   printf("[%s] %s lane\n", failures == before ? "pass" : "fail", lane);
+}
+
+/* A two-frame pair on a driver that cannot move a texture rectangle:
+ * one texture of one frame, on a surface with no slots, uploaded from
+ * the pair where it lies - the pair stays the pack's for the presses.
+ * Released with that upload still out (threaded), the surface adopts
+ * the pair and frees it after the video thread has read it. */
+static void lane_two_frame_pair(bool threaded)
+{
+   const char *lane = threaded ? "two-frame pair, threaded"
+                               : "two-frame pair";
+   unsigned before = failures;
+   unsigned w = img_w[0], h = img_h[0], rows = 2 * h + 2;
+   uint32_t *stack, sum;
+   struct texture_image want;
+   input_overlay_t *ol;
+   gfx_surface_t *s;
+   size_t p;
+
+   drv_reset();
+#ifdef HAVE_THREADS
+   stub_thread_active    = threaded;
+   stub_thread_wins_race = false;
+#endif
+   ol = pack_new(&iface_textures, NUM_IMAGES);
+   ol->anim_stream         = (void**)calloc(NUM_IMAGES, sizeof(void*));
+   ol->anim_player         = (void**)calloc(NUM_IMAGES, sizeof(void*));
+   ol->anim_resend         = (uint8_t*)calloc(NUM_IMAGES, sizeof(uint8_t));
+   ol->anim_2frame         = (uint8_t*)calloc(NUM_IMAGES, sizeof(uint8_t));
+   ol->anim_2frame_cur     = (uint8_t*)calloc(NUM_IMAGES, sizeof(uint8_t));
+   ol->anim_2frame_pressed = (uint8_t*)calloc(NUM_IMAGES, sizeof(uint8_t));
+   ol->anim_2frame_pix     = (uint32_t**)calloc(NUM_IMAGES, sizeof(uint32_t*));
+   ol->anim_2frame[0]      = INPUT_OVERLAY_2FRAME_PAIR;
+   stack = (uint32_t*)malloc((size_t)w * rows * sizeof(uint32_t));
+   for (p = 0; p < (size_t)w * rows; p++)
+      stack[p] = 0xff000000u | (uint32_t)(p * 2654435761u);
+   ol->anim_2frame_pix[0] = stack;
+   memset(&want, 0, sizeof(want));
+   want.width  = w;
+   want.height = h;
+   want.pixels = stack;
+   sum         = stub_checksum(&want);
+
+   pack_show(ol, 0);
+   input_overlay_load_page(ol);
+   s = ol->surfaces ? (gfx_surface_t*)ol->surfaces[0] : NULL;
+   CHECK(s && !s->num_slots
+         && VIDEO_SCALE_W(s->dims) == w && VIDEO_SCALE_H(s->dims) == h,
+         "%s: not a slotless surface of one frame", lane);
+   CHECK(ol->anim_2frame[0] == INPUT_OVERLAY_2FRAME_PAIR,
+         "%s: marked as stacked", lane);
+#ifdef HAVE_THREADS
+   if (threaded)
+   {
+      /* the pack goes with the pair's upload still out */
+      input_overlay_release_textures(ol);
+      CHECK(!ol->anim_2frame_pix[0],
+            "%s: the pair was not handed to its surface", lane);
+      stub_video_thread_run();
+      video_thread_async_poll();
+      pack_free(ol);
+      CHECK(stub_tex_live == 0, "%s: %u textures left", lane,
+            stub_tex_live);
+      stub_thread_active = false;
+      printf("[%s] %s lane\n", failures == before ? "pass" : "fail", lane);
+      return;
+   }
+#endif
+   if (s && s->handle)
+      CHECK(stub_texture_get(s->handle)->checksum == sum,
+            "%s: the texture is not the first frame", lane);
+   CHECK(ol->anim_2frame_pix[0] == stack,
+         "%s: the pair was not kept for the presses", lane);
+   pack_free(ol);
    printf("[%s] %s lane\n", failures == before ? "pass" : "fail", lane);
 }
 
@@ -955,10 +1141,16 @@ int main(void)
    lane_no_images();
    lane_anim_dropped(false);
    lane_two_frame_atlas(false);
+   lane_two_frame_pair(false);
 #ifdef HAVE_THREADS
    lane_anim_dropped(true);
    lane_two_frame_atlas(true);
+   lane_two_frame_pair(true);
    lane_threaded_prompt();
+   lane_threaded_queued(false, false);
+   lane_threaded_queued(true,  false);
+   lane_threaded_queued(false, true);
+   lane_threaded_retired();
    lane_threaded_late();
    lane_threaded_late_refused("threaded, late and declined", true,  false);
    lane_threaded_late_refused("threaded, late and failed",   false, true);

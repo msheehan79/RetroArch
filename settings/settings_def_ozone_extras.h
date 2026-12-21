@@ -28,6 +28,11 @@ S_BOOL(menu_materialui_switch_icons, MATERIALUI_SWITCH_ICONS,
       DEFAULT_MATERIALUI_SWITCH_ICONS, SD_FLAG_NONE, 0, 0,
       "Switch Icons",
       "Use icons instead of ON/OFF text to represent 'toggle switch' menu settings entries.")
+S_BOOL(menu_materialui_custom_icons, MATERIALUI_CUSTOM_ICONS,
+      "materialui_custom_icons",
+      DEFAULT_MATERIALUI_CUSTOM_ICONS, SD_FLAG_NONE, 0, 0,
+      "Use Custom PNG Icons",
+      "Load icons from the glui folder in the assets directory. Missing icons use the built-in designs. Restart RetroArch to apply.")
 #endif
 #endif
 /* Descriptor and configuration rows are #ifdef HAVE_MATERIALUI; the string
@@ -51,9 +56,14 @@ S_BOOL(menu_materialui_playlist_icons_enable, MATERIALUI_PLAYLIST_ICONS_ENABLE,
 #if !defined(SETTINGS_DEF_CONFIG_PASS) || (defined(HAVE_MENU))
 S_UINT_EX(menu_materialui_color_theme, MATERIALUI_MENU_COLOR_THEME,
       "materialui_menu_color_theme",
-      DEFAULT_MATERIALUI_THEME, SD_FLAG_NONE, SDESC_RANGE_MINMAX, 0, 0, MATERIALUI_THEME_LAST-1, 1, 0, setting_action_ok_uint, setting_get_string_representation_uint_materialui_menu_color_theme, NULL, NULL, NULL, NULL, ST_UI_TYPE_UINT_COMBOBOX,
+      DEFAULT_MATERIALUI_THEME, SD_FLAG_NONE, SDESC_RANGE_MINMAX, 0, 0, MATERIALUI_THEME_LAST-1, 1, 0, setting_action_ok_uint, setting_get_string_representation_uint_materialui_menu_color_theme, NULL, NULL, setting_uint_action_left_with_refresh, setting_uint_action_right_with_refresh, ST_UI_TYPE_UINT_COMBOBOX,
       "Color Theme",
       "Select a different background color theme.")
+S_UINT_EX(menu_materialui_cutie_highlight, MATERIALUI_CUTIE_HIGHLIGHT,
+      "materialui_cutie_highlight",
+      MENU_CHANGED_SETTING_COLOR_AUTO, SD_FLAG_NONE, SDESC_RANGE_MINMAX, 0, 0, MENU_CHANGED_SETTING_COLOR_AUTO, 1, 0, setting_action_ok_menu_changed_setting_color, setting_get_string_representation_menu_changed_setting_color, NULL, setting_action_ok_menu_changed_setting_color, NULL, NULL, 0,
+      "Cutie Highlight Color",
+      "Enter #RRGGBB for the selected row in all Cutie themes. Auto restores each theme's original color.")
 #endif
 #endif
 /* Descriptor and configuration rows are #ifdef HAVE_MATERIALUI; the string

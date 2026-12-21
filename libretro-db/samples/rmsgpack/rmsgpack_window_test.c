@@ -3,7 +3,7 @@
  * stream of values - maps, arrays, integers of every width and sign,
  * strings and binaries from empty to well over the window - and reads
  * it back through a buffered stream with a window smaller than some of
- * them, a file stream, and a memory stream, which lends nothing. Every
+ * them, a file stream, and a memory stream. Every
  * value must come back as written, and after each the stream must
  * stand where the value ends. The binaries are then read once more
  * straight into a buffer (rmsgpack_read_bin_into). */
@@ -204,6 +204,203 @@ static void read_back(intfstream_t *fd, const int64_t *ends, const char *how)
    free(fd);
 }
 
+/* A forward-only VFS lends one prefix, then reads at most seven
+ * bytes per call. Poison the loan on the first subsequent read. */
+static uint8_t packet[128], loan[128];
+static unsigned cursor, prefix, stop, seeks;
+
+static int64_t RETRO_CALLCONV lend(struct retro_vfs_file_handle *f,
+      uint64_t len, const uint8_t **ptr)
+{
+   if (cursor || !prefix)
+      return -1;
+   cursor = len < prefix ? (unsigned)len : prefix;
+   memcpy(loan, packet, cursor);
+   *ptr = loan;
+   return cursor;
+}
+
+static int64_t RETRO_CALLCONV piece(struct retro_vfs_file_handle *f,
+      void *dst, uint64_t len)
+{
+   memset(loan, 0xff, sizeof(loan));
+   if (cursor >= stop)
+      return 0;
+   if (len > 7)
+      len = 7;
+   if (len > stop - cursor)
+      len = stop - cursor;
+   memcpy(dst, packet + cursor, (size_t)len);
+   cursor += (unsigned)len;
+   return (int64_t)len;
+}
+
+static int64_t RETRO_CALLCONV no_seek(struct retro_vfs_file_handle *f,
+      int64_t offset, int origin)
+{
+   seeks++;
+   return -1;
+}
+
+static void split_reads(const char *path)
+{
+   struct retro_vfs_interface iface = {0};
+   struct retro_vfs_interface_info info = {7, &iface};
+   intfstream_t *fd;
+   uint8_t dst[100];
+   uint32_t got;
+   char *value = NULL;
+
+   iface.view = lend;
+   iface.read = piece;
+   iface.seek = no_seek;
+   filestream_vfs_init(&info);
+   fd = intfstream_open_file(path, RETRO_VFS_FILE_ACCESS_READ, 0);
+   if (!fd)
+      failures++;
+   else
+   {
+      packet[0] = 0xc5;
+      packet[2] = sizeof(dst);
+      memcpy(packet + 3, big, sizeof(dst));
+      stop = 3 + sizeof(dst);
+      for (prefix = 0; prefix <= stop; prefix++)
+      {
+         cursor = 0;
+         if (rmsgpack_read_bin_into(fd, dst, sizeof(dst), &got) < 0
+               || got != sizeof(dst) || cursor != stop
+               || memcmp(dst, big, sizeof(dst)))
+            failures++;
+      }
+      prefix = 11;
+      cursor = 0;
+      stop--;
+      if (rmsgpack_read_bin_into(fd, dst, sizeof(dst), &got) >= 0)
+         failures++;
+
+      packet[0] = 0x81;
+      packet[1] = 0xd9;
+      packet[2] = 100;
+      packet[103] = 0xa1;
+      packet[104] = 'x';
+      cursor = 0;
+      stop = 105;
+      if (rmsgpack_read_string_field(fd, (const char*)big, 100, &value)
+            || !value || strcmp(value, "x") || cursor != stop || seeks)
+         failures++;
+      free(value);
+      {
+         struct rmsgpack_string_pool *pool = NULL;
+         char *first = NULL;
+         unsigned i;
+         /* Multiple blocks, with each string crossing the loan. */
+         packet[0] = 0x81;
+         packet[1] = 0xa1;
+         packet[2] = 'n';
+         packet[3] = 0xd9;
+         packet[4] = 100;
+         for (i = 0; i < 200; i++)
+         {
+            cursor = 0;
+            memset(packet + 5, i ? 'b' : 'a', 100);
+            if (rmsgpack_read_string_field_pool(fd, "n", 1, &value, &pool)
+                  || !value || strlen(value) != 100 || value[99] != (i ? 'b' : 'a'))
+               failures++;
+            if (!i)
+               first = value;
+         }
+         /* The second field is missing after a pooled value was read. */
+         packet[0] = 0x82;
+         cursor = 0;
+         if (rmsgpack_read_string_field_pool(fd, "n", 1, &value, &pool) != -1
+               || value || !first || first[0] != 'a' || first[99] != 'a')
+            failures++;
+         rmsgpack_string_pool_free(pool);
+      }
+      intfstream_close(fd);
+      free(fd);
+   }
+   info.iface = NULL;
+   filestream_vfs_init(&info);
+}
+
+static unsigned write_calls, fault;
+
+static int64_t RETRO_CALLCONV write_piece(struct retro_vfs_file_handle *f,
+      const void *src, uint64_t len)
+{
+   if (++write_calls == 2 && fault)
+      return fault == 1 ? 0 : fault == 2 ? -1 : (int64_t)len + 1;
+   if (len > 2)
+      len = 2;
+   if (len > sizeof(packet) - cursor)
+      return 0;
+   memcpy(packet + cursor, src, (size_t)len);
+   cursor += (unsigned)len;
+   return (int64_t)len;
+}
+
+static void split_writes(const char *path)
+{
+   struct retro_vfs_interface iface = {0};
+   struct retro_vfs_interface_info info = {FILESTREAM_REQUIRED_VFS_VERSION, &iface};
+   intfstream_t *fd;
+   unsigned n;
+   iface.write = write_piece;
+   filestream_vfs_init(&info);
+   fd = intfstream_open_file(path, RETRO_VFS_FILE_ACCESS_WRITE, 0);
+   if (!fd)
+      failures++;
+   else
+   {
+      /* Both sides of the single-write cutoff. */
+      for (n = 62; n <= 63; n++)
+      {
+         cursor = 0;
+         if (rmsgpack_write_bin(fd, big, n) != (int)n + 2 || cursor != n + 2
+               || packet[0] != 0xc4 || packet[1] != n || memcmp(packet + 2, big, n))
+            failures++;
+         cursor = 0;
+         if (rmsgpack_write_string(fd, (const char*)big, n) != (int)n + 2
+               || cursor != n + 2 || packet[0] != 0xd9 || packet[1] != n
+               || memcmp(packet + 2, big, n))
+            failures++;
+      }
+      cursor = 0;
+      if (rmsgpack_write_array_header(fd, 256) != 3 ||
+          rmsgpack_write_map_header(fd, 65536) != 5 ||
+          rmsgpack_write_int(fd, -65537) != 5 ||
+          rmsgpack_write_uint(fd, UINT64_MAX) != 9 || cursor != 22)
+         failures++;
+      for (fault = 1; fault <= 3; fault++)
+      {
+         cursor = write_calls = 0;
+         if (rmsgpack_write_bin(fd, big, 100) != -1 || write_calls != 2)
+            failures++;
+         cursor = write_calls = 0;
+         if (rmsgpack_write_string(fd, "test", 4) != -1 || write_calls != 2)
+            failures++;
+      }
+      write_calls = 0;
+      if (rmsgpack_write_bin(fd, big, UINT32_MAX) != -1 || write_calls)
+         failures++;
+      intfstream_close(fd);
+      free(fd);
+   }
+   info.iface = NULL;
+   filestream_vfs_init(&info);
+
+   fd = intfstream_open_memory(packet, RETRO_VFS_FILE_ACCESS_WRITE, 0, 1);
+   if (!fd || rmsgpack_write_int(fd, 256) != -1 ||
+         rmsgpack_write_nil(fd) != -1 || rmsgpack_write_bool(fd, 1) != -1)
+      failures++;
+   if (fd)
+   {
+      intfstream_close(fd);
+      free(fd);
+   }
+}
+
 int main(void)
 {
    static int64_t ends[N_VALUES];
@@ -236,7 +433,7 @@ int main(void)
    read_back(intfstream_open_file(path, RETRO_VFS_FILE_ACCESS_READ,
             RETRO_VFS_FILE_ACCESS_HINT_FREQUENT_ACCESS), ends, "file, mapped");
 
-   /* a memory stream lends nothing: every value is read */
+   /* a memory stream lends its bytes directly */
    if ((mem = (uint8_t*)malloc((size_t)size)))
    {
       FILE *f = fopen(path, "rb");
@@ -252,6 +449,8 @@ int main(void)
          fclose(f);
       free(mem);
    }
+   split_reads(path);
+   split_writes(path);
    remove(path);
 
    if (failures)

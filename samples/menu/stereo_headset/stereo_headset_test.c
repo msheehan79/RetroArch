@@ -235,6 +235,37 @@ static void open_video_list(void)
          "fixture: Video did not open");
 }
 
+static void lane_quick_menu_game_screens(void)
+{
+   runloop_state_t *runloop_st = runloop_state_get_ptr();
+   enum rarch_core_type saved_core = runloop_st->current_core_type;
+   uint32_t saved_flags = runloop_st->flags;
+   int controls, screens;
+   size_t i;
+   unsigned count = 0;
+   file_list_t *buf;
+
+   runloop_st->current_core_type = CORE_TYPE_PLAIN;
+   runloop_st->flags |= RUNLOOP_FLAG_CORE_RUNNING;
+   generic_action_ok_displaylist_push("", NULL, "", 0, 0, 0,
+         ACTION_OK_DL_CONTENT_SETTINGS);
+   run_frame();
+   CHECK(top_is(MENU_ENUM_LABEL_CONTENT_SETTINGS_STR),
+         "fixture: Quick Menu did not open");
+   controls = row(MENU_ENUM_LABEL_CORE_INPUT_REMAPPING_OPTIONS_STR);
+   screens = row(MENU_ENUM_LABEL_VIDEO_GAME_SCREENS_SETTINGS_STR);
+   CHECK(controls >= 0 && screens == controls + 1,
+         "Quick Menu: Controls at %d, Game Screens at %d", controls, screens);
+   buf = selection_buf();
+   for (i = 0; buf && i < buf->size; i++)
+      if (string_is_equal(buf->list[i].label,
+               MENU_ENUM_LABEL_VIDEO_GAME_SCREENS_SETTINGS_STR))
+         count++;
+   CHECK(count == 1, "Quick Menu lists Game Screens %u times", count);
+   runloop_st->current_core_type = saved_core;
+   runloop_st->flags = saved_flags;
+}
+
 /* What OK on Settings > Input > Controllers does. */
 static void open_controllers_list(void)
 {
@@ -266,6 +297,74 @@ static bool cursor_on_headset_output(void)
       == row(MENU_ENUM_LABEL_VIDEO_OPENXR_ENABLE_STR);
 }
 
+/* Game Screens' Display rows, with no content: each offers Over the
+ * other screen */
+static void check_display_over_values(const char *how)
+{
+   static const char *const want[2] = { "|over:2|off", "|over:1|off" };
+   char name[64];
+   unsigned s;
+   for (s = 0; s < 2; s++)
+   {
+      rarch_setting_t *setting;
+      snprintf(name, sizeof(name),
+            MENU_ENUM_LABEL_VIDEO_SCREEN_DISPLAY_STR, s + 1);
+      setting = menu_setting_find(name);
+      CHECK(row(name) >= 0, "%s: %s is not listed in Game Screens",
+            how, name);
+      CHECK(setting && setting->aux.values
+            && string_is_equal(setting->aux.values, want[s]),
+            "%s: %s offers \"%s\", want \"%s\"", how, name,
+            setting && setting->aux.values ? setting->aux.values : "",
+            want[s]);
+   }
+}
+
+/* Game Screen 2's Corner, Size and Opacity follow its Display row only
+ * while it is drawn over another: with no content, while its Display is
+ * an Over value */
+static void check_inset_rows(const char *how)
+{
+   static const enum msg_hash_enums rows[] = {
+      MENU_ENUM_LABEL_VIDEO_SCREEN_CORNER,
+      MENU_ENUM_LABEL_VIDEO_SCREEN_SIZE,
+      MENU_ENUM_LABEL_VIDEO_SCREEN_OPACITY
+   };
+   char name[64];
+   video_screen_values_t values;
+   unsigned s, r;
+   int at;
+   const unsigned display = VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_DISPLAY);
+   for (s = 0; s < 2; s++)
+      for (r = 0; r < ARRAY_SIZE(rows); r++)
+      {
+         snprintf(name, sizeof(name), msg_hash_to_str(rows[r]), s + 1);
+         CHECK(row(name) < 0, "%s: %s is listed for a screen drawn alone",
+               how, name);
+      }
+   memset(&values, 0, sizeof(values));
+   strlcpy(values.display, "over:1", sizeof(values.display));
+   video_driver_screen_set(1, display, &values);
+   rebuild_as_hotplug();
+   snprintf(name, sizeof(name), MENU_ENUM_LABEL_VIDEO_SCREEN_DISPLAY_STR, 2);
+   at = row(name);
+   for (r = 0; r < ARRAY_SIZE(rows); r++)
+   {
+      snprintf(name, sizeof(name), msg_hash_to_str(rows[r]), 2);
+      CHECK(at >= 0 && row(name) == at + 1 + (int)r,
+            "%s: %s does not follow Game Screen 2's Display over screen 1",
+            how, name);
+      snprintf(name, sizeof(name), msg_hash_to_str(rows[r]), 1);
+      CHECK(row(name) < 0, "%s: %s is listed for the base", how, name);
+   }
+   values.display[0] = '\0';
+   video_driver_screen_set(1, display, &values);
+   rebuild_as_hotplug();
+   snprintf(name, sizeof(name), msg_hash_to_str(rows[0]), 2);
+   CHECK(row(name) < 0, "%s: %s stays once the screen is back on Auto",
+         how, name);
+}
+
 static void lane_off(void)
 {
    set_headset(false);
@@ -283,6 +382,8 @@ static void lane_off(void)
    open_game_screens_list();
    CHECK(row(MENU_ENUM_LABEL_VIDEO_SCREEN_LAYOUT_STR) >= 0,
          "Screen Layout is not listed in Game Screens");
+   check_display_over_values("Headset Output off");
+   check_inset_rows("Headset Output off");
 }
 
 static void lane_on(void)
@@ -300,6 +401,8 @@ static void lane_on(void)
    open_game_screens_list();
    CHECK(row(MENU_ENUM_LABEL_VIDEO_SCREEN_LAYOUT_STR) >= 0,
          "Screen Layout is not listed with Headset Output on");
+   check_display_over_values("Headset Output on");
+   check_inset_rows("Headset Output on");
 }
 
 /* Under a driver without a headset path the setting has no row to
@@ -2150,6 +2253,7 @@ int main(int argc, char *argv[])
    }
    lane_on_other_driver();
    lane_headset_rows();
+   lane_quick_menu_game_screens();
    lane_controller_layout();
    lane_headset_controls();
    lane_placement();

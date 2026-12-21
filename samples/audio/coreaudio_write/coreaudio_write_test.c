@@ -29,7 +29,7 @@ typedef struct { unsigned mNumberBuffers; AudioBuffer mBuffers[2]; } AudioBuffer
 typedef struct coreaudio
 {
    float *buffer;
-   size_t capacity, usable, read_ptr, write_ptr, period_pull, max_pull_frames;
+   size_t usable, read_ptr, write_ptr, period_pull, max_pull_frames;
    unsigned channels, output_rate;
    retro_atomic_size_t filled, consumed, underruns, max_pull_observed;
    retro_atomic_size_t oversized_pulls, format_errors;
@@ -51,19 +51,21 @@ typedef struct coreaudio
 #define kAudioUnitRenderAction_OutputIsSilence 1
 
 static retro_time_t simulated_usec;
-static unsigned waits, failures, cases;
+static unsigned waits, signals, starts, running_queries, failures, cases;
 static bool stopped, frozen, start_fails, pause_on_wait;
 static size_t played;
+static unsigned stop_on_wait;
 static float input[48000 * 6];
 static float output[48000 * 6];
-static int semaphore_signal(coreaudio_t *dev) { (void)dev; return 0; }
+static int semaphore_signal(coreaudio_t *dev) { (void)dev; signals++; return 0; }
 static int semaphore_timedwait(coreaudio_t *dev, mach_timespec_t ts);
 static OSStatus AudioOutputUnitStart(coreaudio_t *dev)
-{ (void)dev; return start_fails ? -1 : noErr; }
+{ (void)dev; starts++; return start_fails ? -1 : noErr; }
 static OSStatus AudioUnitGetProperty(coreaudio_t *dev, unsigned prop,
       unsigned scope, unsigned bus, UInt32 *running, UInt32 *size)
 {
    (void)dev; (void)prop; (void)scope; (void)bus; (void)size;
+   running_queries++;
    *running = !stopped;
    return noErr;
 }
@@ -96,7 +98,9 @@ static int semaphore_timedwait(coreaudio_t *dev, mach_timespec_t ts)
    }
    if (pause_on_wait)
       dev->is_paused = true;
-   if (frozen || !dev->unit_running)
+   if (stop_on_wait && waits == stop_on_wait)
+      stopped = true;
+   if (stopped || frozen || !dev->unit_running)
       simulated_usec += (retro_time_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
    else
    {
@@ -109,16 +113,15 @@ static int semaphore_timedwait(coreaudio_t *dev, mach_timespec_t ts)
 static void init(coreaudio_t *dev, unsigned ms, unsigned channels)
 {
    memset(dev, 0, sizeof(*dev));
-   simulated_usec = 0; waits = 0; played = 0;
+   stop_on_wait = 0;
+   simulated_usec = 0; waits = 0; starts = 0; running_queries = 0; played = 0;
    stopped = frozen = start_fails = pause_on_wait = false;
-   dev->usable = ms * 48 * channels;
-   dev->capacity = 1;
-   while (dev->capacity < dev->usable)
-      dev->capacity <<= 1;
-   dev->buffer = (float*)calloc(dev->capacity, sizeof(float));
+   dev->usable = (size_t)coreaudio_latency_frames(ms, 48000) * channels;
+   dev->buffer = (float*)malloc(dev->usable * sizeof(float));
    if (!dev->buffer) exit(2);
+   memset(dev->buffer, 0x5a, dev->usable * sizeof(float));
    dev->channels = channels;
-   dev->period_pull = ms * 48 / 4;
+   dev->period_pull = dev->usable / channels / 4;
    dev->max_pull_frames = dev->period_pull;
    dev->want_running = true;
    dev->dev = dev->sema = dev;
@@ -171,6 +174,11 @@ static void short_buffer(unsigned channels, bool underrun)
    list.mBuffers[0].mData = data;
    list.mBuffers[0].mDataByteSize = bytes;
    coreaudio_audio_write_cb(&dev, &flags, NULL, 0, 2, &list);
+   CHECK(coreaudio_frames_consumed_fallback(&dev) == 2,
+         "device time advances by the requested period even with short output");
+   CHECK((unsigned)retro_atomic_load_acquire_int(&dev.worst_short) ==
+         (underrun ? 1u << 16 : 0u),
+         "underrun shortfall counts only frames that fit the output buffer");
    CHECK(dev.read_ptr == (underrun ? 0 : channels),
          "undersized output consumes whole frames only");
    CHECK(underrun || !memcmp(data, input, channels * sizeof(float)),
@@ -200,6 +208,7 @@ static void worst_short(unsigned channels)
    AudioUnitRenderActionFlags flags;
    unsigned i, w;
    init(&dev, 8, channels);
+   retro_atomic_store_release_int(&dev.waiters, 1);
    list.mNumberBuffers = 1;
    list.mBuffers[0].mData = data;
    for (i = 0; i < sizeof(queue) / sizeof(queue[0]); i++)
@@ -208,7 +217,9 @@ static void worst_short(unsigned channels)
          rb_write(&dev, input, queue[i] * channels);
       flags = 0;
       list.mBuffers[0].mDataByteSize = 8 * channels * sizeof(float);
+      signals = 0;
       coreaudio_audio_write_cb(&dev, &flags, NULL, 0, 8, &list);
+      CHECK(signals == (queue[i] != 0), "wake the writer when the pull frees space");
    }
    w = (unsigned)retro_atomic_load_acquire_int(&dev.worst_short);
    /* The fourth callback found nothing: eight frames short, none there. */
@@ -231,6 +242,122 @@ static void partial_byte_request(unsigned channels)
    free(dev.buffer);
 }
 
+static void startup_with_short_ring(unsigned channels)
+{
+   coreaudio_t dev;
+   init(&dev, 8, channels);
+   dev.period_pull = dev.usable / channels + 1;
+   rb_write(&dev, input, dev.usable - channels);
+   coreaudio_run(&dev, false);
+   CHECK(!dev.unit_running, "a short ring still primes until full");
+   rb_write(&dev, input, channels);
+   coreaudio_run(&dev, false);
+   CHECK(dev.unit_running, "a full ring starts even below one period");
+   free(dev.buffer);
+}
+
+static void unpublished_lend(unsigned channels)
+{
+   coreaudio_t dev;
+   void *span = NULL;
+   size_t i;
+   size_t bytes = channels * sizeof(float);
+   init(&dev, 8, channels);
+   CHECK(coreaudio_write_begin(&dev, bytes, &span) == bytes && span,
+         "an empty playback ring lends the first frame");
+   if (span)
+   {
+      memcpy(span, input, bytes);
+      render(&dev);
+      for (i = 0; i < played; i++)
+         if (output[i] != 0.0f)
+            break;
+      CHECK(i == played && !dev.read_ptr, "an unpublished frame renders as silence");
+      coreaudio_write_end(&dev, bytes);
+      render(&dev);
+      CHECK(!memcmp(output + dev.period_pull * channels, input, bytes),
+            "the first frame becomes audible after publication");
+   }
+   free(dev.buffer);
+}
+
+/* A lend may end at the physical boundary even when the FIFO has room
+ * beyond it. Abandon or partially commit it before taking the next span. */
+static void lend_at_wrap(unsigned channels)
+{
+   coreaudio_t dev;
+   void *span = NULL;
+   size_t frame_bytes = channels * sizeof(float);
+   size_t start;
+   size_t bytes;
+   init(&dev, 8, channels);
+   bytes = coreaudio_write_begin(&dev, frame_bytes - 1, &span);
+   CHECK(!bytes && !span, "a subframe lend returns no span");
+   bytes = coreaudio_write_begin(&dev, 2 * frame_bytes - 1, &span);
+   CHECK(bytes == frame_bytes && span == dev.buffer,
+         "a request-limited lend rounds down to a whole frame");
+   CHECK(coreaudio_write_end(&dev, frame_bytes - 1) == 0 &&
+         !dev.write_ptr && !retro_atomic_load_acquire_size(&dev.filled) &&
+         !dev.unit_running, "a subframe commit releases the lend without publishing");
+   start = dev.usable - 2 * channels;
+   dev.read_ptr = dev.write_ptr = start;
+   bytes = coreaudio_write_begin(&dev, 4 * frame_bytes, &span);
+   CHECK(bytes == 2 * frame_bytes && span == dev.buffer + start,
+         "lend stops at the last two frames");
+   if (bytes != 2 * frame_bytes || !span)
+      goto done;
+   memcpy(span, input, bytes);
+   coreaudio_write_end(&dev, 0);
+   CHECK(dev.write_ptr == start && !retro_atomic_load_acquire_size(&dev.filled),
+         "abandoning a wrap-boundary lend leaves both frames free");
+
+   bytes = coreaudio_write_begin(&dev, 4 * frame_bytes, &span);
+   if (bytes != 2 * frame_bytes || !span)
+   {
+      CHECK(false, "abandoned span can be borrowed again");
+      goto done;
+   }
+   memcpy(span, input, bytes);
+   coreaudio_write_end(&dev, frame_bytes);
+   bytes = coreaudio_write_begin(&dev, 3 * frame_bytes, &span);
+   CHECK(bytes == frame_bytes && span == dev.buffer + start + channels,
+         "partial commit leaves the final frame available to lend");
+   if (bytes != frame_bytes || !span)
+      goto done;
+   memcpy(span, input + channels, bytes);
+   coreaudio_write_end(&dev, bytes);
+
+   bytes = coreaudio_write_begin(&dev, 2 * frame_bytes, &span);
+   CHECK(bytes == 2 * frame_bytes && span == dev.buffer,
+         "next lend starts at the beginning of the ring");
+   if (bytes != 2 * frame_bytes || !span)
+      goto done;
+   memcpy(span, input + 2 * channels, bytes);
+   coreaudio_write_end(&dev, bytes);
+   dev.period_pull = 4;
+   render(&dev);
+   CHECK(!memcmp(output, input, 4 * frame_bytes) &&
+         !retro_atomic_load_acquire_size(&dev.filled),
+         "one pull drains the four committed frames in order");
+done:
+   free(dev.buffer);
+}
+
+static void partial_write(unsigned channels)
+{
+   coreaudio_t dev;
+   size_t frame_bytes = channels * sizeof(float);
+   init(&dev, 8, channels);
+   CHECK(coreaudio_write(&dev, input, frame_bytes - 1) == 0,
+         "a fragment alone queues nothing");
+   CHECK(!dev.unit_running && !waits, "a fragment cannot force startup or a wait");
+   CHECK(coreaudio_write(&dev, input, frame_bytes + sizeof(float)) == (ssize_t)frame_bytes,
+         "write reports only its complete frame");
+   CHECK(!dev.unit_running && !waits && dev.write_ptr == channels,
+         "a trailing fragment preserves the normal startup threshold");
+   free(dev.buffer);
+}
+
 static void fragment_buffer(unsigned channels)
 {
    coreaudio_t dev;
@@ -245,7 +372,10 @@ static void fragment_buffer(unsigned channels)
    list.mNumberBuffers = 1;
    list.mBuffers[0].mData = data;
    list.mBuffers[0].mDataByteSize = bytes;
+   signals = 0;
+   retro_atomic_store_release_int(&dev.waiters, 1);
    coreaudio_audio_write_cb(&dev, &flags, NULL, 0, 1, &list);
+   CHECK(!signals, "fragment-only output cannot wake a writer for space");
    CHECK(dev.read_ptr == 0, "fragment-only output preserves the complete frame");
    for (i = 0; i < bytes; i++)
       if (((unsigned char*)data)[i])
@@ -293,7 +423,7 @@ static void lend(unsigned ms, unsigned channels, unsigned frames)
       done += (size_t)coreaudio_write_end(&dev, got);
       lent++;
    }
-   CHECK(lent > fallbacks, "the lend carries the stream, write() only the straddles");
+   CHECK(lent && !fallbacks, "every writable frame can be lent across repeated wraps");
    sprintf(label, "%u ms / %u channels / %u frames: all of it lent", ms, channels, frames);
    CHECK(done == total, label);
    CHECK(aligned, "every lent span is whole frames within what was asked");
@@ -308,6 +438,25 @@ static void lend(unsigned ms, unsigned channels, unsigned frames)
    free(dev.buffer);
 }
 
+static void resume_full_lend(void)
+{
+   coreaudio_t dev;
+   void *span;
+   size_t bytes;
+   init(&dev, 8, 2);
+   bytes = dev.channels * sizeof(float);
+   rb_write(&dev, input, dev.usable);
+   /* State immediately after resuming playback with the FIFO still full. */
+   CHECK(!coreaudio_write_begin(&dev, bytes, &span) && !span,
+         "full ring grants no lend");
+   CHECK(dev.unit_running && starts == 1, "full ring resumes on a lend without a commit");
+   if (dev.unit_running)
+      render(&dev);
+   CHECK(coreaudio_write_begin(&dev, bytes, &span) == bytes,
+         "first pull makes a whole frame available to lend");
+   free(dev.buffer);
+}
+
 int main(int argc, char **argv)
 {
    coreaudio_t dev;
@@ -317,6 +466,8 @@ int main(int argc, char **argv)
    size_t result;
    for (i = 0; i < sizeof(input) / sizeof(input[0]); i++)
       input[i] = (float)(i + 1);
+   if (argc == 1)
+      resume_full_lend();
    if (argc > 1 && !strcmp(argv[1], "null-output"))
    {
       AudioBufferList list;
@@ -336,12 +487,23 @@ int main(int argc, char **argv)
       printf("%u checks, %u failures (null output)\n", cases, failures);
       return failures ? 1 : 0;
    }
+   CHECK(coreaudio_latency_frames(0, 48000) == 384, "zero latency uses the eight ms floor");
+   CHECK(coreaudio_latency_frames(7, 44100) == 352, "subminimum latency floors before rounding");
+   CHECK(coreaudio_latency_frames(8, 48000) == 384, "exact minimum latency");
+   CHECK(coreaudio_latency_frames(9, 44100) == 396, "above-minimum latency retains complete frames");
+   CHECK(coreaudio_latency_frames(60000, 192000) == 11520000, "wide latency-rate product");
+   for (j = 1; j <= 8; j++)
+      if (j == 1 || !(j % 2))
+         lend_at_wrap(j);
    for (j = 2; j <= 6; j += 4)
    {
       short_buffer(j, false);
       short_buffer(j, true);
       worst_short(j);
       partial_byte_request(j);
+      partial_write(j);
+      unpublished_lend(j);
+      startup_with_short_ring(j);
       fragment_buffer(j);
    }
    for (i = 0; i < 3; i++)
@@ -352,6 +514,31 @@ int main(int argc, char **argv)
       for (j = 2; j <= 6; j += 4)
          for (k = 0; k < 4; k++)
             lend(latencies[i], j, frames[k]);
+
+   init(&dev, 8, 2);
+   dev.period_pull = 16;
+   rb_write(&dev, input, dev.usable);
+   result = coreaudio_wait_writable(&dev, dev.usable * sizeof(float));
+   CHECK(result == dev.usable * sizeof(float) && waits == 24,
+         "small pulls keep a large writable wait progressing");
+   CHECK(running_queries == 1, "draining FIFO needs only the initial running check");
+   free(dev.buffer);
+
+   init(&dev, 8, 2);
+   dev.period_pull = 16;
+   result = (size_t)coreaudio_write(&dev, input, 2 * dev.usable * sizeof(float));
+   CHECK(result == 2 * dev.usable * sizeof(float) && waits == 24 && running_queries == 1,
+         "a progressing blocking write needs only one running check");
+   free(dev.buffer);
+
+   init(&dev, 8, 2);
+   dev.period_pull = 16;
+   stop_on_wait = 3;
+   result = (size_t)coreaudio_write(&dev, input, 2 * dev.usable * sizeof(float));
+   CHECK(result == (dev.usable + 2 * dev.period_pull * dev.channels) * sizeof(float)
+         && waits == 3 && running_queries == 2,
+         "a mid-write stop returns the accepted prefix after the first stalled wait");
+   free(dev.buffer);
 
    init(&dev, 8, 2);
    frozen = true;
@@ -368,6 +555,7 @@ int main(int argc, char **argv)
    result = (size_t)coreaudio_write(&dev, input, 800 * 2 * sizeof(float));
    CHECK(result == dev.usable * sizeof(float) && simulated_usec <= 900000,
          "failed unit start cannot hang writer");
+   CHECK(starts == waits + 1, "failed starts are retried once per wait");
    free(dev.buffer);
 
    init(&dev, 8, 2);

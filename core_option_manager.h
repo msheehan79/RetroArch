@@ -37,15 +37,10 @@ struct core_option
    char *info;
    char *info_categorized;
    char *key;
-   char *category_key;
    struct string_list *vals;
-   struct string_list *val_labels;
    /* val_hashes[i]: hash of vals->elems[i].data; points
-    * into the manager's val_hashes pool */
+    * into the storage following the option array */
    uint32_t *val_hashes;
-   /* opt_idx: option index, used for internal
-    * bookkeeping */
-   size_t opt_idx;
    /* default_index, index: correspond to
     * option *value* indices */
    size_t default_index;
@@ -53,6 +48,13 @@ struct core_option
    uint32_t key_hash;
    bool visible;
 };
+
+/* The caller has checked index against vals->size. */
+static INLINE const char *core_option_value_label(const struct core_option *option,
+      size_t index)
+{
+   return option->vals->elems[index].attr.str;
+}
 
 struct core_category
 {
@@ -74,12 +76,11 @@ struct core_option_manager
    struct core_category *cats;
    struct core_option *opts;
    nested_list_t *option_map;
-   /* Value hashes of every option, one allocation */
-   uint32_t *val_hashes;
    /* Past CORE_OPTION_SCAN_MAX options, each option's index plus one at
     * its key hash, probed on; 0 is empty. key_mask + 1 slots, at least
-    * twice the options */
-   uint32_t *key_slots;
+    * twice the options. Slots hold uint16_t up to UINT16_MAX options,
+    * uint32_t beyond that. */
+   void *key_slots;
    size_t key_mask;
 
    size_t cats_size;

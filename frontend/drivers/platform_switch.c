@@ -344,16 +344,13 @@ bool switch_ctx_get_metrics(void *data,
 void libnx_log_boot_clocks(void)
 {
 #ifdef __SWITCH2__
-   RARCH_LOG_OUTPUT(FILE_PATH_LOG_INFO
-         " Clocks at boot: CPU %u Hz, GPU %u Hz, memory %u Hz\n",
+   RARCH_LOG_OUTPUT("Clocks at boot: CPU %u Hz, GPU %u Hz, memory %u Hz\n",
          switch2_boot_cpu_hz, switch2_boot_gpu_hz, switch2_boot_emc_hz);
-   RARCH_LOG_OUTPUT(FILE_PATH_LOG_INFO
-         " CPU clock %s: %u - %u Hz (%d entries)\n",
+   RARCH_LOG_OUTPUT("CPU clock %s: %u - %u Hz (%d entries)\n",
          switch2_cpu_is_range ? "range" : "discrete",
          switch2_cpu_min_hz, switch2_cpu_max_hz, (int)switch2_cpu_rate_count);
    if (switch2_applied_cpu_hz)
-      RARCH_LOG_OUTPUT(FILE_PATH_LOG_INFO
-            " CPU clock requested: %u Hz\n", switch2_applied_cpu_hz);
+      RARCH_LOG_OUTPUT("CPU clock requested: %u Hz\n", switch2_applied_cpu_hz);
 #endif
 }
 
@@ -1036,6 +1033,29 @@ void frontend_switch_process_args(int *argc, char *argv[])
 #endif
 }
 
+static const char *frontend_switch_core_name(bool salamander)
+{
+#ifdef HAVE_DYNAMIC
+#ifdef __SWITCH2__
+   return salamander ? NULL : "nro";
+#else
+   return salamander ? NULL : "so";
+#endif
+#else
+   if (salamander)
+#ifdef __SWITCH2__
+      return "retroarch_switch2.nro";
+#else
+      return "retroarch_switch.nro";
+#endif
+#ifdef HAVE_LIBNX
+   return "nro";
+#else
+   return NULL;
+#endif
+#endif
+}
+
 frontend_ctx_driver_t frontend_ctx_switch =
 {
    frontend_switch_get_env,
@@ -1072,5 +1092,8 @@ frontend_ctx_driver_t frontend_ctx_switch =
    NULL,                               /* set_gamemode */
    NULL, /* get_display_type */
    "switch",                           /* ident */
-   NULL                                /* get_video_driver */
+   NULL,                                /* get_video_driver */
+   NULL, /* root_in_drive_list */
+   NULL, /* set_power_plan */
+   frontend_switch_core_name
 };

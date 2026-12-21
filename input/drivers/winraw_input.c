@@ -34,6 +34,7 @@ extern "C" {
 #include <compat/strl.h>
 #include <string/stdstring.h>
 #include <retro_atomic.h>
+#include "../common/win_raw_device_list.h"
 #include "winraw_mouse_pending.h"
 #include "winraw_mouse_buttons.h"
 
@@ -104,8 +105,7 @@ typedef struct
     * written by winraw_poll() alone */
    input_video_window_t window;
    /* Produced by the wndproc, drained once per frame by winraw_poll().
-    * The snapshot in winraw_input_t::mice is single-threaded; only the
-    * g_mice originals are ever accessed concurrently.
+    * Only the poll writes the frontend's borrowed pointer frames.
     * dlt: the motion since the last poll, x and y as one
     * VIDEO_POS_PACK word, so a report's two halves are added and taken
     * together. whl: WRAW_WHL_* bits. */
@@ -122,8 +122,6 @@ typedef struct
    retro_atomic_int_t abs_pos;
    retro_atomic_int_t device;
    retro_atomic_int_t buttons;
-   /* The poll's frame snapshot; never written by the callback. */
-   uint8_t flags;
 } winraw_mouse_t;
 
 /* winraw_mouse_t::whl */
@@ -218,7 +216,6 @@ typedef struct
    RECT active_rect; /* Needed for checking for a windows size change */
    RECT prev_rect;   /* Needed for checking for a windows size change */
    int rect_delay;   /* Needed to delay resize of window */
-   winraw_mouse_t *mice;
    unsigned mouse_cnt;
    uint8_t kb_keys[SC_LAST];
    uint8_t flags;
@@ -252,7 +249,9 @@ typedef struct
     * state above. */
    HANDLE   kbs[WINRAW_KB_RAW_MAX];
    unsigned kb_cnt;
-   /* each one's own keys, beside the one key state they all feed */
+   /* kb_row maps the current handle order to stable key state rows.
+    * Unassigned rows are empty, ready for a new keyboard. */
+   uint8_t  kb_row[WINRAW_KB_RAW_MAX];
    uint8_t  kb_down[WINRAW_KB_RAW_MAX][WINRAW_KB_BYTES];
    /* The keyboards as they are listed and numbered for the menu: the
     * raw input keyboards that are one device on the desk are one
@@ -631,15 +630,6 @@ typedef struct
    bool remote;
 } winraw_mouse_name_entry_t;
 
-/* a listed keyboard, as the names task is asked about it */
-typedef struct
-{
-   HANDLE hnd;
-   char fallback[80];
-   uint16_t vid;
-   uint16_t pid;
-} winraw_kb_name_req_t;
-
 typedef struct
 {
    winraw_mouse_name_entry_t *entries;
@@ -649,14 +639,9 @@ typedef struct
 
 static void winraw_mouse_names_free(retro_task_t *task)
 {
-   winraw_mouse_names_handle_t *h = NULL;
    if (!task)
       return;
-   if ((h = (winraw_mouse_names_handle_t*)task->state))
-   {
-      free(h->entries);
-      free(h);
-   }
+   free(task->state);
    task->state = NULL;
 }
 
@@ -758,65 +743,32 @@ static void winraw_mouse_names_cb(retro_task_t *task,
    }
 }
 
-/* The names of mice (from @mice) or, with @mice NULL, of keyboards
- * (from @kbs), looked up off the main thread and set on it. */
-static void winraw_push_names_task(
-      winraw_mouse_t *mice, const winraw_dev_ident_t *mouse_ids,
-      const bool *mouse_unlisted,
-      const winraw_kb_name_req_t *kbs, unsigned mouse_cnt)
+/* The worker outlives enumeration. Fill its entries in place, in the
+ * same allocation as the task state. */
+static winraw_mouse_names_handle_t *winraw_names_alloc(unsigned count,
+      bool keyboards)
 {
-   unsigned i;
-   retro_task_t *task             = NULL;
-   winraw_mouse_names_handle_t *h = NULL;
+   winraw_mouse_names_handle_t *h;
 
-   if (!mouse_cnt)
-   {
-      /* none is a list too: what was listed goes */
-      if (!mice)
-         input_config_clear_keyboard_display_names();
-      else
-         input_config_clear_mouse_info();
-      return;
-   }
+   if (!count || count > ((size_t)-1 - sizeof(*h)) / sizeof(*h->entries))
+      return NULL;
+   if (!(h = (winraw_mouse_names_handle_t*)calloc(1,
+               sizeof(*h) + count * sizeof(*h->entries))))
+      return NULL;
+   h->entries   = (winraw_mouse_name_entry_t*)(h + 1);
+   h->count     = count;
+   h->keyboards = keyboards;
+   return h;
+}
 
-   if (!(h = (winraw_mouse_names_handle_t*)calloc(1, sizeof(*h))))
-      return;
-   if (!(h->entries = (winraw_mouse_name_entry_t*)calloc(
-         mouse_cnt, sizeof(*h->entries))))
-   {
-      free(h);
-      return;
-   }
-   h->count     = mouse_cnt;
-   h->keyboards = (mice == NULL);
-   for (i = 0; i < mouse_cnt; ++i)
-   {
-      if (mice)
-      {
-         /* what Windows says of it, for its name of last resort and
-          * for telling which mice are one mouse on the desk */
-         h->entries[i].hnd    = mice[i].hnd;
-         h->entries[i].vid    = mouse_ids[i].vid;
-         h->entries[i].pid    = mouse_ids[i].pid;
-         h->entries[i].remote = mouse_unlisted[i];
-         strlcpy(h->entries[i].device, mouse_ids[i].key,
-               sizeof(h->entries[i].device));
-         strlcpy(h->entries[i].fallback, mouse_ids[i].desc,
-               sizeof(h->entries[i].fallback));
-      }
-      else
-      {
-         h->entries[i].hnd = kbs[i].hnd;
-         h->entries[i].vid = kbs[i].vid;
-         h->entries[i].pid = kbs[i].pid;
-         strlcpy(h->entries[i].fallback, kbs[i].fallback,
-               sizeof(h->entries[i].fallback));
-      }
-   }
+static void winraw_push_names_task(winraw_mouse_names_handle_t *h)
+{
+   retro_task_t *task;
 
+   if (!h)
+      return;
    if (!(task = task_init()))
    {
-      free(h->entries);
       free(h);
       return;
    }
@@ -829,6 +781,49 @@ static void winraw_push_names_task(
    task->flags   |= RETRO_TASK_FLG_MUTE;
 
    task_queue_push(task);
+}
+
+/* The other kind of input (a mouse when listing keyboards, or vice
+ * versa) matters only if it shares a device with one being listed.
+ * Borrow that device's key, since the next query reuses @key. */
+static const char *winraw_peer_key(const input_kbdev_t *devices,
+      unsigned count, const char *key)
+{
+   unsigned i;
+   if (*key)
+      for (i = 0; i < count; i++)
+         if (input_kbdev_same_key(key, devices[i].key))
+            return devices[i].key;
+   return "";
+}
+
+/* Device queries finish before pins are formatted. The pin setters
+ * consume the list synchronously, and the names task owns its strings. */
+typedef union
+{
+   struct
+   {
+      char path[256], container[48], compat[256], desc[80], parents[256];
+   } query;
+   char pins[MAX_INPUT_DEVICES][64];
+} winraw_list_scratch_t;
+
+static void winraw_query_ident(HANDLE device, winraw_list_scratch_t *scratch,
+      winraw_dev_ident_t *id)
+{
+   WINRAW_DEVICE_STRINGS(device, scratch->query.path, scratch->query.container,
+         scratch->query.compat, scratch->query.desc, scratch->query.parents);
+   winraw_dev_ident(scratch->query.path, scratch->query.container,
+         scratch->query.compat, scratch->query.desc, scratch->query.parents, id);
+}
+
+/* Pin by USB IDs or, without those, by what Windows calls the device. */
+static void winraw_format_pin(char *pin, size_t len, const winraw_dev_ident_t *id)
+{
+   if (id->vid || id->pid)
+      snprintf(pin, len, "%04x:%04x", id->vid, id->pid);
+   else
+      strlcpy(pin, id->desc, len);
 }
 
 /* The mice, numbered as a port is given one (Mouse Index).
@@ -848,191 +843,143 @@ static void winraw_push_names_task(
  * - one that is part of a device with a USB boot keyboard on it and
  *   no boot mouse: a keyboard that can send pointer events. Where it
  *   is not known what a part is, it is taken for a mouse. */
-static bool winraw_init_devices(winraw_mouse_t **mice, unsigned *mouse_cnt)
+static bool winraw_init_devices(winraw_mouse_t **mice, unsigned *mouse_cnt,
+      const RAWINPUTDEVICELIST *devs, UINT dev_cnt)
 {
-   UINT i;
+   struct winraw_mouse_info
+   {
+      HANDLE hnd;
+      winraw_dev_ident_t id;
+   } local_info[8], *info = local_info;
+   input_kbdev_t local_parts[32], *parts = local_parts;
+   winraw_list_scratch_t scratch;
+   winraw_mouse_names_handle_t *names;
+   winraw_mouse_t *mice_r = NULL;
+   unsigned count = 0, total = 0, listed = 0, other;
+   UINT i, k;
    POINT crs_pos;
-   unsigned k, n;
-   winraw_dev_ident_t kb;
-   char path[256], container[48], compat[256], desc[80], parents[256];
-   winraw_dev_ident_t *ids  = NULL;
-   bool *unlisted           = NULL;
-   winraw_mouse_t *mice_r   = NULL;
-   unsigned mouse_cnt_r     = 0;
-   RAWINPUTDEVICELIST *devs = NULL;
-   UINT dev_cnt             = 0;
-   UINT r                   = GetRawInputDeviceList(
-         NULL, &dev_cnt, sizeof(RAWINPUTDEVICELIST));
+   uint32_t pos;
 
-   if (r == (UINT)-1)
-      goto error;
-
-   if (!(devs = (RAWINPUTDEVICELIST*)malloc(
-         dev_cnt * sizeof(RAWINPUTDEVICELIST))))
-      goto error;
-
-   if ((dev_cnt = GetRawInputDeviceList(devs,
-         &dev_cnt, sizeof(RAWINPUTDEVICELIST))) == (UINT)-1)
-      goto error;
-
-   for (i = 0; i < dev_cnt; ++i)
-      mouse_cnt_r += devs[i].dwType == RIM_TYPEMOUSE ? 1 : 0;
-
-   if (mouse_cnt_r)
-   {
-      if (!(mice_r = (winraw_mouse_t*)calloc(
-            1, mouse_cnt_r * sizeof(winraw_mouse_t))))
-         goto error;
-
-      if (!GetCursorPos(&crs_pos))
-         goto error;
-
-      {
-         uint32_t pos = VIDEO_POS_PACK(crs_pos.x, crs_pos.y);
-         for (i = 0; i < mouse_cnt_r; ++i)
-         {
-            mice_r[i].pos = pos;
-            retro_atomic_int_init(&mice_r[i].device, 0);
-            retro_atomic_int_init(&mice_r[i].buttons, 0);
-         }
-      }
-   }
-
-   *mouse_cnt = mouse_cnt_r;
-
-   /* count is already checked, so this is safe */
-   for (i = mouse_cnt_r = 0; i < dev_cnt; ++i)
-   {
-      if (devs[i].dwType == RIM_TYPEMOUSE)
-      {
-         mouse_cnt_r++;
-         mice_r[*mouse_cnt - mouse_cnt_r].hnd = devs[i].hDevice;
-      }
-   }
-
-   if (mouse_cnt_r)
-   {
-      if (     !(ids      = (winraw_dev_ident_t*)calloc(mouse_cnt_r, sizeof(*ids)))
-            || !(unlisted = (bool*)calloc(mouse_cnt_r, sizeof(*unlisted))))
-         goto error;
-
-      for (k = 0; k < mouse_cnt_r; k++)
-      {
-         WINRAW_DEVICE_STRINGS(mice_r[k].hnd, path, container, compat,
-               desc, parents);
-         winraw_dev_ident(path, container, compat, desc, parents, &ids[k]);
-         RARCH_DBG("[WinRaw] Raw mouse: \"%s\", device \"%s\", ids %04x:%04x,"
-               " boot mouse: %s, made by a program: %s, \"%s\".\n",
-               path, ids[k].key, ids[k].vid, ids[k].pid,
-               ids[k].boot_mouse > 0 ? "yes"
-               : ids[k].boot_mouse == 0 ? "no" : "not known",
-               ids[k].remote ? "yes" : "no", ids[k].desc);
-      }
-
-      /* which of them are mice on the desk
-       * (input_keyboard_devices.h): told of the mice, in the order
-       * they are in, and then of the keyboards */
-      {
-         unsigned total     = mouse_cnt_r;
-         input_kbdev_t *all = (input_kbdev_t*)calloc(
-               mouse_cnt_r + dev_cnt, sizeof(*all));
-         if (!all)
-            goto error;
-         for (k = 0; k < mouse_cnt_r; k++)
-         {
-            strlcpy(all[k].key, ids[k].key, sizeof(all[k].key));
-            all[k].pointer    = true;
-            all[k].remote     = ids[k].remote;
-            all[k].boot       = -1;
-            all[k].boot_mouse = ids[k].boot_mouse;
-         }
-         for (i = 0; i < dev_cnt; i++)
-         {
-            if (devs[i].dwType != RIM_TYPEKEYBOARD)
-               continue;
-            WINRAW_DEVICE_STRINGS(devs[i].hDevice, path, container, compat,
-                  desc, parents);
-            winraw_dev_ident(path, container, compat, desc, parents, &kb);
-            strlcpy(all[total].key, kb.key, sizeof(all[total].key));
-            all[total].keyboard   = true;
-            all[total].remote     = kb.remote;
-            all[total].boot       = kb.boot;
-            all[total].boot_mouse = -1;
-            total++;
-         }
-         input_kbdev_mice(all, total);
-         for (k = 0; k < mouse_cnt_r; k++)
-         {
-            unlisted[k] = !all[k].mouse;
-            if (unlisted[k] && !ids[k].remote)
-               RARCH_LOG("[WinRaw] Not counted among the mice: \"%s\""
-                     " (%04x:%04x), a keyboard that can send pointer"
-                     " events.\n", ids[k].desc, ids[k].vid, ids[k].pid);
-         }
-         free(all);
-      }
-
-      /* the mice first, each kind in the order it had */
-      for (n = 0, k = 0; k < mouse_cnt_r; k++)
-      {
-         unsigned j;
-         winraw_mouse_t     m;
-         winraw_dev_ident_t id;
-         if (unlisted[k])
-            continue;
-         m  = mice_r[k];
-         id = ids[k];
-         for (j = k; j > n; j--)
-         {
-            mice_r[j]   = mice_r[j - 1];
-            ids[j]      = ids[j - 1];
-            unlisted[j] = unlisted[j - 1];
-         }
-         mice_r[n]   = m;
-         ids[n]      = id;
-         unlisted[n] = false;
-         n++;
-      }
-   }
-
-   *mice      = mice_r;
-
-   /* what a port is pinned to each by, in the order they are in now:
-    * its USB ids, or with none what Windows calls it */
-   {
-      char (*pins)[64] = (char (*)[64])calloc(
-            mouse_cnt_r ? mouse_cnt_r : 1, sizeof(*pins));
-      if (pins)
-      {
-         unsigned k;
-         for (k = 0; k < mouse_cnt_r && ids; k++)
-         {
-            if (ids[k].vid || ids[k].pid)
-               snprintf(pins[k], sizeof(pins[k]), "%04x:%04x",
-                     ids[k].vid, ids[k].pid);
-            else
-               strlcpy(pins[k], ids[k].desc, sizeof(pins[k]));
-         }
-         input_mouse_pins_set_devices((const char (*)[64])pins, mouse_cnt_r);
-         free(pins);
-      }
-   }
-
-   winraw_push_names_task(mice_r, ids, unlisted, NULL, mouse_cnt_r);
-   free(ids);
-   free(unlisted);
-   free(devs);
-
-   return true;
-
-error:
-   free(ids);
-   free(unlisted);
-   free(devs);
-   free(mice_r);
    *mice      = NULL;
    *mouse_cnt = 0;
-   return false;
+   if (!devs)
+      return false;
+
+   for (i = 0; i < dev_cnt; i++)
+   {
+      if (devs[i].dwType == RIM_TYPEMOUSE)
+         count++;
+      else if (devs[i].dwType == RIM_TYPEKEYBOARD)
+         total++;
+   }
+   if (!count)
+   {
+      input_mouse_pins_set_devices(NULL, 0);
+      input_config_clear_mouse_info();
+      return true;
+   }
+   if (!GetCursorPos(&crs_pos))
+      return false;
+   pos = VIDEO_POS_PACK(crs_pos.x, crs_pos.y);
+
+   total += count;
+   if (count > ARRAY_SIZE(local_info))
+   {
+      if (!(info = (struct winraw_mouse_info*)calloc(count, sizeof(*info))))
+         return false;
+   }
+   if (total > ARRAY_SIZE(local_parts))
+   {
+      if (!(parts = (input_kbdev_t*)calloc(total, sizeof(*parts))))
+         goto done;
+   }
+   else
+      memset(parts, 0, total * sizeof(*parts));
+
+   if (!(mice_r = (winraw_mouse_t*)calloc(count, sizeof(*mice_r))))
+      goto done;
+
+   /* Windows lists the newest first. Collect mice oldest first, then
+    * the keyboards whose pointer interfaces may be among them. */
+   for (i = dev_cnt, k = 0; i > 0; i--)
+   {
+      if (devs[i - 1].dwType == RIM_TYPEMOUSE)
+      {
+         winraw_dev_ident_t *id = &info[k].id;
+         info[k].hnd = devs[i - 1].hDevice;
+         winraw_query_ident(info[k].hnd, &scratch, id);
+         RARCH_DBG("[WinRaw] Raw mouse: \"%s\", device \"%s\", ids %04x:%04x,"
+               " boot mouse: %s, made by a program: %s, \"%s\".\n",
+               scratch.query.path, id->key, id->vid, id->pid,
+               id->boot_mouse > 0 ? "yes"
+               : id->boot_mouse == 0 ? "no" : "not known",
+               id->remote ? "yes" : "no", id->desc);
+         parts[k].key        = id->key;
+         parts[k].pointer    = true;
+         parts[k].remote     = id->remote;
+         parts[k].boot       = -1;
+         parts[k].boot_mouse = id->boot_mouse;
+         k++;
+      }
+   }
+   for (i = 0; i < dev_cnt; i++)
+   {
+      winraw_dev_ident_t kb;
+      if (devs[i].dwType != RIM_TYPEKEYBOARD)
+         continue;
+      winraw_query_ident(devs[i].hDevice, &scratch, &kb);
+      parts[k].key        = winraw_peer_key(parts, count, kb.key);
+      parts[k].keyboard   = true;
+      parts[k].remote     = kb.remote;
+      parts[k].boot       = kb.boot;
+      parts[k].boot_mouse = -1;
+      k++;
+   }
+
+   /* Write each device once, preserving order within both groups.
+    * Only the first MAX_INPUT_DEVICES have pins. */
+   other = input_kbdev_mice(parts, total);
+   names = winraw_names_alloc(count, false);
+   for (k = 0; k < count; k++)
+   {
+      const winraw_dev_ident_t *id = &info[k].id;
+      unsigned idx = parts[k].mouse ? listed++ : other++;
+      winraw_mouse_t *mouse = &mice_r[idx];
+
+      if (!parts[k].mouse && !id->remote)
+         RARCH_LOG("[WinRaw] Not counted among the mice: \"%s\""
+               " (%04x:%04x), a keyboard that can send pointer"
+               " events.\n", id->desc, id->vid, id->pid);
+
+      mouse->hnd = info[k].hnd;
+      mouse->pos = pos;
+      retro_atomic_int_init(&mouse->device, 0);
+      retro_atomic_int_init(&mouse->buttons, 0);
+      if (idx < ARRAY_SIZE(scratch.pins))
+         winraw_format_pin(scratch.pins[idx], sizeof(scratch.pins[idx]), id);
+      if (names)
+      {
+         winraw_mouse_name_entry_t *entry = &names->entries[idx];
+         entry->hnd    = mouse->hnd;
+         entry->vid    = id->vid;
+         entry->pid    = id->pid;
+         entry->remote = !parts[k].mouse;
+         strlcpy(entry->device, id->key, sizeof(entry->device));
+         strlcpy(entry->fallback, id->desc, sizeof(entry->fallback));
+      }
+   }
+   *mice      = mice_r;
+   *mouse_cnt = count;
+   input_mouse_pins_set_devices((const char (*)[64])scratch.pins,
+         count < ARRAY_SIZE(scratch.pins) ? count : ARRAY_SIZE(scratch.pins));
+   winraw_push_names_task(names);
+
+done:
+   if (info != local_info)
+      free(info);
+   if (parts != local_parts)
+      free(parts);
+   return mice_r != NULL;
 }
 
 /* scancode in the low 16 bits, down in bit 16, modifiers above */
@@ -1082,43 +1029,32 @@ static retro_atomic_int_t winraw_devices_changed;
  * not. The listed keyboards' names are asked for here and reach the
  * menu's Information > Input Information when the task is done; a
  * device that gives no name goes by what Windows calls it. */
-static void winraw_keyboards_list(winraw_input_t *wr)
+static void winraw_keyboards_list(winraw_input_t *wr,
+      const RAWINPUTDEVICELIST *devs, UINT dev_cnt)
 {
    UINT i;
-   unsigned k, o, g, bit;
+   unsigned k, o, g, bit, next_row = 0;
    unsigned n               = 0, total = 0;
-   RAWINPUTDEVICELIST *devs = NULL;
-   UINT dev_cnt             = 0;
    /* the list as it was, for what carries over and what does not */
    unsigned old_cnt         = wr->kb_cnt;
    HANDLE   old_kbs[WINRAW_KB_RAW_MAX];
-   uint8_t  old_down[WINRAW_KB_RAW_MAX][WINRAW_KB_BYTES];
+   uint8_t  rows[WINRAW_KB_RAW_MAX];
+   bool     used[WINRAW_KB_RAW_MAX] = {false};
    winraw_dev_ident_t ident[WINRAW_KB_RAW_MAX];
    input_kbdev_t devices[WINRAW_KB_RAW_MAX * 2];
-   char     pins[WINRAW_KEYBOARDS_MAX][64];
-   winraw_kb_name_req_t req[WINRAW_KEYBOARDS_MAX];
-   char path[256], container[48], compat[256], desc[80], parents[256];
+   winraw_mouse_names_handle_t *names = NULL;
+   bool named[WINRAW_KEYBOARDS_MAX] = {false};
+   winraw_list_scratch_t scratch;
 
-   memset(pins, 0, sizeof(pins));
-
-   memcpy(old_kbs,  wr->kbs,     sizeof(old_kbs));
-   memcpy(old_down, wr->kb_down, sizeof(old_down));
-   memset(wr->kb_down, 0, sizeof(wr->kb_down));
+   memcpy(old_kbs, wr->kbs, old_cnt * sizeof(*old_kbs));
+   memset(rows, WINRAW_KB_NONE, sizeof(rows));
    memset(wr->kg_down, 0, sizeof(wr->kg_down));
    memset(wr->kb_grp, WINRAW_KB_NONE, sizeof(wr->kb_grp));
-   memset(req, 0, sizeof(req));
 
    wr->kb_cnt = 0;
    wr->kg_cnt = 0;
 
-   if (GetRawInputDeviceList(NULL, &dev_cnt,
-            sizeof(RAWINPUTDEVICELIST)) == (UINT)-1 || !dev_cnt)
-      goto done;
-   if (!(devs = (RAWINPUTDEVICELIST*)malloc(
-         dev_cnt * sizeof(RAWINPUTDEVICELIST))))
-      goto done;
-   if ((dev_cnt = GetRawInputDeviceList(devs,
-         &dev_cnt, sizeof(RAWINPUTDEVICELIST))) == (UINT)-1)
+   if (!dev_cnt)
       goto done;
 
    for (i = 0; i < dev_cnt; i++)
@@ -1137,16 +1073,14 @@ static void winraw_keyboards_list(winraw_input_t *wr)
     * order they are kept in, then the mice. */
    for (k = 0; k < wr->kb_cnt; k++)
    {
-      WINRAW_DEVICE_STRINGS(wr->kbs[k], path, container, compat,
-            desc, parents);
-      winraw_dev_ident(path, container, compat, desc, parents, &ident[k]);
+      winraw_query_ident(wr->kbs[k], &scratch, &ident[k]);
       RARCH_DBG("[WinRaw] Raw keyboard: \"%s\", device \"%s\", ids %04x:%04x,"
             " boot keyboard: %s, \"%s\".\n",
-            path, ident[k].key, ident[k].vid, ident[k].pid,
+            scratch.query.path, ident[k].key, ident[k].vid, ident[k].pid,
             ident[k].boot > 0 ? "yes" : ident[k].boot == 0 ? "no" : "not known",
             ident[k].desc);
       memset(&devices[k], 0, sizeof(devices[k]));
-      strlcpy(devices[k].key, ident[k].key, sizeof(devices[k].key));
+      devices[k].key        = ident[k].key;
       devices[k].keyboard   = true;
       devices[k].remote     = ident[k].remote;
       devices[k].boot       = ident[k].boot;
@@ -1158,11 +1092,9 @@ static void winraw_keyboards_list(winraw_input_t *wr)
       winraw_dev_ident_t m;
       if (devs[i].dwType != RIM_TYPEMOUSE)
          continue;
-      WINRAW_DEVICE_STRINGS(devs[i].hDevice, path, container, compat,
-            desc, parents);
-      winraw_dev_ident(path, container, compat, desc, parents, &m);
+      winraw_query_ident(devs[i].hDevice, &scratch, &m);
       memset(&devices[n], 0, sizeof(devices[n]));
-      strlcpy(devices[n].key, m.key, sizeof(devices[n].key));
+      devices[n].key        = winraw_peer_key(devices, wr->kb_cnt, m.key);
       devices[n].pointer    = true;
       devices[n].remote     = m.remote;
       devices[n].boot       = -1;
@@ -1171,6 +1103,7 @@ static void winraw_keyboards_list(winraw_input_t *wr)
    }
 
    wr->kg_cnt = input_kbdev_group(devices, n, WINRAW_KEYBOARDS_MAX);
+   names = winraw_names_alloc(wr->kg_cnt, true);
 
    for (k = 0; k < wr->kb_cnt; k++)
    {
@@ -1197,63 +1130,53 @@ static void winraw_keyboards_list(winraw_input_t *wr)
          continue;
       }
       /* a listed keyboard's name is asked of the oldest of its parts */
-      if (g < WINRAW_KEYBOARDS_MAX && !req[g].hnd)
+      if (g < wr->kg_cnt && !named[g])
       {
-         req[g].hnd = wr->kbs[k];
-         req[g].vid = ident[k].vid;
-         req[g].pid = ident[k].pid;
-         strlcpy(req[g].fallback, ident[k].desc, sizeof(req[g].fallback));
-         /* and what a port is pinned to it by: its USB ids, or with
-          * none what Windows calls it */
-         if (ident[k].vid || ident[k].pid)
-            snprintf(pins[g], sizeof(pins[g]), "%04x:%04x",
-                  ident[k].vid, ident[k].pid);
-         else
-            strlcpy(pins[g], ident[k].desc, sizeof(pins[g]));
+         named[g] = true;
+         if (names)
+         {
+            winraw_mouse_name_entry_t *entry = &names->entries[g];
+            entry->hnd = wr->kbs[k];
+            entry->vid = ident[k].vid;
+            entry->pid = ident[k].pid;
+            strlcpy(entry->fallback, ident[k].desc, sizeof(entry->fallback));
+         }
+         winraw_format_pin(scratch.pins[g], sizeof(scratch.pins[g]), &ident[k]);
       }
    }
 
 done:
-   free(devs);
    /* the ports' keyboards are looked up in the new list */
-   input_keyboard_pins_set_devices((const char (*)[64])pins, wr->kg_cnt);
+   input_keyboard_pins_set_devices((const char (*)[64])scratch.pins, wr->kg_cnt);
 
-   /* A raw input keyboard that is still there keeps its keys, and the
-    * listed keyboards' keys are made again from their parts'. One
-    * that has gone sent no key-up for what was held on it: each such
-    * key that no keyboard still here holds is let go, in the one key
-    * state and for whoever follows key events - or it would stay
-    * down. */
-   for (o = 0; o < old_cnt; o++)
-   {
-      for (k = 0; k < wr->kb_cnt; k++)
-         if (wr->kbs[k] == old_kbs[o])
-            break;
-      if (k < wr->kb_cnt)
-         memcpy(wr->kb_down[k], old_down[o], WINRAW_KB_BYTES);
-   }
+   /* Keep each surviving handle's keys in place, even if the device
+    * changed position or was assigned to a different group. */
    for (k = 0; k < wr->kb_cnt; k++)
    {
-      unsigned b;
-      if (wr->kb_grp[k] == WINRAW_KB_NONE)
-         continue;
-      for (b = 0; b < WINRAW_KB_BYTES; b++)
-         wr->kg_down[wr->kb_grp[k]][b] |= wr->kb_down[k][b];
+      for (o = 0; o < old_cnt; o++)
+         if (wr->kbs[k] == old_kbs[o] && !used[wr->kb_row[o]])
+         {
+            rows[k]       = wr->kb_row[o];
+            used[rows[k]] = true;
+            break;
+         }
    }
+
+   /* A keyboard that went away sent no key-up. Release only keys no
+    * remaining keyboard holds, before reusing the departed rows. */
    for (o = 0; o < old_cnt; o++)
    {
-      for (k = 0; k < wr->kb_cnt; k++)
-         if (wr->kbs[k] == old_kbs[o])
-            break;
-      if (k < wr->kb_cnt)
+      unsigned row = wr->kb_row[o];
+      if (used[row])
          continue;
       for (bit = 0; bit < WINRAW_KB_BITS; bit++)
       {
          unsigned mcode;
-         if (!(old_down[o][bit >> 3] & (1 << (bit & 7))))
+         if (!(wr->kb_down[row][bit >> 3] & (1 << (bit & 7))))
             continue;
          for (k = 0; k < wr->kb_cnt; k++)
-            if (wr->kb_down[k][bit >> 3] & (1 << (bit & 7)))
+            if (     rows[k] != WINRAW_KB_NONE
+                  && (wr->kb_down[rows[k]][bit >> 3] & (1 << (bit & 7))))
                break;
          if (k < wr->kb_cnt)
             continue;
@@ -1265,9 +1188,48 @@ done:
             wr->kev[wr->kev_n++] =
                WINRAW_KEV_PACK(mcode, 0, winraw_held_mods(wr));
       }
+      memset(wr->kb_down[row], 0, WINRAW_KB_BYTES);
    }
 
-   winraw_push_names_task(NULL, NULL, NULL, req, wr->kg_cnt);
+   for (k = 0; k < wr->kb_cnt; k++)
+   {
+      unsigned b;
+      if (rows[k] == WINRAW_KB_NONE)
+      {
+         /* At most WINRAW_KB_RAW_MAX handles, each claiming one row. */
+         while (used[next_row])
+            next_row++;
+         rows[k] = (uint8_t)next_row++;
+      }
+      wr->kb_row[k] = rows[k];
+      if (wr->kb_grp[k] == WINRAW_KB_NONE)
+         continue;
+      for (b = 0; b < WINRAW_KB_BYTES; b++)
+         wr->kg_down[wr->kb_grp[k]][b] |= wr->kb_down[rows[k]][b];
+   }
+
+   if (!wr->kg_cnt)
+      input_config_clear_keyboard_display_names();
+   else
+      winraw_push_names_task(names);
+}
+
+/* Startup lists mice and keyboards from the same snapshot. A hotplug
+ * refresh can request either list alone. Neither reader retains devs. */
+static bool winraw_list_devices(winraw_input_t *keyboards,
+      winraw_mouse_t **mice, unsigned *mouse_cnt)
+{
+   RAWINPUTDEVICELIST local_raw[32];
+   UINT count = 0;
+   RAWINPUTDEVICELIST *devs = win_raw_device_list_read(local_raw,
+         ARRAY_SIZE(local_raw), &count);
+   bool ok = !mice || winraw_init_devices(mice, mouse_cnt, devs, count);
+
+   if (ok && keyboards)
+      winraw_keyboards_list(keyboards, devs, count);
+   if (devs != local_raw)
+      free(devs);
+   return ok;
 }
 
 /* Whether a key is down on one keyboard's own state. */
@@ -1317,7 +1279,7 @@ static void winraw_keyboards_refresh(winraw_input_t *wr)
       return;
    wr->kb_refresh_tick = now ? now : 1;
 
-   winraw_keyboards_list(wr);
+   winraw_list_devices(wr, NULL, NULL);
    for (i = 0; i < wr->kb_cnt; i++)
       if (wr->kbs[i] == wr->kb_unknown)
          found = true;
@@ -1479,7 +1441,7 @@ static void winraw_update_mouse_state(winraw_input_t *wr,
 }
 
 extern void winraw_joypad_take_hid(HANDLE device, const BYTE *data,
-      DWORD report_size, DWORD count);
+      DWORD report_size, DWORD count, const RAWHID *following);
 
 /* The thread whose raw input queue the poll reads in bulk, and how
  * many windows on it are read that way: this driver's, and
@@ -1536,13 +1498,28 @@ static uint16_t winraw_held_mods(const winraw_input_t *wr)
    return mod;
 }
 
-/* Hands the held key events on. Called last in winraw_poll(), from a
- * copy, and touches the driver no more once the first is delivered:
- * what an event sets off is not this function's to know. */
-static void winraw_kev_deliver(winraw_input_t *wr)
+static INLINE void winraw_kev_send(uint32_t event)
+{
+   input_keyboard_event((event >> 16) & 1,
+         input_keymaps_translate_keysym_to_rk(event & 0xFFFF),
+         0, (uint16_t)(event >> 17), RETRO_DEVICE_KEYBOARD);
+}
+
+/* Keep the full queue buffer off the short delivery path. */
+static void winraw_kev_batch(const uint32_t *events, unsigned n)
 {
    uint32_t ev[WINRAW_KEV_SIZE];
    unsigned i;
+
+   memcpy(ev, events, n * sizeof(ev[0]));
+   for (i = 0; i < n; i++)
+      winraw_kev_send(ev[i]);
+}
+
+/* The first callback can reuse the queue or destroy the driver.
+ * Capture the entire batch before delivering any of it. */
+static void winraw_kev_deliver(winraw_input_t *wr)
+{
    unsigned n = wr->kev_n;
 
    if (!n)
@@ -1556,13 +1533,17 @@ static void winraw_kev_deliver(winraw_input_t *wr)
       return;
    }
 #endif
-   memcpy(ev, wr->kev, n * sizeof(ev[0]));
    wr->kev_n = 0;
-
-   for (i = 0; i < n; i++)
-      input_keyboard_event((ev[i] >> 16) & 1,
-            input_keymaps_translate_keysym_to_rk(ev[i] & 0xFFFF),
-            0, (uint16_t)(ev[i] >> 17), RETRO_DEVICE_KEYBOARD);
+   if (n <= 2)
+   {
+      uint32_t first  = wr->kev[0];
+      uint32_t second = n == 2 ? wr->kev[1] : 0;
+      winraw_kev_send(first);
+      if (n == 2)
+         winraw_kev_send(second);
+   }
+   else
+      winraw_kev_batch(wr->kev, n);
 }
 
 /* One keyboard or mouse report, however it was read. False for a
@@ -1626,27 +1607,29 @@ static bool winraw_take(winraw_input_t *wr, DWORD type, HANDLE device,
                   unsigned bit = winraw_kb_bit(mcode);
                   if (bit < WINRAW_KB_BITS)
                   {
-                     unsigned g = wr->kb_grp[i];
+                     unsigned g   = wr->kb_grp[i];
+                     uint8_t *own = wr->kb_down[wr->kb_row[i]];
+                     uint8_t mask = (uint8_t)(1 << (bit & 7));
                      if (down)
                      {
-                        wr->kb_down[i][bit >> 3] |=  (uint8_t)(1 << (bit & 7));
+                        own[bit >> 3] |= mask;
                         if (g != WINRAW_KB_NONE)
-                           wr->kg_down[g][bit >> 3] |= (uint8_t)(1 << (bit & 7));
+                           wr->kg_down[g][bit >> 3] |= mask;
                      }
                      else
                      {
                         unsigned k;
-                        wr->kb_down[i][bit >> 3] &= (uint8_t)~(1 << (bit & 7));
+                        own[bit >> 3] &= (uint8_t)~mask;
                         /* the listed keyboard this is part of lets go
                          * when no part of it holds the key */
                         if (g != WINRAW_KB_NONE)
                         {
                            for (k = 0; k < wr->kb_cnt; k++)
                               if (     wr->kb_grp[k] == g
-                                    && (wr->kb_down[k][bit >> 3] & (1 << (bit & 7))))
+                                    && (wr->kb_down[wr->kb_row[k]][bit >> 3] & mask))
                                  break;
                            if (k == wr->kb_cnt)
-                              wr->kg_down[g][bit >> 3] &= (uint8_t)~(1 << (bit & 7));
+                              wr->kg_down[g][bit >> 3] &= (uint8_t)~mask;
                         }
                         /* Let go on this keyboard and still held on
                          * another: for the one state every keyboard
@@ -1654,7 +1637,7 @@ static bool winraw_take(winraw_input_t *wr, DWORD type, HANDLE device,
                          * no key-up to tell of. (It used to go up
                          * with the first keyboard to let go.) */
                         for (k = 0; k < wr->kb_cnt; k++)
-                           if (wr->kb_down[k][bit >> 3] & (1 << (bit & 7)))
+                           if (wr->kb_down[wr->kb_row[k]][bit >> 3] & mask)
                               return true;
                      }
                   }
@@ -1733,16 +1716,25 @@ static void winraw_drain(winraw_input_t *wr)
       {
          RAWINPUT *ri  = (RAWINPUT*)p;
          BYTE *payload = (BYTE*)&ri->data + shift;
+         p += (ri->header.dwSize + align - 1) & ~(align - 1);
 
          if (ri->header.dwType == RIM_TYPEHID)
          {
-            /* a controller's, for winraw_joypad's window on this
-             * thread */
             RAWHID *hid = (RAWHID*)payload;
+            const RAWHID *following = NULL;
+            /* Lend only the next record in this read, and only for
+             * the same controller. Neither pointer survives the call. */
+            if (i + 1 < n)
+            {
+               const RAWINPUT *other = (const RAWINPUT*)p;
+               if (other->header.dwType == RIM_TYPEHID
+                     && other->header.hDevice == ri->header.hDevice)
+                  following = (const RAWHID*)((const BYTE*)&other->data + shift);
+            }
             if (wr)
                wr->drained_hid++;
             winraw_joypad_take_hid(ri->header.hDevice, hid->bRawData,
-                  hid->dwSizeHid, hid->dwCount);
+                  hid->dwSizeHid, hid->dwCount, following);
          }
          /* no keyboard and mouse driver: nothing is registered for
           * them, and there is nothing to take them */
@@ -1752,8 +1744,6 @@ static void winraw_drain(winraw_input_t *wr)
             winraw_take(wr, ri->header.dwType, ri->header.hDevice,
                   payload);
          }
-
-         p += (ri->header.dwSize + align - 1) & ~(align - 1);
       }
 
       /* It had room for as much again: the queue is empty, and the
@@ -1898,7 +1888,6 @@ static void winraw_mice_refresh(winraw_input_t *wr)
    unsigned i, j;
    bool found               = false;
    winraw_mouse_t *new_all  = NULL;
-   winraw_mouse_t *new_snap = NULL;
    unsigned new_cnt         = 0;
    DWORD now                = GetTickCount();
 
@@ -1907,14 +1896,8 @@ static void winraw_mice_refresh(winraw_input_t *wr)
       return;
    wr->mouse_refresh_tick   = now ? now : 1;
 
-   if (!winraw_init_devices(&new_all, &new_cnt))
+   if (!winraw_list_devices(NULL, &new_all, &new_cnt))
       return;
-   if (new_cnt && !(new_snap = (winraw_mouse_t*)
-            malloc(new_cnt * sizeof(winraw_mouse_t))))
-   {
-      free(new_all);
-      return;
-   }
 
    for (i = 0; i < new_cnt; i++)
    {
@@ -1929,13 +1912,9 @@ static void winraw_mice_refresh(winraw_input_t *wr)
       if (new_all[i].hnd == wr->mouse_unknown)
          found = true;
    }
-   if (new_cnt)
-      memcpy(new_snap, new_all, new_cnt * sizeof(winraw_mouse_t));
 
    free(g_mice);
-   free(wr->mice);
    g_mice        = new_all;
-   wr->mice      = new_snap;
    wr->mouse_cnt = new_cnt;
 
    if (!found)
@@ -1977,22 +1956,13 @@ static void *winraw_init(const char *joypad_driver)
    input_keymaps_init_keyboard_lut(rarch_key_map_winraw);
 
    /* The window is made by the first poll, on the thread that polls. */
-   if (!winraw_init_devices(&g_mice, &wr->mouse_cnt))
+   if (!winraw_list_devices(wr, &g_mice, &wr->mouse_cnt))
       goto error;
-   winraw_keyboards_list(wr);
-   if (wr->mouse_cnt)
-   {
-      if (!(wr->mice = (winraw_mouse_t*)
-         malloc(wr->mouse_cnt * sizeof(winraw_mouse_t))))
-         goto error;
-      memcpy(wr->mice, g_mice, wr->mouse_cnt * sizeof(winraw_mouse_t));
-   }
    return wr;
 
 error:
    free(g_mice);
    g_mice = NULL;
-   free(wr->mice);
    free(wr);
    return NULL;
 }
@@ -2020,36 +1990,128 @@ static void winraw_publish_pointers(winraw_input_t *wr)
                                         | INPUT_POINTERS_GUN_BUTTONS_BOUND;
    unsigned touches                     = 0;
    unsigned count                       = wr->mouse_cnt;
+   POINT crs_pos          = {0, 0};
+#ifdef HAVE_VIDEO_WINDOWS
+   POINT crs_client;
+#endif
+   input_video_window_t crs_window;
+   bool crs_pos_valid     = false;
+
+   crs_window.window      = 0;
+   crs_window.generation  = 0;
 
    if (count > MAX_USERS)
       count = MAX_USERS;
-   for (i = 0; i < count; i++)
+   for (i = 0; i < wr->mouse_cnt; ++i)
    {
-      const winraw_mouse_t *m = &wr->mice[i];
-      unsigned buttons        = 0;
-      unsigned read_as        = input_driver_pointer_read_as(i);
+      unsigned buttons = 0;
+      unsigned held, read_as;
+      int wheel;
+      /* Derive the position. This is the only writer of g_mice[i].pos.
+       *
+       * The three sources are mutually exclusive and the wndproc marks
+       * which one applies: a deferred cursor query wins, then an
+       * absolute report, then the delta accumulated over the frame.
+       * The cursor query happens at most once per frame however many
+       * reports asked for it or however many mice are attached. */
+      LONG dx;
+      LONG dy;
+      int dlt;
+      enum winraw_mouse_position_source source;
 
+      /* the frame's motion, both halves in one take */
+      dlt = retro_atomic_exchange_int(&g_mice[i].dlt, 0);
+      dx  = VIDEO_POS_X(dlt);
+      dy  = VIDEO_POS_Y(dlt);
+
+      source = winraw_mouse_take_position(&g_mice[i].pos_pending,
+            &g_mice[i].abs_pending);
+      if (source == WINRAW_MOUSE_CURSOR)
+      {
+         if (!crs_pos_valid)
+         {
+            HWND wnd = (HWND)video_driver_window_get();
+            crs_window.window     = 0;
+            crs_window.generation = 0;
+            if (!GetCursorPos(&crs_pos))
+               RARCH_DBG("[WinRaw] GetCursorPos failed with error %lu.\n", GetLastError());
+#ifdef HAVE_VIDEO_WINDOWS
+            /* over a screen's own window, in that window */
+            else if (input_config_get_video_windows_enable()
+                  && (crs_window.window = win32_video_window_under(crs_pos,
+                        &crs_window.generation, &crs_client)))
+            {
+               crs_pos       = crs_client;
+               crs_pos_valid = true;
+            }
+#endif
+            else if (!wnd || !ScreenToClient(wnd, &crs_pos))
+               RARCH_DBG("[WinRaw] ScreenToClient failed with error %lu.\n", GetLastError());
+            else
+               crs_pos_valid = true;
+         }
+         if (crs_pos_valid)
+         {
+            g_mice[i].pos    = VIDEO_POS_PACK(crs_pos.x, crs_pos.y);
+            g_mice[i].window = crs_window;
+         }
+      }
+      else if (source == WINRAW_MOUSE_ABSOLUTE)
+      {
+         /* the report's word is the position's */
+         g_mice[i].pos               = (uint32_t)retro_atomic_load_acquire_int(
+               &g_mice[i].abs_pos);
+         g_mice[i].window.window     = 0;
+         g_mice[i].window.generation = 0;
+      }
+      else if (dx || dy)
+      {
+         LONG nx = VIDEO_POS_X(g_mice[i].pos) + dx;
+         LONG ny = VIDEO_POS_Y(g_mice[i].pos) + dy;
+         /* Prevent travel outside active window */
+         if (nx < wr->active_rect.left)
+            nx = wr->active_rect.left;
+         else if (nx > wr->active_rect.right)
+            nx = wr->active_rect.right;
+
+         if (ny < wr->active_rect.top)
+            ny = wr->active_rect.top;
+         else if (ny > wr->active_rect.bottom)
+            ny = wr->active_rect.bottom;
+
+         g_mice[i].pos               = VIDEO_POS_PACK(nx, ny);
+         g_mice[i].window.window     = 0;
+         g_mice[i].window.generation = 0;
+      }
+
+      wheel = retro_atomic_exchange_int(&g_mice[i].whl, 0);
+      held  = winraw_mouse_buttons_snapshot(&g_mice[i].buttons, wr->kb_focus);
+      /* Drain every mouse, but only write frames the frontend lent us. */
+      if (i >= count)
+         continue;
+
+      read_as = input_driver_pointer_read_as(i);
       if (read_as)
          retro_atomic_store_relaxed_int(&g_mice[i].device, (int)read_as);
-      if (m->flags & WRAW_MOUSE_FLG_BTN_L)
+      if (held & WRAW_MOUSE_FLG_BTN_L)
          buttons |= INPUT_POINTER_LEFT;
-      if (m->flags & WRAW_MOUSE_FLG_BTN_R)
+      if (held & WRAW_MOUSE_FLG_BTN_R)
          buttons |= INPUT_POINTER_RIGHT;
-      if (m->flags & WRAW_MOUSE_FLG_BTN_M)
+      if (held & WRAW_MOUSE_FLG_BTN_M)
          buttons |= INPUT_POINTER_MIDDLE;
-      if (m->flags & WRAW_MOUSE_FLG_BTN_B4)
+      if (held & WRAW_MOUSE_FLG_BTN_B4)
          buttons |= INPUT_POINTER_BUTTON_4;
-      if (m->flags & WRAW_MOUSE_FLG_BTN_B5)
+      if (held & WRAW_MOUSE_FLG_BTN_B5)
          buttons |= INPUT_POINTER_BUTTON_5;
-      if (m->whl & WRAW_WHL_UP)
+      if (wheel & WRAW_WHL_UP)
          buttons |= INPUT_POINTER_WHEEL_UP;
-      if (m->whl & WRAW_WHL_DOWN)
+      if (wheel & WRAW_WHL_DOWN)
          buttons |= INPUT_POINTER_WHEEL_DOWN;
-      frame[i].pos     = m->pos;
-      frame[i].rel     = (uint32_t)m->dlt;
+      frame[i].pos     = g_mice[i].pos;
+      frame[i].rel     = (uint32_t)dlt;
       frame[i].buttons = (uint16_t)buttons;
 #ifdef HAVE_VIDEO_WINDOWS
-      windows[i]       = m->window;
+      windows[i]       = g_mice[i].window;
 #endif
    }
    /* The frontend reads the touches only beside a frame: with no raw
@@ -2114,18 +2176,9 @@ static void winraw_publish_pointers(winraw_input_t *wr)
 
 static void winraw_poll(void *data)
 {
-   unsigned i;
-   POINT crs_pos          = {0, 0};
-#ifdef HAVE_VIDEO_WINDOWS
-   POINT crs_client;
-#endif
-   input_video_window_t crs_window;
-   bool crs_pos_valid     = false;
    winraw_input_t *wr     = (winraw_input_t*)data;
    bool cursor_for_all;
 
-   crs_window.window      = 0;
-   crs_window.generation  = 0;
    wr->focus              = winraw_focus;
    wr->kb_focus           = false;
    /* The flag is the window's focus messages, and a video driver
@@ -2234,101 +2287,13 @@ static void winraw_poll(void *data)
 
    wr->last_focus = wr->focus;
 
-   for (i = 0; i < wr->mouse_cnt; ++i)
-   {
-      /* Derive the position. This is the only writer of g_mice[i].pos.
-       *
-       * The three sources are mutually exclusive and the wndproc marks
-       * which one applies: a deferred cursor query wins, then an
-       * absolute report, then the delta accumulated over the frame.
-       * The cursor query happens at most once per frame however many
-       * reports asked for it or however many mice are attached. */
-      LONG dx;
-      LONG dy;
-      int dlt;
-      enum winraw_mouse_position_source source;
-
-      /* the frame's motion, both halves in one take */
-      dlt = retro_atomic_exchange_int(&g_mice[i].dlt, 0);
-      dx  = VIDEO_POS_X(dlt);
-      dy  = VIDEO_POS_Y(dlt);
-
-      source = winraw_mouse_take_position(&g_mice[i].pos_pending,
-            &g_mice[i].abs_pending);
-      if (source == WINRAW_MOUSE_CURSOR)
-      {
-         if (!crs_pos_valid)
-         {
-            HWND wnd = (HWND)video_driver_window_get();
-            crs_window.window     = 0;
-            crs_window.generation = 0;
-            if (!GetCursorPos(&crs_pos))
-               RARCH_DBG("[WinRaw] GetCursorPos failed with error %lu.\n", GetLastError());
-#ifdef HAVE_VIDEO_WINDOWS
-            /* over a screen's own window, in that window */
-            else if (input_config_get_video_windows_enable()
-                  && (crs_window.window = win32_video_window_under(crs_pos,
-                        &crs_window.generation, &crs_client)))
-            {
-               crs_pos       = crs_client;
-               crs_pos_valid = true;
-            }
-#endif
-            else if (!wnd || !ScreenToClient(wnd, &crs_pos))
-               RARCH_DBG("[WinRaw] ScreenToClient failed with error %lu.\n", GetLastError());
-            else
-               crs_pos_valid = true;
-         }
-         if (crs_pos_valid)
-         {
-            g_mice[i].pos    = VIDEO_POS_PACK(crs_pos.x, crs_pos.y);
-            g_mice[i].window = crs_window;
-         }
-      }
-      else if (source == WINRAW_MOUSE_ABSOLUTE)
-      {
-         /* the report's word is the position's */
-         g_mice[i].pos               = (uint32_t)retro_atomic_load_acquire_int(
-               &g_mice[i].abs_pos);
-         g_mice[i].window.window     = 0;
-         g_mice[i].window.generation = 0;
-      }
-      else if (dx || dy)
-      {
-         LONG nx = VIDEO_POS_X(g_mice[i].pos) + dx;
-         LONG ny = VIDEO_POS_Y(g_mice[i].pos) + dy;
-         /* Prevent travel outside active window */
-         if (nx < wr->active_rect.left)
-            nx = wr->active_rect.left;
-         else if (nx > wr->active_rect.right)
-            nx = wr->active_rect.right;
-
-         if (ny < wr->active_rect.top)
-            ny = wr->active_rect.top;
-         else if (ny > wr->active_rect.bottom)
-            ny = wr->active_rect.bottom;
-
-         g_mice[i].pos               = VIDEO_POS_PACK(nx, ny);
-         g_mice[i].window.window     = 0;
-         g_mice[i].window.generation = 0;
-      }
-
-      wr->mice[i].pos     = g_mice[i].pos;
-      wr->mice[i].window  = g_mice[i].window;
-      wr->mice[i].dlt     = dlt;
-      wr->mice[i].whl     = retro_atomic_exchange_int(&g_mice[i].whl, 0);
-      /* a screen's own window in front has the buttons too */
-      wr->mice[i].flags   = (uint8_t)winraw_mouse_buttons_snapshot(
-            &g_mice[i].buttons, wr->kb_focus);
-   }
-
    winraw_publish_pointers(wr);
 
    /* devices came or went: the keyboards are listed again */
    if (     retro_atomic_load_relaxed_int(&winraw_devices_changed)
          && retro_atomic_exchange_int(&winraw_devices_changed, 0))
    {
-      winraw_keyboards_list(wr);
+      winraw_list_devices(wr, NULL, NULL);
       wr->kb_refresh_tick = GetTickCount();
       wr->kb_unknown_seen = false;
       wr->kb_not_listed   = NULL;
@@ -2392,8 +2357,6 @@ static int16_t winraw_input_state(
       unsigned idx,
       unsigned id)
 {
-   winraw_mouse_t *mouse = NULL;
-
    if (port < MAX_USERS)
    {
       winraw_input_t *wr    = (winraw_input_t*)data;
@@ -2403,27 +2366,17 @@ static int16_t winraw_input_state(
        * hotkey, and nothing while the menu is up. */
       bool keys_ok          = wr->kb_focus;
       bool process_mouse    =
-         (device == RETRO_DEVICE_JOYPAD)
-         || (device == RETRO_DEVICE_MOUSE)
+         (device == RETRO_DEVICE_MOUSE)
          || (device == RARCH_DEVICE_MOUSE_SCREEN)
          || (device == RETRO_DEVICE_LIGHTGUN)
          || (device == RETRO_DEVICE_POINTER)
          || (device == RARCH_DEVICE_POINTER_SCREEN);
 
-      if (process_mouse)
+      if (process_mouse && wr->mouse_cnt)
       {
-         unsigned i;
-         for (i = 0; i < wr->mouse_cnt; ++i)
-         {
-            /* (the port's Mouse Index, or where its pinned mouse is) */
-            if (i == input_mouse_port_index(port))
-            {
-               mouse = &wr->mice[i];
-               if (mouse && device > RETRO_DEVICE_JOYPAD)
-                  retro_atomic_store_relaxed_int(&g_mice[i].device, (int)device);
-               break;
-            }
-         }
+         unsigned i = input_mouse_port_index(port);
+         if (i < wr->mouse_cnt)
+            retro_atomic_store_relaxed_int(&g_mice[i].device, (int)device);
       }
 
 #ifdef HAVE_MENU
@@ -2660,7 +2613,6 @@ static void winraw_free(void *data)
          wr->drained, wr->drained_hid, wr->drain_reads, wr->by_message,
          wr->drain_empty, wr->kev_dropped);
    free(g_mice);
-   free(wr->mice);
    free(data);
 }
 

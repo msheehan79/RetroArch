@@ -84,19 +84,37 @@ static char s_video_state[1 << 16];
 video_driver_state_t *video_state_get_ptr(void)
 { return (video_driver_state_t*)s_video_state; }
 
+static const char paused_label[] = "Paused";
+unsigned borrowed_pause_draws;
+unsigned pause_measures;
+bool alternate_pause_label;
 const char *msg_hash_to_str(enum msg_hash_enums msg)
-{ (void)msg; return "stub message"; }
+{
+   if (msg == MSG_PAUSED)
+      return alternate_pause_label ? "Pause" : paused_label;
+   return msg == MSG_ERROR ? "Long translated error" : "stub message";
+}
 
 unsigned *msg_hash_get_uint(enum msg_hash_action type)
 { static unsigned v; (void)type; return &v; }
 
 /* --- font metrics --- */
+unsigned status_measures;
+unsigned superseded_measures;
+size_t last_measured_draw_len;
+
 int font_driver_get_message_width(void *font_data, const char *msg,
       size_t len, float scale)
 {
    (void)font_data;
    if (!msg)
       return 0;
+   if (!strcmp(msg, "Older"))
+      superseded_measures++;
+   if (msg == paused_label || !strcmp(msg, "Pause"))
+      pause_measures++;
+   if (msg == dispwidget_get_ptr()->gfx_widgets_status_text)
+      status_measures++;
    if (len == 0)
       len = strlen(msg);
    /* Deliberately non-zero and proportional: a zero here would make
@@ -181,11 +199,29 @@ static float s_rec_x[TEXT_RECORD_MAX];
 static float s_rec_y[TEXT_RECORD_MAX];
 static int   s_rec_count;
 
-void text_record_reset(void) { s_rec_count = 0; }
+unsigned measured_draws;
+void text_record_reset(void) { s_rec_count = 0; measured_draws = 0; }
 int  text_record_count(void) { return s_rec_count; }
 const char *text_record_text(int i) { return s_rec_text[i]; }
 float text_record_x(int i) { return s_rec_x[i]; }
 float text_record_y(int i) { return s_rec_y[i]; }
+
+void gfx_display_draw_text_len(
+      const font_data_t *font, const char *text, size_t len,
+      float x, float y, unsigned dims,
+      uint32_t color, enum text_alignment text_align,
+      float scale, bool shadows_enable, float shadow_offset,
+      bool draw_outside)
+{
+   measured_draws++;
+   last_measured_draw_len = len;
+   if (text == paused_label)
+      borrowed_pause_draws++;
+   if (len != strlen(text))
+      abort();
+   gfx_display_draw_text(font, text, x, y, dims, color, text_align,
+         scale, shadows_enable, shadow_offset, draw_outside);
+}
 
 void gfx_display_draw_text(const font_data_t *font, const char *text,
       float x, float y, unsigned dims, uint32_t color,
@@ -247,6 +283,9 @@ gfx_surface_t *gfx_surface_still(gfx_surface_t **slot,
 bool gfx_surface_submit_path(gfx_surface_t *s, const char *path,
       bool supports_rgba)
 { (void)s; (void)path; (void)supports_rgba; return false; }
+bool gfx_surface_submit_image_now_borrowed(gfx_surface_t *s,
+      struct texture_image *img)
+{ (void)s; (void)img; return false; }
 bool gfx_surface_submit_buffer(gfx_surface_t *s,
       enum image_type_enum type, const void *buf, size_t len,
       bool supports_rgba)
@@ -254,20 +293,47 @@ bool gfx_surface_submit_buffer(gfx_surface_t *s,
   return false; }
 void gfx_surface_free(gfx_surface_t *s) { (void)s; }
 
-font_data_t *gfx_display_font_file(gfx_display_t *p_disp, char *fontpath,
+font_data_t *gfx_display_font_file(gfx_display_t *p_disp, const char *fontpath,
       float font_size, bool is_threaded)
 { (void)p_disp; (void)fontpath; (void)font_size; (void)is_threaded;
   return NULL; }
 
 /* --- animation --- */
+bool stub_finish_animation;
+#ifdef TEST_PROGRESS_WIDGET
+gfx_timer_ctx_entry_t *stub_capture_timer;
+gfx_animation_ctx_entry_t *stub_capture_fade;
+#endif
 bool gfx_animation_push_widget(gfx_animation_ctx_entry_t *entry)
-{ (void)entry; return true; }
+{
+#ifdef TEST_PROGRESS_WIDGET
+   if (stub_capture_fade)
+   {
+      stub_capture_fade->cb = entry->cb;
+      stub_capture_fade->userdata = entry->userdata;
+   }
+#endif
+   if (stub_finish_animation)
+      *entry->subject = entry->target_value;
+   return true;
+}
 uintptr_t stub_last_killed_animation_tag;
 bool gfx_animation_kill_widget_by_tag(uintptr_t *tag)
 { stub_last_killed_animation_tag = *tag; return true; }
+unsigned stub_timer_starts;
 void gfx_animation_timer_start_widget(float *timer,
       gfx_timer_ctx_entry_t *timer_entry)
-{ (void)timer_entry; if (timer) *timer = 0.0f; }
+{
+#ifdef TEST_PROGRESS_WIDGET
+   if (stub_capture_timer)
+      *stub_capture_timer = *timer_entry;
+#else
+   (void)timer_entry;
+#endif
+   stub_timer_starts++;
+   if (timer)
+      *timer = 0.0f;
+}
 void gfx_animation_widgets_own(bool worker) { (void)worker; }
 void gfx_animation_update_widgets(retro_time_t current_time,
       float ticker_speed, unsigned video_dims)
@@ -278,7 +344,12 @@ void gfx_animation_update_widgets(retro_time_t current_time,
 static settings_t s_settings;
 settings_t *config_get_ptr(void) { return &s_settings; }
 retro_time_t cpu_features_get_time_usec(void) { return 0; }
-void video_thread_status_text(const char *s) { (void)s; }
+char stub_status[NAME_MAX_LENGTH];
+size_t stub_status_len;
+void video_thread_status_text(const char *s, size_t len)
+{
+   stub_status_len = gfx_widgets_copy_status(stub_status, s, len);
+}
 bool video_driver_thread_wrapper_active(void) { return false; }
 bool video_thread_run_queued(custom_command_method_t func, void *data)
 { (void)func; (void)data; return false; }
@@ -298,10 +369,16 @@ void video_coord_array_free(video_coord_array_t *ca) { (void)ca; }
 #define STUB_WIDGET(name) const gfx_widget_t name = { 0 }
 
 STUB_WIDGET(gfx_widget_screenshot);
+#ifndef TEST_VOLUME_WIDGET
 STUB_WIDGET(gfx_widget_volume);
+#endif
 STUB_WIDGET(gfx_widget_generic_message);
+#ifndef TEST_LIBRETRO_WIDGET
 STUB_WIDGET(gfx_widget_libretro_message);
+#endif
+#ifndef TEST_PROGRESS_WIDGET
 STUB_WIDGET(gfx_widget_progress_message);
+#endif
 STUB_WIDGET(gfx_widget_load_content_animation);
 STUB_WIDGET(gfx_widget_camera_pip);
 STUB_WIDGET(gfx_widget_achievement_popup);

@@ -312,6 +312,7 @@ static bool media_test_music(struct menu_state *menu_st, const char *path,
       bool (*target_at)(struct menu_state*, gfx_media_target_t*),
       menu_media_controls_t *media, bool (*art_ready)(struct menu_state*))
 {
+   bool movie = image_texture_get_type(path) == IMAGE_TYPE_MP4;
    unsigned i, changed;
    int feeds;
    size_t frees;
@@ -334,12 +335,16 @@ static bool media_test_music(struct menu_state *menu_st, const char *path,
       MUSIC_REQUIRE(media_music_browser_art(menu_st, path, draw, art_ready));
       if (getenv("MEDIA_TEST_MUSIC_ART_BROWSER")) return true;
    }
-   MUSIC_REQUIRE(task_push_audio_mixer_load_and_play(path, NULL, NULL, false,
-            AUDIO_MIXER_SLOT_SELECTION_MANUAL, 0));
-   for (i = 0; i < 100; i++) media_music_pump(menu_st, draw, MENU_ACTION_NOOP);
-   MUSIC_REQUIRE(!retro_atomic_load_acquire_int(&music_feeds));
-   MUSIC_REQUIRE(!retro_atomic_load_acquire_int(&music_observers));
-   audio_driver_mixer_remove_stream(0);
+   /* Audio-only MOV fixtures enter through the movie viewer. */
+   if (!movie)
+   {
+      MUSIC_REQUIRE(task_push_audio_mixer_load_and_play(path, NULL, NULL, false,
+               AUDIO_MIXER_SLOT_SELECTION_MANUAL, 0));
+      for (i = 0; i < 100; i++) media_music_pump(menu_st, draw, MENU_ACTION_NOOP);
+      MUSIC_REQUIRE(!retro_atomic_load_acquire_int(&music_feeds));
+      MUSIC_REQUIRE(!retro_atomic_load_acquire_int(&music_observers));
+      audio_driver_mixer_remove_stream(0);
+   }
    MUSIC_REQUIRE(menu_driver_media_open(path));
    for (i = 0; i < 4000; i++)
    {
@@ -354,6 +359,33 @@ static bool media_test_music(struct menu_state *menu_st, const char *path,
          menu_driver_media_startup_token(), target_at(menu_st, &target));
    if (target_at(menu_st, &target) && target.state(target.user, menu_st->current_time_us, &state))
       printf("music position=%.0f paused=%u\n", (double)state.position_us, state.paused);
+   if (movie)
+   {
+      unsigned step;
+      MUSIC_REQUIRE(i < 4000 && retro_atomic_load_acquire_int(&music_feeds) > 0);
+      MUSIC_REQUIRE(state.seekable && target.pause(target.user, true, menu_st->current_time_us));
+      for (step = 0; step < 2; step++)
+      {
+         int64_t dest = state.duration_us / (step ? 8 : 2);
+         MUSIC_REQUIRE(target.seek(target.user, dest, menu_st->current_time_us));
+         for (i = 0; i < 4000; i++)
+         {
+            media_music_pump(menu_st, draw, MENU_ACTION_NOOP);
+            if (target.state(target.user, menu_st->current_time_us, &state)
+                  && !state.seeking) break;
+         }
+         MUSIC_REQUIRE(i < 4000 && state.paused && !state.seek_failed
+               && state.position_us >= dest - 100 && state.position_us <= dest + 100);
+      }
+      feeds = retro_atomic_load_acquire_int(&music_feeds);
+      MUSIC_REQUIRE(target.pause(target.user, false, menu_st->current_time_us));
+      for (i = 0; i < 4000 && retro_atomic_load_acquire_int(&music_feeds) == feeds; i++)
+         media_music_pump(menu_st, draw, MENU_ACTION_NOOP);
+      MUSIC_REQUIRE(i < 4000);
+      MUSIC_REQUIRE(runloop_state_get_ptr()->current_core_type == core);
+      puts("PASS: audio-only movie advances the menu music visualizer");
+      return true;
+   }
    printf("music deformation draws=%d grid writes=%d uploaded rows=%d (%d bytes)\n", retro_atomic_load_acquire_int(&music_deforms), retro_atomic_load_acquire_int(&music_grid_writes), retro_atomic_load_acquire_int(&music_uploaded_rows), retro_atomic_load_acquire_int(&music_uploaded_rows) * 1936);
    printf("music render paths: meshes=%d raster=%d\n",
          retro_atomic_load_acquire_int(&music_meshes), retro_atomic_load_acquire_int(&music_rasters));
@@ -513,6 +545,22 @@ static bool media_test_music(struct menu_state *menu_st, const char *path,
    if (getenv("MEDIA_TEST_MUSIC_ART"))
    {
       int64_t started = menu_st->current_time_us;
+#ifdef TEST_MATERIALUI
+      if (!native_gpu)
+      {
+         materialui_handle_t *mui = (materialui_handle_t*)menu_st->userdata;
+         settings_t *settings = config_get_ptr();
+         materialui_render(mui, VIDEO_SCALE_PACK(1280, 720), false);
+         MUSIC_REQUIRE(mui->browser_preview);
+         settings->bools.multimedia_builtin_mediaplayer_enable = false;
+         materialui_browser_update(mui, menu_st, false);
+         MUSIC_REQUIRE(!mui->browser_preview && !*mui->browser_path);
+         settings->bools.multimedia_builtin_mediaplayer_enable = true;
+         materialui_browser_update(mui, menu_st, false);
+         MUSIC_REQUIRE(mui->browser_preview && string_is_equal(mui->browser_path, path));
+         puts("PASS: music preview follows player settings on the same row");
+      }
+#endif
       for (i = 0; i < 4000 && menu_st->current_time_us - started < 10000000; i++)
       {
          media_music_pump(menu_st, draw, MENU_ACTION_NOOP);
@@ -520,6 +568,459 @@ static bool media_test_music(struct menu_state *menu_st, const char *path,
       }
       MUSIC_REQUIRE(art_ready(menu_st));
       puts("PASS: closing music restores the browser cover without moving selection");
+#ifdef TEST_MATERIALUI
+      if (!native_gpu)
+      {
+         materialui_handle_t *mui = (materialui_handle_t*)menu_st->userdata;
+         const size_t album_row = menu_st->selection_ptr;
+         size_t selected = album_row;
+         int player_count;
+         unsigned x, y;
+         materialui_render(mui, VIDEO_SCALE_PACK(1280, 720), false);
+         MUSIC_REQUIRE(mui->browser_pane_width && mui->browser_preview);
+         x = 1280 - VIDEO_SCALE_W(mui->nav_bar_layout_dims) - mui->browser_pane_width / 2;
+         y = (disp_get_ptr()->header_height + 720 - VIDEO_SCALE_H(mui->nav_bar_layout_dims)) / 2;
+         /* A hold that starts outside the list cannot activate the selected row. */
+         {
+            file_list_t *rows = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
+            void *saved = rows->list[selected].userdata;
+            materialui_node_t row = {0};
+            materialui_node_t *replacement;
+            menu_entry_t entry;
+            unsigned header = disp_get_ptr()->header_height;
+            unsigned row_y = header + 32;
+            unsigned g;
+            static const enum menu_input_pointer_gesture gestures[] = {
+               MENU_INPUT_GESTURE_TAP, MENU_INPUT_GESTURE_SHORT_PRESS, MENU_INPUT_GESTURE_LONG_PRESS
+            };
+            unsigned edge = 1280 - VIDEO_SCALE_W(mui->nav_bar_layout_dims) - mui->browser_pane_width;
+            /* The null driver does not draw the rows. Supply a hit box. */
+            row.y = mui->scroll_y;
+            row.entry_width = edge;
+            row.entry_height = 64;
+            MENU_ENTRY_INITIALIZE(entry);
+            menu_entry_get(&entry, 0, selected, NULL, true);
+            rows->list[selected].userdata = &row;
+            materialui_pointer_down(mui, edge + 2, row_y, 0, NULL, NULL, 0);
+            materialui_pointer_up(mui, edge - 2, row_y, selected,
+                  MENU_INPUT_GESTURE_LONG_PRESS, NULL, &entry, 0);
+            rows->list[selected].userdata = saved;
+            MUSIC_REQUIRE(!test_showing(mui) && art_ready(menu_st));
+            puts("PASS: holding across the preview divider does not open the track");
+
+            for (g = 0; g < ARRAY_SIZE(gestures); g++)
+            {
+               rows->list[selected].userdata = &row;
+               materialui_pointer_down(mui, edge / 2, header - 2, 0, NULL, NULL, 0);
+               materialui_pointer_up(mui, edge / 2, header + 2, selected,
+                     gestures[g], NULL, &entry, 0);
+               rows->list[selected].userdata = saved;
+               MUSIC_REQUIRE(!test_showing(mui) && art_ready(menu_st));
+            }
+            puts("PASS: taps and holds across the header edge do not open the track");
+
+            /* The hover index can change before release at a row boundary. */
+            for (g = 0; g < ARRAY_SIZE(gestures); g++)
+            {
+               size_t initial = gestures[g] == MENU_INPUT_GESTURE_SHORT_PRESS
+                     ? (selected ? 0 : 1) : selected;
+               menu_st->selection_ptr = initial;
+               rows->list[selected].userdata = &row;
+               materialui_pointer_down(mui, edge / 2, header + 66, 0, NULL, NULL, 0);
+               materialui_pointer_up(mui, edge / 2, header + 62, selected,
+                     gestures[g], NULL, &entry, 0);
+               rows->list[selected].userdata = saved;
+               MUSIC_REQUIRE(!test_showing(mui) && menu_st->selection_ptr == initial);
+               menu_st->selection_ptr = selected;
+            }
+            menu_st->selection_ptr = selected ? 0 : 1;
+            rows->list[selected].userdata = &row;
+            materialui_pointer_down(mui, edge / 2, row_y, 0, NULL, NULL, 0);
+            materialui_pointer_up(mui, edge / 2, row_y + 2, selected,
+                  MENU_INPUT_GESTURE_SHORT_PRESS, NULL, &entry, 0);
+            rows->list[selected].userdata = saved;
+            MUSIC_REQUIRE(menu_st->selection_ptr == selected && !test_showing(mui));
+            puts("PASS: crossing a row edge cannot select or open the track");
+
+            /* Appending a later file leaves the pressed row intact. */
+            menu_st->selection_ptr = selected ? 0 : 1;
+            rows->list[selected].userdata = &row;
+            materialui_pointer_down(mui, edge / 2, row_y, 0, NULL, NULL, 0);
+            MUSIC_REQUIRE(file_list_append(rows, "later.wav", "", FILE_TYPE_MUSIC, 0, 0));
+            materialui_list_insert(mui, rows, "later.wav", "", "",
+                  rows->size - 1, FILE_TYPE_MUSIC);
+            materialui_pointer_up(mui, edge / 2, row_y, selected,
+                  MENU_INPUT_GESTURE_SHORT_PRESS, NULL, &entry, 0);
+            MUSIC_REQUIRE(menu_st->selection_ptr == selected && !test_showing(mui));
+            puts("PASS: appending a file preserves a press on an existing row");
+
+            /* Refresh the other row in place during a second press. */
+            menu_st->selection_ptr = selected ? 0 : 1;
+            materialui_pointer_down(mui, edge / 2, row_y, 0, NULL, NULL, 0);
+            mui->touch_feedback_selection = (unsigned)selected;
+            mui->touch_feedback_node = (uintptr_t)&row;
+            mui->touch_feedback_alpha = 0.5f;
+            materialui_list_insert(mui, rows, "later.wav", "", "",
+                  rows->size - 1, FILE_TYPE_MUSIC);
+            materialui_pointer_up(mui, edge / 2, row_y, selected,
+                  MENU_INPUT_GESTURE_SHORT_PRESS, NULL, &entry, 0);
+            rows->list[selected].userdata = saved;
+            file_list_pop(rows, NULL);
+            MUSIC_REQUIRE(menu_st->selection_ptr == selected && mui->touch_feedback_alpha == 0.5f);
+            puts("PASS: refreshing another row preserves the press and highlight");
+
+            /* A new row under a held pointer needs a fresh press. */
+            {
+               unsigned blank_y = 720 - VIDEO_SCALE_H(mui->nav_bar_layout_dims)
+                     - mui->status_bar.height - 32;
+               unsigned added = (unsigned)rows->size;
+               unsigned idx;
+               for (idx = 0; idx < added; idx++)
+                  MUSIC_REQUIRE(!materialui_pointer_on_row(mui->scroll_y, rows,
+                        idx, edge / 2, blank_y, header));
+               materialui_pointer_down(mui, edge / 2, blank_y, 0, NULL, NULL, 0);
+               MUSIC_REQUIRE(!mui->pointer_outside_list && !mui->pointer_press_cancelled);
+               /* Empty space can retain the previous hover index. */
+               {
+                  menu_input_pointer_t pointer = mui->pointer;
+                  unsigned hover = menu_st->input_state.ptr;
+                  menu_st->input_state.ptr = 0;
+                  mui->pointer.flags = MENU_INP_PTR_FLG_PRESSED;
+                  mui->pointer.press_duration = MENU_INPUT_PRESS_TIME_SHORT / 2;
+                  materialui_render_entry_touch_feedback(mui, disp_get_ptr(), NULL,
+                        &menu_st->input_state, rows, VIDEO_SCALE_PACK(1280, 720), header, 0, selected);
+                  mui->pointer = pointer;
+                  menu_st->input_state.ptr = hover;
+                  MUSIC_REQUIRE(mui->touch_feedback_alpha == 0.0f);
+                  puts("PASS: pressing empty space does not highlight the first row");
+               }
+               MUSIC_REQUIRE(file_list_append(rows, "new.wav", "", FILE_TYPE_MUSIC, 0, 0));
+               materialui_list_insert(mui, rows, "new.wav", "", "", added, FILE_TYPE_MUSIC);
+               replacement = (materialui_node_t*)rows->list[added].userdata;
+               MUSIC_REQUIRE(replacement);
+               replacement->y = mui->scroll_y + blank_y - header - 32;
+               replacement->entry_width = edge;
+               replacement->entry_height = 64;
+               materialui_pointer_up(mui, edge / 2, blank_y, added,
+                     MENU_INPUT_GESTURE_SHORT_PRESS, NULL, &entry, 0);
+               MUSIC_REQUIRE(menu_st->selection_ptr == selected);
+               materialui_pointer_down(mui, edge / 2, blank_y, 0, NULL, NULL, 0);
+               materialui_pointer_up(mui, edge / 2, blank_y, added,
+                     MENU_INPUT_GESTURE_SHORT_PRESS, NULL, &entry, 0);
+               MUSIC_REQUIRE(menu_st->selection_ptr == added);
+               menu_st->selection_ptr = selected;
+               file_list_pop(rows, NULL);
+               puts("PASS: a file appearing in empty space requires a fresh press");
+            }
+
+            /* Sorting the appended item into the tap target invalidates it. */
+            rows->list[selected].userdata = &row;
+            materialui_pointer_down(mui, edge / 2, row_y, 0, NULL, NULL, 0);
+            MUSIC_REQUIRE(file_list_append(rows, "another.wav", "", FILE_TYPE_MUSIC, 0, 0));
+            materialui_list_insert(mui, rows, "another.wav", "", "",
+                  rows->size - 1, FILE_TYPE_MUSIC);
+            replacement = (materialui_node_t*)rows->list[rows->size - 1].userdata;
+            MUSIC_REQUIRE(replacement);
+            replacement->y = row.y;
+            replacement->entry_width = row.entry_width;
+            replacement->entry_height = row.entry_height;
+            rows->list[selected].userdata = replacement;
+            materialui_pointer_up(mui, edge / 2, row_y, selected,
+                  MENU_INPUT_GESTURE_TAP, NULL, &entry, 0);
+            rows->list[selected].userdata = saved;
+            file_list_pop(rows, NULL);
+            MUSIC_REQUIRE(!test_showing(mui) && art_ready(menu_st));
+            puts("PASS: an appended row moved under a press cannot inherit it");
+
+            /* A stationary hold can select a row before pointer-up. */
+            {
+               menu_input_pointer_t saved_pointer = menu_st->input_state.pointer;
+               menu_input_pointer_t cached_pointer = mui->pointer;
+               size_t begin = menu_st->entries.begin;
+               size_t first = mui->first_onscreen_entry;
+               size_t last = mui->last_onscreen_entry;
+               unsigned saved_ptr = menu_st->input_state.ptr;
+               unsigned added = (unsigned)rows->size;
+               unsigned moved;
+               for (moved = 0; moved < 2; moved++)
+               {
+                  unsigned hovered = moved ? added : (unsigned)selected;
+                  /* Start elsewhere so a valid hold must actively select the row. */
+                  if (!moved)
+                     menu_st->selection_ptr = selected ? 0 : 1;
+                  rows->list[selected].userdata = &row;
+                  materialui_pointer_down(mui, edge / 2, row_y, 0, NULL, NULL, 0);
+                  MUSIC_REQUIRE(file_list_append(rows, "held.wav", "", FILE_TYPE_MUSIC, 0, 0));
+                  materialui_list_insert(mui, rows, "held.wav", "", "", added, FILE_TYPE_MUSIC);
+                  replacement = (materialui_node_t*)rows->list[added].userdata;
+                  MUSIC_REQUIRE(replacement);
+                  replacement->y = row.y + (moved ? 0 : row.entry_height);
+                  replacement->entry_width = row.entry_width;
+                  replacement->entry_height = row.entry_height;
+                  if (moved)
+                     rows->list[selected].userdata = saved;
+                  menu_st->input_state.pointer.type = MENU_POINTER_MOUSE;
+                  menu_st->input_state.pointer.pos = VIDEO_POS_PACK(edge / 2, row_y);
+                  menu_st->input_state.pointer.flags = MENU_INP_PTR_FLG_PRESSED;
+                  menu_st->input_state.pointer.press_duration = MENU_INPUT_PRESS_TIME_SHORT;
+                  materialui_render(mui, VIDEO_SCALE_PACK(1280, 720), false);
+                  MUSIC_REQUIRE(menu_st->input_state.ptr == hovered);
+                  menu_st->input_state.ptr = saved_ptr;
+                  menu_st->input_state.pointer = saved_pointer;
+                  mui->pointer = cached_pointer;
+                  MUSIC_REQUIRE(menu_st->selection_ptr == selected);
+                  materialui_pointer_up(mui, edge / 2, row_y, hovered,
+                        MENU_INPUT_GESTURE_SHORT_PRESS, NULL, &entry, 0);
+                  if (!moved)
+                  {
+                     /* A sort can replace a row while its feedback fades. */
+                     float delta = anim_get_ptr()->delta_time;
+                     bool fading;
+                     anim_get_ptr()->delta_time = 1.0f;
+                     mui->touch_feedback_alpha = 0.75f;
+                     materialui_render_entry_touch_feedback(mui, disp_get_ptr(), NULL,
+                           &menu_st->input_state, rows, VIDEO_SCALE_PACK(1280, 720), header, 0, selected);
+                     fading = mui->touch_feedback_alpha > 0.0f;
+                     rows->list[added].userdata = &row;
+                     rows->list[selected].userdata = replacement;
+                     materialui_render_entry_touch_feedback(mui, disp_get_ptr(), NULL,
+                           &menu_st->input_state, rows, VIDEO_SCALE_PACK(1280, 720), header, 0, selected);
+                     rows->list[added].userdata = replacement;
+                     rows->list[selected].userdata = saved;
+                     anim_get_ptr()->delta_time = delta;
+                     MUSIC_REQUIRE(fading && mui->touch_feedback_alpha == 0.0f);
+                     puts("PASS: fading feedback stays with the original row");
+                  }
+                  rows->list[selected].userdata = saved;
+                  file_list_pop(rows, NULL);
+                  mui->first_onscreen_entry = first;
+                  mui->last_onscreen_entry = last;
+                  menu_st->entries.begin = begin;
+                  MUSIC_REQUIRE(menu_st->selection_ptr == selected);
+               }
+               puts("PASS: a stationary hold selects the unchanged row after an append");
+               puts("PASS: a new row under a stationary hold cannot take selection");
+            }
+
+            /* An incremental refresh can reuse the same row coordinates. */
+            rows->list[selected].userdata = &row;
+            materialui_pointer_down(mui, edge / 2, row_y, 0, NULL, NULL, 0);
+            rows->list[selected].userdata = NULL;
+            materialui_list_insert(mui, rows, rows->list[selected].path, "", "",
+                  selected, rows->list[selected].type);
+            replacement = (materialui_node_t*)rows->list[selected].userdata;
+            MUSIC_REQUIRE(replacement);
+            replacement->y = row.y;
+            replacement->entry_width = row.entry_width;
+            replacement->entry_height = row.entry_height;
+            materialui_pointer_up(mui, edge / 2, row_y, selected,
+                  MENU_INPUT_GESTURE_TAP, NULL, &entry, 0);
+
+            /* Reusing the pressed node itself must still cancel the tap. */
+            materialui_pointer_down(mui, edge / 2, row_y, 0, NULL, NULL, 0);
+            materialui_list_insert(mui, rows, rows->list[selected].path, "", "",
+                  selected, rows->list[selected].type);
+            MUSIC_REQUIRE(mui->pointer_press_cancelled);
+            materialui_pointer_up(mui, edge / 2, row_y, selected,
+                  MENU_INPUT_GESTURE_TAP, NULL, &entry, 0);
+
+            /* A released highlight can outlive an in-place row refresh. */
+            mui->touch_feedback_selection = (unsigned)selected;
+            mui->touch_feedback_node = (uintptr_t)replacement;
+            mui->touch_feedback_alpha = 0.75f;
+            materialui_list_insert(mui, rows, "refreshed.wav", "", "",
+                  selected, FILE_TYPE_MUSIC);
+            MUSIC_REQUIRE(rows->list[selected].userdata == replacement);
+            free(replacement);
+            rows->list[selected].userdata = saved;
+            MUSIC_REQUIRE(!test_showing(mui) && art_ready(menu_st));
+            puts("PASS: a rebuilt row cannot inherit a pending tap");
+            MUSIC_REQUIRE(mui->touch_feedback_alpha == 0.0f
+                  && mui->touch_feedback_selection == UINT_MAX);
+            puts("PASS: an in-place row refresh clears fading feedback");
+         }
+         /* A small movement from an adjacent tab must not trigger Back. */
+         {
+            size_t depth = MENU_LIST_GET_STACK_SIZE(menu_st->entries.list, 0);
+            unsigned tabs = mui->nav_bar.num_menu_tabs + MUI_NAV_BAR_NUM_ACTION_TABS;
+            unsigned edge = 720 - 720 / tabs;
+            unsigned nav_y;
+            unsigned nav_x = 1280 - VIDEO_SCALE_W(mui->nav_bar_layout_dims) / 2;
+            menu_entry_t entry;
+            MUSIC_REQUIRE(mui->nav_bar.location == MUI_NAV_BAR_LOCATION_RIGHT
+                  && mui->nav_bar.back_tab.enabled);
+            MENU_ENTRY_INITIALIZE(entry);
+            menu_entry_get(&entry, 0, selected, NULL, true);
+            materialui_pointer_down(mui, nav_x, edge - 2, 0, NULL, NULL, 0);
+            materialui_pointer_up(mui, nav_x, edge + 2, selected,
+                  MENU_INPUT_GESTURE_TAP, NULL, &entry, 0);
+            MUSIC_REQUIRE(MENU_LIST_GET_STACK_SIZE(menu_st->entries.list, 0) == depth);
+
+            /* In portrait Back is the first tab on the bottom bar. */
+            materialui_render(mui, VIDEO_SCALE_PACK(720, 1280), false);
+            MUSIC_REQUIRE(mui->nav_bar.location == MUI_NAV_BAR_LOCATION_BOTTOM
+                  && mui->nav_bar.back_tab.enabled);
+            edge = (720 + tabs - 1) / tabs;
+            nav_y = 1280 - VIDEO_SCALE_H(mui->nav_bar_layout_dims) / 2;
+            materialui_pointer_down(mui, edge + 2, nav_y, 0, NULL, NULL, 0);
+            materialui_pointer_up(mui, edge - 2, nav_y, selected,
+                  MENU_INPUT_GESTURE_SHORT_PRESS, NULL, &entry, 0);
+            MUSIC_REQUIRE(MENU_LIST_GET_STACK_SIZE(menu_st->entries.list, 0) == depth);
+            materialui_render(mui, VIDEO_SCALE_PACK(1280, 720), false);
+            puts("PASS: crossing into Back from an adjacent tab keeps the browser open");
+
+            MUSIC_REQUIRE(mui->sys_bar_height >= 2);
+            materialui_pointer_down(mui, mui->icon_size / 2, mui->sys_bar_height - 2,
+                  0, NULL, NULL, 0);
+            materialui_pointer_up(mui, mui->icon_size / 2, mui->sys_bar_height + 2,
+                  selected, MENU_INPUT_GESTURE_TAP, NULL, &entry, 0);
+            MUSIC_REQUIRE(MENU_LIST_GET_STACK_SIZE(menu_st->entries.list, 0) == depth);
+            puts("PASS: crossing from the system bar into Back keeps the browser open");
+         }
+         /* Search borders the system bar, navigation bar and title padding. */
+         {
+            unsigned right = 1280 - VIDEO_SCALE_W(mui->nav_bar_layout_dims);
+            unsigned search_y = mui->sys_bar_height + mui->icon_size / 2;
+            MUSIC_REQUIRE(right < 1280 && materialui_header_has_search(mui)
+                  && !menu_input_dialog_get_display_kb());
+            materialui_pointer_down(mui, right + 2, search_y, 0, NULL, NULL, 0);
+            test_release(mui, right - 2, search_y);
+            MUSIC_REQUIRE(!menu_input_dialog_get_display_kb());
+            materialui_pointer_down(mui, right - 2, mui->sys_bar_height - 2, 0, NULL, NULL, 0);
+            test_release(mui, right - 2, mui->sys_bar_height + 2);
+            MUSIC_REQUIRE(!menu_input_dialog_get_display_kb());
+            materialui_pointer_down(mui, right - mui->icon_size - 2, search_y, 0, NULL, NULL, 0);
+            test_release(mui, right - mui->icon_size + 2, search_y);
+            MUSIC_REQUIRE(!menu_input_dialog_get_display_kb());
+            materialui_pointer_down(mui, right - 2, search_y, 0, NULL, NULL, 0);
+            test_release(mui, right - 2, search_y);
+            MUSIC_REQUIRE(menu_input_dialog_get_display_kb());
+            menu_input_dialog_end();
+            puts("PASS: Search opens only when the tap starts and ends on the button");
+         }
+         /* Changing rows before release must not open either track. */
+         materialui_pointer_down(mui, x, y, 0, NULL, NULL, 0);
+         menu_st->selection_ptr = selected ? 0 : 1;
+         test_release(mui, x, y);
+         MUSIC_REQUIRE(art_ready(menu_st));
+         menu_st->selection_ptr = selected;
+
+         /* Selection can move before pointer-down while the old cover
+          * is still visible, then return before the next redraw. */
+         menu_st->selection_ptr = selected ? 0 : 1;
+         materialui_pointer_down(mui, x, y, 0, NULL, NULL, 0);
+         menu_st->selection_ptr = selected;
+         test_release(mui, x, y);
+         MUSIC_REQUIRE(art_ready(menu_st));
+         puts("PASS: returning to the displayed track cannot revive a stale preview press");
+
+         /* This track shares the pane but has no embedded artwork. */
+         {
+            file_list_t *rows = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
+            for (selected = 0; selected < rows->size; selected++)
+               if (string_is_equal(rows->list[selected].path, "uncovered.wav")) break;
+            MUSIC_REQUIRE(selected < rows->size);
+         }
+         menu_st->selection_ptr = selected;
+         menu_st->driver_ctx->navigation_set(mui, true);
+         materialui_render(mui, VIDEO_SCALE_PACK(1280, 720), false);
+         MUSIC_REQUIRE(mui->browser_preview && !mui->browser_thumbnail->texture
+               && !mui->browser_thumbnail->music_player && !mui->browser_preview_due);
+         /* A later file can arrive while the user taps the WAV icon. */
+         {
+            file_list_t *rows = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
+            menu_input_pointer_t saved_pointer = menu_st->input_state.pointer;
+            menu_st->input_state.pointer.type = MENU_POINTER_MOUSE;
+            menu_st->input_state.pointer.pos = VIDEO_POS_PACK(x, y);
+            menu_st->input_state.pointer.flags = MENU_INP_PTR_FLG_PRESSED;
+            materialui_pointer_down(mui, x, y, 0, NULL, NULL, 0);
+            /* A refresh can temporarily move selection before the next redraw. */
+            player_count = retro_atomic_load_acquire_int(&music_news);
+            MUSIC_REQUIRE(mui->pointer_press_in_preview && !mui->pointer_press_cancelled);
+            menu_st->selection_ptr = album_row;
+            materialui_list_insert(mui, rows, rows->list[selected].path, "", "",
+                  selected, rows->list[selected].type);
+            menu_st->selection_ptr = selected;
+            test_release(mui, x, y);
+            MUSIC_REQUIRE(!test_showing(mui)
+                  && retro_atomic_load_acquire_int(&music_news) == player_count);
+            puts("PASS: refreshing the original preview cancels a tap across selection changes");
+
+            materialui_pointer_down(mui, x, y, 0, NULL, NULL, 0);
+            MUSIC_REQUIRE(file_list_append(rows, "z-last.wav", "", FILE_TYPE_MUSIC, 0, 0));
+            materialui_list_insert(mui, rows, "z-last.wav", "", "",
+                  rows->size - 1, FILE_TYPE_MUSIC);
+            /* Refresh the appended row without changing the preview. */
+            materialui_list_insert(mui, rows, "z-last.wav", "", "",
+                  rows->size - 1, FILE_TYPE_MUSIC);
+            MUSIC_REQUIRE(!mui->pointer_press_cancelled);
+            materialui_render(mui, VIDEO_SCALE_PACK(1280, 720), false);
+            menu_st->input_state.pointer = saved_pointer;
+            test_release(mui, x, y);
+            file_list_pop(rows, NULL);
+            MUSIC_REQUIRE(test_showing(mui) && menu_st->selection_ptr == selected);
+         }
+         for (i = 0; i < 4000; i++)
+         {
+            media_music_pump(menu_st, draw, MENU_ACTION_NOOP);
+            if (target_at(menu_st, &target) && target.source_path
+                  && string_is_equal(path_basename(target.source_path), "uncovered.wav")
+                  && target.state(target.user, menu_st->current_time_us, &state)
+                  && state.position_us > 0) break;
+         }
+         MUSIC_REQUIRE(i < 4000);
+         media_music_pump(menu_st, draw, MENU_ACTION_CANCEL);
+         for (i = 0; i < 4000 && retro_atomic_load_acquire_int(&music_frees)
+               != retro_atomic_load_acquire_int(&music_news); i++)
+            media_music_pump(menu_st, draw, MENU_ACTION_NOOP);
+         MUSIC_REQUIRE(i < 4000 && !test_showing(mui) && menu_st->selection_ptr == selected);
+         puts("PASS: the WAV tap survives an append, plays the track and Back retains its selection");
+
+         /* A press on the icon must not transfer to a newly loaded cover. */
+         player_count = retro_atomic_load_acquire_int(&music_news);
+         materialui_render(mui, VIDEO_SCALE_PACK(1280, 720), false);
+         MUSIC_REQUIRE(mui->browser_preview && !mui->browser_thumbnail->texture
+               && !mui->browser_thumbnail->music_player && !mui->browser_preview_due);
+         materialui_pointer_down(mui, x, y, 0, NULL, NULL, 0);
+         MUSIC_REQUIRE(mui->pointer_press_in_preview && !mui->pointer_press_cancelled);
+         menu_st->selection_ptr = album_row;
+         menu_st->driver_ctx->navigation_set(mui, true);
+         for (i = 0; i < 4000 && !art_ready(menu_st); i++)
+            media_music_pump(menu_st, draw, MENU_ACTION_NOOP);
+         MUSIC_REQUIRE(art_ready(menu_st) && string_is_equal(mui->browser_path, path));
+         /* The null driver pumps frames at 640x480. Release inside the same pane. */
+         materialui_render(mui, VIDEO_SCALE_PACK(1280, 720), false);
+         MUSIC_REQUIRE(materialui_in_preview_pane(mui, x, y));
+         test_release(mui, x, y);
+         media_music_pump(menu_st, draw, MENU_ACTION_NOOP);
+         MUSIC_REQUIRE(!test_showing(mui) && art_ready(menu_st)
+               && menu_st->selection_ptr == album_row
+               && retro_atomic_load_acquire_int(&music_news) == player_count);
+         puts("PASS: switching from the WAV icon to an album cover cancels the pending tap");
+         materialui_render(mui, VIDEO_SCALE_PACK(1280, 720), false);
+
+         materialui_pointer_down(mui, x, y, 0, NULL, NULL, 0);
+         test_release(mui, x, y);
+         for (i = 0; i < 4000; i++)
+         {
+            media_music_pump(menu_st, draw, MENU_ACTION_NOOP);
+            if (target_at(menu_st, &target) && target.source_path
+                  && string_is_equal(target.source_path, path)
+                  && target.state(target.user, menu_st->current_time_us, &state)
+                  && state.position_us > 0) break;
+         }
+         MUSIC_REQUIRE(i < 4000 && menu_st->selection_ptr == album_row);
+         media_music_pump(menu_st, draw, MENU_ACTION_CANCEL);
+         for (i = 0; i < 4000; i++)
+         {
+            media_music_pump(menu_st, draw, MENU_ACTION_NOOP);
+            if (art_ready(menu_st) && retro_atomic_load_acquire_int(&music_frees)
+                  == retro_atomic_load_acquire_int(&music_news)) break;
+         }
+         MUSIC_REQUIRE(i < 4000 && menu_st->selection_ptr == album_row);
+         puts("PASS: a fresh tap plays the album track after cancellation and Back restores its cover");
+      }
+#endif
    }
    feeds = retro_atomic_load_acquire_int(&music_feeds);
    frees = (size_t)retro_atomic_load_acquire_int(&music_frees);

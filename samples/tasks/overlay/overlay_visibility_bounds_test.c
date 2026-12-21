@@ -123,8 +123,7 @@ static void build(const uint8_t *leds)
    for (i = 0; i < IMAGES; i++)
    {
       descs[i].image_index  = i;
-      descs[i].image.width  = 16;
-      descs[i].image.height = 16;
+      descs[i].flags |= OVERLAY_DESC_HAS_IMAGE;
       if (leds && leds[i])
       {
          descs[i].led = leds[i];
@@ -270,6 +269,26 @@ static void test_alpha_cache(void)
    check(pass(0.5f, false, 0, NULL) == IMAGES,
          "an opacity change sets every image");
 
+   check(pass(0.5f, false, 0, NULL) == 0, "unchanged uniform opacity");
+   pack.flags |= INPUT_OVERLAY_STYLUS_HIDDEN;
+   check(pass(0.5f, false, 0, NULL) == IMAGES && alpha[0] == 0.0f,
+         "soft hiding overrides uniform opacity");
+   pack.flags &= ~INPUT_OVERLAY_STYLUS_HIDDEN;
+   check(pass(0.5f, false, 0, NULL) == IMAGES && alpha[0] == 0.5f,
+         "showing the page restores uniform opacity");
+   descs[2].touch_mask = 1;
+   pass(0.5f, true, 0, NULL);
+   descs[2].touch_mask = 0;
+   check(pass(0.5f, false, 0, NULL) == 1 && alpha[2] == 0.5f,
+         "idle restores a highlight when the first image did not change");
+   led_map[0] = 3;
+   input_overlay_hide_leds(&pack, 0, led_map);
+   check(pass(0.5f, false, 0, NULL) == 1 && alpha[3] == 0.5f,
+         "idle restores an immediately hidden LED after the driver stops");
+   pass(0.5f, false, 0, led_map);
+   check(pass(0.5f, false, 0, NULL) == 1 && alpha[3] == 0.5f,
+         "idle restores an LED masked by the last pass");
+
    input_overlay_alpha_forget(&pack);
    check(pass(0.5f, false, 0, NULL) == IMAGES,
          "after a page load every image is set again");
@@ -295,6 +314,38 @@ static void test_alpha_cache_leds(void)
    check(alpha[4] == 1.0f, "lit again before the next pass, it is shown");
 }
 
+static void test_pressed_leds(void)
+{
+   static const uint8_t leds[IMAGES] = { 0, 1, 0, 0, 0 };
+   unsigned cached;
+
+   for (cached = 0; cached < 2; cached++)
+   {
+      build(leds);
+      if (cached)
+         with_cache();
+      descs[1].touch_mask = 1;
+      descs[1].alpha_mod  = 2.0f;
+      pass(0.5f, true, 0, led_map);
+      check(alpha[1] == 0.0f, "a press cannot reveal an unlit named LED");
+      pass(0.5f, true, 1, led_map);
+      check(alpha[1] == 1.0f, "a lit named LED receives its press highlight");
+
+      build(NULL);
+      if (cached)
+         with_cache();
+      descs[1].touch_mask = 1;
+      descs[1].alpha_mod  = 2.0f;
+      led_map[0] = led_map[1] = 1;
+      led_map[2] = IMAGES;
+      pass(0.5f, true, 1, led_map);
+      check(alpha[1] == 0.0f && !calls_off_page,
+            "one unlit mapping hides a shared pressed image");
+      pass(0.5f, true, 3, led_map);
+      check(alpha[1] == 1.0f, "all mapped LEDs lit restores the highlight");
+   }
+}
+
 static void test_alpha_no_cache(void)
 {
    printf("the alpha pass without its cache block\n");
@@ -318,6 +369,7 @@ int main(void)
    test_driver_off();
    test_alpha_cache();
    test_alpha_cache_leds();
+   test_pressed_leds();
    test_alpha_no_cache();
 
    if (failures)

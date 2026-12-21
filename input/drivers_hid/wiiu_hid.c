@@ -32,6 +32,10 @@
  * ADAPTER_STATE_* - so no two threads ever write it from the same
  * state. */
 static mpsc_stack_t hid_events;
+/* One outstanding notification can use this slot. Overlapping callbacks
+ * allocate their own events instead of waiting for the consumer. */
+static wiiu_attach_event wiiu_hid_event_slot;
+static retro_atomic_int_t wiiu_hid_event_busy;
 static mpsc_stack_t hid_new;
 static mpsc_stack_t hid_retired;
 /* The polling thread's adapters, linked by next */
@@ -148,15 +152,20 @@ static const char *wiiu_hid_joypad_name(void *data, unsigned slot)
    return name;
 }
 
+/* The caller holds the pad for the duration of these reads. */
+static void wiiu_hid_pad_buttons(joypad_connection_t *pad, input_bits_t *state)
+{
+   BIT256_CLEAR_ALL_PTR(state);
+   if (pad && pad->iface->get_buttons)
+      pad->iface->get_buttons(pad->connection, state);
+}
+
 static void wiiu_hid_joypad_get_buttons(void *data, unsigned slot, input_bits_t *state)
 {
    joypad_connection_t *pad = wiiu_hid_get_pad((wiiu_hid_t *)data, slot);
-   BIT256_CLEAR_ALL_PTR(state);
-   if (!pad)
-      return;
-   if (pad->iface->get_buttons)
-      pad->iface->get_buttons(pad->connection, state);
-   wiiu_hid_put_pad(pad);
+   wiiu_hid_pad_buttons(pad, state);
+   if (pad)
+      wiiu_hid_put_pad(pad);
 }
 
 static int16_t wiiu_hid_joypad_button(void *data,
@@ -171,11 +180,10 @@ static int16_t wiiu_hid_joypad_button(void *data,
    return BIT256_GET(buttons, joykey) != 0;
 }
 
-static int16_t wiiu_hid_joypad_axis(void *data, unsigned slot, uint32_t joyaxis)
+static int16_t wiiu_hid_pad_axis(joypad_connection_t *pad, uint32_t joyaxis)
 {
-   int16_t ret              = 0;
-   joypad_connection_t *pad = wiiu_hid_get_pad((wiiu_hid_t *)data, slot);
-   if (!pad)
+   int16_t ret = 0;
+   if (!pad->iface->get_axis)
       return 0;
    /* the sticks, then what a handler has past them */
    if (AXIS_NEG_GET(joyaxis) < 16)
@@ -190,6 +198,16 @@ static int16_t wiiu_hid_joypad_axis(void *data, unsigned slot, uint32_t joyaxis)
       if (val > 0)
          ret = val;
    }
+   return ret;
+}
+
+static int16_t wiiu_hid_joypad_axis(void *data, unsigned slot, uint32_t joyaxis)
+{
+   int16_t ret              = 0;
+   joypad_connection_t *pad = wiiu_hid_get_pad((wiiu_hid_t *)data, slot);
+   if (!pad)
+      return 0;
+   ret = wiiu_hid_pad_axis(pad, joyaxis);
    wiiu_hid_put_pad(pad);
    return ret;
 }
@@ -203,23 +221,36 @@ static int16_t wiiu_hid_joypad_state(void *data,
    unsigned i;
    input_bits_t buttons;
    int16_t ret       = 0;
-   uint16_t port_idx = joypad_info->joy_idx;
+   bool have_buttons = false;
+   joypad_connection_t *pad = wiiu_hid_get_pad((wiiu_hid_t *)data, joypad_info->joy_idx);
 
-   /* the common loop, the buttons read once */
-   wiiu_hid_joypad_get_buttons(data, port_idx, &buttons);
+   /* Keep one slot alive across the button and axis bindings. */
+   if (!pad)
+      return 0;
    for (i = 0; i < RARCH_FIRST_CUSTOM_BIND; i++)
    {
       const uint16_t joykey  = joykeys[i];
       const uint32_t joyaxis = joyaxes[i];
-      if (     joykey != NO_BTN && !GET_HAT_DIR(joykey) && joykey < 256
-            && BIT256_GET(buttons, joykey))
-         ret |= (1 << i);
-      else if (joyaxis != AXIS_NONE &&
-            ((float)abs(wiiu_hid_joypad_axis(data, port_idx, joyaxis))
+      if (joykey < 256 && !GET_HAT_DIR(joykey))
+      {
+         if (!have_buttons)
+         {
+            wiiu_hid_pad_buttons(pad, &buttons);
+            have_buttons = true;
+         }
+         if (BIT256_GET(buttons, joykey))
+         {
+            ret |= (1 << i);
+            continue;
+         }
+      }
+      if (joyaxis != AXIS_NONE &&
+            ((float)abs(wiiu_hid_pad_axis(pad, joyaxis))
              / 0x8000) > joypad_info->axis_threshold)
          ret |= (1 << i);
    }
 
+   wiiu_hid_put_pad(pad);
    return ret;
 }
 
@@ -246,6 +277,7 @@ static void *wiiu_hid_alloc_zeroed(size_t alignment, size_t len)
 
 static void wiiu_hid_init_lists(void)
 {
+   retro_atomic_int_init(&wiiu_hid_event_busy, 0);
    mpsc_stack_init(&hid_events);
    mpsc_stack_init(&hid_new);
    mpsc_stack_init(&hid_retired);
@@ -269,8 +301,6 @@ static void wiiu_hid_delete_adapter(wiiu_adapter_t *adapter)
 {
    if (!adapter)
       return;
-   free(adapter->rx_buffer);
-   free(adapter->tx_buffer);
    free(adapter);
 }
 
@@ -332,20 +362,8 @@ static void wiiu_hid_polling_thread_cleanup(OSThread *thread, void *stack)
    }
 }
 
-static OSThread *wiiu_hid_new_thread(void)
-{
-   OSThread *t = wiiu_hid_alloc_zeroed(8, sizeof(OSThread));
-
-   if (!t)
-      return NULL;
-
-   t->tag      = OS_THREAD_TAG;
-
-   return t;
-}
-
 /* Polling thread */
-static void wiiu_hid_detach(wiiu_hid_t *hid, wiiu_attach_event *event)
+static void wiiu_hid_detach(uint32_t handle)
 {
    wiiu_adapter_t *adapter;
 
@@ -353,7 +371,7 @@ static void wiiu_hid_detach(wiiu_hid_t *hid, wiiu_attach_event *event)
    {
       /* Its reads stop; it is then wound down and handed back to the
        * frontend to retire. */
-      if (adapter->handle == event->handle)
+      if (adapter->handle == handle)
       {
          adapter->connected = false;
          break;
@@ -361,22 +379,38 @@ static void wiiu_hid_detach(wiiu_hid_t *hid, wiiu_attach_event *event)
    }
 }
 
+static void wiiu_hid_release_event(wiiu_hid_event_t *event)
+{
+   if (event == &wiiu_hid_event_slot.header)
+      retro_atomic_store_release_int(&wiiu_hid_event_busy, 0);
+   else
+      free(event);
+}
+
+/* Most wakes are read completions. Avoid an atomic exchange on empty
+ * queues. A later push signals the polling thread, or is picked up on
+ * the next frontend poll for hid_new. Shutdown drains unconditionally. */
+static mpsc_stack_node_t *wiiu_hid_poll_queue(mpsc_stack_t *queue)
+{
+   return mpsc_stack_empty(queue) ? NULL : mpsc_stack_drain(queue);
+}
+
 /* Polling thread: the events since the last call, in the order they
  * came */
 static void wiiu_handle_attach_events(wiiu_hid_t *hid)
 {
    mpsc_stack_node_t *node = mpsc_stack_reverse(
-         mpsc_stack_drain(&hid_events));
+         wiiu_hid_poll_queue(&hid_events));
 
    while (node)
    {
-      wiiu_attach_event *event = (wiiu_attach_event *)node;
+      wiiu_hid_event_t *event = (wiiu_hid_event_t *)node;
       node                     = node->next;
       if (event->type == HID_DEVICE_ATTACH)
-         wiiu_hid_attach(hid, event);
+         wiiu_hid_attach(hid, (wiiu_attach_event *)event);
       else
-         wiiu_hid_detach(hid, event);
-      free(event);
+         wiiu_hid_detach(event->handle);
+      wiiu_hid_release_event(event);
    }
 }
 
@@ -384,7 +418,7 @@ static void wiiu_handle_attach_events(wiiu_hid_t *hid)
  * list and freed */
 static void wiiu_hid_free_retired(void)
 {
-   mpsc_stack_node_t *node = mpsc_stack_drain(&hid_retired);
+   mpsc_stack_node_t *node = wiiu_hid_poll_queue(&hid_retired);
 
    while (node)
    {
@@ -470,46 +504,26 @@ static int wiiu_hid_polling_thread(int argc, const char **argv)
    return 0;
 }
 
-static void wiiu_hid_start_polling_thread(wiiu_hid_t *hid)
+static bool wiiu_hid_start_polling_thread(wiiu_hid_t *hid, size_t stack_size)
 {
-   OSThreadAttributes attributes = OS_THREAD_ATTRIB_AFFINITY_CPU2;
-   int32_t stack_size            = 0x8000;
-   int32_t priority              = 10;
-   OSThread *thread              = wiiu_hid_new_thread();
-   void *stack                   = wiiu_hid_alloc_zeroed(16, stack_size);
+   OSThread *thread = hid->polling_thread;
+   uint8_t *stack   = (uint8_t *)hid->polling_thread_stack;
 
    RARCH_LOG("[HID] Starting polling thread.\n");
-
-   if (!thread || !stack)
-      goto error;
-
+   thread->tag = OS_THREAD_TAG;
    retro_atomic_int_init(&hid->polling_thread_quit, 0);
 
-   if (!OSCreateThread(thread,
-            wiiu_hid_polling_thread,
-            1, (char *)hid,
-            stack+stack_size, stack_size,
-            priority,
-            attributes))
+   if (!OSCreateThread(thread, wiiu_hid_polling_thread,
+            1, (char *)hid, stack + stack_size, stack_size,
+            10, OS_THREAD_ATTRIB_AFFINITY_CPU2))
    {
       RARCH_LOG("[HID] OSCreateThread failed.\n");
-      goto error;
+      return false;
    }
 
    OSSetThreadCleanupCallback(thread, wiiu_hid_polling_thread_cleanup);
-
-   hid->polling_thread       = thread;
-   hid->polling_thread_stack = stack;
    OSResumeThread(thread);
-   return;
-
-error:
-   if (thread)
-      free(thread);
-   if (stack)
-      free(stack);
-
-   return;
+   return true;
 }
 
 static void wiiu_hid_stop_polling_thread(wiiu_hid_t *hid)
@@ -531,8 +545,6 @@ static void wiiu_hid_stop_polling_thread(wiiu_hid_t *hid)
    OSSignalEvent(&hid_wake);
    /* This returns once the thread runs and the cleanup method completes. */
    OSJoinThread(hid->polling_thread, &thread_result);
-   free(hid->polling_thread);
-   free(hid->polling_thread_stack);
    hid->polling_thread = NULL;
    hid->polling_thread_stack = NULL;
 }
@@ -552,107 +564,104 @@ static void wiiu_hid_log_device(HIDDevice *device)
 
 static void wiiu_hid_get_device_name(HIDDevice *device, wiiu_attach_event *event)
 {
-   uint8_t name_buffer_size = 46; /* enough to detect WiiU Pro controller */
-   uint8_t *name_buffer     = wiiu_hid_alloc_zeroed(4, name_buffer_size);
-
-   if (name_buffer)
+   /* Synchronous request. Keep the four-byte alignment and the 46-byte
+    * limit used for Wii U Pro detection. Larger requests fail on some pads. */
+   union
    {
-      /* HIDGetDescriptor() fills name_buffer in this way:
-       * - First two bytes are empty
-       * - Every second byte is empty
-       * - Maximum name_buffer size is unknown (with 63 it starts to fail with one of my controllers)
-       * - Truncates device names if name_buffer is too small */
-      uint8_t *top   = &event->device_name[0];
-      int32_t result = HIDGetDescriptor(device->handle, 3, 2, 0, name_buffer, name_buffer_size, NULL, NULL);
-      if (result > 0)
-      {
-         int i;
-         for(i = 2; i < result; i += 2)
-         {
-            top[0] = name_buffer[i];
-            top++;
-         }
-      }
-      free(name_buffer);
-   }
-}
+      uint32_t alignment;
+      uint8_t bytes[46];
+   } descriptor;
+   int32_t i, result;
 
-
-static wiiu_attach_event *wiiu_hid_new_attach_event(HIDDevice *device)
-{
-   wiiu_attach_event *event = NULL;
-   /* Ignore mice and keyboards as HID devices */
-   if (device->protocol > 0)
-      return NULL;
-   if (!(event = wiiu_hid_alloc_zeroed(4, sizeof(wiiu_attach_event))))
-      return NULL;
-
-   event->handle             = device->handle;
-   event->vendor_id          = device->vid;
-   event->product_id         = device->pid;
-   event->interface_index    = device->interface_index;
-   event->is_keyboard        = (device->sub_class == 1
-         && device->protocol == 1);
-   event->is_mouse           = (device->sub_class == 1
-         && device->protocol == 2);
-   event->max_packet_size_rx = device->max_packet_size_rx;
-   event->max_packet_size_tx = device->max_packet_size_tx;
-   wiiu_hid_get_device_name(device, event);
-
-   return event;
+   memset(descriptor.bytes, 0, sizeof(descriptor.bytes));
+   result = HIDGetDescriptor(device->handle, 3, 2, 0, descriptor.bytes,
+         sizeof(descriptor.bytes), NULL, NULL);
+   /* Skip the header and keep the low byte of each UTF-16LE code unit.
+    * At most 22 bytes go into the zeroed 32-byte event name. */
+   for (i = 2; i < result && i < (int32_t)sizeof(descriptor.bytes); i += 2)
+      event->device_name[(i - 2) / 2] = descriptor.bytes[i];
 }
 
 static int32_t wiiu_attach_callback(HIDClient *client,
       HIDDevice *device, uint32_t attach)
 {
-   wiiu_attach_event *event = NULL;
+   wiiu_hid_event_t *event;
 
-   if (device)
-   {
-      if (attach)
-         wiiu_hid_log_device(device);
-      if (!(event = wiiu_hid_new_attach_event(device)))
-         return DEVICE_UNUSED;
-   }
-   else
+   if (!device)
    {
       if (attach)
          RARCH_LOG("[HID] NULL device.\n");
       return DEVICE_UNUSED;
    }
 
-   event->type = attach;
+   if (attach)
+      wiiu_hid_log_device(device);
+   /* Ignore mice and keyboards as HID devices. */
+   if (device->protocol > 0)
+      return DEVICE_UNUSED;
+
+   if (!retro_atomic_exchange_int(&wiiu_hid_event_busy, 1))
+      event = &wiiu_hid_event_slot.header;
+   else
+   {
+      size_t bytes = attach == HID_DEVICE_ATTACH
+            ? sizeof(wiiu_attach_event) : sizeof(*event);
+      if (!(event = memalign(4, bytes)))
+         return DEVICE_UNUSED;
+   }
+
+   if (attach == HID_DEVICE_ATTACH)
+   {
+      wiiu_attach_event *info = (wiiu_attach_event *)event;
+
+      info->vendor_id          = device->vid;
+      info->product_id         = device->pid;
+      info->interface_index    = device->interface_index;
+      info->max_packet_size_rx = device->max_packet_size_rx;
+      info->max_packet_size_tx = device->max_packet_size_tx;
+      memset(info->device_name, 0, sizeof(info->device_name));
+      wiiu_hid_get_device_name(device, info);
+   }
+
+   event->type   = attach;
+   event->handle = device->handle;
    mpsc_stack_push(&hid_events, &event->node);
    OSSignalEvent(&hid_wake);
 
    return DEVICE_USED;
 }
 
+static size_t wiiu_hid_aligned_size(size_t len)
+{
+   return (len + 63) & ~(size_t)63;
+}
+
 static void *wiiu_hid_init(void)
 {
-   wiiu_hid_t *hid   = wiiu_hid_alloc_zeroed(4, sizeof(wiiu_hid_t));
-   HIDClient *client = wiiu_hid_alloc_zeroed(32, sizeof(HIDClient));
+   /* The client, thread and stack all live until OSJoinThread returns.
+    * Keep each on its own cache lines within the driver allocation. */
+   const size_t stack_size    = 0x8000;
+   size_t client_offset       = wiiu_hid_aligned_size(sizeof(wiiu_hid_t));
+   size_t thread_offset       = client_offset + wiiu_hid_aligned_size(sizeof(HIDClient));
+   size_t stack_offset        = thread_offset + wiiu_hid_aligned_size(sizeof(OSThread));
+   uint8_t *storage           = wiiu_hid_alloc_zeroed(64, stack_offset + stack_size);
+   wiiu_hid_t *hid            = (wiiu_hid_t *)storage;
 
-   if (!hid || !client)
-      goto error;
+   if (!hid)
+      return NULL;
 
+   hid->polling_thread       = (OSThread *)(storage + thread_offset);
+   hid->polling_thread_stack = storage + stack_offset;
    wiiu_hid_init_lists();
-   wiiu_hid_start_polling_thread(hid);
-   if (!hid->polling_thread)
-      goto error;
-
-   HIDAddClient(client, wiiu_attach_callback);
-   hid->client = client;
-
-   return hid;
-
-error:
-   wiiu_hid_stop_polling_thread(hid);
-   if (hid)
+   if (!wiiu_hid_start_polling_thread(hid, stack_size))
+   {
       free(hid);
-   if (client)
-      free(client);
-   return NULL;
+      return NULL;
+   }
+
+   hid->client = (HIDClient *)(storage + client_offset);
+   HIDAddClient(hid->client, wiiu_attach_callback);
+   return hid;
 }
 
 static void wiiu_hid_free(const void *data)
@@ -663,8 +672,6 @@ static void wiiu_hid_free(const void *data)
       return;
 
    wiiu_hid_stop_polling_thread(hid);
-   if (hid->client)
-      free(hid->client);
    free(hid);
 
    {
@@ -673,7 +680,7 @@ static void wiiu_hid_free(const void *data)
       while (node)
       {
          mpsc_stack_node_t *next = node->next;
-         free(node);
+         wiiu_hid_release_event((wiiu_hid_event_t *)node);
          node = next;
       }
    }
@@ -741,7 +748,8 @@ static uint8_t wiiu_hid_try_init_driver(wiiu_adapter_t *adapter)
  * with retired, and multi-pad devices refreshed */
 static void wiiu_hid_process_adapters(wiiu_hid_t *hid)
 {
-   mpsc_stack_node_t *node = mpsc_stack_reverse(mpsc_stack_drain(&hid_new));
+   mpsc_stack_node_t *node = mpsc_stack_reverse(
+         wiiu_hid_poll_queue(&hid_new));
    wiiu_adapter_t **link   = &frontend_adapters;
    bool wake               = false;
 
@@ -798,6 +806,14 @@ static void wiiu_hid_poll(void *data)
    wiiu_hid_process_adapters(hid);
 }
 
+static void wiiu_hid_stage_output(wiiu_adapter_t *adapter,
+      const uint8_t *src, size_t len)
+{
+   memcpy(adapter->tx_buffer, src, len);
+   if (len < (size_t)adapter->tx_size)
+      memset(adapter->tx_buffer + len, 0, adapter->tx_size - len);
+}
+
 static void wiiu_hid_send_control(void *data, uint8_t *s, size_t len)
 {
    wiiu_adapter_t *adapter = (wiiu_adapter_t *)data;
@@ -809,8 +825,9 @@ static void wiiu_hid_send_control(void *data, uint8_t *s, size_t len)
       return;
    }
 
-   memset(adapter->tx_buffer, 0, adapter->tx_size);
-   memcpy(adapter->tx_buffer, s, len);
+   if (!s || !len || len > (size_t)adapter->tx_size)
+      return;
+   wiiu_hid_stage_output(adapter, s, len);
 
    /* From testing, HIDWrite returns an error that looks like it's two
     * int16_t's bitmasked together. For example, one error I saw when trying
@@ -825,26 +842,26 @@ static void wiiu_hid_send_control(void *data, uint8_t *s, size_t len)
    }
 }
 
-static void _fixup_report_buffer(uint8_t **s, uint8_t report_id, size_t *len)
+static bool wiiu_hid_prepare_report(wiiu_adapter_t *adapter,
+      uint8_t report_id, const uint8_t *src, size_t len)
 {
-   if ((*s)[0] == report_id)
+   if (!adapter || !src || !len || len > (size_t)adapter->tx_size)
+      return false;
+   if (*src == report_id)
    {
-      *s   = (*s)+ 1;
-      *len = *len - 1;
+      src++;
+      len--;
    }
+   wiiu_hid_stage_output(adapter, src, len);
+   return true;
 }
 
 static int32_t wiiu_hid_set_report(void *data, uint8_t report_type,
                uint8_t report_id, uint8_t *report_data, size_t report_length)
 {
    wiiu_adapter_t *adapter = (wiiu_adapter_t *)data;
-   if (!adapter || report_length > adapter->tx_size)
+   if (!wiiu_hid_prepare_report(adapter, report_id, report_data, report_length))
       return -1;
-
-   _fixup_report_buffer(&report_data, report_id, &report_length);
-
-   memset(adapter->tx_buffer, 0, adapter->tx_size);
-   memcpy(adapter->tx_buffer, report_data, report_length);
 
    return HIDSetReport(adapter->handle,
          report_type,
@@ -858,13 +875,8 @@ static int32_t wiiu_hid_get_report(void *handle, uint8_t report_type, uint8_t re
       uint8_t *report_data, size_t report_length)
 {
    wiiu_adapter_t *adapter = (wiiu_adapter_t *)handle;
-   if (!adapter || report_length > adapter->tx_size)
+   if (!wiiu_hid_prepare_report(adapter, report_id, report_data, report_length))
       return -1;
-
-   _fixup_report_buffer(&report_data, report_id, &report_length);
-
-   memset(adapter->tx_buffer, 0, adapter->tx_size);
-   memcpy(adapter->tx_buffer, report_data, report_length);
 
    return HIDGetReport(adapter->handle,
          report_type,
@@ -911,26 +923,27 @@ static int32_t wiiu_hid_read(void *data, void *buffer, size_t len)
    return result;
 }
 
-static void wiiu_hid_init_cachealigned_buffer(int32_t min_size,
-      uint8_t **out_buf_ptr, int32_t *actual_size)
-{
-   *actual_size = (min_size + 0x3f) & ~0x3f;
-   *out_buf_ptr = wiiu_hid_alloc_zeroed(64, *actual_size);
-}
-
 static wiiu_adapter_t *wiiu_hid_new_adapter(wiiu_attach_event *event)
 {
-   wiiu_adapter_t *adapter  = wiiu_hid_alloc_zeroed(32, sizeof(wiiu_adapter_t));
+   /* Endpoint sizes are 16-bit. Keep the adapter and both buffers
+    * on separate cache lines for the lifetime of pending reads. */
+   size_t rx_offset = wiiu_hid_aligned_size(sizeof(wiiu_adapter_t));
+   size_t rx_size   = wiiu_hid_aligned_size(event->max_packet_size_rx);
+   size_t tx_size   = wiiu_hid_aligned_size(event->max_packet_size_tx);
+   wiiu_adapter_t *adapter = wiiu_hid_alloc_zeroed(
+         64, rx_offset + rx_size + tx_size);
 
    if (!adapter)
       return NULL;
 
-   adapter->handle          = event->handle;
+   adapter->handle          = event->header.handle;
    adapter->interface_index = event->interface_index;
    adapter->product_id      = event->product_id;
    adapter->vendor_id       = event->vendor_id;
-   wiiu_hid_init_cachealigned_buffer(event->max_packet_size_rx, &adapter->rx_buffer, &adapter->rx_size);
-   wiiu_hid_init_cachealigned_buffer(event->max_packet_size_tx, &adapter->tx_buffer, &adapter->tx_size);
+   adapter->rx_size         = (int32_t)rx_size;
+   adapter->tx_size         = (int32_t)tx_size;
+   adapter->rx_buffer       = (uint8_t *)adapter + rx_offset;
+   adapter->tx_buffer       = adapter->rx_buffer + rx_size;
    memcpy(adapter->device_name, event->device_name, sizeof(adapter->device_name));
    adapter->connected       = true;
 
@@ -949,8 +962,6 @@ static void wiiu_hid_attach(wiiu_hid_t *hid, wiiu_attach_event *event)
    }
 
    adapter->hid        = hid;
-   adapter->vendor_id  = event->vendor_id;
-   adapter->product_id = event->product_id;
    retro_atomic_int_init(&adapter->state, ADAPTER_STATE_NEW);
 
    /* On this thread's list, and to the frontend to set up */

@@ -65,7 +65,9 @@ enum audio_mixer_type
     * remains the right choice for the short sounds - menu clicks and
     * the like - that want their PCM ready before the first mix. */
    AUDIO_MIXER_TYPE_WAV_STREAM,
-   AUDIO_MIXER_TYPE_WMA
+   AUDIO_MIXER_TYPE_WMA,
+   AUDIO_MIXER_TYPE_PCM_SOURCE,
+   AUDIO_MIXER_TYPE_DTS /* optional native DTS core stream */
 };
 
 typedef struct audio_mixer_sound audio_mixer_sound_t;
@@ -98,6 +100,15 @@ void audio_mixer_sound_set_observer(audio_mixer_sound_t *sound,
 
 void audio_mixer_init(unsigned rate);
 
+/* Live stereo PCM at the mixer's rate. begin/end run on the mixing thread:
+ * no blocking, allocation or I/O; zero frames means temporarily starved.
+ * user remains owned until sound destruction calls release, if supplied.
+ * begin lends immutable interleaved samples until end consumes them. */
+audio_mixer_sound_t *audio_mixer_load_pcm_source(void *user,
+      size_t (*begin)(void *user, const int16_t **pcm, size_t frames, unsigned rate),
+      void (*end)(void *user, size_t frames),
+      void (*release)(void *user));
+
 void audio_mixer_done(void);
 
 /* want_s16 selects which PCM format is built at load - the one the
@@ -122,6 +133,8 @@ audio_mixer_sound_t* audio_mixer_load_m4a_track_avail(void *buffer, size_t size,
       size_t avail, int track);
 audio_mixer_sound_t* audio_mixer_load_m4a_track(void *buffer, size_t size,
       int track);
+audio_mixer_sound_t* audio_mixer_load_dts(void *buffer, size_t size);
+
 audio_mixer_sound_t* audio_mixer_load_ac3(void *buffer, size_t size);
 audio_mixer_sound_t* audio_mixer_load_wma(void *buffer, size_t size);
 audio_mixer_sound_t* audio_mixer_load_lpcm(void *buffer, size_t size);
@@ -246,6 +259,13 @@ void audio_mixer_voice_set_gain(audio_mixer_voice_t *voice, int32_t gain);
 
 void audio_mixer_mix(float* buffer, size_t num_frames, float volume_override, bool override);
 
+/* Accumulate float voices without clipping when the next operation
+ * already saturates the mix to the destination format. A zero volume
+ * override advances all float voices without reading or writing buffer.
+ * The caller must still supply valid storage for num_frames. */
+void audio_mixer_mix_unclipped(float *buffer, size_t num_frames,
+      float volume_override, bool override);
+
 /* s16 (fixed-point) mixer pipeline: parallel to the float API above,
  * no int16<->float round-trip. Voices played via audio_mixer_play_s16
  * are mixed only by audio_mixer_mix_s16, and vice versa.
@@ -261,6 +281,13 @@ void audio_mixer_mix_s16(int16_t* buffer, size_t num_frames,
  * @base and @dst may not overlap. */
 void audio_mixer_mix_s16_over(int16_t *dst, const int16_t *base,
       size_t num_frames, int32_t gain_override, bool override);
+
+/* Mix the signed voices into frames * 2 caller-owned scratch samples,
+ * then add their saturated sum to the stereo float destination.
+ * A zero gain override advances the voices without writing either
+ * buffer. Scratch must still be valid for the duration of the call. */
+void audio_mixer_mix_s16_into_float(float *dst, int16_t *scratch,
+      unsigned frames, int32_t gain_override, bool override);
 
 bool audio_mixer_has_float_voices(void);
 

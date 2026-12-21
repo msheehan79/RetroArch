@@ -160,14 +160,31 @@ unsigned file_archive_open_hints(int64_t size)
 const uint8_t *file_archive_whole(RFILE *file, int64_t size, void **owned)
 {
    const uint8_t *src = NULL;
+   int64_t got;
+   uint64_t cursor;
+   if (!owned)
+      return NULL;
    *owned = NULL;
-   filestream_seek(file, 0, RETRO_VFS_SEEK_POSITION_START);
-   if (filestream_view(file, size, &src) == size)
+   if (!file || size <= 0 || (uint64_t)size > SIZE_MAX
+         || filestream_seek(file, 0, RETRO_VFS_SEEK_POSITION_START) < 0)
+      return NULL;
+   got = filestream_view(file, size, &src);
+   if (!got || got > size || (got > 0 && !src))
+      return NULL;
+   if (got == size)
       return src;
    if (!(*owned = malloc((size_t)size)))
       return NULL;
-   filestream_seek(file, 0, RETRO_VFS_SEEK_POSITION_START);
-   if (filestream_read(file, *owned, size) != size)
+
+   /* A partial lend has already advanced the file. Preserve it before
+    * the next read reuses the stream's buffer. */
+   if (got < 0)
+      got = 0;
+   else
+      memcpy(*owned, src, (size_t)got);
+   cursor = (uint64_t)got;
+   if (file_archive_read_at_cursor(file, cursor, (uint8_t*)*owned + got,
+            (size_t)(size - got), &cursor) != size - got)
    {
       free(*owned);
       *owned = NULL;
@@ -179,22 +196,30 @@ const uint8_t *file_archive_whole(RFILE *file, int64_t size, void **owned)
 static int file_archive_parse_file_init(file_archive_transfer_t *state,
       const char *file)
 {
-   char path[PATH_MAX_LENGTH];
-   char *last                 = NULL;
+   char archive[PATH_MAX_LENGTH];
+   const char *path = file;
+   const char *delim = path_get_archive_delim(file);
 
    state->torrentzip = false;
-   strlcpy(path, file, sizeof(path));
-
-   if ((last = (char*)path_get_archive_delim(path)))
-      *last  = '\0';
+   if (delim)
+   {
+      size_t len = (size_t)(delim - file);
+      if (len >= sizeof(archive))
+         return -1;
+      memcpy(archive, file, len);
+      archive[len] = '\0';
+      path = archive;
+   }
 
    if (!(state->backend = file_archive_get_file_backend(path)))
       return -1;
 
-   /* Failed to open archive. */
+   /* Only 32-bit hosts need the size before opening to enforce the
+    * mapping ceiling. The VFS can decline the hint on other streams. */
    if (!(state->archive_file = filestream_open(path,
          RETRO_VFS_FILE_ACCESS_READ,
-         file_archive_open_hints(path_get_size(path)))))
+         sizeof(size_t) >= 8 ? RETRO_VFS_FILE_ACCESS_HINT_FREQUENT_ACCESS
+                             : file_archive_open_hints(path_get_size(path)))))
       return -1;
 
    state->archive_size = filestream_get_size(state->archive_file);
@@ -218,27 +243,72 @@ static int file_archive_parse_file_init(file_archive_transfer_t *state,
 
 int64_t file_archive_read_at(void *ud, uint64_t off, void *dst, size_t len)
 {
-   RFILE   *f    = (RFILE*)ud;
+   return file_archive_read_at_cursor((RFILE*)ud, off, dst, len, NULL);
+}
+
+int64_t file_archive_read_at_cursor(RFILE *f, uint64_t off, void *dst,
+      size_t len, uint64_t *cursor)
+{
    uint8_t *out  = (uint8_t*)dst;
    size_t   done = 0;
+   bool seek     = !cursor || *cursor != off;
 
+   if (cursor)
+      *cursor = (uint64_t)-1;
    if (     !f
          || (int64_t)off < 0
-         || filestream_seek(f, (int64_t)off,
-               RETRO_VFS_SEEK_POSITION_START) < 0)
+         || (seek && filestream_seek(f, (int64_t)off,
+               RETRO_VFS_SEEK_POSITION_START) < 0))
       return -1;
 
    while (done < len)
    {
       int64_t r = filestream_read(f, out + done, (int64_t)(len - done));
-      if (r < 0)
+      if (r < 0 || (uint64_t)r > len - done)
          return -1;
       if (r == 0)
          break;
       done += (size_t)r;
    }
 
+   if (cursor && done == len)
+      *cursor = off + done;
    return (int64_t)done;
+}
+
+bool file_archive_write_all(RFILE *out, const uint8_t *blk, size_t len)
+{
+   if ((uint64_t)len > INT64_MAX)
+      return false;
+   while (len)
+   {
+      int64_t n = filestream_write(out, blk, (int64_t)len);
+      if (n == (int64_t)len)
+         return true;
+      if (n <= 0 || (uint64_t)n > len)
+         return false;
+      blk += n;
+      len -= (size_t)n;
+   }
+   return true;
+}
+
+/* Keep the exact sibling name until close, even across yields. This
+ * avoids allocating on the error path when a write must be abandoned. */
+static char *file_archive_pending_temp(file_archive_transfer_t *state)
+{
+   return state->pending_temp_heap ? state->pending_temp_heap
+      : state->pending_path + sizeof(state->pending_path) / 2;
+}
+
+static void file_archive_pending_release(file_archive_transfer_t *state)
+{
+   if (state->pending_temp_heap)
+   {
+      free(state->pending_temp_heap);
+      state->pending_temp_heap = NULL;
+   }
+   state->pending_sink = NULL;
 }
 
 /* Drops the output of a member that will not complete: the temporary
@@ -247,9 +317,9 @@ static void file_archive_pending_abandon(file_archive_transfer_t *state)
 {
    if (state->pending_sink)
    {
-      filestream_commit_atomic(state->pending_sink,
-            state->pending_path, false);
-      state->pending_sink = NULL;
+      filestream_close(state->pending_sink);
+      filestream_delete(file_archive_pending_temp(state));
+      file_archive_pending_release(state);
    }
 }
 
@@ -273,6 +343,7 @@ int file_archive_parse_file_iterate(
    if (!state)
       return -1;
 
+   state->borrowed_name = NULL;
    switch (state->type)
    {
       case ARCHIVE_TRANSFER_NONE:
@@ -619,8 +690,7 @@ static int file_archive_pending_commit(file_archive_transfer_t *state)
    int ret;
    bool ok          = true;
    RFILE *sink      = state->pending_sink;
-
-   state->pending_sink = NULL;
+   const char *temp_path;
 
    /* No temporary file could be opened: the whole member is in hand,
     * so write it as the one-shot path always did */
@@ -638,29 +708,23 @@ static int file_archive_pending_commit(file_archive_transfer_t *state)
 
    /* A backend that decoded the whole member at once */
    if (state->pending_handle.data)
-      ok = filestream_write(sink, state->pending_handle.data,
-            state->pending_size) == (int64_t)state->pending_size;
+      ok = state->pending_size <= SIZE_MAX
+            && file_archive_write_all(sink, state->pending_handle.data,
+                  (size_t)state->pending_size);
 
-   if ((ret = filestream_commit_atomic(sink, state->pending_path, ok)) == 0)
-      return 1;
-   if (ret == -1)
-      return -1;
-
-   /* Complete, but not renameable into place */
+   temp_path = file_archive_pending_temp(state);
+   if (filestream_close(sink) != 0)
+      ok = false;
+   ret = filestream_finish_atomic_temp(state->pending_path, temp_path, ok);
+   if (ret == 1)
    {
-      bool copied     = false;
-      size_t _len     = strlen(state->pending_path);
-      char *temp_path = (char*)malloc(_len + sizeof(".tmp"));
-      if (!temp_path)
-         return -1;
-      memcpy(temp_path, state->pending_path, _len);
-      memcpy(temp_path + _len, ".tmp", sizeof(".tmp"));
-      copied = file_archive_pending_copy_in_place(temp_path,
-            state->pending_path);
+      /* Complete, but not renameable into place. */
+      ret = file_archive_pending_copy_in_place(temp_path,
+            state->pending_path) ? 0 : -1;
       filestream_delete(temp_path);
-      free(temp_path);
-      return copied ? 1 : -1;
    }
+   file_archive_pending_release(state);
+   return ret == 0 ? 1 : -1;
 }
 
 /* Finish a member whose decode is parked in the transfer, doing one
@@ -701,6 +765,8 @@ int file_archive_perform_mode_start(const char *path, const char *valid_exts,
       const uint8_t *cdata, unsigned cmode, uint64_t csize, uint64_t size,
       uint32_t crc32, struct archive_extract_userdata *userdata)
 {
+   size_t len;
+   char *temp_path;
    file_archive_transfer_t *state;
 
    if (!userdata || !userdata->transfer || !userdata->transfer->backend)
@@ -718,8 +784,24 @@ int file_archive_perform_mode_start(const char *path, const char *valid_exts,
 
    /* The output file comes first: a backend that can stream sees it
     * at init and sizes its buffers for a window, not the member */
-   strlcpy(state->pending_path, path, sizeof(state->pending_path));
-   state->pending_sink = filestream_open_atomic(path);
+   if (!path || !*path || (len = strlen(path)) >= sizeof(state->pending_path))
+      return -1;
+   state->pending_temp_heap = NULL;
+   if (len + sizeof(".tmp") > sizeof(state->pending_path) / 2)
+   {
+      state->pending_temp_heap = (char*)malloc(len + sizeof(".tmp"));
+      if (!state->pending_temp_heap)
+         return -1;
+   }
+   if (path != state->pending_path)
+      memcpy(state->pending_path, path, len + 1);
+   temp_path = file_archive_pending_temp(state);
+   memcpy(temp_path, state->pending_path, len);
+   memcpy(temp_path + len, ".tmp", sizeof(".tmp"));
+   state->pending_sink = filestream_open(temp_path,
+         RETRO_VFS_FILE_ACCESS_WRITE, RETRO_VFS_FILE_ACCESS_HINT_SEQUENTIAL_BULK);
+   if (!state->pending_sink)
+      file_archive_pending_release(state);
 
    if (!state->backend->stream_decompress_data_to_file_init(
             state->context, &state->pending_handle,
@@ -751,55 +833,6 @@ bool file_archive_perform_mode(const char *path, const char *valid_exts,
    return ret == 1;
 }
 
-/**
- * file_archive_filename_split:
- * @str              : filename to turn into a string list
- *
- * Creates a new string list based on filename @path, delimited by a hash (#).
- *
- * Returns: new string list if successful, otherwise NULL.
- */
-static struct string_list *file_archive_filename_split(const char *path)
-{
-   union string_list_elem_attr attr;
-   struct string_list *list = string_list_new();
-   const char *delim        = path_get_archive_delim(path);
-
-   attr.i = 0;
-
-   if (delim)
-   {
-      /* add archive path to list first */
-      if (!string_list_append_n(list, path, (unsigned)(delim - path), attr))
-      {
-         string_list_free(list);
-         return NULL;
-      }
-
-      /* now add the path within the archive */
-      delim++;
-
-      if (*delim)
-      {
-         if (!string_list_append(list, delim, attr))
-         {
-            string_list_free(list);
-            return NULL;
-         }
-      }
-   }
-   else
-   {
-      if (!string_list_append(list, path, attr))
-      {
-         string_list_free(list);
-         return NULL;
-      }
-   }
-
-   return list;
-}
-
 /* Generic compressed file loader.
  * Extracts to buf, unless optional_filename != 0
  * Then extracts to optional_filename and leaves buf alone.
@@ -808,9 +841,11 @@ int file_archive_compressed_read(
       const char * path, void **buf,
       const char* optional_filename, int64_t *len)
 {
-   const struct
-      file_archive_file_backend *backend = NULL;
-   struct string_list *str_list          = NULL;
+   const struct file_archive_file_backend *backend;
+   const char *delim;
+   char archive_buf[256];
+   char *archive = archive_buf;
+   size_t archive_len;
 
    /* Safety check.
     * If optional_filename and optional_filename
@@ -824,49 +859,24 @@ int file_archive_compressed_read(
       return 1;
    }
 
-   if (!(str_list = file_archive_filename_split(path)))
-   {
-      *len = 0;
+   *len = 0;
+   if (!(delim = path_get_archive_delim(path)) || !delim[1])
       return 0;
-   }
 
-   /* We assure that there is something after the '#' symbol.
-    *
-    * This error condition happens for example, when
-    * path = /path/to/file.7z, or
-    * path = /path/to/file.7z#
-    */
-   if (str_list->size <= 1)
-   {
-      /* could not extract string and substring. */
-      string_list_free(str_list);
-      *len = 0;
+   /* Only the archive path needs terminating. The backend consumes
+    * the member name synchronously, including any further '#'s. */
+   archive_len = (size_t)(delim - path);
+   if (archive_len >= sizeof(archive_buf)
+         && !(archive = (char*)malloc(archive_len + 1)))
       return 0;
-   }
-
-   /* path_get_archive_delim() accepts every archive extension the
-    * tree knows about, while a backend is only present when the
-    * matching codec is compiled in, so a path that carries a
-    * delimiter can still arrive here with no backend to serve it -
-    * a '.zst' entry from a playlist on a build without a Zstandard
-    * codec, for instance.  Report that as a read failure, which is
-    * what every caller already handles. */
-   if (!(backend = file_archive_get_file_backend(str_list->elems[0].data)))
-   {
-      string_list_free(str_list);
-      *len = 0;
-      return 0;
-   }
-
-   *len    = backend->compressed_file_read(str_list->elems[0].data,
-         str_list->elems[1].data, buf, optional_filename);
-
-   string_list_free(str_list);
-
-   if (*len != -1)
-      return 1;
-
-   return 0;
+   memcpy(archive, path, archive_len);
+   archive[archive_len] = '\0';
+   backend = file_archive_get_file_backend(archive);
+   if (backend)
+      *len = backend->compressed_file_read(archive, delim + 1, buf, optional_filename);
+   if (archive != archive_buf)
+      free(archive);
+   return backend && *len != -1;
 }
 
 const struct file_archive_file_backend *file_archive_get_zlib_file_backend(void)
@@ -910,16 +920,27 @@ const struct file_archive_file_backend *file_archive_get_rar_file_backend(void)
 const struct file_archive_file_backend* file_archive_get_file_backend(const char *path)
 {
 #if defined(HAVE_7ZIP) || defined(HAVE_ZLIB) || defined(HAVE_RZSTD) || defined(HAVE_RRAR) || defined(HAVE_RBZIP2) || defined(HAVE_COMPRESSION)
-   char newpath[PATH_MAX_LENGTH];
-   const char *file_ext          = NULL;
-   char *last                    = NULL;
+   const char *delim = path_get_archive_delim(path);
+   const char *file_ext;
+   char ext[4];
 
-   strlcpy(newpath, path, sizeof(newpath));
-
-   if ((last = (char*)path_get_archive_delim(newpath)))
-      *last  = '\0';
-
-   file_ext  = path_get_extension(newpath);
+   if (delim)
+   {
+      /* Only the extension needs a terminator. All supported archive
+       * suffixes have two or three characters. */
+      const char *start = delim;
+      size_t len;
+      while (start > path && start[-1] != '.')
+         start--;
+      len = (size_t)(delim - start);
+      if (len >= sizeof(ext))
+         return NULL;
+      memcpy(ext, start, len);
+      ext[len] = '\0';
+      file_ext = ext;
+   }
+   else
+      file_ext = path_get_extension(path);
 
 #ifdef HAVE_7ZIP
    if (string_is_equal_noncase(file_ext, "7z"))
@@ -1007,6 +1028,8 @@ uint32_t file_archive_get_file_crc32_size_and_ext(const char *path,
    memset(&state, 0, sizeof(state));
 
    state.type              = ARCHIVE_TRANSFER_INIT;
+   state.crc_target        = archive_path;
+   state.borrow_name       = true;
    userdata.crc_wanted     = true;
 
    /* Initialize and open archive first.
@@ -1043,13 +1066,22 @@ uint32_t file_archive_get_file_crc32_size_and_ext(const char *path,
       /* Stop when the right file in the archive is found. */
       if (archive_path)
       {
-         if (string_is_equal(userdata.current_file_path, archive_path))
+         const char *name = state.borrowed_name
+               ? state.borrowed_name : userdata.current_file_path;
+         if (string_is_equal(name, archive_path))
             break;
       }
       else
          break;
    }
 
+   /* Borrowed member names expire when the archive closes. */
+   if (found && ext && len)
+   {
+      const char *name = state.borrowed_name
+            ? state.borrowed_name : userdata.current_file_path;
+      strlcpy(ext, path_get_extension(name), len);
+   }
    if (entries)
       *entries = found ? state.step_total : 0;
    file_archive_parse_file_iterate_stop(&state);
@@ -1065,8 +1097,6 @@ uint32_t file_archive_get_file_crc32_size_and_ext(const char *path,
       return 0;
    }
 
-   if (ext && len)
-      strlcpy(ext, path_get_extension(userdata.current_file_path), len);
    *size = userdata.size;
    return userdata.crc;
 }

@@ -31,6 +31,7 @@
  */
 
 #include <stdlib.h>
+#include <malloc.h>
 #include <stddef.h>
 #include <string.h>
 
@@ -56,6 +57,7 @@
 #include "../common/sony_pad_output.h"
 #include "../common/input_ignore_devices.h"
 #include "../common/win_pad_ident.h"
+#include "../common/win_raw_device_list.h"
 #include "../common/hid_sjoy_output.h"
 #include "../common/output_writer.h"
 #include "../common/sony_pad_motion.h"
@@ -111,7 +113,7 @@
  * profile binds the same physical axes under this driver. X..Rz take
  * their fixed slot; Slider and Dial share the two slider slots in
  * value-cap order. *sliders counts the slider slots handed out so far
- * and must start at zero for each walk of val_caps[]. Returns -1 for
+ * and must start at zero for each walk of the value caps. Returns -1 for
  * an axis left without a slot. Only called on axis usages. */
 static INLINE int winraw_joypad_axis_slot(USAGE usage, unsigned *sliders)
 {
@@ -122,23 +124,43 @@ static INLINE int winraw_joypad_axis_slot(USAGE usage, unsigned *sliders)
    return -1;
 }
 
-static INLINE bool winraw_joypad_is_axis_usage(const HIDP_VALUE_CAPS *vcap)
+static INLINE int winraw_joypad_value_slot(const HIDP_VALUE_CAPS *cap,
+      unsigned *sliders, unsigned *hats)
 {
-   USAGE usage = vcap->IsRange
-               ? vcap->Range.UsageMin
-               : vcap->NotRange.Usage;
+   USAGE usage = cap->IsRange ? cap->Range.UsageMin : cap->NotRange.Usage;
 
-   /* Must be on the Generic Desktop usage page */
-   if (vcap->UsagePage != HID_USAGE_PAGE_GENERIC)
-      return false;
-
-   /* Accept X, Y, Z, Rx, Ry, Rz, Slider, Dial (0x30..0x37) */
-   return (usage >= HID_USAGE_GENERIC_X && usage <= HID_USAGE_GENERIC_DIAL);
+   if (usage == HID_USAGE_GENERIC_HATSWITCH)
+      return *hats < RAWINPUT_MAX_HATS ? (int)(*hats)++ : -1;
+   if (cap->UsagePage != HID_USAGE_PAGE_GENERIC
+         || usage < HID_USAGE_GENERIC_X || usage > HID_USAGE_GENERIC_DIAL)
+      return -1;
+   return winraw_joypad_axis_slot(usage, sliders);
 }
 
 /* ------------------------------------------------------------------ */
 /* Per-pad state                                                       */
 /* ------------------------------------------------------------------ */
+
+#define WINRAW_INLINE_VALUES 5
+#define WINRAW_LOCAL_CAPS (RAWINPUT_MAX_AXES + RAWINPUT_MAX_HATS)
+
+typedef struct winraw_joypad_value
+{
+   LONG minimum;
+   LONG maximum;
+   /* Axes always use the Generic Desktop page. Hats need their
+    * original page but never use the axis sign-extension width. */
+   union
+   {
+      USAGE hat_page;
+      USHORT axis_bits;
+   } detail;
+   uint8_t usage; /* Only X..Dial and Hat Switch pass value_slot. */
+   uint8_t slot;
+} winraw_joypad_value_t;
+
+typedef char winraw_two_values_fit_cap[
+      2 * sizeof(winraw_joypad_value_t) <= sizeof(HIDP_VALUE_CAPS) ? 1 : -1];
 
 typedef struct winraw_joypad_joypad_data
 {
@@ -146,24 +168,25 @@ typedef struct winraw_joypad_joypad_data
    /* Keeping these together maximises L1 cache line utilisation.     */
    HANDLE              hDevice;      /* RawInput device handle           */
    bool                connected;
+   bool                has_button_caps;
 
    uint16_t            num_buttons;
    uint16_t            num_axes;
    uint16_t            num_hats;
    USAGE               btn_usage_min;
+   USAGE               btn_usage_page;
+   USHORT              num_values;
 
    /* the buttons, the hats' four directions and the axes as the reads
     * answer them: lent to the frontend's readers between two polls
     * where the reports are parsed in the poll, nothing copied */
    input_pad_view_t    view;
 
-   /* --- Cold fields (accessed only at device add/remove) ---------- */
-   PHIDP_PREPARSED_DATA preparsed;   /* HID preparsed data (opaque blob) */
-   HIDP_CAPS           caps;         /* HID device capabilities          */
-   HIDP_BUTTON_CAPS   *btn_caps;
-   HIDP_VALUE_CAPS    *val_caps;
-   USAGE               btn_usage_max;
+   PHIDP_PREPARSED_DATA preparsed;
+   winraw_joypad_value_t *heap_values;
+   winraw_joypad_value_t inline_values[WINRAW_INLINE_VALUES];
 
+   /* --- Cold fields (accessed only at device add/remove) ---------- */
    uint16_t            vid;
    uint16_t            pid;
    char                name[256];
@@ -230,12 +253,22 @@ static unsigned winraw_joypad_polls_since_look   = 0;
 typedef struct
 {
    uint8_t  count;                              /* report IDs held */
-   uint8_t  order[WINRAW_JOYPAD_HELD_IDS];      /* their slots, the newest last */
+   uint8_t  order[WINRAW_JOYPAD_HELD_IDS];      /* oldest to newest, then free slots */
    uint16_t size[WINRAW_JOYPAD_HELD_IDS];
    BYTE     data[WINRAW_JOYPAD_HELD_IDS][WINRAW_JOYPAD_HELD_BYTES];
 } winraw_joypad_held_t;
 
 static winraw_joypad_held_t winraw_joypad_held[MAX_USERS];
+
+/* Updated IDs move to the end of order[]. Its first owned entries
+ * still use held storage. The rest borrow bytes from one raw record
+ * until winraw_joypad_take_hid returns. */
+typedef struct
+{
+   const BYTE *data[WINRAW_JOYPAD_HELD_IDS];
+   unsigned owned;
+   uint16_t size;
+} winraw_joypad_pending_t;
 
 /* Reports handed over by bulk reads, and reports parsed: logged when
  * the driver is destroyed. */
@@ -436,6 +469,7 @@ typedef struct
    bool     xinput;     /* an XInput pad; the rest is a Sony pad's    */
    int      xuser;      /* which of XInput's, or -1: not known yet    */
    HANDLE   handle;
+   HANDLE   io_event;   /* the writer has one request at a time */
    uint8_t  model;      /* enum sony_pad_model                        */
    bool     bluetooth;
    bool     v2;         /* DualSense: the newer way of the motors     */
@@ -624,16 +658,23 @@ static bool winraw_xinput_write(unsigned slot, winraw_joypad_out_dev_t *dev,
 
 /* One request to the device, given up after a while: the length
  * moved, or -1. */
-static int winraw_joypad_out_io(HANDLE handle, DWORD ioctl,
+static int winraw_joypad_out_io(winraw_joypad_out_dev_t *dev, DWORD ioctl,
       uint8_t *buf, DWORD len)
 {
    OVERLAPPED ov;
-   DWORD moved = 0;
-   BOOL ok     = FALSE;
+   DWORD moved   = 0;
+   BOOL ok       = FALSE;
+   HANDLE handle = dev->handle;
 
-   memset(&ov, 0, sizeof(ov));
-   if (!(ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL)))
+   if (!dev->io_event)
+   {
+      if (!(dev->io_event = CreateEventA(NULL, TRUE, FALSE, NULL)))
+         return -1;
+   }
+   else if (!ResetEvent(dev->io_event))
       return -1;
+   memset(&ov, 0, sizeof(ov));
+   ov.hEvent = dev->io_event;
    ok = ioctl
       ? DeviceIoControl(handle, ioctl, buf, len, buf, len, &moved, &ov)
       : WriteFile(handle, buf, len, &moved, &ov);
@@ -644,7 +685,6 @@ static int winraw_joypad_out_io(HANDLE handle, DWORD ioctl,
          CancelIo(handle);
       ok = GetOverlappedResult(handle, &ov, &moved, TRUE);
    }
-   CloseHandle(ov.hEvent);
    return ok ? (int)moved : -1;
 }
 
@@ -667,7 +707,7 @@ static void winraw_joypad_sixaxis_read(winraw_joypad_out_t *out,
       return;
    }
    memset(buf, 0, dev->feature_len);
-   if (winraw_joypad_out_io(dev->handle, WINRAW_IOCTL_HID_GET_FEATURE,
+   if (winraw_joypad_out_io(dev, WINRAW_IOCTL_HID_GET_FEATURE,
             buf, dev->feature_len) < 0 || buf[0] != 0)
    {
       if (dev->sixaxis_state == WINRAW_SIXAXIS_TRYING)
@@ -690,48 +730,40 @@ static void winraw_joypad_sixaxis_read(winraw_joypad_out_t *out,
    out->feat_write = old & 3;
 }
 
-/* That driver's command in output report 0: 1 the lights, 2 the
- * motors. */
-static bool winraw_joypad_sixaxis_write(const winraw_joypad_out_dev_t *dev,
-      uint8_t command, const uint8_t *args, size_t n)
+/* Output report 0: command 2 for the motors, 1 for the lights. */
+static bool winraw_joypad_sixaxis_out(winraw_joypad_out_dev_t *dev,
+      int want, int sent, int player, int sent_player)
 {
    uint8_t buf[WINRAW_SIXAXIS_LEN];
    DWORD len = dev->report_len >= 9 && dev->report_len <= sizeof(buf)
       ? dev->report_len : 49;
-
-   memset(buf, 0, sizeof(buf));
-   buf[1] = command;
-   memcpy(buf + 5, args, n);
-   return winraw_joypad_out_io(dev->handle, 0, buf, len) >= 0;
-}
-
-/* The motors, from 0 to 255 the large one and on or off the small;
- * and the lights: the player's from 1, or all out for none. */
-static bool winraw_joypad_sixaxis_out(const winraw_joypad_out_dev_t *dev,
-      int want, int sent, int player, int sent_player)
-{
    bool ok = true;
+
+   memset(buf, 0, len);
    if (want != sent)
    {
-      uint8_t motors[4];
-      motors[0] = 0xff;   /* how long the small one runs: until told */
-      motors[1] = (((unsigned)want >> 16) & 0xFFFF) ? 1 : 0;
-      motors[2] = 0xff;
-      motors[3] = (uint8_t)(((unsigned)want & 0xFFFF) >> 8);
-      ok = winraw_joypad_sixaxis_write(dev, 2, motors, sizeof(motors));
+      buf[1] = 2;
+      buf[5] = 0xff;   /* run until told otherwise */
+      buf[6] = (uint8_t)((unsigned)want >> 16);
+      buf[7] = 0xff;
+      buf[8] = (uint8_t)((unsigned)want >> 8);
+      ok = winraw_joypad_out_io(dev, 0, buf, len) >= 0;
    }
    if (player && player != sent_player)
    {
       /* LED 4 first: 0 off, 1 on */
-      uint8_t lights[4] = { 0, 0, 0, 0 };
+      buf[1] = 1;
+      if (want != sent)
+         memset(buf + 5, 0, 4);
       if (player > 0)
-         lights[3 - ((player - 1) % 4)] = 1;
-      ok = winraw_joypad_sixaxis_write(dev, 1, lights, sizeof(lights)) && ok;
+         buf[8 - ((player - 1) % 4)] = 1;
+      if (winraw_joypad_out_io(dev, 0, buf, len) < 0)
+         ok = false;
    }
    return ok;
 }
 
-static bool winraw_joypad_out_write(const winraw_joypad_out_dev_t *dev,
+static bool winraw_joypad_out_write(winraw_joypad_out_dev_t *dev,
       int want, int player)
 {
    uint8_t buf[1024];
@@ -769,7 +801,7 @@ static bool winraw_joypad_out_write(const winraw_joypad_out_dev_t *dev,
     * up after a while and not waited on for as long as Windows
     * would: the other pads' writes, and the driver stopping, wait
     * behind it. */
-   ok = winraw_joypad_out_io(dev->handle, 0, buf, (DWORD)len) >= 0;
+   ok = winraw_joypad_out_io(dev, 0, buf, (DWORD)len) >= 0;
    if (ok)
       return true;
    /* some links take an output report only as a control request, and
@@ -783,6 +815,8 @@ static void winraw_joypad_out_dev_free(winraw_joypad_out_dev_t *dev)
 {
    if (!dev)
       return;
+   if (dev->io_event)
+      CloseHandle(dev->io_event);
    if (!dev->xinput)
       CloseHandle(dev->handle);
    if (dev->sjoy_pp)
@@ -1147,7 +1181,8 @@ static void winraw_joypad_out_stop(void)
 static bool winraw_joypad_joypad_set_rumble(unsigned port,
       enum retro_rumble_effect effect, uint16_t strength)
 {
-   int want;
+   int want, previous;
+   bool sixaxis;
    winraw_joypad_out_t *out;
 
    if (port >= MAX_USERS)
@@ -1157,11 +1192,19 @@ static bool winraw_joypad_joypad_set_rumble(unsigned port,
       return false;
 
    /* one writer - the frontend's thread - so load, change, store */
-   want = retro_atomic_load_relaxed_int(&out->want);
+   previous = retro_atomic_load_relaxed_int(&out->want);
+   want     = previous;
+   /* Sixaxis has eight bits of force and an on/off motor. */
+   sixaxis = out->sixaxis && !out->xinput;
+   if (sixaxis)
+      strength = effect == RETRO_RUMBLE_STRONG
+         ? (strength & 0xff00) : (strength ? 1 : 0);
    if (effect == RETRO_RUMBLE_STRONG)
       want = (int)(((unsigned)want & 0xFFFF0000u) | (unsigned)strength);
    else
       want = (int)(((unsigned)want & 0xFFFFu) | ((unsigned)strength << 16));
+   if (sixaxis && want == previous)
+      return true;
    retro_atomic_store_release_int(&out->want, want);
    input_output_writer_wake(winraw_joypad_out_writer);
    return true;
@@ -1170,7 +1213,7 @@ static bool winraw_joypad_joypad_set_rumble(unsigned port,
 static int winraw_joypad_find_pad(HANDLE hDevice)
 {
    unsigned i;
-   for (i = 0; i < MAX_USERS; i++)
+   for (i = 0; i < winraw_joypad_pad_count; i++)
    {
       if (winraw_joypad_pads[i].connected 
        && winraw_joypad_pads[i].hDevice == hDevice)
@@ -1276,7 +1319,7 @@ static void winraw_joypad_xinput_rescan(void)
 
       memset(&st, 0, sizeof(st));
       there = winraw_joypad_xi_get_state(u, &st) == ERROR_SUCCESS;
-      for (i = 0; i < MAX_USERS; i++)
+      for (i = 0; i < winraw_joypad_pad_count; i++)
          if (     winraw_joypad_pads[i].connected
                && winraw_joypad_pads[i].xuser == (int8_t)u)
             pad = &winraw_joypad_pads[i];
@@ -1353,12 +1396,142 @@ static bool winraw_joypad_handle_alive(HANDLE hDevice)
          &info, &size) != (UINT)-1;
 }
 
+/* Resolve slots once in descriptor order. A report that omits an
+ * earlier usage must never shift the remaining sliders or hats. */
+static void winraw_joypad_init_values(winraw_joypad_joypad_data_t *pad,
+      USHORT count, HIDP_VALUE_CAPS *local_caps, HIDP_VALUE_CAPS *buffer)
+{
+   winraw_joypad_value_t *values = pad->inline_values;
+   HIDP_VALUE_CAPS *caps = local_caps;
+   unsigned i, start = 0, resolved = 0, sliders = 0, hats = 0;
+
+   /* Own the optional button buffer. Small queries leave it available
+    * for the final table, large queries use it for the descriptors. */
+   if (count > WINRAW_LOCAL_CAPS)
+   {
+      if (!buffer)
+         buffer = (HIDP_VALUE_CAPS*)malloc(count * sizeof(*buffer));
+      if (!buffer)
+         return;
+      caps = buffer;
+   }
+   if (HidP_GetValueCaps(HidP_Input, caps, &count, pad->preparsed)
+         != HIDP_STATUS_SUCCESS)
+   {
+      free(buffer);
+      return;
+   }
+
+   /* A sixth usable slot is enough to keep the HidP allocation.
+    * Only local descriptors need an exact count for a new array. */
+   if (count > WINRAW_INLINE_VALUES)
+   {
+      unsigned usable = 0;
+      for (i = 0; i < count; i++)
+      {
+         /* HidP is done with this private array. Only logical limits
+          * are used below, so keep the slot (or -1) in PhysicalMin. */
+         int slot = winraw_joypad_value_slot(&caps[i], &sliders, &hats);
+         caps[i].PhysicalMin = slot;
+         if (slot < 0)
+            continue;
+         if (!usable)
+            start = i;
+         resolved = i + 1;
+         usable++;
+         if (caps != local_caps && usable > WINRAW_INLINE_VALUES)
+            break;
+      }
+      /* Skip unmapped ends on the second pass. An early exit leaves
+       * the remaining descriptors unchecked, so keep the full tail. */
+      if (i == count)
+         count = (USHORT)resolved;
+      if (usable > WINRAW_INLINE_VALUES)
+      {
+         values = (winraw_joypad_value_t*)buffer;
+         if (caps == local_caps && buffer)
+         {
+            values = (winraw_joypad_value_t*)_expand(buffer,
+                  usable * sizeof(*values));
+            if (!values)
+               free(buffer);
+         }
+         if (!values)
+            values = (winraw_joypad_value_t*)malloc(usable * sizeof(*values));
+         if (!values)
+            return;
+      }
+   }
+
+   for (i = start; i < count; i++)
+   {
+      const HIDP_VALUE_CAPS *cap = &caps[i];
+      winraw_joypad_value_t *entry;
+      LONG minimum, maximum;
+      USHORT detail;
+      uint8_t usage;
+      int slot = i < resolved ? cap->PhysicalMin
+            : winraw_joypad_value_slot(cap, &sliders, &hats);
+      if (slot < 0)
+         continue;
+
+      /* The first entry can overlap its descriptor. Finish reading
+       * the descriptor before writing any part of the entry. */
+      usage   = (uint8_t)(cap->IsRange
+            ? cap->Range.UsageMin : cap->NotRange.Usage);
+      minimum = cap->LogicalMin;
+      maximum = cap->LogicalMax;
+      detail  = usage == HID_USAGE_GENERIC_HATSWITCH
+            ? cap->UsagePage : cap->BitSize;
+
+      entry          = &values[pad->num_values];
+      entry->usage   = usage;
+      entry->slot    = (uint8_t)slot;
+      entry->minimum = minimum;
+      entry->maximum = maximum;
+      if (usage == HID_USAGE_GENERIC_HATSWITCH)
+         entry->detail.hat_page = detail;
+      else
+      {
+         entry->detail.axis_bits = detail;
+         if (slot >= pad->num_axes)
+            pad->num_axes = (uint16_t)(slot + 1);
+      }
+      pad->num_values++;
+   }
+   pad->num_hats = (uint16_t)hats;
+   if (values != pad->inline_values)
+   {
+      /* Only the reused HidP buffer has excess capacity. Shrink in
+       * place after the last descriptor read. On failure the original
+       * allocation still holds the complete table. */
+      if (caps != local_caps)
+      {
+         void *trimmed = _expand(values, pad->num_values * sizeof(*values));
+         if (trimmed)
+            values = (winraw_joypad_value_t*)trimmed;
+      }
+      pad->heap_values = values;
+   }
+   else if (buffer)
+      free(buffer);
+}
+
 static bool winraw_joypad_add_device(HANDLE hDevice)
 {
    int slot;
    unsigned t;
    uint64_t link_addr;
    char device_path[512];
+   /* Only button metadata survives the first query. Value setup can
+    * reuse the same storage before this call returns. */
+   union
+   {
+      HIDP_BUTTON_CAPS buttons[WINRAW_LOCAL_CAPS];
+      HIDP_VALUE_CAPS values[WINRAW_LOCAL_CAPS];
+   } local_caps;
+   HIDP_VALUE_CAPS *value_buffer = NULL;
+   HIDP_CAPS caps;
    RID_DEVICE_INFO dev_info;
    UINT name_size                   = 0;
    UINT preparsed_size              = 0;
@@ -1478,10 +1651,8 @@ static bool winraw_joypad_add_device(HANDLE hDevice)
 
             /* Free resources but DON'T fire autoconfigure disconnect
              * because we'll reuse the same slot and keep the bindings. */
-            if (p->btn_caps)
-               free(p->btn_caps);
-            if (p->val_caps)
-               free(p->val_caps);
+            if (p->heap_values)
+               free(p->heap_values);
             if (p->preparsed)
                free(p->preparsed);
 
@@ -1548,7 +1719,7 @@ static bool winraw_joypad_add_device(HANDLE hDevice)
       return false;
    }
 
-   pad->preparsed = (PHIDP_PREPARSED_DATA)calloc(1, preparsed_size);
+   pad->preparsed = (PHIDP_PREPARSED_DATA)malloc(preparsed_size);
    if (!pad->preparsed)
       return false;
 
@@ -1561,7 +1732,7 @@ static bool winraw_joypad_add_device(HANDLE hDevice)
    }
 
    /* Parse capabilities */
-   if (HidP_GetCaps(pad->preparsed, &pad->caps) != HIDP_STATUS_SUCCESS)
+   if (HidP_GetCaps(pad->preparsed, &caps) != HIDP_STATUS_SUCCESS)
    {
       free(pad->preparsed);
       pad->preparsed = NULL;
@@ -1569,86 +1740,69 @@ static bool winraw_joypad_add_device(HANDLE hDevice)
    }
 
    /* --- Button capabilities --- */
-   if (pad->caps.NumberInputButtonCaps > 0)
+   if (caps.NumberInputButtonCaps > 0)
    {
-      USHORT num_btn_caps = pad->caps.NumberInputButtonCaps;
-      pad->btn_caps = (HIDP_BUTTON_CAPS*)calloc(num_btn_caps,
-         sizeof(HIDP_BUTTON_CAPS));
-      if (pad->btn_caps)
+      USHORT num_btn_caps = caps.NumberInputButtonCaps;
+      HIDP_BUTTON_CAPS *btn_caps = local_caps.buttons;
+      size_t button_bytes = num_btn_caps * sizeof(*btn_caps);
+      size_t value_bytes  = caps.NumberInputValueCaps * sizeof(*value_buffer);
+
+      if (num_btn_caps > WINRAW_LOCAL_CAPS)
       {
-         if (HidP_GetButtonCaps(HidP_Input, pad->btn_caps, &num_btn_caps,
-                  pad->preparsed) == HIDP_STATUS_SUCCESS)
+         /* Value setup takes ownership even if the button query fails.
+          * It may retain the buffer until disconnect, so allow at most
+          * 12.5% extra space when the button list is larger. */
+         if (caps.NumberInputValueCaps > WINRAW_LOCAL_CAPS
+               && button_bytes <= value_bytes)
+            value_buffer = (HIDP_VALUE_CAPS*)malloc(value_bytes);
+         btn_caps = value_buffer ? (HIDP_BUTTON_CAPS*)value_buffer
+               : (HIDP_BUTTON_CAPS*)malloc(button_bytes);
+         if (caps.NumberInputValueCaps > WINRAW_LOCAL_CAPS
+               && button_bytes > value_bytes
+               && button_bytes - value_bytes <= value_bytes / 8)
+            value_buffer = (HIDP_VALUE_CAPS*)btn_caps;
+      }
+
+      /* Polling only needs the first usage page and base, plus the
+       * total button count. No capability pointers escape setup. */
+      if (btn_caps)
+      {
+         if (HidP_GetButtonCaps(HidP_Input, btn_caps, &num_btn_caps,
+                  pad->preparsed) == HIDP_STATUS_SUCCESS && num_btn_caps)
          {
             unsigned i;
             unsigned total_buttons = 0;
+            pad->has_button_caps = true;
+            pad->btn_usage_page  = btn_caps[0].UsagePage;
+            pad->btn_usage_min   = btn_caps[0].IsRange
+                  ? btn_caps[0].Range.UsageMin : btn_caps[0].NotRange.Usage;
             for (i = 0; i < num_btn_caps; i++)
-            {
-               if (pad->btn_caps[i].IsRange)
-               {
-                  unsigned cnt = pad->btn_caps[i].Range.UsageMax
-                               - pad->btn_caps[i].Range.UsageMin + 1;
-                  if (i == 0)
-                  {
-                     pad->btn_usage_min = pad->btn_caps[i].Range.UsageMin;
-                     pad->btn_usage_max = pad->btn_caps[i].Range.UsageMax;
-                  }
-                  total_buttons += cnt;
-               }
-               else
-               {
-                  if (i == 0)
-                  {
-                     pad->btn_usage_min = pad->btn_caps[i].NotRange.Usage;
-                     pad->btn_usage_max = pad->btn_caps[i].NotRange.Usage;
-                  }
-                  total_buttons++;
-               }
-            }
+               total_buttons += btn_caps[i].IsRange
+                     ? btn_caps[i].Range.UsageMax - btn_caps[i].Range.UsageMin + 1
+                     : 1;
             pad->num_buttons = (uint16_t)MIN(total_buttons,
-               RAWINPUT_MAX_BUTTONS);
+                  RAWINPUT_MAX_BUTTONS);
+         }
+         if (btn_caps != local_caps.buttons && !value_buffer)
+         {
+            /* Shrink for a large query now. For a local query, wait
+             * until the size of the mapped table is known. */
+            if (caps.NumberInputValueCaps > WINRAW_LOCAL_CAPS
+                  && button_bytes > value_bytes)
+               value_buffer = (HIDP_VALUE_CAPS*)_expand(btn_caps, value_bytes);
+            else if (caps.NumberInputValueCaps > WINRAW_INLINE_VALUES
+                  && caps.NumberInputValueCaps <= WINRAW_LOCAL_CAPS)
+               value_buffer = (HIDP_VALUE_CAPS*)btn_caps;
+            if (!value_buffer)
+               free(btn_caps);
          }
       }
    }
 
    /* --- Value (axis/hat) capabilities --- */
-   if (pad->caps.NumberInputValueCaps > 0)
-   {
-      USHORT num_val_caps = pad->caps.NumberInputValueCaps;
-      pad->val_caps = (HIDP_VALUE_CAPS*)calloc(num_val_caps,
-         sizeof(HIDP_VALUE_CAPS));
-      if (pad->val_caps)
-      {
-         if (HidP_GetValueCaps(HidP_Input, pad->val_caps, &num_val_caps,
-                  pad->preparsed) == HIDP_STATUS_SUCCESS)
-         {
-            unsigned i;
-            unsigned num_axes = 0;
-            unsigned sliders  = 0;
-            unsigned hat_idx  = 0;
-            for (i = 0; i < num_val_caps; i++)
-            {
-               USAGE usage = pad->val_caps[i].IsRange
-                           ? pad->val_caps[i].Range.UsageMin
-                           : pad->val_caps[i].NotRange.Usage;
-
-               if (usage == HID_USAGE_GENERIC_HATSWITCH)
-               {
-                  if (hat_idx < RAWINPUT_MAX_HATS)
-                     hat_idx++;
-               }
-               else if (winraw_joypad_is_axis_usage(&pad->val_caps[i]))
-               {
-                  int slot_idx = winraw_joypad_axis_slot(usage, &sliders);
-                  if (slot_idx >= 0 && (unsigned)slot_idx >= num_axes)
-                     num_axes = (unsigned)slot_idx + 1;
-               }
-               /* else: unknown/vendor value cap — skip */
-            }
-            pad->num_axes = (uint16_t)num_axes;
-            pad->num_hats = (uint16_t)hat_idx;
-         }
-      }
-   }
+   if (caps.NumberInputValueCaps > 0)
+      winraw_joypad_init_values(pad, caps.NumberInputValueCaps,
+            local_caps.values, value_buffer);
 
    pad->connected = true;
    if ((unsigned)(slot + 1) > winraw_joypad_pad_count)
@@ -1674,8 +1828,8 @@ static bool winraw_joypad_add_device(HANDLE hDevice)
    /* a pad there is a rumble report for is opened for writing */
    winraw_joypad_out_close((unsigned)slot);
    winraw_joypad_out_open((unsigned)slot, pad->vid, pad->pid, pad->path,
-         pad->caps.OutputReportByteLength,
-         pad->caps.FeatureReportByteLength);
+         caps.OutputReportByteLength,
+         caps.FeatureReportByteLength);
 
    return true;
 }
@@ -1711,10 +1865,8 @@ static void winraw_joypad_remove_device(HANDLE hDevice)
          input_autoconfigure_disconnect((unsigned)slot, pad->name);
       winraw_joypad_out_close((unsigned)slot);
 
-      if (pad->btn_caps)
-         free(pad->btn_caps);
-      if (pad->val_caps)
-         free(pad->val_caps);
+      if (pad->heap_values)
+         free(pad->heap_values);
       if (pad->preparsed)
          free(pad->preparsed);
 
@@ -1853,9 +2005,9 @@ static void winraw_joypad_parse_hid_report(winraw_joypad_joypad_data_t *pad,
    if (usage_count > RAWINPUT_MAX_BUTTONS)
       usage_count = RAWINPUT_MAX_BUTTONS;
 
-   if (   pad->caps.NumberInputButtonCaps > 0
+   if (   pad->has_button_caps
        && HidP_GetUsages(HidP_Input,
-             pad->btn_caps[0].UsagePage,
+             pad->btn_usage_page,
              0, /* Link collection */
              usages, &usage_count,
              pad->preparsed,
@@ -1871,73 +2023,36 @@ static void winraw_joypad_parse_hid_report(winraw_joypad_joypad_data_t *pad,
    }
 
    /* --- Values (axes & hats) --- */
-   if (pad->val_caps)
+   if (pad->num_values)
    {
-      USHORT num_val_caps = pad->caps.NumberInputValueCaps;
-      unsigned sliders    = 0;
-      unsigned hat_idx    = 0;
-      unsigned max_axes   = pad->num_axes;
-      unsigned max_hats   = pad->num_hats;
-
-      for (i = 0; i < num_val_caps; i++)
+      const winraw_joypad_value_t *values = pad->heap_values
+            ? pad->heap_values : pad->inline_values;
+      for (i = 0; i < pad->num_values; i++)
       {
+         const winraw_joypad_value_t *entry = &values[i];
+         bool hat = entry->usage == HID_USAGE_GENERIC_HATSWITCH;
+         USAGE page = hat ? entry->detail.hat_page : HID_USAGE_PAGE_GENERIC;
          ULONG value = 0;
-         USAGE usage = pad->val_caps[i].IsRange
-                     ? pad->val_caps[i].Range.UsageMin
-                     : pad->val_caps[i].NotRange.Usage;
-         bool  is_hat  = (usage == HID_USAGE_GENERIC_HATSWITCH);
-         bool  is_axis = !is_hat && winraw_joypad_is_axis_usage(&pad->val_caps[i]);
-         int   slot_idx;
-
-         /* Hats take their index from the position of this cap in
-          * val_caps[], axes their DirectInput slot, both matching
-          * how num_hats/num_axes were counted at enumeration time.
-          * Deriving either from a running counter that only advances
-          * on a successful read would shift every subsequent value
-          * by one whenever a usage is missing from the current
-          * report. */
-         if (is_hat)
-            slot_idx = (int)hat_idx++;
-         else if (is_axis)
-            slot_idx = winraw_joypad_axis_slot(usage, &sliders);
-         else
-            continue; /* unknown/vendor value cap */
-
-         if (slot_idx < 0)
+         /* Split reports routinely omit usages belonging to other IDs. */
+         if (HidP_GetUsageValue(HidP_Input, page, 0, entry->usage,
+                  &value, pad->preparsed, (PCHAR)raw_data, raw_data_size)
+               != HIDP_STATUS_SUCCESS)
             continue;
 
-         /* HidP_GetUsageValue() returns HIDP_STATUS_INCOMPATIBLE_REPORT_ID
-          * when the arriving report does not carry this usage, which is
-          * routine for devices that split their state across several
-          * report IDs. Leave the (already cleared) entry alone. */
-         if (HidP_GetUsageValue(HidP_Input,
-                  pad->val_caps[i].UsagePage,
-                  0, usage,
-                  &value, pad->preparsed,
-                  (PCHAR)raw_data, raw_data_size) != HIDP_STATUS_SUCCESS)
-            continue;
-
-         if (is_hat)
+         if (hat)
          {
-            if ((unsigned)slot_idx < max_hats)
-               WINRAW_SET_HAT(pad, slot_idx,
-                     winraw_joypad_hat_value_to_bitmask(
-                     (LONG)value,
-                     pad->val_caps[i].LogicalMin,
-                     pad->val_caps[i].LogicalMax));
+            if (entry->slot < pad->num_hats)
+               WINRAW_SET_HAT(pad, entry->slot,
+                     winraw_joypad_hat_value_to_bitmask((LONG)value,
+                        entry->minimum, entry->maximum));
          }
-         else
+         else if (entry->slot < pad->num_axes)
          {
-            if ((unsigned)slot_idx < max_axes)
-            {
-               LONG signed_value = (pad->val_caps[i].LogicalMin < 0)
-                  ? winraw_joypad_sign_extend(value, pad->val_caps[i].BitSize)
+            LONG signed_value = entry->minimum < 0
+                  ? winraw_joypad_sign_extend(value, entry->detail.axis_bits)
                   : (LONG)value;
-               pad->view.axes[slot_idx] = winraw_joypad_scale_axis(
-                     signed_value,
-                     pad->val_caps[i].LogicalMin,
-                     pad->val_caps[i].LogicalMax);
-            }
+            pad->view.axes[entry->slot] = winraw_joypad_scale_axis(
+                  signed_value, entry->minimum, entry->maximum);
          }
       }
    }
@@ -1974,7 +2089,8 @@ static void winraw_joypad_parse_hid_report(winraw_joypad_joypad_data_t *pad,
  * is not guessed about: what is held is parsed first, then it.
  *
  * @data is @count reports of @report_size bytes each. */
-static void winraw_joypad_parse_held_slot(int slot)
+static void winraw_joypad_parse_held_slot(int slot,
+      winraw_joypad_pending_t *pending)
 {
    unsigned i;
    winraw_joypad_held_t *held = &winraw_joypad_held[slot];
@@ -1982,71 +2098,238 @@ static void winraw_joypad_parse_held_slot(int slot)
    for (i = 0; i < held->count; i++)
    {
       unsigned k = held->order[i];
+      bool borrowed = pending && i >= pending->owned;
       winraw_joypad_parse_hid_report(&winraw_joypad_pads[slot],
-            held->data[k], held->size[k]);
+            borrowed ? pending->data[k] : held->data[k],
+            borrowed ? pending->size : held->size[k]);
    }
+   if (pending)
+      pending->owned = 0;
    held->count = 0;
 }
 
 static void winraw_joypad_parse_held(void)
 {
    unsigned slot;
-   for (slot = 0; slot < MAX_USERS; slot++)
+   for (slot = 0; slot < winraw_joypad_pad_count; slot++)
       if (winraw_joypad_held[slot].count)
-         winraw_joypad_parse_held_slot((int)slot);
+         winraw_joypad_parse_held_slot((int)slot, NULL);
 }
 
-static void winraw_joypad_hold_report(int slot, const BYTE *report, DWORD size)
+static INLINE void winraw_joypad_hold_report(int slot, const BYTE *report,
+      DWORD size, winraw_joypad_pending_t *pending, bool id_changed)
 {
    unsigned i, k;
    winraw_joypad_held_t *held = &winraw_joypad_held[slot];
 
-   if (size == 0)
-      return;
+   /* After the first run in a record, the newest slot holds the
+    * preceding run's ID, which cannot match this one. */
+   unsigned candidates = held->count - (id_changed ? 1 : 0);
 
-   if (size > WINRAW_JOYPAD_HELD_BYTES)
+   for (i = 0; i < candidates; i++)
    {
-      winraw_joypad_parse_held_slot(slot);
-      winraw_joypad_parse_hid_report(&winraw_joypad_pads[slot], report, size);
-      return;
+      k = held->order[i];
+      if (pending && i >= pending->owned)
+      {
+         if (pending->data[k][0] == report[0])
+            break;
+      }
+      else if (held->data[k][0] == report[0])
+      {
+         if (pending)
+            pending->owned--;
+         break;
+      }
    }
 
-   for (i = 0; i < held->count; i++)
-      if (held->data[held->order[i]][0] == report[0])
-         break;
-
-   if (i < held->count)
+   if (i == candidates)
    {
-      /* this ID again: it takes the older one's place, and is now the
-       * newest of them all */
-      k = held->order[i];
+      if (held->count == WINRAW_JOYPAD_HELD_IDS)
+         winraw_joypad_parse_held_slot(slot, pending);
+      k = held->order[held->count++];
+   }
+   else if (i + 1 < held->count)
+   {
+      /* Move a repeated ID to the end unless it is already newest. */
       for (; i + 1 < held->count; i++)
          held->order[i] = held->order[i + 1];
       held->order[held->count - 1] = (uint8_t)k;
    }
+
+   if (pending)
+      pending->data[k] = report;
    else
    {
-      if (held->count == WINRAW_JOYPAD_HELD_IDS)
-         winraw_joypad_parse_held_slot(slot);
-      /* order[] holds 0..count-1 in some order, so count is free */
-      k                            = held->count;
-      held->order[held->count++]   = (uint8_t)k;
+      memcpy(held->data[k], report, size);
+      held->size[k] = (uint16_t)size;
    }
+}
 
-   memcpy(held->data[k], report, size);
-   held->size[k] = (uint16_t)size;
+static INLINE bool winraw_joypad_owns_id(const winraw_joypad_held_t *held,
+      unsigned owned, BYTE id)
+{
+   unsigned i;
+   for (i = 0; i < owned; i++)
+      if (held->data[held->order[i]][0] == id)
+         return true;
+   return false;
+}
+
+/* A held ID or an earlier occurrence in this packet already has
+ * a slot. Callers inspect at most WINRAW_JOYPAD_HELD_IDS reports. */
+static INLINE bool winraw_joypad_known_id(const winraw_joypad_held_t *held,
+      unsigned owned, const RAWHID *following, const BYTE *data)
+{
+   const BYTE *prior;
+   if (winraw_joypad_owns_id(held, owned, data[0]))
+      return true;
+   for (prior = following->bRawData; prior != data;
+         prior += following->dwSizeHid)
+      if (prior[0] == data[0])
+         return true;
+   return false;
+}
+
+/* Charge each distinct new ID against the original free slots. A
+ * replacement still occupies its slot in the next record, so it
+ * cannot make room for a new ID before a fifth-ID flush. */
+static void winraw_joypad_drop_replaced(winraw_joypad_held_t *held,
+      const winraw_joypad_pending_t *pending, const RAWHID *following)
+{
+   const BYTE *data = following->bRawData;
+   unsigned spare   = WINRAW_JOYPAD_HELD_IDS - held->count;
+   DWORD count      = following->dwCount;
+
+   if (count > WINRAW_JOYPAD_HELD_IDS)
+      count = WINRAW_JOYPAD_HELD_IDS;
+   for (; count && held->count > pending->owned;
+         count--, data += following->dwSizeHid)
+   {
+      unsigned i = held->count;
+      unsigned k;
+      for (;;)
+      {
+         k = held->order[--i];
+         if (pending->data[k][0] == data[0] || i == pending->owned)
+            break;
+      }
+      if (pending->data[k][0] != data[0])
+      {
+         if (count == 1)
+            return;
+         if (!winraw_joypad_known_id(held, pending->owned, following, data))
+         {
+            if (!spare)
+               return;
+            spare--;
+         }
+         continue;
+      }
+
+      /* Return the slot to the free end without moving report bytes. */
+      held->count--;
+      for (; i < held->count; i++)
+         held->order[i] = held->order[i + 1];
+      held->order[held->count] = (uint8_t)k;
+   }
 }
 
 void winraw_joypad_take_hid(HANDLE device, const BYTE *data,
-      DWORD report_size, DWORD count)
+      DWORD report_size, DWORD count, const RAWHID *following)
 {
-   DWORD i;
    int slot = winraw_joypad_find_pad(device);
-   if (slot < 0 || report_size == 0)
+   unsigned i;
+   winraw_joypad_pending_t pending;
+   winraw_joypad_held_t *held;
+
+   if (slot < 0 || !report_size || !count)
       return;
    winraw_joypad_reports_taken += count;
-   for (i = 0; i < count; i++)
-      winraw_joypad_hold_report(slot, data + i * report_size, report_size);
+   if (report_size > WINRAW_JOYPAD_HELD_BYTES)
+   {
+      winraw_joypad_parse_held_slot(slot, NULL);
+      for (; count; count--, data += report_size)
+         winraw_joypad_parse_hid_report(&winraw_joypad_pads[slot],
+               data, report_size);
+      return;
+   }
+   /* Held reports replace by ID regardless of size. An oversized
+    * successor flushes the held reports before it is parsed. */
+   if (following && (!following->dwCount || !following->dwSizeHid
+            || following->dwSizeHid > WINRAW_JOYPAD_HELD_BYTES))
+      following = NULL;
+
+   /* A run of one ID only needs its last report. Keep these records
+    * on the single-report path without staging the held slots. */
+   while (count > 1 && data[0] == data[report_size])
+   {
+      data += report_size;
+      count--;
+   }
+   if (count == 1)
+   {
+      if (following)
+      {
+         const BYTE *next = following->bRawData;
+         unsigned room;
+         if (next[0] == data[0])
+            return;
+         held = &winraw_joypad_held[slot];
+         room = WINRAW_JOYPAD_HELD_IDS - held->count;
+         /* Count the current slot as available for an update.
+          * Only search when the free slots alone may not suffice. */
+         if (following->dwCount > 1 && following->dwCount > room
+               && winraw_joypad_owns_id(held, held->count, data[0]))
+            room++;
+         for (i = 1; room && i < WINRAW_JOYPAD_HELD_IDS
+               && i < following->dwCount; i++, next += following->dwSizeHid)
+         {
+            if (following->dwCount > room
+                  && !winraw_joypad_known_id(held, held->count, following, next)
+                  && --room == 0)
+               break;
+            if (next[following->dwSizeHid] == data[0])
+               return;
+         }
+      }
+      winraw_joypad_hold_report(slot, data, report_size, NULL, false);
+      return;
+   }
+
+   /* The first run ended at an ID change. With room for both IDs,
+    * neither can flush or replace the other, so store them directly. */
+   held = &winraw_joypad_held[slot];
+   if (count == 2 && held->count + 2 <= WINRAW_JOYPAD_HELD_IDS
+         && (!following || (following->dwCount == 1
+               && following->bRawData[0] != data[0])))
+   {
+      winraw_joypad_hold_report(slot, data, report_size, NULL, false);
+      data += report_size;
+      if (!following || following->bRawData[0] != data[0])
+         winraw_joypad_hold_report(slot, data, report_size, NULL, true);
+      return;
+   }
+
+   pending.owned = held->count;
+   pending.size  = (uint16_t)report_size;
+   winraw_joypad_hold_report(slot, data, report_size, &pending, false);
+   while (--count)
+   {
+      data += report_size;
+      if (count > 1 && data[0] == data[report_size])
+         continue;
+      winraw_joypad_hold_report(slot, data, report_size, &pending, true);
+   }
+   /* A fifth ID must still flush its predecessors before we discard
+    * the report replaced by the next record. */
+   if (following)
+      winraw_joypad_drop_replaced(held, &pending, following);
+   for (i = pending.owned; i < held->count; i++)
+   {
+      unsigned k = held->order[i];
+      memcpy(held->data[k], pending.data[k], report_size);
+      held->size[k] = pending.size;
+   }
 }
 
 /* ------------------------------------------------------------------ */
@@ -2096,7 +2379,7 @@ static LRESULT CALLBACK winraw_joypad_joypad_wndproc(
 
          /* older reports still held from a bulk read come first */
          if (winraw_joypad_held[slot].count)
-            winraw_joypad_parse_held_slot(slot);
+            winraw_joypad_parse_held_slot(slot, NULL);
 
          winraw_joypad_parse_hid_report(&winraw_joypad_pads[slot],
                raw->data.hid.bRawData,
@@ -2190,27 +2473,13 @@ static bool winraw_joypad_register_devices(void)
 /* Enumerate devices already connected at init time */
 static void winraw_joypad_enumerate_devices(void)
 {
-   UINT num_devices = 0;
-   RAWINPUTDEVICELIST *dev_list;
-   UINT i;
+   RAWINPUTDEVICELIST local_raw[32];
+   UINT i, num_devices;
+   RAWINPUTDEVICELIST *dev_list = win_raw_device_list_read(local_raw,
+         ARRAY_SIZE(local_raw), &num_devices);
 
-   if (GetRawInputDeviceList(NULL, &num_devices,
-       sizeof(RAWINPUTDEVICELIST)) != 0)
-      return;
-   if (num_devices == 0)
-      return;
-
-   dev_list = (RAWINPUTDEVICELIST*)calloc(num_devices,
-      sizeof(RAWINPUTDEVICELIST));
    if (!dev_list)
       return;
-
-   if (GetRawInputDeviceList(dev_list, &num_devices,
-      sizeof(RAWINPUTDEVICELIST)) == (UINT)-1)
-   {
-      free(dev_list);
-      return;
-   }
 
    for (i = 0; i < num_devices; i++)
    {
@@ -2218,17 +2487,32 @@ static void winraw_joypad_enumerate_devices(void)
          winraw_joypad_add_device(dev_list[i].hDevice);
    }
 
-   free(dev_list);
+   if (dev_list != local_raw)
+      free(dev_list);
 }
 
 /* ------------------------------------------------------------------ */
 /* input_device_driver_t interface                                     */
 /* ------------------------------------------------------------------ */
 
+/* Order always contains every slot exactly once. Flushing only resets
+ * count, so even a reordered list is ready for the next burst. */
+static void winraw_joypad_init_held(void)
+{
+   unsigned slot, i;
+   for (slot = 0; slot < MAX_USERS; slot++)
+   {
+      winraw_joypad_held_t *held = &winraw_joypad_held[slot];
+      held->count = 0;
+      for (i = 0; i < WINRAW_JOYPAD_HELD_IDS; i++)
+         held->order[i] = (uint8_t)i;
+   }
+}
+
 static void *winraw_joypad_joypad_init(void *data)
 {
    memset(winraw_joypad_pads, 0, sizeof(winraw_joypad_pads));
-   memset(winraw_joypad_held, 0, sizeof(winraw_joypad_held));
+   winraw_joypad_init_held();
    memset(winraw_joypad_twin, 0, sizeof(winraw_joypad_twin));
    winraw_joypad_sixaxis_init();
    winraw_joypad_pad_count      = 0;
@@ -2273,10 +2557,8 @@ static void winraw_joypad_joypad_destroy(void)
       if (!pad->connected)
          continue;
 
-      if (pad->btn_caps)
-         free(pad->btn_caps);
-      if (pad->val_caps)
-         free(pad->val_caps);
+      if (pad->heap_values)
+         free(pad->heap_values);
       if (pad->preparsed)
          free(pad->preparsed);
    }

@@ -129,9 +129,9 @@ static void reset_thumb(gfx_thumbnail_t *t)
 }
 
 /* Lane 14: the still load's callback, captured by the task stub */
-extern void (*gt_still_cb)(void *task, void *data, void *user,
-      const char *err);
+extern retro_task_callback_t gt_still_cb;
 extern void *gt_still_ud;
+extern const char *gt_still_path;
 extern int   gt_still_capture;
 
 /* A decoded still as the load task would hand it over: 4x4, @seed
@@ -336,6 +336,80 @@ static int test_live(void)
    return ok;
 }
 
+static int test_poster_return(const char *path)
+{
+   gfx_thumbnail_t th;
+   struct texture_image *img;
+   void *poster;
+   unsigned pass, i;
+   int64_t duration = 0;
+   int bad = 0;
+   reset_thumb(&th);
+   gt_async_mode = 0;
+   gt_still_capture = 1;
+   gt_still_cb = NULL;
+   gfx_thumbnail_request_poster(path, &th, 192, &duration, NULL);
+   gt_still_capture = 0;
+   if (!gt_still_cb || !(img = gt_still_image(0x7142u, 0)))
+      return 1;
+   gt_still_cb(NULL, img, gt_still_ud, NULL);
+   poster = th.anim_surface;
+   if (!poster || !th.texture)
+   {
+      printf("[FAIL] poster unavailable before selection\n");
+      gfx_thumbnail_reset(&th);
+      return 1;
+   }
+   ((gfx_surface_t*)poster)->handle = th.texture = 17;
+   gt_async_mode = 1;
+   /* Leave before delivery, after delivery, and during a later upload. */
+   for (pass = 0; pass < 3; pass++)
+   {
+      gfx_thumbnail_play_poster(&th, path, false);
+      for (i = 0; i < 120 && !gt_async_pending; i++)
+      {
+         gfx_thumbnail_animate(&th, cpu_features_get_time_usec());
+         retro_sleep(5);
+      }
+      if (!gt_async_pending || th.texture != 17)
+         bad = 1;
+      if (pass)
+      {
+         gt_async_flush();
+         if (th.texture != 2)
+            bad = 1;
+      }
+      if (pass == 2)
+      {
+         for (i = 0; i < 120 && !gt_async_pending; i++)
+         {
+            gfx_thumbnail_animate(&th, cpu_features_get_time_usec());
+            retro_sleep(5);
+         }
+         if (!gt_async_pending)
+            bad = 1;
+      }
+      if (!gfx_thumbnail_stop_poster(&th) || th.texture != 17 ||
+          th.anim_surface != poster || th.status != GFX_THUMBNAIL_STATUS_AVAILABLE ||
+          th.dims != VIDEO_SCALE_PACK(4,4) || th.anim_player ||
+          !gfx_thumbnail_has_file(&th, path))
+         bad = 1;
+      gt_async_flush();
+      if (th.texture != 17 || th.anim_surface != poster)
+         bad = 1;
+      if (bad)
+      {
+         printf("[FAIL] poster return on pass %u\n", pass);
+         break;
+      }
+   }
+   gfx_thumbnail_reset(&th);
+   gt_async_mode = 0;
+   if (!bad)
+      printf("[ok]   same poster restored on three preview exits\n");
+   return bad;
+}
+
 static int test_canvas_close(const char *path)
 {
    gfx_thumbnail_t th;
@@ -343,6 +417,7 @@ static int test_canvas_close(const char *path)
    gfx_surface_player_cbs_t cb;
    gfx_surface_t *surface;
    unsigned i;
+   gfx_thumbnail_t viewer;
    int bad = 0, freed;
    reset_thumb(&th);
    gt_async_mode = 0;
@@ -354,6 +429,9 @@ static int test_canvas_close(const char *path)
    th.anim_player = gfx_surface_player_new(th.anim, (enum image_type_enum)th.anim_type,
          0, &th.anim_surface, &cb, VIDEO_PLAYER_INLINE | GFX_SURFACE_PLAYER_HOLD_CANVAS);
    if (!th.anim_player) { gfx_thumbnail_reset(&th); return 1; }
+   th.anim_surface = gfx_surface_new_still(TEXTURE_FILTER_LINEAR);
+   if (!th.anim_surface) { gfx_thumbnail_reset(&th); return 1; }
+   ((gfx_surface_t*)th.anim_surface)->handle = th.texture = 17;
    gt_async_mode = 1;
    for (i = 0; i < 100 && !gt_async_pending; i++)
       gfx_thumbnail_animate(&th, cpu_features_get_time_usec());
@@ -363,6 +441,19 @@ static int test_canvas_close(const char *path)
       printf("[FAIL] canvas close: no borrowed decoder upload\n");
       bad = 1;
    }
+   gfx_thumbnail_init_blank(&viewer);
+   player = (gfx_surface_player_t*)th.anim_player;
+   if (gfx_thumbnail_take_preview(&viewer, &th, "other.gif")
+         || !gfx_thumbnail_take_preview(&viewer, &th, path)
+         || viewer.texture != 17 || th.anim_player || th.anim_surface
+         || viewer.anim_player != player
+         || player->cb.user != &viewer || player->surface != &viewer.anim_surface
+         || !surface || surface->user != &viewer)
+   {
+      printf("[FAIL] live preview handoff during upload\n");
+      bad = 1;
+   }
+   gfx_thumbnail_reset(&viewer);
    gfx_thumbnail_reset(&th);
    if (surface && surface->dying)
    {
@@ -387,11 +478,63 @@ static int test_canvas_close(const char *path)
    return bad;
 }
 
+void gfx_thumbnail_init_fade(gfx_thumbnail_state_t *state, gfx_thumbnail_t *thumbnail);
+
+static gfx_animation_ctx_entry_t fade_entry;
+static unsigned fade_pushes, fade_kills;
+static bool refuse_fade;
+
+bool gfx_animation_push(gfx_animation_ctx_entry_t *entry)
+{
+   fade_entry = *entry;
+   fade_pushes++;
+   return !refuse_fade;
+}
+
+bool gfx_animation_kill_by_tag(uintptr_t *tag)
+{
+   (void)tag;
+   fade_kills++;
+   return true;
+}
+
+static int test_fade_lifecycle(void)
+{
+   gfx_thumbnail_state_t state = {0};
+   gfx_thumbnail_t th;
+   int bad;
+   state.fade_duration = 50;
+   state.fade_missing = true;
+   reset_thumb(&th);
+   gfx_thumbnail_set_missing(&th);
+   gfx_thumbnail_init_fade(&state, &th);
+   gfx_thumbnail_init_fade(&state, &th);
+   bad = fade_pushes != 1 || !(th.flags & GFX_THUMB_FLAG_FADE_ACTIVE);
+   if (fade_entry.cb)
+      fade_entry.cb(fade_entry.userdata);
+   bad |= (th.flags & GFX_THUMB_FLAG_FADE_ACTIVE) != 0;
+   gfx_thumbnail_reset(&th);
+   bad |= fade_kills != 0;
+
+   gfx_thumbnail_set_missing(&th);
+   refuse_fade = true;
+   gfx_thumbnail_init_fade(&state, &th);
+   refuse_fade = false;
+   bad |= th.alpha != 1.0f || (th.flags & GFX_THUMB_FLAG_FADE_ACTIVE);
+   gfx_thumbnail_init_fade(&state, &th);
+   gfx_thumbnail_reset(&th);
+   bad |= fade_kills != 1;
+   printf("[%s] thumbnail fade completion, refusal and cancellation\n", bad ? "FAIL" : "ok");
+   return bad;
+}
+
 int main(void)
 {
    gfx_thumbnail_t th;
    char path[256];
    int i, bad = 0;
+
+   bad |= test_fade_lifecycle();
 
    /* materialise the embedded animation */
    snprintf(path, sizeof(path), "/tmp/gfx_thumb_anim_%d.webp",
@@ -473,6 +616,11 @@ int main(void)
     *    is decoded while one is travelling is skipped, not queued; and
     *    a reset while one is in flight discards it on delivery. */
    reset_thumb(&th);
+   /* A movie tile already has a visible poster when selected. */
+   th.anim_surface = gfx_surface_new_still(TEXTURE_FILTER_LINEAR);
+   if (!th.anim_surface)
+      return 1;
+   ((gfx_surface_t*)th.anim_surface)->handle = th.texture = 17;
    gt_uploads = 0;
    gt_last_crc = 0;
    gt_async_mode = 1;
@@ -503,6 +651,11 @@ int main(void)
          printf("[FAIL] async: %d posted, %d uploaded, inflight=%d before "
                 "delivery (want 1, 0, 1)\n", posted_before_flush,
                 gt_uploads, anim_inflight(&th));
+         bad = 1;
+      }
+      if (th.texture != 17 || th.status != GFX_THUMBNAIL_STATUS_AVAILABLE)
+      {
+         printf("[FAIL] async: lost poster before first frame delivery\n");
          bad = 1;
       }
       gt_async_flush();
@@ -1153,7 +1306,10 @@ int main(void)
 
       /* parked: decoded, not uploaded */
       gfx_thumbnail_park_requests(true);
-      if (!gt_still_request(still, &th, 0x6000u, 0))
+      /* Replacing a parked path must release its previous owner and
+       * leave only the second image available for subsequent uploads. */
+      if (!gt_still_request(still, &th, 0x5000u, 0)
+            || !gt_still_request(still, &th, 0x6000u, 0))
          ok15 = 0;
       gfx_thumbnail_park_requests(false);
       if (     (int)th.status != GFX_THUMBNAIL_STATUS_UNKNOWN
@@ -1172,7 +1328,7 @@ int main(void)
       gt_still_cb = NULL;
       gfx_thumbnail_request_file(still, &th, 0);
       crc = gt_last_crc;
-      if (     gt_still_cb
+      if (     gt_still_cb || crc != 0x6000u
             || (int)th.status != GFX_THUMBNAIL_STATUS_AVAILABLE
             || !th.texture || gt_uploads != 1)
       {
@@ -1327,9 +1483,38 @@ int main(void)
          }
       }
       task_queue_init(false, NULL);
-      gt_still_capture = 1;
       gt_async_mode    = 0;
       memset(&th, 0, sizeof(th));
+
+      /* A rejected task has no callback to release its request tag.
+       * LeakSanitizer checks the allocation on this path. */
+      gt_still_capture = 0;
+      gfx_thumbnail_request_file(still, &th, 0);
+      if (th.status != GFX_THUMBNAIL_STATUS_MISSING)
+      {
+         fprintf(stderr, "FAIL: rejected still left pending\n");
+         ok16 = 0;
+      }
+      gt_still_capture = 1;
+
+      /* Even a long archive member must outlive the caller's buffer. */
+      {
+         char member[PATH_MAX_LENGTH + 32];
+         memset(member, 'x', sizeof(member));
+         memcpy(member, "set.zip#", 8);
+         memcpy(member + sizeof(member) - 5, ".png", 5);
+         gt_still_cb = NULL;
+         gfx_thumbnail_request_file(member, &th, 0);
+         if (!gt_still_cb || gt_still_path == member
+               || !gt_still_path || strcmp(gt_still_path, member))
+         {
+            fprintf(stderr, "FAIL: queued archive path ownership\n");
+            ok16 = 0;
+         }
+         if (gt_still_cb)
+            gt_still_cb(NULL, NULL, gt_still_ud, NULL);
+         gfx_thumbnail_reset(&th);
+      }
 
       /* in flight: OK pressed before the decode came back */
       gt_still_cb = NULL;
@@ -1405,6 +1590,7 @@ int main(void)
    if (!test_live())
       bad = 1;
 
+   if (test_poster_return(path)) bad = 1;
    if (test_canvas_close(path)) bad = 1;
    remove(path);
    printf("%s\n", bad ? "FAILED" : "PASS");

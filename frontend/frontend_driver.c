@@ -27,14 +27,7 @@
 #include "../config.h"
 #endif
 
-#if defined(_3DS)
-#include <3ds.h>
-#endif
-
 #include "frontend_driver.h"
-#ifdef __MACH__
-#include <TargetConditionals.h>
-#endif
 
 #ifndef __WINRT__
 #if defined(WINAPI_FAMILY) && WINAPI_FAMILY == WINAPI_FAMILY_PHONE_APP
@@ -172,104 +165,32 @@ frontend_ctx_driver_t *frontend_ctx_init_first(void)
    return frontend_ctx_drivers[0];
 }
 
+/* Salamander also asks before frontend initialization. */
+static const char *frontend_core_name(bool salamander)
+{
+   const frontend_ctx_driver_t *driver = frontend_ctx_init_first();
+   if (driver->get_core_name)
+      return driver->get_core_name(salamander);
+#ifdef HAVE_DYNAMIC
+   if (!salamander)
+      return "so";
+#endif
+   return NULL;
+}
+
 size_t frontend_driver_get_core_extension(char *s, size_t len)
 {
-#ifdef HAVE_DYNAMIC
-#if defined(__SWITCH2__)
-   return strlcpy_lit(s, "nro", len);
-#elif defined(_WIN32)
-   return strlcpy_lit(s, "dll", len);
-#elif (TARGET_OS_IPHONE && defined(HAVE_FRAMEWORKS)) || (TARGET_OS_OSX && defined(HAVE_APPLE_STORE))
-   return strlcpy_lit(s, "framework", len);
-#elif defined(__APPLE__) || defined(__MACH__)
-   return strlcpy_lit(s, "dylib" ,len);
-#else
-   return strlcpy_lit(s, "so", len);
-#endif
-#else
-#if defined(PSP)
-   return strlcpy_lit(s, "pbp", len);
-#elif defined(ORBIS) || defined(VITA) || defined(__PS3__)
-   return strlcpy_lit(s, "self|bin", len);
-#elif defined(PS2)
-   return strlcpy_lit(s, "elf", len);
-#elif defined(_XBOX1)
-   return strlcpy_lit(s, "xbe", len);
-#elif defined(_XBOX360)
-   return strlcpy_lit(s, "xex", len);
-#elif defined(GEKKO)
-   return strlcpy_lit(s, "dol", len);
-#elif defined(HW_WUP)
-   return strlcpy_lit(s, "rpx|elf", len);
-#elif defined(__linux__)
-   return strlcpy_lit(s, "elf", len);
-#elif defined(HAVE_LIBNX)
-   return strlcpy_lit(s, "nro", len);
-#elif defined(DJGPP)
-   return strlcpy_lit(s, "exe", len);
-#elif defined(_3DS)
-   if (envIsHomebrew())
-      return strlcpy_lit(s, "3dsx", len);
-   return strlcpy_lit(s, "cia", len);
-#elif defined(__EMSCRIPTEN__)
-   /* may not contain the core */
-   return strlcpy_lit(s, "core", len);
-#else
-   return 0;
-#endif
-#endif
+   const char *extension = frontend_core_name(false);
+   return extension ? strlcpy(s, extension, len) : 0;
 }
 
 bool frontend_driver_get_salamander_basename(char *s, size_t len)
 {
-#ifdef HAVE_DYNAMIC
-   return false;
-#else
-
-#if defined(PSP)
-   strlcpy_lit(s, "EBOOT.PBP", len);
+   const char *name = frontend_core_name(true);
+   if (!name)
+      return false;
+   strlcpy(s, name, len);
    return true;
-#elif defined(ORBIS)
-   strlcpy_lit(s, "eboot.bin", len);
-   return true;
-#elif defined(VITA)
-   strlcpy_lit(s, "eboot.bin", len);
-   return true;
-#elif defined(PS2)
-   strlcpy_lit(s, "raboot.elf", len);
-   return true;
-#elif defined(__PSL1GHT__) || defined(__PS3__)
-   strlcpy_lit(s, "EBOOT.BIN", len);
-   return true;
-#elif defined(_XBOX1)
-   strlcpy_lit(s, "default.xbe", len);
-   return true;
-#elif defined(_XBOX360)
-   strlcpy_lit(s, "default.xex", len);
-   return true;
-#elif defined(HW_RVL)
-   strlcpy_lit(s, "boot.dol", len);
-   return true;
-#elif defined(HW_WUP)
-   strlcpy_lit(s, "retroarch.rpx", len);
-   return true;
-#elif defined(_3DS)
-   strlcpy_lit(s, "retroarch.core", len);
-   return true;
-#elif defined(DJGPP)
-   strlcpy_lit(s, "retrodos.exe", len);
-   return true;
-#elif defined(__SWITCH2__)
-   strlcpy_lit(s, "retroarch_switch2.nro", len);
-   return true;
-#elif defined(SWITCH)
-   strlcpy_lit(s, "retroarch_switch.nro", len);
-   return true;
-#else
-   return false;
-#endif
-
-#endif
 }
 
 frontend_ctx_driver_t *frontend_get_ptr(void)

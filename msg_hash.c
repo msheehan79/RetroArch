@@ -78,13 +78,20 @@ void msg_hash_strtab_index_build(msg_hash_strtab_index_t *idx,
       /* Rows are contiguous NUL-terminated strings; recover each
        * row's offset with one walk. */
       const char *p = tab->blob;
+      const char *row = p;
       for (i = 0; i < tab->count; i++)
       {
-         if (tab->ids[i] < (uint32_t)MSG_LAST)
-            id_slots[tab->ids[i]] = (uint32_t)(p - tab->blob) + 1;
-         while (*p)
+         unsigned key = tab->ids[i];
+         if (!(key & MSG_HASH_ALIAS_BIT))
+         {
+            row = p;
+            while (*p)
+               p++;
             p++;
-         p++;
+         }
+         key &= ~MSG_HASH_ALIAS_BIT;
+         if (key < (uint32_t)MSG_LAST)
+            id_slots[key] = (uint32_t)(row - tab->blob) + 1;
       }
    }
 
@@ -121,13 +128,20 @@ const char *msg_hash_strtab_lookup(const msg_hash_strtab_t *tab,
    {
       uint32_t i;
       const char *p = tab->blob;
+      const char *row = p;
       for (i = 0; i < tab->count; i++)
       {
-         if (tab->ids[i] == id)
-            return p;
-         while (*p)
+         unsigned key = tab->ids[i];
+         if (!(key & MSG_HASH_ALIAS_BIT))
+         {
+            row = p;
+            while (*p)
+               p++;
             p++;
-         p++;
+         }
+         key &= ~MSG_HASH_ALIAS_BIT;
+         if (key == id)
+            return row;
       }
    }
 
@@ -597,13 +611,22 @@ enum msg_file_type msg_hash_to_file_type(const char *value)
       { "sha1",      FILE_TYPE_SHA1 },
       { "md5",       FILE_TYPE_MD5 },
 #if defined(HAVE_WEBMPLAYER) && !defined(HAVE_FFMPEG) && !defined(HAVE_MPV)
+#ifdef HAVE_RAVI
+      { "avi",       FILE_TYPE_AVI },
+#endif
       /* video containers the built-in WebM/MP4 player handles */
       { "mkv",       FILE_TYPE_MKV },
       { "webm",      FILE_TYPE_WEBM },
+#ifdef HAVE_RDVDPLAYER
+      { "vob",       FILE_TYPE_VOB },
+#endif
 #ifdef HAVE_RMP4
       { "mp4",       FILE_TYPE_MP4 },
       { "m4v",       FILE_TYPE_MP4 },
       { "mov",       FILE_TYPE_MOV },
+#ifdef HAVE_RMPEG4
+      { "flv",       FILE_TYPE_FLV },
+#endif
 #endif
 #endif
 #if defined(HAVE_FFMPEG) || defined(HAVE_MPV)
@@ -633,6 +656,9 @@ enum msg_file_type msg_hash_to_file_type(const char *value)
       { "ts",        FILE_TYPE_TS },
       { "mxf",       FILE_TYPE_MXF },
 #endif
+#ifdef HAVE_RDVDPLAYER
+      { "ifo",       FILE_TYPE_VOB },
+#endif
 #if defined(HAVE_FFMPEG) || defined(HAVE_MPV) || defined(HAVE_RWMA)
       { "wma",       FILE_TYPE_WMA },
 #endif
@@ -658,11 +684,16 @@ enum msg_file_type msg_hash_to_file_type(const char *value)
       { "s3m",       FILE_TYPE_S3M },
       { "xm",        FILE_TYPE_XM },
 #endif
+#if defined(HAVE_AUDIOMIXER) && defined(HAVE_RDTS_DECODER)
+      { "dts",       FILE_TYPE_DTS },
+#endif
 #if defined(HAVE_AUDIOMIXER) && defined(HAVE_RAAC)
 #ifdef HAVE_RMP4
       { "m4a",       FILE_TYPE_M4A },
 #endif
       { "aac",       FILE_TYPE_AAC },
+      { "loas",      FILE_TYPE_AAC },
+      { "latm",      FILE_TYPE_AAC },
       { "ac3",       FILE_TYPE_AC3 },
       { "eac3",      FILE_TYPE_AC3 },
       { "ec3",       FILE_TYPE_AC3 },
@@ -697,6 +728,8 @@ enum msg_file_type msg_hash_to_file_type(const char *value)
       { "weba",      FILE_TYPE_MUSIC_OTHER },
       { "m4b",       FILE_TYPE_MUSIC_OTHER },
       { "aac",       FILE_TYPE_MUSIC_OTHER },
+      { "loas",      FILE_TYPE_MUSIC_OTHER },
+      { "latm",      FILE_TYPE_MUSIC_OTHER },
       { "ac3",       FILE_TYPE_MUSIC_OTHER },
       { "eac3",      FILE_TYPE_MUSIC_OTHER },
       { "dts",       FILE_TYPE_MUSIC_OTHER },
@@ -716,6 +749,10 @@ enum msg_file_type msg_hash_to_file_type(const char *value)
       { "JPG",       FILE_TYPE_JPEG },
       { "jpeg",      FILE_TYPE_JPEG },
       { "JPEG",      FILE_TYPE_JPEG },
+#if !defined(HAVE_RPDF) || HAVE_RPDF
+      { "pdf",       FILE_TYPE_PDF },
+      { "PDF",       FILE_TYPE_PDF },
+#endif
       { "png",       FILE_TYPE_PNG },
       { "PNG",       FILE_TYPE_PNG },
       { "tga",       FILE_TYPE_TGA },

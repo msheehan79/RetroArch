@@ -109,6 +109,7 @@ typedef struct rrar_entry
    /* 0: the archive has no CRC-32 for the entry (a RAR 5 archive made to
     * carry BLAKE2 hashes only), and extraction checks nothing */
    uint8_t     has_crc;
+   uint32_t    name_len;     /* bytes in the UTF-8 name, excluding NUL */
    /* How far back the packed data can refer: its dictionary size. */
    uint64_t    window;
 } rrar_entry_t;
@@ -146,7 +147,7 @@ typedef int64_t (*rrar_read_t)(void *ud, uint64_t off, void *dst,
  * @ud         : handed to @read_cb
  *
  * The same, for an archive that is not in memory and is not to be put
- * there whole: its headers are read one at a time at open, a stored
+ * there whole: at open the header walk reads ahead up to 4 KiB, a stored
  * member is read straight into the buffer it is extracted to, and a
  * compressed one has its packed bytes read in while it is decoded.
  *

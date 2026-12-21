@@ -12,6 +12,9 @@
 #include <QHBoxLayout>
 #include <QLineEdit>
 #include <QPainter>
+#include <QAbstractTableModel>
+#include <QButtonGroup>
+#include <QTableView>
 #include <QPointer>
 #include <QPushButton>
 #include <QRadioButton>
@@ -35,6 +38,8 @@ extern "C" {
 #include "../../gfx/video_shader_parse.h"
 #include "../../configuration.h"
 #include "../companion/companion_core.h"
+#include "../companion/companion_controls.h"
+#include "../companion/companion_cheats.h"
 
 #ifndef CXX_BUILD
 }
@@ -61,6 +66,7 @@ class QButtonGroup;
  * declarations below are gated; all use sites in ui_qt.cpp are
  * already gated as well. */
 class ShaderParamsDialog;
+class CheatsDialog;
 
 /* A monochrome XMB asset tinted to the theme's text colour, as the
  * Settings list and the Shortcuts dock draw them. */
@@ -873,7 +879,6 @@ public slots:
    void onDetectClicked();
    void onClearClicked();
    void onDefaultClicked();
-   void onKeyClearClicked();
    void onSettingsClicked();
    void onActionsAboutToShow();
    void onActionTriggered(QAction *action);
@@ -890,25 +895,12 @@ private:
    void stopDetection();
    static ControlsDialog *s_detect;
    QScrollArea *m_scrollArea;
-   /* the active remap file's line; what the rows were built for: the
-    * core, the port's mapped port and that port's device type */
+   /* the shared logic's state: the port, the page, the input being
+    * set and what the rows were built for */
+   companion_controls_t m_controls;
+   /* the active remap file's line, and the button waiting for a press */
    QPointer<QLabel> m_remapLabel;
-   const char *m_builtCore;
-   unsigned m_builtPort;
-   unsigned m_builtDevice;
-   /* the core's button descriptions for that port, hashed */
-   uint32_t m_builtDescriptors;
-   /* the input being set (a core input, or a keyboard device's key),
-    * by whose button, from which user; the button found and whether
-    * all had been let go first */
    QPointer<QPushButton> m_detectButton;
-   unsigned m_selectedUser;
-   unsigned m_detectDescriptor;
-   unsigned m_detectUser;
-   int m_detectFound;
-   bool m_settingsPage;
-   bool m_detectReleased;
-   bool m_detectKeyboard;
    /* sized to what it shows once, the first time it is opened */
    bool m_sized;
 };
@@ -939,11 +931,12 @@ private slots:
    void onActionTriggered(QAction *action);
 private:
    void addOptionRow(QFormLayout *form, const companion_option_row_t *row);
+   void buildLayoutWith(const companion_option_extras_t *ex, uint32_t extras);
+   void syncOptionsWith(const companion_option_extras_t *ex, uint32_t extras);
    QPointer<QVBoxLayout> m_layout;
    QPointer<QScrollArea> m_scrollArea;
    QPointer<QLabel> m_optionsFile;
    QPointer<QLabel> m_overrideFile;
-   QStringList m_expanded;
    unsigned m_serial;
    /* what the last build showed beyond the options: the action rows'
     * presence and the override files in effect, hashed */
@@ -1034,6 +1027,96 @@ protected:
 };
 
 #endif /* HAVE_MENU + shader stack - shader-preset editor */
+
+#ifdef HAVE_CHEATS
+/* A table over companion_cheats.h: the rows of its view, or the
+ * matches of the search, read as they are drawn */
+class CheatsModel : public QAbstractTableModel
+{
+   Q_OBJECT
+public:
+   CheatsModel(bool matches, QObject *parent = 0);
+   int rowCount(const QModelIndex &parent = QModelIndex()) const;
+   int columnCount(const QModelIndex &parent = QModelIndex()) const;
+   QVariant data(const QModelIndex &index, int role) const;
+   QVariant headerData(int section, Qt::Orientation o, int role) const;
+   bool setData(const QModelIndex &index, const QVariant &value, int role);
+   Qt::ItemFlags flags(const QModelIndex &index) const;
+   Qt::DropActions supportedDropActions() const;
+   QStringList mimeTypes() const;
+   QMimeData *mimeData(const QModelIndexList &indexes) const;
+   bool dropMimeData(const QMimeData *data, Qt::DropAction action,
+         int row, int column, const QModelIndex &parent);
+   void reload();
+private:
+   bool m_matches;
+};
+
+class CheatsDelegate;
+
+/* The Cheats window: companion_cheats.h drawn, as Win32 and Cocoa do */
+class CheatsDialog : public QDialog
+{
+   Q_OBJECT
+public:
+   CheatsDialog(QWidget *parent = 0);
+signals:
+   void closed();
+public slots:
+   void refresh();
+   void cheatsChanged(unsigned what);
+private slots:
+   void onFilterChanged();
+   void onManage(QAction *action);
+   void onRowMenu(const QPoint &pos);
+   void onRowAction(QAction *action);
+   void onButton();
+   void onSelection();
+   void onFlag(bool on);
+   void onSearchToggled();
+   void onFieldText();
+   void onFieldChoice(int index);
+   void onFieldBool(bool on);
+   void buildEditor();
+   void onSearchRun();
+   void onSearchReset();
+   void onSearchSize(int size);
+   void onSearchLabels();
+   void onMatchesMenu(const QPoint &pos);
+private:
+   int selectedCheat() const;
+   void act(int what, int cheat);
+   void editCheat(int cheat);
+   void fillMatches();
+   void matchesEach(bool add);
+   void fieldDone(QObject *control);
+   CheatsModel *m_list;
+   CheatsDelegate *m_delegate;
+   CheatsModel *m_matches;
+   QPointer<QTableView> m_listView;
+   QPointer<QTableView> m_matchView;
+   QPointer<QStackedWidget> m_pages;
+   QPointer<QDialog> m_editor;
+   QPointer<QLabel> m_file;
+   QPointer<QLabel> m_count;
+   QPointer<QLineEdit> m_filter;
+   QPointer<QLineEdit> m_value;
+   QPointer<QPushButton> m_searchButton;
+   QPointer<QPushButton> m_run;
+   QPointer<QPushButton> m_add;
+   QPointer<QButtonGroup> m_compare;
+   QPointer<QButtonGroup> m_sizes;
+   QPushButton *m_buttons[4]; /* edit, reset, up, down */
+   QCheckBox *m_flags[4];     /* after load, after toggle, big endian, hex */
+   size_t m_editing;
+protected:
+   bool eventFilter(QObject *obj, QEvent *event);
+   void closeEvent(QCloseEvent *event);
+   void showEvent(QShowEvent *event);
+   void moveEvent(QMoveEvent *event);
+   void resizeEvent(QResizeEvent *event);
+};
+#endif
 
 class ViewOptionsWidget : public QWidget
 {

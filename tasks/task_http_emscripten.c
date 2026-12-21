@@ -75,9 +75,7 @@ struct http_handle
    /* Full request URL, owned; see the matching comment in
     * tasks/task_http.c.  A fixed buffer truncated the stored copy but
     * not the candidate task_http_finder() compares it against, so the
-    * duplicate-download guard stopped working past NAME_MAX_LENGTH.
-    * NULL matches nothing, so OOM admits a redundant download rather
-    * than dropping one. */
+    * duplicate-download guard stopped working past NAME_MAX_LENGTH. */
    char                 *connection_url;
 };
 
@@ -95,16 +93,6 @@ typedef struct http_handle http_handle_t;
 /* Header marshalling                                                  */
 /* ------------------------------------------------------------------ */
 
-static void http_req_headers_free(char **h)
-{
-   size_t i;
-   if (!h)
-      return;
-   for (i = 0; h[i]; i++)
-      free(h[i]);
-   free(h);
-}
-
 /* RetroArch passes request headers around as one raw CRLF-delimited
  * blob ("Key: Value\r\nKey2: Value2\r\n"), which the native path
  * writes straight onto the wire.  emscripten_fetch instead wants a
@@ -113,90 +101,68 @@ static void http_req_headers_free(char **h)
  * as-is. */
 static char **http_req_headers_parse(const char *blob)
 {
-   const char *p   = blob;
-   size_t      cap = 8;
-   size_t      n   = 0;
-   char      **out;
+   const char *end;
+   const char *next;
+   size_t lines = 0;
+   size_t len, slots, n = 0;
+   char **out;
+   char *p;
 
    if (!blob || !*blob)
       return NULL;
 
-   if (!(out = (char**)calloc(cap + 1, sizeof(char*))))
+   /* Reserve a pair per possible header and split a private copy
+    * in place. Fetch borrows both until the request settles. */
+   end = blob;
+   while ((next = strchr(end, '\n')) != NULL)
+   {
+      lines++;
+      end = next + 1;
+   }
+   if (*end)
+      lines++;
+   len = (size_t)(end - blob) + strlen(end) + 1;
+   slots = (SIZE_MAX - len) / sizeof(*out);
+   if (!slots || lines > (slots - 1) / 2)
       return NULL;
+   slots = lines * 2 + 1;
+   if (!(out = (char**)malloc(slots * sizeof(*out) + len)))
+      return NULL;
+   p = (char*)(out + slots);
+   memcpy(p, blob, len);
 
    while (*p)
    {
-      const char *eol;
-      const char *colon;
-      const char *v;
-      size_t      klen, vlen;
-      char       *k;
+      char *line = p;
+      char *eol  = strchr(line, '\n');
+      char *colon;
+      char *value;
 
-      /* Tolerate a bare LF as well as CRLF; some of these blobs are
-       * built by hand. */
-      if (!(eol = strchr(p, '\n')))
-         eol = p + strlen(p);
-
-      if (!(colon = (const char*)memchr(p, ':', (size_t)(eol - p))))
-      {
-         p = (*eol) ? eol + 1 : eol;
+      if (!eol)
+         eol = (char*)(out + slots) + len - 1;
+      p = *eol ? eol + 1 : eol;
+      colon = (char*)memchr(line, ':', (size_t)(eol - line));
+      if (!colon || colon == line)
          continue;
-      }
 
-      klen = (size_t)(colon - p);
-      v    = colon + 1;
-      while (v < eol && (*v == ' ' || *v == '\t'))
-         v++;
-      vlen = (size_t)(eol - v);
-      while (vlen && (v[vlen - 1] == '\r' || v[vlen - 1] == ' '))
-         vlen--;
-
-      if (!klen)
-      {
-         p = (*eol) ? eol + 1 : eol;
-         continue;
-      }
-
-      if (n + 2 > cap)
-      {
-         char **tmp;
-         size_t ncap = cap * 2;
-         if (!(tmp = (char**)realloc(out, (ncap + 1) * sizeof(char*))))
-            goto error;
-         memset(tmp + cap + 1, 0, (ncap - cap) * sizeof(char*));
-         out = tmp;
-         cap = ncap;
-      }
-
-      if (!(k = (char*)malloc(klen + 1)))
-         goto error;
-      memcpy(k, p, klen);
-      k[klen] = '\0';
-      out[n++] = k;
-
-      if (!(k = (char*)malloc(vlen + 1)))
-         goto error;
-      memcpy(k, v, vlen);
-      k[vlen] = '\0';
-      out[n++] = k;
-
-      p = (*eol) ? eol + 1 : eol;
+      *colon = '\0';
+      value  = colon + 1;
+      while (value < eol && (*value == ' ' || *value == '\t'))
+         value++;
+      while (eol > value && (eol[-1] == '\r' || eol[-1] == ' '))
+         eol--;
+      *eol = '\0';
+      out[n++] = line;
+      out[n++] = value;
    }
-
-   out[n] = NULL;
 
    if (!n)
    {
-      http_req_headers_free(out);
+      free(out);
       return NULL;
    }
-
-   return out;
-
-error:
    out[n] = NULL;
-   http_req_headers_free(out);
-   return NULL;
+   return out;
 }
 
 /* Turn the fetch's response headers into the same header block of
@@ -246,10 +212,7 @@ static void http_handle_free(http_handle_t *http)
       emscripten_fetch_close(http->fetch);
       http->fetch = NULL;
    }
-   http_req_headers_free(http->req_headers);
-   free(http->req_data);
-   free(http->sink_path);
-   free(http->connection_url);
+   free(http->req_headers);
    free(http);
 }
 
@@ -304,12 +267,9 @@ task_finished:
                {
                   if (!http->sink_in_place && path_is_valid(http->sink_path))
                      failed = true;
-                  else if (!filestream_write_file(http->sink_path, body,
-                           (int64_t)resp->len))
-                  {
-                     filestream_delete(http->sink_path);
+                  else if (!filestream_write_file_staged(http->sink_path,
+                           body, (int64_t)resp->len))
                      failed = true;
-                  }
                }
                free(resp->data);
                resp->data = NULL;
@@ -460,10 +420,56 @@ static void http_fetch_onprogress(emscripten_fetch_t *fetch)
 
 /* ------------------------------------------------------------------ */
 
-static void *task_push_http_transfer_generic(
+/* Fetch borrows the binary body. Keep it and the task's private
+ * strings in the handle allocation until after fetch_close(). */
+static http_handle_t *http_handle_alloc(const char *url,
+      const void *data, size_t data_len, const char *path, bool in_place)
+{
+   size_t url_size  = strlen(url) + 1;
+   size_t path_size = path ? strlen(path) + 1 : 0;
+   size_t size      = sizeof(http_handle_t);
+   http_handle_t *http;
+   char *tail;
+
+   if (!data)
+      data_len = 0;
+   if (url_size > SIZE_MAX - size)
+      return NULL;
+   size += url_size;
+   if (path_size > SIZE_MAX - size)
+      return NULL;
+   size += path_size;
+   if (data_len > SIZE_MAX - size
+         || !(http = (http_handle_t*)malloc(size + data_len)))
+      return NULL;
+
+   memset(http, 0, sizeof(*http));
+   retro_atomic_int_init(&http->settled, 0);
+   tail = (char*)(http + 1);
+   http->connection_url = tail;
+   memcpy(tail, url, url_size);
+   tail += url_size;
+   if (path)
+   {
+      http->sink_path     = tail;
+      http->sink_in_place = in_place;
+      memcpy(tail, path, path_size);
+      tail += path_size;
+   }
+   if (data_len)
+   {
+      http->req_data = tail;
+      http->req_len  = data_len;
+      memcpy(tail, data, data_len);
+   }
+   return http;
+}
+
+static void *task_push_http_transfer_internal(
       const char *url, const char *method,
       const void *data, size_t data_len, const char *user_agent,
       const char *headers, bool mute, const char *title,
+      const char *path, bool in_place,
       retro_task_callback_t cb, void *user_data)
 {
    retro_task_t            *t    = NULL;
@@ -489,24 +495,8 @@ static void *task_push_http_transfer_generic(
          return NULL;
    }
 
-   if (!(http = (http_handle_t*)calloc(1, sizeof(*http))))
+   if (!(http = http_handle_alloc(url, data, data_len, path, in_place)))
       return NULL;
-   retro_atomic_int_init(&http->settled, 0);
-
-   http->connection_url = strdup(url);
-
-   /* Own a copy of the request body.  emscripten_fetch keeps the
-    * pointer rather than copying it, so a caller's stack buffer, or
-    * one it frees on return, would be read after the fact.  The
-    * length travels explicitly so a binary body is sent whole, zero
-    * bytes included. */
-   if (data && data_len)
-   {
-      if (!(http->req_data = (char*)malloc(data_len)))
-         goto error;
-      memcpy(http->req_data, data, data_len);
-      http->req_len = data_len;
-   }
 
    http->req_headers = http_req_headers_parse(headers);
 
@@ -571,6 +561,16 @@ static void *task_push_http_transfer_generic(
 error:
    http_handle_free(http);
    return NULL;
+}
+
+static void *task_push_http_transfer_generic(
+      const char *url, const char *method,
+      const void *data, size_t data_len, const char *user_agent,
+      const char *headers, bool mute, const char *title,
+      retro_task_callback_t cb, void *user_data)
+{
+   return task_push_http_transfer_internal(url, method, data, data_len,
+         user_agent, headers, mute, title, NULL, false, cb, user_data);
 }
 
 void* task_push_http_transfer(const char *url, bool mute,
@@ -771,26 +771,11 @@ static void *task_push_http_download(const char *url,
       const char *path, bool mute, const char *title, const char *headers,
       bool in_place, retro_task_callback_t cb, void *user_data)
 {
-   retro_task_t  *t;
-   http_handle_t *http;
-
-   if (!url || !*url || !path || !*path)
+   if (!path || !*path)
       return NULL;
 
-   if (!(t = (retro_task_t*)task_push_http_transfer_generic(url, "GET",
-               NULL, 0, NULL, headers, mute, title, cb, user_data)))
-      return NULL;
-
-   /* Safe to reach into the handle here: the fetch cannot have
-    * settled yet, since its callbacks only run once this function
-    * yields to the browser event loop. */
-   if ((http = (http_handle_t*)t->state))
-   {
-      http->sink_path     = strdup(path);
-      http->sink_in_place = in_place;
-   }
-
-   return t;
+   return task_push_http_transfer_internal(url, "GET", NULL, 0, NULL,
+         headers, mute, title, path, in_place, cb, user_data);
 }
 
 void *task_push_http_download_file_with_headers(const char *url,

@@ -13,17 +13,32 @@
  *  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <math.h>
 #include <string.h>
 #include <stdlib.h>
 #include <string/stdstring.h>
 #include <file/file_path.h>
 #include <formats/image.h>
 #include "menu_media_browser.h"
+#include "menu_cbs.h"
+#include "menu_dirwalk.h"
+#include "menu_displaylist.h"
+#include "../frontend/frontend_driver.h"
+#include "../frontend/clipboard.h"
+#include "../runloop.h"
+#include "menu_media_controls.h"
+#include "../gfx/video_driver.h"
+#include "../gfx/gfx_display.h"
+#include "../gfx/gfx_surface.h"
+#include "../msg_hash_lbl_str.h"
 #include "../configuration.h"
 #include "../defaults.h"
 #include "../playlist.h"
 #include "../audio/audio_driver.h"
 #include "../paths.h"
+#ifdef HAVE_MENU_DVD
+#include "../gfx/gfx_dvd_player.h"
+#endif
 
 struct menu_media_queue
 {
@@ -32,6 +47,21 @@ struct menu_media_queue
    size_t count, position;
    bool music;
 };
+
+bool menu_media_open_dvd_file(gfx_thumbnail_t *primary,
+      gfx_thumbnail_t *secondary, const char *path)
+{
+#ifdef HAVE_MENU_DVD
+   if (!config_get_ptr()->bools.multimedia_builtin_mediaplayer_enable
+         || !gfx_dvd_player_candidate(path)) return false;
+   gfx_thumbnail_reset(secondary);
+   if (primary->dvd_player) gfx_thumbnail_reset(primary);
+   return gfx_dvd_player_open(primary, path);
+#else
+   (void)primary; (void)secondary; (void)path;
+   return false;
+#endif
+}
 
 bool menu_media_music_supported(const char *path)
 {
@@ -111,7 +141,7 @@ static bool menu_media_queue_item(const struct item_file *item, bool music)
    if (music)
       return menu_media_music_supported(item->path);
    type = image_texture_get_type(item->path);
-   return type == IMAGE_TYPE_MP4 || type == IMAGE_TYPE_WEBM;
+   return image_type_is_movie(type);
 }
 
 void menu_media_queue_free(menu_media_queue_t *queue)
@@ -223,6 +253,94 @@ bool menu_media_queue_step(
    return false;
 }
 
+static bool menu_media_movie_row(const struct item_file *item)
+{
+   enum image_type_enum type;
+   if (item->type != FILE_TYPE_MOVIE || !item->path)
+      return false;
+   type = image_texture_get_type(item->path);
+   return image_type_is_movie(type);
+}
+
+void menu_media_viewer_begin(struct menu_media_controls *media,
+      struct menu_state *menu_st)
+{
+   file_list_t *list = menu_st && menu_st->entries.list
+      ? MENU_LIST_GET_SELECTION(menu_st->entries.list, 0) : NULL;
+   media->viewer_opened_on_movie = list && menu_st->selection_ptr < list->size
+      && menu_media_movie_row(&list->list[menu_st->selection_ptr]);
+   media->viewer_origin_known = true;
+}
+
+static bool menu_media_viewer_row(const struct item_file *item, bool include_movies)
+{
+   return item->type == FILE_TYPE_IMAGEVIEWER || item->type == FILE_TYPE_IMAGE
+      || (include_movies && menu_media_movie_row(item));
+}
+
+bool menu_media_step_viewer(struct menu_media_controls *media,
+      struct menu_state *menu_st, enum menu_action action, bool wrap)
+{
+   file_list_t *list;
+   size_t next;
+   if ((action != MENU_ACTION_DOWN && action != MENU_ACTION_UP)
+         || !menu_st || !menu_st->entries.list)
+      return false;
+   list = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
+   next = menu_st->selection_ptr;
+   if (!media->viewer_origin_known)
+      menu_media_viewer_begin(media, menu_st);
+   if (!list || next >= list->size || !menu_media_viewer_row(&list->list[next], media->viewer_opened_on_movie))
+      return false;
+
+   for (;;)
+   {
+      if (action == MENU_ACTION_DOWN)
+      {
+         if (++next == list->size)
+         {
+            if (!wrap)
+               break;
+            next = 0;
+         }
+      }
+      else if (next)
+         next--;
+      else if (wrap)
+         next = list->size - 1;
+      else
+         break;
+
+      if (next == menu_st->selection_ptr)
+         break;
+      if (menu_media_viewer_row(&list->list[next], media->viewer_opened_on_movie))
+      {
+         /* Manual browsing can skip between pictures and movies outside
+          * the playback queue. Rebuild it for the new selection. */
+         menu_media_queue_free(media->queue);
+         media->queue = NULL;
+         menu_st->selection_ptr = next;
+         if (menu_st->driver_ctx && menu_st->driver_ctx->navigation_set)
+            menu_st->driver_ctx->navigation_set(menu_st->userdata, true);
+         break;
+      }
+   }
+   return true;
+}
+
+bool menu_media_selected_is_image(const struct menu_state *menu_st)
+{
+   const file_list_t *list;
+   unsigned type;
+   if (!menu_st || !menu_st->entries.list)
+      return false;
+   list = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
+   if (!list || menu_st->selection_ptr >= list->size)
+      return false;
+   type = list->list[menu_st->selection_ptr].type;
+   return type == FILE_TYPE_IMAGEVIEWER || type == FILE_TYPE_IMAGE;
+}
+
 bool menu_media_selected_is_viewable(struct menu_state *menu_st)
 {
    file_list_t *list;
@@ -267,7 +385,7 @@ const char *menu_media_selected_history_image(struct menu_state *menu_st)
          && !path_contains_compressed_file(entry->path) ? entry->path : NULL;
    type = image_texture_get_type(entry->path);
    if (type == IMAGE_TYPE_NONE || type == IMAGE_TYPE_DDS
-         || type == IMAGE_TYPE_MP4 || type == IMAGE_TYPE_WEBM
+         || image_type_is_movie(type)
          || strstr(entry->path, "://")
          || path_contains_compressed_file(entry->path))
       return NULL;
@@ -287,6 +405,7 @@ bool menu_media_selected_in_history(struct menu_state *menu_st)
 #endif
 }
 
+
 bool menu_media_open_selected_file(struct menu_state *menu_st,
       gfx_thumbnail_t *primary, gfx_thumbnail_t *secondary,
       char *title, size_t title_len)
@@ -298,6 +417,7 @@ bool menu_media_open_selected_file(struct menu_state *menu_st,
    const char *name, *directory;
    enum image_type_enum type;
    bool music = false;
+   bool dvd = false;
    gfx_thumbnail_path_data_t *paths = menu_st ? menu_st->thumbnail_path_data : NULL;
    if (!menu_st || !menu_st->entries.list || !paths || !primary || !secondary) return false;
 #if defined(HAVE_IMAGEVIEWER) || defined(HAVE_MENU)
@@ -323,8 +443,28 @@ bool menu_media_open_selected_file(struct menu_state *menu_st,
       && config_get_ptr()->bools.multimedia_builtin_mediaplayer_enable
       && audio_driver_mixer_extension_supported(path_get_extension(name));
 #endif
-   if (!music && (type == IMAGE_TYPE_NONE || type == IMAGE_TYPE_DDS)) return false;
+#ifdef HAVE_MENU_DVD
+   dvd = config_get_ptr()->bools.multimedia_builtin_mediaplayer_enable
+      && gfx_dvd_player_candidate(name)
+      && !string_is_equal_noncase(path_get_extension(name), "iso");
+#endif
+   if (!music && !dvd && (type == IMAGE_TYPE_NONE || type == IMAGE_TYPE_DDS)) return false;
    if (!gfx_thumbnail_set_content_image(paths, directory, name)) return false;
+#ifdef HAVE_MENU_DVD
+   if (dvd)
+   {
+      if (gfx_thumbnail_has_file(primary, paths->content_path) && primary->dvd_player)
+         goto opened;
+      gfx_thumbnail_reset(secondary);
+      if (primary->dvd_player) gfx_thumbnail_reset(primary);
+      if (!gfx_dvd_player_open(primary, paths->content_path)) return false;
+      goto opened;
+   }
+#endif
+#ifndef GFX_MEDIA_ONLY
+   if (image_type_is_movie(type))
+      menu_tiles_take_preview(primary, paths->content_path);
+#endif
    if ((!music || primary->music_player)
          && gfx_thumbnail_has_file(primary, paths->content_path))
       gfx_thumbnail_reset(secondary);
@@ -345,6 +485,9 @@ bool menu_media_open_selected_file(struct menu_state *menu_st,
          gfx_thumbnail_request_file(paths->content_path, primary,
                config_get_ptr()->uints.gfx_thumbnail_upscale_threshold);
    }
+#ifdef HAVE_MENU_DVD
+opened:
+#endif
    /* The title goes with the file shown.  Left to the menu drivers, it
     * was only refreshed when the fullscreen view had been asked for
     * with START: Ozone's viewer opened by OK kept the first file's
@@ -355,3 +498,415 @@ bool menu_media_open_selected_file(struct menu_state *menu_st,
       *title = '\0';
    return true;
 }
+
+#ifndef GFX_MEDIA_ONLY
+#include <queues/task_queue.h>
+#include <streams/file_stream.h>
+#include <vfs/vfs_implementation.h>
+#if defined(_WIN32) && !defined(_XBOX) && !defined(__WINRT__) && !defined(LEGACY_WIN32)
+#include <wchar.h>
+#include <encodings/utf.h>
+#define MENU_TILES_NATIVE_MOVE
+#elif defined(__linux__) && defined(RENAME_NOREPLACE) && !defined(ANDROID)
+#include <fcntl.h>
+#define MENU_TILES_NATIVE_MOVE
+#endif
+#include "../tasks/task_image_art_path.h"
+#include "menu_tiles.inc"
+#if defined(HAVE_OZONE) || defined(HAVE_XMB) || defined(HAVE_MATERIALUI) || defined(HAVE_PIX16)
+#include "drivers/menu_system_art.inc"
+#endif
+
+#if defined(HAVE_OZONE) || defined(HAVE_XMB) || defined(HAVE_PIX16)
+/* Signed distance to a rounded rectangle, given half extents. */
+static double menu_tile_box_distance(double x, double y,
+      double w, double h, double radius)
+{
+   double dx = fabs(x) - w + radius;
+   double dy = fabs(y) - h + radius;
+   if (dx <= 0.0 || dy <= 0.0)
+      return MAX(dx, dy) - radius;
+   return sqrt(dx * dx + dy * dy) - radius;
+}
+
+/* Separate masks let selection and hover change the two ink colours
+ * without rerasterising the archive. The zipper needs only half the width. */
+static void menu_tile_archive_mask(uint32_t *pixels, unsigned width,
+      unsigned first_row, unsigned rows)
+{
+   unsigned x, y;
+   for (y = first_row; y < first_row + rows; y++)
+   {
+      /* Between the 16-pixel corner arcs the archive is a solid
+       * 180-pixel span with both edges on pixel boundaries. */
+      if (width == 256 && y >= 38 && y < 218)
+      {
+         for (x = 0; x < 38; x++)
+            *pixels++ = 0x00ffffffu;
+         for (; x < 218; x++)
+            *pixels++ = 0xffffffffu;
+         for (; x < width; x++)
+            *pixels++ = 0x00ffffffu;
+         continue;
+      }
+      for (x = 0; x < width; x++)
+      {
+         double u = x + 0.5 - width * 0.5;
+         double v = y + 0.5;
+         double d;
+         if (width == 256)
+            d = menu_tile_box_distance(u, v - 128, 90, 106, 16);
+         else if (y < 118)
+         {
+            /* Alternating teeth meet along a continuous spine. */
+            int row = y < 22 ? 0 : (int)(y - 22) / 12;
+            double tooth = menu_tile_box_distance(u + (row & 1 ? -7 : 7),
+                  v - (28 + 12 * row), 18, 5, 3);
+            double spine = MAX(fabs(u) - 6, 22 - v);
+            d = MIN(tooth, spine);
+         }
+         else if (y < 143)
+         {
+            double slider = menu_tile_box_distance(u, v - 128, 29, 10, 9);
+            double neck = MAX(fabs(u) - 12, 128 - v);
+            d = MIN(slider, neck);
+         }
+         else
+         {
+            double pull = menu_tile_box_distance(u, v - 172, 25, 29, 9);
+            double hole = menu_tile_box_distance(u, v - 177, 14, 12, 5);
+            d = MAX(pull, -hole);
+         }
+         *pixels++ = 0x00ffffffu |
+               ((uint32_t)(255.0 * MAX(0.0, MIN(1.0, 0.5 - d)) + 0.5) << 24);
+      }
+   }
+}
+
+/* White coverage masks for the browser. The toolbar uses a 128-unit
+ * grid. Convert distances to output pixels before resolving coverage. */
+static void menu_tile_mask(uint32_t *pixels, unsigned icon, unsigned size,
+      unsigned first_row, unsigned rows)
+{
+   const bool full = icon == MENU_TILE_PARENT || icon == MENU_TILE_LANDSCAPE ||
+         icon == MENU_TILE_MUSIC || icon == MENU_TILE_FOLDER ||
+         icon == MENU_TILE_FILE || icon == MENU_TILE_MOVIE;
+   double scale = size / (full ? 256.0 : 128.0);
+   const bool mirror_x = icon == MENU_TILE_PARENT || icon == MENU_TILE_CLEAR ||
+         icon == MENU_TILE_GRID || icon == MENU_TILE_IMAGE || icon == MENU_TILE_PLAY_DISC;
+   unsigned columns = mirror_x ? (size + 1) / 2 : size;
+   unsigned x, y;
+   for (y = first_row; y < first_row + rows; y++)
+   {
+      uint32_t *row = pixels;
+      double py = (y + 0.5) / scale;
+      /* Leave room for edge coverage at both source resolutions. */
+      if ((icon == MENU_TILE_IMAGE && (py < 14 || py > 114))
+            || (icon == MENU_TILE_LANDSCAPE && (py < 65 || py > 181)))
+      {
+         for (x = 0; x < size; x++)
+            *pixels++ = 0x00ffffffu;
+         continue;
+      }
+      for (x = 0; x < columns; x++)
+      {
+         double px = (x + 0.5) / scale;
+         double d;
+         if (icon == MENU_TILE_PARENT)
+         {
+            double u = fabs(px - 128.0f);
+            double head = MAX((32.0f + u - py) * 0.707107f, py - 128.0f);
+            double stem = MAX(u - 32.0f, MAX(120.0f - py, py - 224.0f));
+            d = MIN(head, stem);
+         }
+         else if (icon == MENU_TILE_FOLDER)
+         {
+            /* Keep the front clear for embedded folder thumbnails. */
+            double body = menu_tile_box_distance(px-128, py-142, 122, 82, 13);
+            double tab = menu_tile_box_distance(px-73, py-56, 67, 24, 12);
+            tab = MAX(tab, (px-py-71)*0.707107);
+            d = MIN(body, MAX(tab, py-52));
+         }
+         else if (icon == MENU_TILE_FILE)
+         {
+            /* Fold the top right corner and punch out three text lines. */
+            double page = menu_tile_box_distance(px-128, py-128, 84, 108, 13);
+            double fold = menu_tile_box_distance(px-188, py-44, 37, 37, 9);
+            double line = menu_tile_box_distance(px-128, fabs(py-135)-17, 54, 6, 6);
+            double last = menu_tile_box_distance(px-110, py-186, 36, 6, 6);
+            page = MAX(page, (px-py-133)*0.707107);
+            d = MIN(MAX(page, -fold), MAX((px-py-148)*0.707107,
+                     menu_tile_box_distance(px-185, py-44, 24, 27, 7)));
+            d = MAX(d, -MIN(line, last));
+         }
+         else if (icon == MENU_TILE_MOVIE)
+         {
+            double frame = menu_tile_box_distance(px-128, py-128, 120, 88, 14);
+            double holes = menu_tile_box_distance(fabs(px-128)-99,
+                  fabs(fabs(py-128)-40)-20, 9, 12, 3);
+            double play = MAX(99-px, (px-177+1.5*fabs(py-128))*0.5547);
+            d = MAX(frame, -MIN(holes, play));
+         }
+         else if (icon == MENU_TILE_BACK || icon == MENU_TILE_CHEVRON || icon == MENU_TILE_CLEAR)
+         {
+            double u = icon == MENU_TILE_BACK ? px-47 :
+                  icon == MENU_TILE_CHEVRON ? 81-px : fabs(px-64);
+            double v = fabs(py-64);
+            double t = MIN(33.0, MAX(0.0, (u+v)*0.5));
+            d = sqrt((u-t)*(u-t)+(v-t)*(v-t))-5.0;
+         }
+         else if (icon == MENU_TILE_MUSIC)
+         {
+            /* Offset the second stem and note head along the beam. */
+            double x = px - 12;
+            double offset = x < 128 ? 0 : 104;
+            double u = x - 64 - offset;
+            double v = py - 196 + offset * 0.1875;
+            double a = (u - 0.25 * v) * 0.765;
+            double b = (v + 0.25 * u) * 0.97;
+            double head = sqrt(a * a + b * b) - 27;
+            double stem = MAX(fabs(u - 23) - 11, MAX(-127 - v, v + 5));
+            double beam = menu_tile_box_distance(x - 139,
+                  py - 62 + (x - 139) * 0.1875, 63, 18, 8);
+            d = MIN(head, MIN(stem, beam));
+         }
+         else if (icon == MENU_TILE_IMAGE)
+            d = menu_tile_box_distance(px - 64, py - 64, 62, 49, 8);
+         else if (icon == MENU_TILE_LANDSCAPE)
+         {
+            /* Round sun above two overlapping 45-degree peaks. Clip
+             * both slopes to a common baseline inside the frame. */
+            double dx = px - 60;
+            double dy = py - 84;
+            double left = fabs(px - 86) + 134 - py;
+            double right = fabs(px - 152) + 106 - py;
+            double hills = MAX(MIN(left, right) * 0.707107, py - 180);
+            d = hills;
+            if (fabs(dx) < 19 && fabs(dy) < 19)
+            {
+               double sun = sqrt(dx * dx + dy * dy) - 18;
+               d = MIN(sun, hills);
+            }
+         }
+         else if (icon == MENU_TILE_CHECK)
+         {
+            /* Project onto the two strokes meeting at (54, 82).
+             * Clamping the projections rounds the tips and join. */
+            double dx = px - 54.0;
+            double dy = py - 82.0;
+            double a  = -(dx + dy) * 0.5;
+            double b  = (dx - dy) * 0.5;
+            double left, right;
+            a = MAX(0.0, MIN(18.0, a));
+            b = MAX(0.0, MIN(38.0, b));
+            left  = (dx + a) * (dx + a) + (dy + a) * (dy + a);
+            right = (dx - b) * (dx - b) + (dy + b) * (dy + b);
+            d = sqrt(MIN(left, right)) - 4.5;
+         }
+         else if (icon == MENU_TILE_PLAY_DISC)
+         {
+            double dx = px-64;
+            double dy = py-64;
+            double radius_sq = dx*dx + dy*dy;
+            /* Both source resolutions have at most half a design unit
+             * of antialiasing on either side of the 63-unit radius. */
+            if (radius_sq <= 62.5 * 62.5)
+            {
+               *pixels++ = 0xffffffffu;
+               continue;
+            }
+            if (radius_sq >= 63.5 * 63.5)
+            {
+               *pixels++ = 0x00ffffffu;
+               continue;
+            }
+            d = sqrt(radius_sq) - 63;
+         }
+         else if (icon == MENU_TILE_PLAY)
+            d = menu_media_wedge(px-47, fabs(py-64), 47, 3, 1.35);
+         else if (icon == MENU_TILE_SEARCH)
+         {
+            double dx = px - 51.0f;
+            double dy = py - 51.0f;
+            double r2 = dx * dx + dy * dy;
+            /* The 4.5-unit stroke around radius 28 has at most a
+             * half-unit antialiased edge at either source size. */
+            if (r2 >= 24 * 24 && r2 <= 32 * 32)
+               d = -1.0;
+            else if (r2 <= 23 * 23 || r2 >= 33 * 33)
+               d = 1.0;
+            else
+               d = fabs(sqrt(r2) - 28.0) - 4.5;
+            if (px > 65 && py > 65 && px < 104 && py < 104)
+            {
+               double t = (px + py) * 0.5;
+               double handle;
+               t = MAX(71.0, MIN(98.0, t));
+               dx = px - t;
+               dy = py - t;
+               handle = sqrt(dx * dx + dy * dy) - 5.0;
+               d = MIN(d, handle);
+            }
+         }
+         else if (icon == MENU_TILE_GRID)
+         {
+            double dx = fabs(fabs(px - 64.0f) - 32.0f) - 18.0f;
+            double dy = fabs(fabs(py - 64.0f) - 32.0f) - 18.0f;
+            dx = MAX(0.0f, dx);
+            dy = MAX(0.0f, dy);
+            d = sqrt(dx * dx + dy * dy) - 8.0f;
+         }
+         else
+         {
+            int row = py < 44 ? 0 : py < 84 ? 1 : 2;
+            double dy = py - (24 + row * 40);
+            double left = 12.0f;
+            double right = 116.0f;
+            double dx;
+            if (icon == MENU_TILE_LIST)
+            {
+               if (px < 28.0f)
+                  right = left;
+               else
+                  left = 44.0f;
+            }
+            else
+               right -= 38 * (icon == MENU_TILE_DESCENDING ? 2 - row : row);
+            dx = MAX(0.0f, MAX(left - px, px - right));
+            d = sqrt(dx * dx + dy * dy) - 8.0f;
+         }
+         *pixels++ = 0x00ffffffu |
+               ((uint32_t)(255.0f * MAX(0.0f, MIN(1.0f, 0.5f - d*scale)) + 0.5f) << 24);
+      }
+      for (; x < size; x++)
+         *pixels++ = row[size - 1 - x];
+   }
+}
+
+static uintptr_t menu_tile_texture(void *data, unsigned type)
+{
+   menu_tile_icon_set_t *icons = (menu_tile_icon_set_t*)data;
+   if (type == FILE_TYPE_DIRECTORY)
+      return GFX_SURFACE_HANDLE(icons->surfaces[MENU_TILE_FOLDER]);
+   if (type == FILE_TYPE_PLAIN)
+      return GFX_SURFACE_HANDLE(icons->surfaces[MENU_TILE_FILE]);
+   if (type == FILE_TYPE_MOVIE)
+      return GFX_SURFACE_HANDLE(icons->surfaces[MENU_TILE_MOVIE]);
+   if (type == FILE_TYPE_MUSIC)
+      return GFX_SURFACE_HANDLE(icons->surfaces[MENU_TILE_MUSIC]);
+   if (type == FILE_TYPE_IMAGE && icons->theme.landscape_icon)
+      return GFX_SURFACE_HANDLE(icons->surfaces[MENU_TILE_IMAGE]);
+   if (type == FILE_TYPE_CARCHIVE && icons->theme.zipper_icon)
+      return GFX_SURFACE_HANDLE(icons->surfaces[MENU_TILE_ARCHIVE]);
+   return type == FILE_TYPE_PARENT_DIRECTORY
+         ? GFX_SURFACE_HANDLE(icons->surfaces[MENU_TILE_PARENT]) : 0;
+}
+
+/* Each Pix16 output cell covers either 2x2 samples or four such blocks. */
+static INLINE unsigned menu_tile_alpha_2x2(const uint32_t *p, unsigned stride)
+{
+   return (p[0] >> 24) + (p[1] >> 24)
+         + (p[stride] >> 24) + (p[stride + 1] >> 24);
+}
+
+void menu_tile_icons_init(menu_tile_icon_set_t *icons, bool pixel_grid)
+{
+   menu_tiles_theme_t *theme = &icons->theme;
+   enum texture_filter_type filter = gfx_display_texture_filter();
+   /* Pix16 uploads 64-cell masks. Keep only the four largest source
+    * rows needed to resolve one output row alongside the upload. */
+   size_t pixel_count = pixel_grid ? 64 * 64 + 4 * 256 : 256 * 256;
+   uint32_t *pixels = (uint32_t*)malloc(pixel_count * sizeof(*pixels));
+   unsigned i;
+   *theme = menu_tiles_default_theme;
+   if (!pixels)
+      return;
+   for (i = 0; i < MENU_TILE_ICON_COUNT; i++)
+   {
+      struct texture_image img = {0};
+      bool archive = i == MENU_TILE_ARCHIVE || i == MENU_TILE_ZIPPER;
+      unsigned height = archive || !pixel_grid ? 256 : 128;
+      unsigned width = i == MENU_TILE_ZIPPER ? height / 2 : height;
+      /* Reflect completed upload rows so Pix16 also avoids reducing
+       * source bands for the bottom half of a symmetric mask. */
+      bool mirror_y = i == MENU_TILE_ARCHIVE || i == MENU_TILE_IMAGE ||
+            i == MENU_TILE_MOVIE || i == MENU_TILE_BACK || i == MENU_TILE_CHEVRON ||
+            i == MENU_TILE_CLEAR || i == MENU_TILE_PLAY || i == MENU_TILE_PLAY_DISC ||
+            i == MENU_TILE_GRID || i == MENU_TILE_LIST;
+      unsigned y, rows;
+      img.height = pixel_grid ? 64 : height;
+      rows = mirror_y ? img.height / 2 : img.height;
+      img.pixels = pixels;
+      if (pixel_grid)
+      {
+         unsigned step = height / 64;
+         uint32_t *band = pixels + 64 * 64;
+         unsigned x;
+         img.width = width / step;
+         for (y = 0; y < rows; y++)
+         {
+            if (archive)
+               menu_tile_archive_mask(band, width, y * step, step);
+            else
+               menu_tile_mask(band, i, width, y * step, step);
+            for (x = 0; x < img.width; x++)
+            {
+               const uint32_t *cell = band + x * step;
+               unsigned coverage = menu_tile_alpha_2x2(cell, width);
+               if (step == 4)
+               {
+                  coverage += menu_tile_alpha_2x2(cell + 2, width);
+                  coverage += menu_tile_alpha_2x2(cell + 2 * width, width);
+                  coverage += menu_tile_alpha_2x2(cell + 2 * width + 2, width);
+               }
+               pixels[y * img.width + x] = coverage >= 127 * step * step
+                     ? 0xffffffffu : 0x00ffffffu;
+            }
+         }
+      }
+      else
+      {
+         img.width = width;
+         if (archive)
+            menu_tile_archive_mask(pixels, width, 0, rows);
+         else
+            menu_tile_mask(pixels, i, width, 0, rows);
+      }
+      for (y = rows; y < img.height; y++)
+         memmove(pixels + y * img.width, pixels + (img.height - 1 - y) * img.width,
+               img.width * sizeof(*pixels));
+      gfx_surface_submit_image_now_borrowed(
+            gfx_surface_still(&icons->surfaces[i],
+                  pixel_grid ? TEXTURE_FILTER_NEAREST : filter), &img);
+   }
+   free(pixels);
+   theme->userdata = icons;
+   theme->icon_texture = menu_tile_texture;
+   theme->play_backplate = GFX_SURFACE_HANDLE(icons->surfaces[MENU_TILE_PLAY_DISC]);
+   theme->chevron_icon = GFX_SURFACE_HANDLE(icons->surfaces[MENU_TILE_CHEVRON]);
+   theme->back_icon = GFX_SURFACE_HANDLE(icons->surfaces[MENU_TILE_BACK]);
+   theme->clear_icon = GFX_SURFACE_HANDLE(icons->surfaces[MENU_TILE_CLEAR]);
+   theme->landscape_icon = GFX_SURFACE_HANDLE(icons->surfaces[MENU_TILE_LANDSCAPE]);
+   theme->zipper_icon = GFX_SURFACE_HANDLE(icons->surfaces[MENU_TILE_ZIPPER]);
+   theme->check_icon = GFX_SURFACE_HANDLE(icons->surfaces[MENU_TILE_CHECK]);
+   theme->play_icon = GFX_SURFACE_HANDLE(icons->surfaces[MENU_TILE_PLAY]);
+   theme->search_icon = GFX_SURFACE_HANDLE(icons->surfaces[MENU_TILE_SEARCH]);
+   theme->sort_icon[0] = GFX_SURFACE_HANDLE(icons->surfaces[MENU_TILE_ASCENDING]);
+   theme->sort_icon[1] = GFX_SURFACE_HANDLE(icons->surfaces[MENU_TILE_DESCENDING]);
+   theme->view_icon[0] = GFX_SURFACE_HANDLE(icons->surfaces[MENU_TILE_GRID]);
+   theme->view_icon[1] = GFX_SURFACE_HANDLE(icons->surfaces[MENU_TILE_LIST]);
+}
+
+void menu_tile_icons_free(menu_tile_icon_set_t *icons)
+{
+   unsigned i;
+   for (i = 0; i < MENU_TILE_ICON_COUNT; i++)
+   {
+      gfx_surface_free(icons->surfaces[i]);
+      icons->surfaces[i] = NULL;
+   }
+   icons->theme = menu_tiles_default_theme;
+}
+
+#endif
+#endif

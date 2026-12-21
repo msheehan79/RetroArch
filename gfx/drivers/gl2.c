@@ -64,6 +64,10 @@
 #include "../../record/record_driver.h"
 #include "../../verbosity.h"
 #include "../common/gl2_common.h"
+#if defined(_WIN32) && !defined(HAVE_OPENGLES) && !defined(HAVE_PSGL)
+#include <features/features_cpu.h>
+#include "../common/gl2_icon_mip.h"
+#endif
 #include "../common/gl_nvdec.h"
 #ifdef GL2_KMS_FRAMES
 #include "../common/drm_common.h"
@@ -130,6 +134,15 @@ static bool gl2_core_context_is_mains(gl2_t *gl);
 #endif
 #ifndef GL_HALF_FLOAT
 #define GL_HALF_FLOAT                     0x140B
+#endif
+
+/* Holds under -Os too: its reason is stack, not speed */
+#if defined(__GNUC__) || defined(__clang__)
+#define GL2_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define GL2_NOINLINE __declspec(noinline)
+#else
+#define GL2_NOINLINE
 #endif
 
 #if !defined(HAVE_OPENGLES) && !defined(HAVE_PSGL)
@@ -544,19 +557,47 @@ typedef struct gl2_renderchain_data
    uint8_t flags;
 } gl2_renderchain_data_t;
 
+#ifdef GL2_VIEWS
+/* A screen's own GLSL preset: a second instance of the backend, built
+ * from the slot's lent preset, and the targets its passes draw into.
+ * They take the main preset's place in gl2_t while a view of its
+ * screens is drawn, so its passes run as the main preset's do. One a
+ * slot: its views take references. */
+typedef struct gl2_views_own
+{
+   void *shader_data;
+   void *renderchain;       /* &chain, the main one's while swapped in */
+   gl2_renderchain_data_t chain;
+   struct video_fbo_rect fbo_rect[GFX_MAX_SHADERS];
+   GLuint fbo_feedback;
+   GLuint fbo_feedback_texture;
+   GLuint tex_min_filter;
+   GLuint tex_mag_filter;
+   GLenum wrap_mode;
+   unsigned fbo_feedback_pass;
+   unsigned refs;
+   unsigned serial;         /* as views.chain_serial counts it */
+   /* The frame its in-place rewrite was last read in, and the filter */
+   unsigned in_place_frame;
+   uint32_t flags;          /* of GL2_VIEWS_OWN_FLAGS */
+   bool first_filtered;     /* its first pass sets a filter */
+   bool in_place_read;
+   bool in_place_nearest;
+} gl2_views_own_t;
+#endif
+
 /* TODO: Move viewport side effects to the caller: it's a source of bugs. */
 
 typedef struct
 {
    gl2_t *gl;
-   /* The texels each upload is converted into, grown to the largest
-    * one asked for and kept: the whole texture for a respecify, made
-    * before the texture takes a grown atlas's size */
+   /* Reusable conversion buffer for the two-channel path. */
    uint8_t *scratch;
    size_t scratch_size;
    GLuint tex;
    unsigned tex_dims;            /* VIDEO_SCALE_PACK, the atlas texture */
    bool respecify;               /* The atlas grew: remake the texture */
+   bool coverage_only;           /* A8 atlas sampled as white + coverage */
 
    const font_renderer_driver_t *font_driver;
    void *font_data;
@@ -1433,14 +1474,24 @@ static bool gl2_raster_font_scratch(gl2_raster_t *font, size_t size)
    return true;
 }
 
-/* Converts atlas texels to LUMINANCE_ALPHA, opaque white with the
- * coverage as alpha inside the atlas and clear past it, and uploads
- * them: the whole texture, its storage made anew, when @respecify is
- * set, otherwise the atlas region @xy0..@xy1 in place. The region is
- * widened to whole groups of four texels, so each row is a multiple of
- * eight bytes and reads the same under any GL_UNPACK_ALIGNMENT, and is
- * packed tightly, which OpenGL ES 2 needs for want of
- * GL_UNPACK_ROW_LENGTH. */
+#if !defined(HAVE_OPENGLES) && !defined(HAVE_PSGL) && defined(GL_R8) && defined(GL_TEXTURE_SWIZZLE_A)
+#define GL2_FONT_COVERAGE_TEXTURE
+#endif
+
+/* The desktop GL 3.3+ coverage path supports non-power-of-two
+ * textures, so it can upload the A8 atlas directly, even on growth. */
+static unsigned gl2_raster_font_tex_dims(const gl2_raster_t *font)
+{
+   unsigned w = font->atlas->width;
+   unsigned h = font->atlas->height;
+   return font->coverage_only
+         ? VIDEO_SCALE_PACK(w, h)
+         : VIDEO_SCALE_PACK(next_pow2(w), next_pow2(h));
+}
+
+/* The compatibility path converts to LUMINANCE_ALPHA and widens dirty
+ * regions to four texels so tightly packed rows satisfy every unpack
+ * alignment. Its full upload also clears the power-of-two padding. */
 static bool gl2_raster_font_upload_atlas(gl2_raster_t *font,
       unsigned xy0, unsigned xy1, bool respecify)
 {
@@ -1468,8 +1519,11 @@ static bool gl2_raster_font_upload_atlas(gl2_raster_t *font,
       y1 = VIDEO_SCALE_H(xy1);
       if (x1 <= x0 || y1 <= y0 || x1 > aw || y1 > ah)
          return true;
-      x0 &= ~3u;
-      x1  = (x1 + 3) & ~3u;
+      if (!font->coverage_only)
+      {
+         x0 &= ~3u;
+         x1  = (x1 + 3) & ~3u;
+      }
       /* Within the texture: an atlas it has not yet followed is larger
        * than it */
       if (x1 > tex_w)
@@ -1479,6 +1533,27 @@ static bool gl2_raster_font_upload_atlas(gl2_raster_t *font,
       if (x1 <= x0 || y1 <= y0)
          return true;
    }
+
+#ifdef GL2_FONT_COVERAGE_TEXTURE
+   if (font->coverage_only)
+   {
+      if (respecify)
+      {
+         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+         glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, aw, ah, 0,
+               GL_RED, GL_UNSIGNED_BYTE, font->atlas->buffer);
+         return true;
+      }
+      /* The atlas is a multiple of 16 cells wide, so its byte
+       * pitch satisfies every unpack alignment. */
+      glPixelStorei(GL_UNPACK_ROW_LENGTH, aw);
+      glTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, x1 - x0, y1 - y0,
+            GL_RED, GL_UNSIGNED_BYTE,
+            font->atlas->buffer + (size_t)y0 * aw + x0);
+      glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+      return true;
+   }
+#endif
 
    if (!gl2_raster_font_scratch(font, (size_t)(x1 - x0) * (y1 - y0) * 2))
       return false;
@@ -1522,15 +1597,22 @@ static void *gl2_raster_font_init(void *data,
       bool is_threaded)
 {
    gl2_raster_t   *font  = (gl2_raster_t*)calloc(1, sizeof(*font));
+#if defined(_WIN32) && defined(GL2_FONT_COVERAGE_TEXTURE) && defined(HAVE_MENU)
+   /* Ozone opens six fonts together, each using only part of ASCII. */
+   const bool preload_ascii = !font_path || !*font_path
+         || !string_is_equal(menu_driver_ident(), "ozone");
+#else
+   const bool preload_ascii = true;
+#endif
 
    if (!font)
       return NULL;
 
    font->gl              = (gl2_t*)data;
 
-   if (!font_renderer_create_default(
-            &font->font_driver,
-            &font->font_data, font_path, font_size, FONT_ATLAS_FORMAT_A8))
+   if (!font_renderer_create_with_preload(
+            &font->font_driver, &font->font_data, font_path,
+            font_size, FONT_ATLAS_FORMAT_A8, preload_ascii))
    {
       free(font);
       return NULL;
@@ -1548,8 +1630,18 @@ static void *gl2_raster_font_init(void *data,
    GL2_BIND_TEXTURE(font->tex, GL_CLAMP_TO_EDGE, GL_LINEAR, GL_LINEAR);
 
    font->atlas      = font->font_driver->get_atlas(font->font_data);
-   font->tex_dims   = VIDEO_SCALE_PACK(next_pow2(font->atlas->width),
-         next_pow2(font->atlas->height));
+#ifdef GL2_FONT_COVERAGE_TEXTURE
+   if (font->gl && (font->gl->version_major > 3
+            || (font->gl->version_major == 3 && font->gl->version_minor >= 3)))
+   {
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_ONE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, GL_ONE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_ONE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_RED);
+      font->coverage_only = true;
+   }
+#endif
+   font->tex_dims   = gl2_raster_font_tex_dims(font);
    /* The atlas may grow, up to the largest texture there is */
    {
       GLint max_tex = 0;
@@ -1559,9 +1651,11 @@ static void *gl2_raster_font_init(void *data,
                (unsigned)max_tex, (unsigned)max_tex);
    }
 
-   gl2_raster_font_upload_atlas(font, 0, 0, true);
-
-   font->atlas->dirty = false;
+   /* Skip the empty atlas upload. The first draw sends the glyphs
+    * requested during layout along with the rest of the texture. */
+   font->respecify = !preload_ascii
+         || !gl2_raster_font_upload_atlas(font, 0, 0, true);
+   font->atlas->dirty = font->respecify;
 
    if (font->gl)
       glBindTexture(GL_TEXTURE_2D, font->gl->texture[font->gl->tex_index]);
@@ -1585,7 +1679,8 @@ static void gl2_raster_font_draw_vertices(gl2_t *gl,
 {
    if (font->respecify)
    {
-      gl2_raster_font_upload_atlas(font, 0, 0, true);
+      if (!gl2_raster_font_upload_atlas(font, 0, 0, true))
+         return;
       font->respecify      = false;
       font->atlas->dirty   = false;
    }
@@ -1740,18 +1835,16 @@ static void gl2_raster_font_setup_viewport(
 }
 
 /* Asked for before anything is laid out: the atlas may have grown,
- * and the texture coordinates are taken from the texture's size. The
- * texture takes the new size only with the scratch to fill it in hand,
- * sent by the next draw's respecify. */
+ * and the texture coordinates are taken from the texture's size.
+ * Reserve any conversion buffer before adopting the new size. */
 static void gl2_raster_font_follow_atlas(gl2_raster_t *font)
 {
    unsigned tex_dims;
    font->atlas = font->font_driver->get_atlas(font->font_data);
-   tex_dims    = VIDEO_SCALE_PACK(next_pow2(font->atlas->width),
-         next_pow2(font->atlas->height));
+   tex_dims    = gl2_raster_font_tex_dims(font);
    if (     tex_dims != font->tex_dims
-         && gl2_raster_font_scratch(font, (size_t)VIDEO_SCALE_W(tex_dims)
-            * VIDEO_SCALE_H(tex_dims) * 2))
+         && (font->coverage_only || gl2_raster_font_scratch(font,
+               (size_t)VIDEO_SCALE_W(tex_dims) * VIDEO_SCALE_H(tex_dims) * 2)))
    {
       font->tex_dims  = tex_dims;
       font->respecify = true;
@@ -2107,7 +2200,7 @@ static void gl2_set_viewport(gl2_t *gl,
    }
 }
 
-static void gl2_renderchain_render(
+static GL2_NOINLINE void gl2_renderchain_render(
       gl2_t *gl,
       gl2_renderchain_data_t *chain,
       uint64_t frame_count,
@@ -3214,6 +3307,24 @@ error:
    return false;
 }
 
+static void gl2_core_write_state_reset(gl2_t *gl)
+{
+   glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+#if !defined(HAVE_OPENGLES) && !defined(HAVE_PSGL)
+   glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+   glDisable(GL_COLOR_LOGIC_OP);
+#endif
+   if (gl->version_major >= 3)
+   {
+#ifdef GL_RASTERIZER_DISCARD
+      glDisable(GL_RASTERIZER_DISCARD);
+#endif
+#if defined(GL_FRAMEBUFFER_SRGB) && !defined(HAVE_OPENGLES)
+      glDisable(GL_FRAMEBUFFER_SRGB);
+#endif
+   }
+}
+
 #ifdef HAVE_OPENGLES
 #define gl2_renderchain_restore_default_state(gl) \
    glDisable(GL_DEPTH_TEST); \
@@ -4023,6 +4134,7 @@ static bool gl2_shader_init(gl2_t *gl, const gfx_ctx_driver_t *ctx_driver,
    {
       gl->shader                     = init_data.shader;
       gl->shader_data                = init_data.shader_data;
+      gl->views.main_shader_data     = init_data.shader_data;
       gl->views.preset               = shader_path && *shader_path;
       return true;
    }
@@ -4037,6 +4149,7 @@ static bool gl2_shader_init(gl2_t *gl, const gfx_ctx_driver_t *ctx_driver,
 
    gl->shader                        = init_data.shader;
    gl->shader_data                   = init_data.shader_data;
+   gl->views.main_shader_data        = init_data.shader_data;
 
    return ret;
 }
@@ -4589,7 +4702,7 @@ static struct video_shader *gl2_get_current_shader(void *data)
    if (!gl)
       return NULL;
 
-   return gl->shader->get_current_shader(gl->shader_data);
+   return gl->shader->get_current_shader(gl->views.main_shader_data);
 }
 
 #if defined(HAVE_MENU)
@@ -5396,7 +5509,8 @@ static retro_time_t gl2_get_last_present_time(void *data)
  * origin, at the left eye's size within dims, shrunk if larger, as
  * Vulkan draws them. Sampled, so any format gl2 draws will do; each
  * image is cleared whole, as the compositor may read past the
- * rectangle. The framebuffer to draw through is bound. */
+ * rectangle, and a blank screen's is left so. The framebuffer to draw
+ * through is bound. */
 static void gl2_xr_draw_eye_images(gl2_t *gl,
       const video_frame_info_t *video_info, const uint32_t *dst,
       unsigned dims, unsigned *width, unsigned *height)
@@ -5458,6 +5572,8 @@ static void gl2_xr_draw_eye_images(gl2_t *gl,
       glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
             GL_TEXTURE_2D, (GLuint)dst[e], 0);
       glClear(GL_COLOR_BUFFER_BIT);
+      if (map->blank & (1u << v->screen))
+         continue;
       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
       gl->shader->set_coords(gl->shader_data, &gl->coords);
@@ -5616,7 +5732,7 @@ static void gl2_desktop_xr_plan(gl2_t *gl,
       p.width         = video_info->headset_width;
       p.px_per_rad    = gl_openxr_pixels_per_radian(xr->host);
       p.max_dim       = gl_openxr_max_dim(xr->host);
-      p.screen_layout = video_info->screen_layout;
+      p.screen_layout = video_info->views_settings.screen_layout;
       p.rotation      = gl->rotation / 90;
       p.swap_eyes     = video_info->stereo_swap_eyes;
       p.window        = true;
@@ -5632,11 +5748,13 @@ static void gl2_desktop_xr_plan(gl2_t *gl,
 
 /* The plan's rectangles out of the window's back buffer, which is
  * bottom up, into each slot's textures, scaled to the slot's size; what
- * lies past the window stays black. A slot the plan leaves out shows
- * nothing more: at once, or with eyes once the projection shows. */
+ * lies past the window, and a blank screen, stay black. Then the slot's
+ * insets, each into its rect, a blank one black. A slot the plan leaves
+ * out shows nothing more: at once, or with eyes once the projection
+ * shows. */
 static void gl2_desktop_xr_draw(gl2_t *gl, bool eyes)
 {
-   unsigned s, l;
+   unsigned s, l, i;
    gl2_desktop_xr_t *xr = gl->desktop_xr;
    GLint full_h         = (GLint)VIDEO_SCALE_H(gl->video_dims);
 
@@ -5671,11 +5789,39 @@ static void gl2_desktop_xr_draw(gl2_t *gl, bool eyes)
          glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                GL_TEXTURE_2D, (GLuint)tex[l], 0);
          glClear(GL_COLOR_BUFFER_BIT);
-         glBlitFramebuffer(x, y, x + (GLint)VIDEO_SCALE_W(r->dims),
-               y + (GLint)VIDEO_SCALE_H(r->dims), 0, 0,
-               (GLint)VIDEO_SCALE_W(plan->dims),
-               (GLint)VIDEO_SCALE_H(plan->dims),
-               GL_COLOR_BUFFER_BIT, GL_LINEAR);
+         if (!plan->blank)
+            glBlitFramebuffer(x, y, x + (GLint)VIDEO_SCALE_W(r->dims),
+                  y + (GLint)VIDEO_SCALE_H(r->dims), 0, 0,
+                  (GLint)VIDEO_SCALE_W(plan->dims),
+                  (GLint)VIDEO_SCALE_H(plan->dims),
+                  GL_COLOR_BUFFER_BIT, GL_LINEAR);
+         for (i = 0; i < xr->set.num_insets; i++)
+         {
+            video_views_rect_t cut;
+            GLint dx, dy, dw, dh;
+            const video_xr_inset_t *in = &xr->set.insets[i];
+            if (     in->slot != s
+                  || !video_xr_inset_px(in, plan->dims, &cut))
+               continue;
+            dw = (GLint)VIDEO_SCALE_W(cut.dims);
+            dh = (GLint)VIDEO_SCALE_H(cut.dims);
+            dx = VIDEO_POS_X(cut.pos);
+            dy = (GLint)VIDEO_SCALE_H(plan->dims) - VIDEO_POS_Y(cut.pos) - dh;
+            if (in->blank || in->view[l] < 0)
+            {
+               glEnable(GL_SCISSOR_TEST);
+               glScissor(dx, dy, dw, dh);
+               glClear(GL_COLOR_BUFFER_BIT);
+               glDisable(GL_SCISSOR_TEST);
+               continue;
+            }
+            x = VIDEO_POS_X(in->src[l].pos);
+            y = full_h - VIDEO_POS_Y(in->src[l].pos)
+               - (GLint)VIDEO_SCALE_H(in->src[l].dims);
+            glBlitFramebuffer(x, y, x + (GLint)VIDEO_SCALE_W(in->src[l].dims),
+                  y + (GLint)VIDEO_SCALE_H(in->src[l].dims), dx, dy,
+                  dx + dw, dy + dh, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+         }
       }
       gl_openxr_slot_publish(xr->host, s, &xr->set, NULL);
       xr->published[s] = plan->dims;
@@ -5931,35 +6077,107 @@ static void gl2_frame_fit_textures(gl2_t *gl, unsigned width,
 struct gl2_views_draw
 {
    const video_frame_info_t *video_info;
+   const video_views_layout_t *layout;
    GLuint target;
    unsigned target_height;
    unsigned frame_count;
+   unsigned views;          /* view placements drawn by this call */
+   unsigned images;         /* screens whose image placements are drawn */
+   unsigned fills;          /* blank insets filled, bit i placement i */
+   unsigned only_placement; /* 0: all; k + 1: only placement k; ~0u: none */
+   bool compose_ready;
+   bool skip_advance;
 };
 
 static void gl2_views_draw_direct(gl2_t *gl,
       const struct gl2_views_draw *d, unsigned view,
-      const video_views_rect_t *dst, const video_views_rect_t *cut);
-static void gl2_views_draw_pass(gl2_t *gl, const struct gl2_views_draw *d,
-      const video_views_rect_t *dst, const video_views_rect_t *cut);
+      const video_views_rect_t *dst, const video_views_rect_t *cut,
+      bool nearest);
+static void gl2_views_draw_image(gl2_t *gl,
+      const struct gl2_views_draw *d, unsigned screen,
+      const video_views_rect_t *dst, const video_views_rect_t *cut,
+      bool nearest, void *chain);
+static GL2_NOINLINE void gl2_views_draw_pass(gl2_t *gl,
+      const struct gl2_views_draw *d,
+      const video_views_rect_t *dst, const video_views_rect_t *cut,
+      const math_matrix_4x4 *mvp);
+static GL2_NOINLINE void gl2_views_compose(gl2_t *gl,
+      const struct gl2_views_draw *d, const video_views_placement_t *p,
+      const video_views_rect_t *dst, const video_views_rect_t *cut,
+      void *chain, bool nearest, bool again);
+static void gl2_views_fill(gl2_t *gl, const struct gl2_views_draw *d,
+      const video_views_rect_t *cut, unsigned alpha);
 static bool gl2_views_target_make(gl2_t *gl, struct gl2_views_fbo *t,
       unsigned dims);
 static bool gl2_views_target_retire(gl2_t *gl, struct gl2_views_fbo *t);
 
+/* The draws that follow at @alpha, by a constant blend the shaders' own
+ * alpha takes no part in; at 255 not blended, with the func the
+ * overlay's blending assumes */
+static void gl2_views_alpha(gl2_t *gl, unsigned alpha)
+{
+   gl->views.alpha_blend = (alpha < 255);
+   if (alpha < 255)
+   {
+      glBlendColor(0.0f, 0.0f, 0.0f, (GLfloat)alpha / 255.0f);
+      glBlendFunc(GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA);
+      glBlendEquation(GL_FUNC_ADD);
+      glEnable(GL_BLEND);
+      return;
+   }
+   glDisable(GL_BLEND);
+   glBlendEquation(GL_FUNC_ADD);
+   glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+}
+
+static void gl2_views_own_unref(gl2_t *gl, void *data);
+static void *gl2_views_own_ref(void *data);
+static int gl2_views_own_step(gl2_t *gl, void *build,
+      void **tpl_out, bool *drawable);
+static void *gl2_views_image_create(gl2_t *gl, unsigned s);
+
 /* The views compositor, with these calls bound in. A view's chain is
  * the driver: with a preset its passes are drawn for one view at a
- * time, from that view's copy. */
+ * time, from that view's copy; without one, straight from the frame in
+ * its screen's filter. A screen's own file's chain is its slot's
+ * instance (gl2_views_own_t), shared by its views and its picture; a
+ * Same as Game picture's is the driver. */
 #define VV_FN(name)                     gl2_vv_##name
 #define VV_DRV                          gl2_t
 #define VV_CHAIN                        void
-#define VV_CREATE_STOCK(drv)            ((void*)(drv))
+#define VV_PER_SCREEN
+#define VV_STOCK_FILTER_AT_DRAW
+#define VV_CREATE_STOCK(drv, n)         ((void*)(drv))
 #define VV_SYNC_PARAMS(drv, c)          ((void)0)
 #define VV_DRAW                         struct gl2_views_draw
-#define VV_DIRECT(p, d, v, r, c)        gl2_views_draw_direct(p, d, v, r, c)
-#define VV_PASS(p, d, f, r, c, a)       gl2_views_draw_pass(p, d, r, c)
+#define VV_DIRECT(p, d, v, r, c, n)     gl2_views_draw_direct(p, d, v, r, c, n)
+#define VV_PASS(p, d, f, r, c, a)       gl2_views_draw_pass(p, d, r, c, \
+      &(p)->mvp)
+#define VV_COMPOSE(p, d, pl, r, c, ch, n, a) \
+   gl2_views_compose(p, d, pl, r, c, ch, n, a)
+#define VV_ALPHA(p, d, a)               gl2_views_alpha(p, a)
+#define VV_FILL(p, d, c, a)             gl2_views_fill(p, d, c, a)
+#define VV_VIEW_AT(p, d, i)             (((d)->views >> (i)) & 1u)
+#define VV_FILL_AT(p, d, i)             (((d)->fills >> (i)) & 1u)
+#define VV_IMAGE_MAP(p, d)              (&(d)->video_info->views)
+#define VV_IMAGE(p, d, s, r, c, n, ch)  gl2_views_draw_image(p, d, s, r, c, \
+      n, ch)
 #define VV_TARGET                       struct gl2_views_fbo
 #define VV_TARGET_MAKE(drv, t, dims)    gl2_views_target_make(drv, t, dims)
 #define VV_TARGET_RETIRE(drv, t)        gl2_views_target_retire(drv, t)
 #define VV_ROWS_UP
+#define VV_OWN_RETIRE(p, c, s, g)       (gl2_views_own_unref(p, c), true)
+#define VV_OWN_FREE(p, c)               gl2_views_own_unref(p, c)
+#define VV_OWN_CLONE(p, t)              gl2_views_own_ref(t)
+#define VV_OWN_HELD(p, t)               gl2_vv_own_named_hold((p)->views.own_named, t)
+#define VV_OWN_BEGIN(p, preset)         ((void)(p), gl_glsl_init_lent_begin(preset))
+#define VV_OWN_STEP(p, b, tpl, ok)      gl2_views_own_step(p, b, tpl, ok)
+#define VV_OWN_CANCEL(p, b)             ((void)(p), gl_glsl_init_lent_cancel(b))
+#define VV_OWN_REFUSED(p)               ((p)->shader != &gl_glsl_backend)
+#define VV_IMAGE_CREATE(p, s, xr)       gl2_views_image_create(p, s)
+#ifdef HAVE_VIDEO_WINDOWS
+#define VV_WINDOWS
+#endif
 #include "../video_views_draw.h"
 
 /* Views: not with HDR output or an HDR10 source, nor while a headset
@@ -5977,10 +6195,286 @@ static bool gl2_views_allowed(const gl2_t *gl)
       ;
 }
 
+static bool gl2_views_blends_ready(const gl2_t *gl)
+{
+   return gl2_views_allowed(gl)
+      && gl->views.rect.prog != 0
+      && gl->views.compose.prog != 0
+      && !gl->views.compose_failed
+      && (!gl->views.backbuffer_low_bpc
+            || (gl->flags & GL2_FLAG_HAVE_FBO));
+}
+
 static void gl2_views_publish(gl2_t *gl)
 {
-   retro_atomic_store_release_int(&gl->views.allowed,
-         gl2_views_allowed(gl) ? 1 : 0);
+   unsigned caps = 0;
+   bool allowed  = gl2_views_allowed(gl);
+   retro_atomic_store_release_int(&gl->views.allowed, allowed ? 1 : 0);
+   if (allowed && gl->views.rect.prog)
+   {
+      caps = VIDEO_VIEWS_CAP_UPRIGHT;
+      if (gl2_views_blends_ready(gl))
+         caps |= VIDEO_VIEWS_CAP_BLENDS;
+   }
+   video_driver_views_publish_caps(caps);
+}
+
+static void gl2_views_compose_fail(gl2_t *gl, unsigned dims)
+{
+   gl->views.compose_output_dims = dims;
+   if (!gl->views.compose_failed)
+   {
+      gl->views.compose_failed = true;
+      gl2_views_publish(gl);
+   }
+}
+
+static void gl2_views_compose_reset(gl2_t *gl)
+{
+#ifdef HAVE_VIDEO_WINDOWS
+   unsigned w;
+#endif
+   gl->views.compose_failed      = false;
+   gl->views.compose_output_dims = 0;
+   if (!gl->views.stack_target.made)
+      gl->views.stack_target.dims = 0;
+   if (!gl->views.member_target.made)
+      gl->views.member_target.dims = 0;
+#ifdef HAVE_VIDEO_WINDOWS
+   for (w = 1; w < RETRO_VIDEO_VIEWS_MAX; w++)
+   {
+      gl->windows.win[w].compose_failed       = false;
+      gl->windows.win[w].compose_failed_dims  = 0;
+      gl->windows.win[w].compose_failed_stock = false;
+   }
+#endif
+}
+
+/* What a screen's own preset swaps in for the main one's in gl2_t */
+#define GL2_VIEWS_OWN_FLAGS (GL2_FLAG_FBO_INITED \
+      | GL2_FLAG_FBO_FEEDBACK_ENABLE | GL2_FLAG_FBO_SMOOTH)
+/* The frame's, which writing a view into its copy reads from the chain */
+#define GL2_VIEWS_FRAME_FLAGS (GL2_CHAIN_FLAG_EGL_IMAGES \
+      | GL2_CHAIN_FLAG_FRAME_SWIZZLE)
+
+/* @own and the main preset exchange their places in @gl */
+static void gl2_views_own_swap(gl2_t *gl, gl2_views_own_t *own)
+{
+   unsigned i;
+   void *p;
+   GLuint t;
+   GLenum e;
+   uint32_t f;
+   p                         = gl->shader_data;
+   gl->shader_data           = own->shader_data;
+   own->shader_data          = p;
+   p                         = gl->renderchain_data;
+   gl->renderchain_data      = own->renderchain;
+   own->renderchain          = p;
+   for (i = 0; i < GFX_MAX_SHADERS; i++)
+   {
+      struct video_fbo_rect r = gl->fbo_rect[i];
+      gl->fbo_rect[i]         = own->fbo_rect[i];
+      own->fbo_rect[i]        = r;
+   }
+   t                         = gl->fbo_feedback;
+   gl->fbo_feedback          = own->fbo_feedback;
+   own->fbo_feedback         = t;
+   t                         = gl->fbo_feedback_texture;
+   gl->fbo_feedback_texture  = own->fbo_feedback_texture;
+   own->fbo_feedback_texture = t;
+   t                         = gl->tex_min_filter;
+   gl->tex_min_filter        = own->tex_min_filter;
+   own->tex_min_filter       = t;
+   t                         = gl->tex_mag_filter;
+   gl->tex_mag_filter        = own->tex_mag_filter;
+   own->tex_mag_filter       = t;
+   e                         = gl->wrap_mode;
+   gl->wrap_mode             = own->wrap_mode;
+   own->wrap_mode            = e;
+   i                         = gl->fbo_feedback_pass;
+   gl->fbo_feedback_pass     = own->fbo_feedback_pass;
+   own->fbo_feedback_pass    = i;
+   i                         = gl->views.chain_serial;
+   gl->views.chain_serial    = own->serial;
+   own->serial               = i;
+   f                         = gl->flags & GL2_VIEWS_OWN_FLAGS;
+   gl->flags                 = (gl->flags & ~GL2_VIEWS_OWN_FLAGS) | own->flags;
+   own->flags                = f;
+}
+
+/* Whether @own's passes can draw each view, as gl2_views_preset_ok asks
+ * of the main preset */
+static bool gl2_views_own_ok(const gl2_t *gl, const gl2_views_own_t *own)
+{
+   return (gl->flags & GL2_FLAG_HAVE_FBO)
+      && !gl->shader->mipmap_input(own->shader_data, 1)
+      && gl->shader->get_prev_textures(own->shader_data) < GL2_VIEWS_HISTORY;
+}
+
+static void *gl2_views_own_ref(void *data)
+{
+   ((gl2_views_own_t*)data)->refs++;
+   return data;
+}
+
+/* A reference to instance @data let go; the last frees it */
+static void gl2_views_own_unref(gl2_t *gl, void *data)
+{
+   gl2_views_own_t *own = (gl2_views_own_t*)data;
+   /* A Same as Game picture's chain is the driver */
+   if (!own || data == (void*)gl || --own->refs)
+      return;
+   gl2_views_own_swap(gl, own);
+   gl2_renderchain_deinit_fbo(gl,
+         (gl2_renderchain_data_t*)gl->renderchain_data);
+   gl2_views_own_swap(gl, own);
+   gl_glsl_backend.deinit(own->shader_data);
+   free(own);
+}
+
+/* Advance a stepped lent build; on completion wrap it into an instance
+ * of gl2_views_own_t with its passes' targets made as the main preset's
+ * are. Does not free @build on failure (VV_OWN_CANCEL frees it). */
+static int gl2_views_own_step(gl2_t *gl, void *build,
+      void **tpl_out, bool *drawable)
+{
+   bool smooth;
+   gl2_views_own_t *own;
+   const struct video_shader *preset;
+   int step = gl_glsl_init_lent_step(build);
+
+   if (step != VV_OWN_STEP_DONE)
+      return step;
+
+   own = (gl2_views_own_t*)calloc(1, sizeof(*own));
+   if (!own)
+      return VV_OWN_STEP_FAILED;
+
+   own->shader_data = build;
+   own->refs        = 1;
+   own->serial      = ++gl->views.own_serial;
+   own->renderchain = &own->chain;
+   own->chain.flags = ((gl2_renderchain_data_t*)gl->renderchain_data)->flags
+      & (GL2_CHAIN_FLAG_HAS_FP_FBO | GL2_CHAIN_FLAG_HAS_SRGB_FBO);
+   own->flags       = gl->flags & GL2_FLAG_FBO_SMOOTH;
+   own->wrap_mode   = gl2_wrap_type_to_enum(
+         gl->shader->wrap_type(own->shader_data, 1));
+   if ((own->first_filtered = gl->shader->filter_type(own->shader_data, 1,
+               &smooth)))
+      own->tex_min_filter = own->tex_mag_filter =
+         smooth ? GL_LINEAR : GL_NEAREST;
+   gl2_views_own_swap(gl, own);
+   gl2_renderchain_init(gl, (gl2_renderchain_data_t*)gl->renderchain_data);
+   gl2_views_own_swap(gl, own);
+   preset = gl->shader->get_current_shader(own->shader_data);
+   if (preset)
+      RARCH_LOG("[GL] Screen preset made: %u passes of \"%s\".\n",
+            preset->passes, preset->path);
+   *tpl_out  = own;
+   *drawable = gl2_views_own_ok(gl, own);
+   return VV_OWN_STEP_DONE;
+}
+
+/* View @v drawn through @own next, at @vp_dims, the passes that set no
+ * filter sampling nearest with @nearest: @own swapped in, its targets
+ * fit to the view. gl2_views_own_swap() puts the main preset back. */
+static void gl2_views_own_begin(gl2_t *gl, gl2_views_own_t *own,
+      const struct retro_video_view *v, unsigned vp_dims, bool nearest)
+{
+   unsigned i;
+   bool smooth;
+   gl2_renderchain_data_t *chain;
+   GLuint filter = nearest ? GL_NEAREST : GL_LINEAR;
+   own->chain.flags = (own->chain.flags & ~GL2_VIEWS_FRAME_FLAGS)
+      | (((gl2_renderchain_data_t*)gl->renderchain_data)->flags
+         & GL2_VIEWS_FRAME_FLAGS);
+   if (!own->first_filtered)
+      own->tex_min_filter = own->tex_mag_filter = filter;
+   own->flags = nearest ? own->flags & ~GL2_FLAG_FBO_SMOOTH
+      : own->flags | GL2_FLAG_FBO_SMOOTH;
+   gl2_views_own_swap(gl, own);
+   if (!(gl->flags & GL2_FLAG_FBO_INITED))
+      return;
+   chain = (gl2_renderchain_data_t*)gl->renderchain_data;
+   gl2_renderchain_recompute_pass_sizes(gl, chain,
+         VIDEO_SCALE_PACK(v->width, v->height), vp_dims);
+   /* Remade larger in the view's filter */
+   gl2_renderchain_grow_fbos(gl, chain);
+   /* At every begin: a feedback pass's targets take turns in its place
+    * with the views' feedback */
+   for (i = 0; i < (unsigned)chain->fbo_pass; i++)
+   {
+      if (     gl->shader->filter_type(gl->shader_data, i + 2, &smooth)
+            || gl->shader->mipmap_input(gl->shader_data, i + 2))
+         continue;
+      glBindTexture(GL_TEXTURE_2D, chain->fbo_texture[i]);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+   }
+}
+
+#ifdef HAVE_VIDEO_WINDOWS
+/* The copies view i keeps: as its own file's instance reads them, when
+ * it has one, else @depth, the main preset's */
+static unsigned gl2_views_depth(const gl2_t *gl, unsigned i, unsigned depth)
+{
+   const gl2_views_own_t *own = (const gl2_views_own_t*)
+      gl->views.chains.own[i];
+   return own ? gl->shader->get_prev_textures(own->shader_data) + 1 : depth;
+}
+#endif
+
+/* The views whose screens have a place this frame, as views_placed
+ * (video_views_draw.h) has it */
+static unsigned gl2_views_placed(const video_frame_info_t *video_info)
+{
+#ifdef HAVE_VIDEO_WINDOWS
+   return gl2_vv_views_placed(&video_info->views,
+         &video_info->views_layout,
+         video_info->windows ? video_info->windows->window_screens : NULL);
+#else
+   return gl2_vv_own_placed(&video_info->views_layout, false);
+#endif
+}
+
+/* The views the screen windows' last picks wanted own chains for, as
+ * windows_wanted (video_views_draw.h) has it */
+static unsigned gl2_views_windows_wanted(const gl2_t *gl,
+      const video_frame_info_t *video_info)
+{
+#ifdef HAVE_VIDEO_WINDOWS
+   if (video_info->windows)
+      return gl2_vv_windows_wanted(&video_info->views,
+            video_info->windows->window_screens, gl->windows.wanted);
+#endif
+   return 0;
+}
+
+/* The image screens with a place this frame, as images_placed
+ * (video_views_draw.h) has it */
+static unsigned gl2_views_images_placed(const video_frame_info_t *video_info)
+{
+#ifdef HAVE_VIDEO_WINDOWS
+   return gl2_vv_images_placed(&video_info->views,
+         &video_info->views_layout,
+         video_info->windows ? video_info->windows->window_screens : NULL);
+#else
+   return gl2_vv_own_placed(&video_info->views_layout, true);
+#endif
+}
+
+/* The image screens the screen windows' last picks wanted chains for,
+ * as windows_images_wanted (video_views_draw.h) has it */
+static unsigned gl2_views_windows_images_wanted(const gl2_t *gl,
+      const video_frame_info_t *video_info)
+{
+#ifdef HAVE_VIDEO_WINDOWS
+   if (video_info->windows)
+      return gl2_vv_windows_images_wanted(&video_info->views,
+            video_info->windows->window_screens, gl->windows.images_wanted);
+#endif
+   return 0;
 }
 
 /* Rect: the part of the texture drawn. Clamp: its first and last texel
@@ -6017,6 +6511,55 @@ static const char gl2_views_rect_src[] =
    "{\n"
    "   gl_FragColor = vec4(texture2D(uTex,\n"
    "         clamp(vTex, uClamp.xy, uClamp.zw)).rgb, 1.0);\n"
+   "}\n";
+
+/* Split across literals: C89 only guarantees 509 characters a literal. */
+static const char gl2_views_compose_src1[] =
+   "uniform vec4 uClamp;\n"
+   "uniform vec4 uTexSize;\n"
+   "uniform vec4 uCompose;\n"
+   "vec4 wtap(vec2 p)\n"
+   "{\n"
+   "   vec2 uv = clamp((p + 0.5) * uTexSize.zw,\n"
+   "         uClamp.xy, uClamp.zw);\n"
+   "   vec4 c = texture2D(uTex, uv);\n"
+   "   return vec4(c.rgb * c.a, c.a);\n"
+   "}\n";
+
+static const char gl2_views_compose_src2[] =
+   "void main()\n"
+   "{\n"
+   "   vec2 uv = clamp(vTex, uClamp.xy, uClamp.zw);\n"
+   "   float blend = uCompose.y;\n"
+   "   bool argb = uCompose.z > 0.5 && blend < 2.5;\n"
+   "   vec4 s;\n"
+   "   if (uCompose.z < -0.5)\n"
+   "      s = vec4(0.0, 0.0, 0.0, 1.0);\n"
+   "   else if (argb && uCompose.w > 0.5)\n"
+   "   {\n"
+   "      vec2 pos = uv * uTexSize.xy - 0.5;\n"
+   "      vec2 p = floor(pos);\n"
+   "      vec2 f = pos - p;\n";
+
+static const char gl2_views_compose_src3[] =
+   "      vec4 a0 = mix(wtap(p), wtap(p + vec2(1.0, 0.0)), f.x);\n"
+   "      vec4 a1 = mix(wtap(p + vec2(0.0, 1.0)),\n"
+   "            wtap(p + vec2(1.0, 1.0)), f.x);\n"
+   "      s = mix(a0, a1, f.y);\n"
+   "      s.rgb = s.a > 0.0 ? s.rgb / s.a : vec3(0.0);\n"
+   "   }\n"
+   "   else\n"
+   "      s = texture2D(uTex, uv);\n";
+
+static const char gl2_views_compose_src4[] =
+   "   float a = (argb ? s.a : 1.0) * uCompose.x;\n"
+   "   vec3 rgb = clamp(s.rgb, 0.0, 1.0);\n"
+   "   if (blend > 2.5)\n"
+   "      gl_FragColor = vec4(rgb, 1.0);\n"
+   "   else if (blend > 1.5)\n"
+   "      gl_FragColor = vec4(mix(vec3(1.0), rgb, a), a);\n"
+   "   else\n"
+   "      gl_FragColor = vec4(rgb * a, a);\n"
    "}\n";
 
 static const char gl2_views_layer_src[] =
@@ -6067,11 +6610,12 @@ static const char gl2_views_frag_core[] =
    "out vec4 FragColor;\n";
 
 static bool gl2_views_program(gl2_t *gl, struct gl2_views_prog *p,
-      const char *frag, const char *frag2)
+      const char *const *frags, unsigned nfrags)
 {
    GLint status = 0;
    GLuint vs, fs;
-   const char *src[4];
+   const char *src[6];
+   unsigned i;
    bool core = (gl->flags & GL2_FLAG_CORE_CONTEXT_IN_USE) ? true : false;
 
    src[0] = core ? gl2_views_vert_core : "";
@@ -6080,9 +6624,10 @@ static bool gl2_views_program(gl2_t *gl, struct gl2_views_prog *p,
       return false;
    src[0] = core ? gl2_views_frag_core : "";
    src[1] = gl2_views_frag_head;
-   src[2] = frag;
-   src[3] = frag2;
-   if (!(fs = gl2_scrgb_compile_stage(GL_FRAGMENT_SHADER, src, 4)))
+   for (i = 0; i < nfrags; i++)
+      src[2 + i] = frags[i];
+   if (!(fs = gl2_scrgb_compile_stage(GL_FRAGMENT_SHADER, src,
+               (GLsizei)(2 + nfrags))))
    {
       glDeleteShader(vs);
       return false;
@@ -6102,10 +6647,12 @@ static bool gl2_views_program(gl2_t *gl, struct gl2_views_prog *p,
       p->prog = 0;
       return false;
    }
-   p->loc_mvp    = glGetUniformLocation(p->prog, "uMVP");
-   p->loc_tex    = glGetUniformLocation(p->prog, "uTex");
-   p->loc_clamp  = glGetUniformLocation(p->prog, "uClamp");
-   p->loc_height = glGetUniformLocation(p->prog, "uHeight");
+   p->loc_mvp      = glGetUniformLocation(p->prog, "uMVP");
+   p->loc_tex      = glGetUniformLocation(p->prog, "uTex");
+   p->loc_clamp    = glGetUniformLocation(p->prog, "uClamp");
+   p->loc_height   = glGetUniformLocation(p->prog, "uHeight");
+   p->loc_tex_size = glGetUniformLocation(p->prog, "uTexSize");
+   p->loc_compose  = glGetUniformLocation(p->prog, "uCompose");
    return true;
 }
 
@@ -6116,19 +6663,27 @@ static bool gl2_views_target_retire(gl2_t *gl, struct gl2_views_fbo *t)
       gl2_delete_fb(1, &t->fbo);
    if (t->tex)
       glDeleteTextures(1, &t->tex);
-   t->fbo = 0;
-   t->tex = 0;
+   t->fbo     = 0;
+   t->tex     = 0;
+   t->low_bpc = false;
    return true;
 }
 
-/* The views' copies and feedback let go */
-static void gl2_views_free_copies(gl2_t *gl)
+/* The copies and feedback of the views in @mask let go */
+static void gl2_views_free_copies(gl2_t *gl, unsigned mask)
 {
    unsigned i, k;
    if (!gl->views.copies)
       return;
-   for (i = 0; i < RETRO_VIDEO_VIEWS_MAX; i++)
+   for (i = 0; i < GL2_VIEWS_SLOTS; i++)
    {
+      if (!(mask & (1u << i)))
+         continue;
+      if (i >= RETRO_VIDEO_VIEWS_MAX)
+      {
+         gl->views.image_copied[i - RETRO_VIDEO_VIEWS_MAX]     = 0;
+         gl->views.image_copied_tex[i - RETRO_VIDEO_VIEWS_MAX] = 0;
+      }
       for (k = 0; k < GL2_VIEWS_HISTORY; k++)
       {
          if (gl->views.tex[i][k])
@@ -6143,6 +6698,9 @@ static void gl2_views_free_copies(gl2_t *gl)
       gl->views.head[i]          = 0;
       gl->views.prev_live[i]     = false;
    }
+   /* Kept with the copies the others hold */
+   if (mask != ~0u)
+      return;
    if (gl->views.copy_fbo)
       gl2_delete_fb(1, &gl->views.copy_fbo);
    gl->views.copy_fbo = 0;
@@ -6153,6 +6711,8 @@ static void gl2_views_release(gl2_t *gl)
 {
    if (gl->views.rect.prog)
       glDeleteProgram(gl->views.rect.prog);
+   if (gl->views.compose.prog)
+      glDeleteProgram(gl->views.compose.prog);
    if (gl->views.layer.prog)
       glDeleteProgram(gl->views.layer.prog);
    if (gl->views.anaglyph.prog)
@@ -6161,20 +6721,51 @@ static void gl2_views_release(gl2_t *gl)
       glDeleteProgram(gl->views.interlaced.prog);
    if (gl->views.vbo)
       glDeleteBuffers(1, &gl->views.vbo);
-   gl2_views_free_copies(gl);
+   gl2_views_free_copies(gl, ~0u);
    gl->views.rect.prog       = 0;
+   gl->views.compose.prog    = 0;
    gl->views.layer.prog      = 0;
    gl->views.anaglyph.prog   = 0;
    gl->views.interlaced.prog = 0;
    gl->views.vbo             = 0;
    gl2_vv_target_drop(gl, &gl->views.canvas_target, &gl->views.canvas);
+   gl2_vv_target_drop(gl, &gl->views.stack_target, &gl->views.stack_canvas);
+   gl2_vv_target_drop(gl, &gl->views.member_target, &gl->views.member);
    gl2_vv_target_drop(gl, &gl->views.ui_target, &gl->views.ui);
+   gl->views.compose_failed      = false;
+   gl->views.compose_output_dims = 0;
+   gl->views.alpha_blend         = false;
 }
 
-/* The programs views draw with, made on first use: most sessions never
- * draw views. Without them the frame is drawn whole. */
+/* False when the bound target is known to have <8-bit RGB channels. */
+static bool gl2_views_target_has_8bit_rgb(const gl2_t *gl)
+{
+   if (!(gl->flags & GL2_FLAG_CORE_CONTEXT_IN_USE))
+   {
+      GLint r = 0, g = 0, b = 0;
+      glGetIntegerv(GL_RED_BITS, &r);
+      glGetIntegerv(GL_GREEN_BITS, &g);
+      glGetIntegerv(GL_BLUE_BITS, &b);
+      if ((r > 0 && r < 8) || (g > 0 && g < 8) || (b > 0 && b < 8))
+         return false;
+   }
+   return true;
+}
+
+/* The programs views draw with. Without them the frame is drawn whole. */
 static void gl2_views_init(gl2_t *gl)
 {
+   static const char *const rect_f[]       = { gl2_views_rect_src };
+   static const char *const layer_f[]      = { gl2_views_layer_src };
+   static const char *const anaglyph_f[]   = {
+      gl2_views_anaglyph_src, gl2_views_anaglyph_src2
+   };
+   static const char *const interlaced_f[] = { gl2_views_interlaced_src };
+   static const char *const compose_f[]    = {
+      gl2_views_compose_src1, gl2_views_compose_src2,
+      gl2_views_compose_src3, gl2_views_compose_src4
+   };
+
    gl->views.tried = true;
 #if defined(glCreateShader) && defined(glCreateProgram)
    if (!glCreateShader || !glCreateProgram)
@@ -6183,16 +6774,18 @@ static void gl2_views_init(gl2_t *gl)
       return;
    }
 #endif
+   gl->views.backbuffer_low_bpc = !gl2_views_target_has_8bit_rgb(gl);
    glGenBuffers(1, &gl->views.vbo);
    if (     gl->views.vbo
-         && gl2_views_program(gl, &gl->views.rect, gl2_views_rect_src, "")
-         && gl2_views_program(gl, &gl->views.layer, gl2_views_layer_src,
-            "")
-         && gl2_views_program(gl, &gl->views.anaglyph,
-            gl2_views_anaglyph_src, gl2_views_anaglyph_src2)
-         && gl2_views_program(gl, &gl->views.interlaced,
-            gl2_views_interlaced_src, ""))
+         && gl2_views_program(gl, &gl->views.rect, rect_f, 1)
+         && gl2_views_program(gl, &gl->views.layer, layer_f, 1)
+         && gl2_views_program(gl, &gl->views.anaglyph, anaglyph_f, 2)
+         && gl2_views_program(gl, &gl->views.interlaced, interlaced_f, 1))
+   {
+      if (!gl2_views_program(gl, &gl->views.compose, compose_f, 4))
+         RARCH_WARN("[GL] Views compose shader failed; blending disabled.\n");
       return;
+   }
    RARCH_WARN("[GL] Views can't be drawn: their shaders failed.\n");
    gl2_views_release(gl);
    gl->views.failed = true;
@@ -6213,8 +6806,13 @@ static bool gl2_views_target_make(gl2_t *gl, struct gl2_views_fbo *t,
       gl2_gen_fb(1, &t->fbo);
       glGenTextures(1, &t->tex);
       glBindTexture(GL_TEXTURE_2D, t->tex);
-      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA,
-            GL_UNSIGNED_BYTE, NULL);
+      glTexImage2D(GL_TEXTURE_2D, 0,
+#if defined(HAVE_OPENGLES) || defined(HAVE_PSGL)
+            GL_RGBA,
+#else
+            GL_RGBA8,
+#endif
+            w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -6225,6 +6823,13 @@ static bool gl2_views_target_make(gl2_t *gl, struct gl2_views_fbo *t,
             GL_TEXTURE_2D, t->tex, 0);
       ok = gl2_check_fb_status(RARCH_GL_FRAMEBUFFER)
          == RARCH_GL_FRAMEBUFFER_COMPLETE;
+      if (ok)
+      {
+         t->low_bpc = !gl2_views_target_has_8bit_rgb(gl);
+         if (     t->low_bpc
+               && (t == &gl->views.stack_canvas || t == &gl->views.member))
+            ok = false;
+      }
       gl2_renderchain_bind_backbuffer();
    }
    if (!ok)
@@ -6281,14 +6886,19 @@ static void gl2_views_quad(gl2_t *gl, const struct gl2_views_prog *p,
 }
 
 /* View @view of the frame over @dst, cut to @cut, as the stock shader
- * draws the frame: the same texels, the same filter, stopping at the
- * view's edge as at a texture's. */
+ * draws the frame: the same texels, sampled nearest when @nearest,
+ * stopping at the view's edge as at a texture's. A preset view's passes
+ * may have bound their own state before. */
 static void gl2_views_draw_direct(gl2_t *gl,
       const struct gl2_views_draw *d, unsigned view,
-      const video_views_rect_t *dst, const video_views_rect_t *cut)
+      const video_views_rect_t *dst, const video_views_rect_t *cut,
+      bool nearest)
 {
    GLint vp[4], sc[4];
    GLfloat coords[8];
+   GLint filter                     = nearest ? GL_NEAREST : GL_LINEAR;
+   GLint min_filter                 = gl->tex_min_filter;
+   GLint mag_filter                 = gl->tex_mag_filter;
    const struct retro_video_view *v = &d->video_info->views.views[view];
    float tw      = gl->tex_info.tex_size[0];
    float th      = gl->tex_info.tex_size[1];
@@ -6317,17 +6927,107 @@ static void gl2_views_draw_direct(gl2_t *gl,
    coords[6] = s1;
    coords[7] = t1;
 
+#ifdef HAVE_GL_PLANAR
+   /* gl_planar_load's */
+   if (gl->movie_texture)
+      min_filter = mag_filter = GL_LINEAR;
+#endif
+
+   if (d->target)
+      gl2_bind_fb(d->target);
+   else
+      gl2_renderchain_bind_backbuffer();
    gl2_views_gl_rect(dst, d->target_height, vp);
    gl2_views_gl_rect(cut, d->target_height, sc);
    glViewport(vp[0], vp[1], vp[2], vp[3]);
    glEnable(GL_SCISSOR_TEST);
    glScissor(sc[0], sc[1], sc[2], sc[3]);
+   glActiveTexture(GL_TEXTURE0);
+   glBindTexture(GL_TEXTURE_2D, gl->tex_info.tex);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
    glUseProgram(gl->views.rect.prog);
    if (gl->views.rect.loc_clamp >= 0)
       glUniform4f(gl->views.rect.loc_clamp,
             s0 + 0.5f / tw, MIN(t0, t1) + 0.5f / th,
             s1 - 0.5f / tw, MAX(t0, t1) - 0.5f / th);
    gl2_views_quad(gl, &gl->views.rect, &gl->mvp, coords);
+   glDisable(GL_SCISSOR_TEST);
+   /* The frame's own, which a preset's first pass reads */
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_filter);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag_filter);
+}
+
+/* Screen @screen's picture whole over @dst, cut to @cut, its first row
+ * at the top, from the texture gl2_load_texture made for it */
+static void gl2_views_draw_image(gl2_t *gl,
+      const struct gl2_views_draw *d, unsigned screen,
+      const video_views_rect_t *dst, const video_views_rect_t *cut,
+      bool nearest, void *chain)
+{
+   GLint vp[4], sc[4];
+   const video_views_map_t *map = &d->video_info->views;
+   GLint filter                 = nearest ? GL_NEAREST : GL_LINEAR;
+   float w = (float)VIDEO_SCALE_W(map->image_dims[screen]);
+   float h = (float)VIDEO_SCALE_H(map->image_dims[screen]);
+
+   if (!(d->images & (1u << screen)))
+      return;
+   /* Its passes were drawn for its picture last (gl2_views_image_draw);
+    * a picture is never turned */
+   if (chain)
+   {
+      gl2_views_draw_pass(gl, d, dst, cut, &gl->mvp_no_rot);
+      return;
+   }
+   if (d->target)
+      gl2_bind_fb(d->target);
+   else
+      gl2_renderchain_bind_backbuffer();
+   gl2_views_gl_rect(dst, d->target_height, vp);
+   gl2_views_gl_rect(cut, d->target_height, sc);
+   glViewport(vp[0], vp[1], vp[2], vp[3]);
+   glEnable(GL_SCISSOR_TEST);
+   glScissor(sc[0], sc[1], sc[2], sc[3]);
+   glBindTexture(GL_TEXTURE_2D, (GLuint)map->image_tex[screen]);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+   gl->views.image_params[screen] = 0;
+   glUseProgram(gl->views.rect.prog);
+   if (gl->views.rect.loc_clamp >= 0)
+      glUniform4f(gl->views.rect.loc_clamp, 0.5f / w, 0.5f / h,
+            1.0f - 0.5f / w, 1.0f - 0.5f / h);
+   gl2_views_quad(gl, &gl->views.rect, &gl->mvp_no_rot, gl2_tex_coords);
+   glDisable(GL_SCISSOR_TEST);
+   glBindTexture(GL_TEXTURE_2D, gl->tex_info.tex);
+}
+
+/* @cut black at @alpha, for a blank inset: cleared when solid, else
+ * darkened under a quad whose colour the blend takes none of, at the
+ * constant gl2_views_alpha set */
+static void gl2_views_fill(gl2_t *gl, const struct gl2_views_draw *d,
+      const video_views_rect_t *cut, unsigned alpha)
+{
+   GLint sc[4];
+   if (d->target)
+      gl2_bind_fb(d->target);
+   else
+      gl2_renderchain_bind_backbuffer();
+   gl2_views_gl_rect(cut, d->target_height, sc);
+   glEnable(GL_SCISSOR_TEST);
+   glScissor(sc[0], sc[1], sc[2], sc[3]);
+   if (alpha >= 255)
+   {
+      glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+      glClear(GL_COLOR_BUFFER_BIT);
+   }
+   else
+   {
+      glViewport(sc[0], sc[1], sc[2], sc[3]);
+      glBlendFunc(GL_ZERO, GL_ONE_MINUS_CONSTANT_ALPHA);
+      gl2_views_quad(gl, &gl->views.rect, &gl->mvp_no_rot, tex_coords);
+      glBlendFunc(GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA);
+   }
    glDisable(GL_SCISSOR_TEST);
 }
 
@@ -6351,6 +7051,23 @@ static void gl2_views_rows(const gl2_t *gl, const struct retro_video_view *v,
    }
 }
 
+/* View i's texture k sampled as the frame's textures are, for the
+ * preset's first pass: set when made or when the preset's filter or
+ * wrap moves, as theirs are */
+static void gl2_views_slot_params(gl2_t *gl, unsigned i, unsigned k)
+{
+   unsigned params = (unsigned)gl->tex_min_filter
+      | ((unsigned)gl->wrap_mode << 16);
+   if (gl->views.tex_params[i][k] == params)
+      return;
+   glBindTexture(GL_TEXTURE_2D, gl->views.tex[i][k]);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, gl->tex_min_filter);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, gl->tex_mag_filter);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, gl->wrap_mode);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, gl->wrap_mode);
+   gl->views.tex_params[i][k] = params;
+}
+
 /* View i's texture for this draw, of the @depth it keeps: a new
  * frame's the next, the oldest, a dupe's the newest again. Made at the
  * view's size, as the frame's textures are when a software frame's view
@@ -6362,8 +7079,6 @@ static GLuint gl2_views_slot(gl2_t *gl, unsigned i,
    GLuint *tex;
    unsigned dims   = VIDEO_SCALE_PACK(v->width, v->height);
    unsigned k      = gl->views.head[i] % depth;
-   unsigned params = (unsigned)gl->tex_min_filter
-      | ((unsigned)gl->wrap_mode << 16);
 
    if (fresh && depth > 1)
       k = (k + 1) % depth;
@@ -6389,30 +7104,32 @@ static GLuint gl2_views_slot(gl2_t *gl, unsigned i,
       gl->views.tex_written[i][k] = written;
       gl->views.tex_params[i][k]  = 0;
    }
+   gl2_views_slot_params(gl, i, k);
    glBindTexture(GL_TEXTURE_2D, *tex);
-   /* As the frame's textures are, for the preset's first pass: set when
-    * made or when the preset's filter or wrap moves, as theirs are */
-   if (gl->views.tex_params[i][k] != params)
-   {
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, gl->tex_min_filter);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, gl->tex_mag_filter);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, gl->wrap_mode);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, gl->wrap_mode);
-      gl->views.tex_params[i][k] = params;
-   }
    return *tex;
 }
 
-/* Whether software frames a preset may draw as views have each view
- * written straight into a texture of its own, the frame itself once
- * that is known: where it goes in as it is, unconverted, and not through
- * EGL images. */
+/* Whether @map names a screen's own file */
+static bool gl2_views_own_named(const video_views_map_t *map)
+{
+   unsigned s;
+   for (s = 0; s < RETRO_VIDEO_SCREENS_MAX; s++)
+      if (map->own_preset[s])
+         return true;
+   return false;
+}
+
+/* Whether software frames a preset, the main one or a screen's own, may
+ * draw as views have each view written straight into a texture of its
+ * own, the frame itself once that is known: where it goes in as it is,
+ * unconverted, and not through EGL images. */
 static bool gl2_views_write_wanted(const gl2_t *gl,
       const gl2_renderchain_data_t *chain,
       const video_frame_info_t *video_info, bool use_rgba)
 {
    return video_info->views.num_views
-      && gl->views.preset && video_info->shader_active
+      && (gl->views.preset || gl2_views_own_named(&video_info->views))
+      && video_info->shader_active
       && !(gl->flags & GL2_FLAG_TEXTURE_MIPMAP)
       && !(chain->flags & GL2_CHAIN_FLAG_EGL_IMAGES)
 #ifdef HAVE_OPENGLES
@@ -6448,20 +7165,15 @@ static bool gl2_views_kept(gl2_t *gl, unsigned i,
       && gl->views.tex_dims[i][k] == VIDEO_SCALE_PACK(v->width, v->height);
 }
 
-/* View i copied out of the frame into a texture of its size, its top
- * row first as a software frame's: the preset reads it as it would a
- * frame of that size. False when it can't be. */
-static bool gl2_views_copy(gl2_t *gl, unsigned i,
-      const struct retro_video_view *v, unsigned depth, bool fresh)
+/* Texture @src over @coords drawn into texture @tex, @v's size, one
+ * texel a pixel: each sample lands on a texel's centre. With @keep_alpha,
+ * preserve source alpha verbatim instead of forcing 1.0. False when it
+ * can't be. */
+static bool gl2_views_copy_into(gl2_t *gl, GLuint tex,
+      const struct retro_video_view *v, GLuint src, const GLfloat *coords,
+      bool keep_alpha)
 {
-   GLfloat coords[8];
-   float top, bottom;
    bool ok;
-   float tw   = gl->tex_info.tex_size[0];
-   float s0   = (float)v->x / tw;
-   float s1   = (float)(v->x + v->width) / tw;
-   GLuint tex = gl2_views_slot(gl, i, v, depth, fresh, false);
-
    if (!gl->views.copy_fbo)
       gl2_gen_fb(1, &gl->views.copy_fbo);
    gl2_bind_fb(gl->views.copy_fbo);
@@ -6471,27 +7183,49 @@ static bool gl2_views_copy(gl2_t *gl, unsigned i,
       == RARCH_GL_FRAMEBUFFER_COMPLETE;
    if (ok)
    {
-      /* One texel a pixel: each sample lands on a texel's centre. The
-       * target's bottom row, GL's first, takes the view's top. */
-      gl2_views_rows(gl, v, &top, &bottom);
-      coords[0] = s0;
-      coords[1] = top;
-      coords[2] = s1;
-      coords[3] = top;
-      coords[4] = s0;
-      coords[5] = bottom;
-      coords[6] = s1;
-      coords[7] = bottom;
+      const struct gl2_views_prog *prog =
+         (keep_alpha && gl->views.layer.prog)
+         ? &gl->views.layer : &gl->views.rect;
+      glDisable(GL_BLEND);
+      glDisable(GL_SCISSOR_TEST);
+      glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
       glViewport(0, 0, v->width, v->height);
-      glBindTexture(GL_TEXTURE_2D, gl->tex_info.tex);
-      glUseProgram(gl->views.rect.prog);
-      if (gl->views.rect.loc_clamp >= 0)
-         glUniform4f(gl->views.rect.loc_clamp, 0.0f, 0.0f, 1.0f, 1.0f);
-      gl2_views_quad(gl, &gl->views.rect, &gl->mvp_no_rot, coords);
+      glBindTexture(GL_TEXTURE_2D, src);
+      glUseProgram(prog->prog);
+      if (prog->loc_clamp >= 0)
+         glUniform4f(prog->loc_clamp, 0.0f, 0.0f, 1.0f, 1.0f);
+      gl2_views_quad(gl, prog, &gl->mvp_no_rot, coords);
+      if (gl->views.alpha_blend)
+         glEnable(GL_BLEND);
    }
    gl2_fb_texture_2d(RARCH_GL_FRAMEBUFFER, RARCH_GL_COLOR_ATTACHMENT0,
          GL_TEXTURE_2D, 0, 0);
    return ok;
+}
+
+/* View i copied out of the frame into a texture of its size, its top
+ * row first as a software frame's: the preset reads it as it would a
+ * frame of that size. False when it can't be. */
+static bool gl2_views_copy(gl2_t *gl, unsigned i,
+      const struct retro_video_view *v, unsigned depth, bool fresh)
+{
+   GLfloat coords[8];
+   float top, bottom;
+   float tw   = gl->tex_info.tex_size[0];
+   float s0   = (float)v->x / tw;
+   float s1   = (float)(v->x + v->width) / tw;
+   GLuint tex = gl2_views_slot(gl, i, v, depth, fresh, false);
+   /* The target's bottom row, GL's first, takes the view's top */
+   gl2_views_rows(gl, v, &top, &bottom);
+   coords[0] = s0;
+   coords[1] = top;
+   coords[2] = s1;
+   coords[3] = top;
+   coords[4] = s0;
+   coords[5] = bottom;
+   coords[6] = s1;
+   coords[7] = bottom;
+   return gl2_views_copy_into(gl, tex, v, gl->tex_info.tex, coords, false);
 }
 
 /* Whether the preset can draw each view through its passes, one view
@@ -6504,6 +7238,29 @@ static bool gl2_views_preset_ok(const gl2_t *gl)
       && !(gl->flags & GL2_FLAG_TEXTURE_MIPMAP)
       && gl->shader->get_prev_textures(gl->shader_data)
          < GL2_VIEWS_HISTORY;
+}
+
+/* Image screen @s's chain from the main preset, for image_build
+ * (video_views_draw.h): the driver, whose passes draw the picture as a
+ * view's copy, when they can draw each view */
+static void *gl2_views_image_create(gl2_t *gl, unsigned s)
+{
+   if (gl->views.preset && gl2_views_preset_ok(gl))
+      return gl;
+   RARCH_WARN("[GL] Screen %u's picture can't be drawn through the "
+         "preset.\n", s + 1);
+   return NULL;
+}
+
+/* Whether a map, sent or not, is drawn whole: also under a preset the
+ * views cannot be drawn through while a view takes it, or before a map
+ * says whether one does */
+static bool gl2_views_whole(const gl2_t *gl, bool stock)
+{
+   return !gl2_views_allowed(gl)
+      || gl->views.chains.stock_failed
+      || (   !stock && !gl2_views_preset_ok(gl)
+          && (gl->views.chains.drew_preset || !gl->views.chains.count));
 }
 
 /* View i's copy just drawn, as the preset reads earlier frames: as the
@@ -6539,7 +7296,8 @@ static void gl2_views_feedback(gl2_t *gl, unsigned i)
    const struct video_fbo_rect *r = &gl->fbo_rect[gl->fbo_feedback_pass];
    struct video_tex_info *info    = &gl->views.feedback_cur;
 
-   if (!f->fbo || gl->views.feedback_dims[i] != r->dims)
+   if (     !f->fbo || gl->views.feedback_dims[i] != r->dims
+         || gl->views.feedback_chain[i] != gl->views.chain_serial)
    {
       /* Made as the chain's own target for that pass is, whose place it
        * takes every draw */
@@ -6556,7 +7314,9 @@ static void gl2_views_feedback(gl2_t *gl, unsigned i)
             GL_TEXTURE_2D, f->tex, 0);
       glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
       glClear(GL_COLOR_BUFFER_BIT);
-      gl->views.feedback_dims[i] = r->dims;
+      gl->views.feedback_dims[i]  = r->dims;
+      gl->views.feedback_chain[i] = gl->views.chain_serial;
+      gl->views.copies            = true;
    }
    info->tex           = f->tex;
    info->input_size[0] = VIDEO_SCALE_W(r->img_dims);
@@ -6569,10 +7329,13 @@ static void gl2_views_feedback(gl2_t *gl, unsigned i)
          (GLfloat)VIDEO_SCALE_H(r->img_dims) / VIDEO_SCALE_H(r->dims));
 }
 
-/* The preset's last pass, or its only one, over @dst, cut to @cut, for
- * the view whose passes were drawn last (gl2_views_preset_view) */
-static void gl2_views_draw_pass(gl2_t *gl, const struct gl2_views_draw *d,
-      const video_views_rect_t *dst, const video_views_rect_t *cut)
+/* The preset's last pass, or its only one, over @dst, cut to @cut,
+ * through @mvp, for the view whose passes were drawn last
+ * (gl2_views_preset_view) */
+static GL2_NOINLINE void gl2_views_draw_pass(gl2_t *gl,
+      const struct gl2_views_draw *d,
+      const video_views_rect_t *dst, const video_views_rect_t *cut,
+      const math_matrix_4x4 *mvp)
 {
    GLint vp[4], sc[4];
    video_shader_ctx_params_t params;
@@ -6649,12 +7412,358 @@ static void gl2_views_draw_pass(gl2_t *gl, const struct gl2_views_draw *d,
    gl->coords.color     = gl->white_color_ptr;
    gl->coords.vertices  = 4;
    gl->shader->set_coords(gl->shader_data, &gl->coords);
-   gl->shader->set_mvp(gl->shader_data, &gl->mvp);
+   gl->shader->set_mvp(gl->shader_data, mvp);
    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
    glDisable(GL_SCISSOR_TEST);
 }
 
-/* The preset's passes but its last drawn for view i, from its copy, at
+/* The cut describes a rectangle after the turn, in normalized units. */
+static void gl2_views_member_mvp(const gl2_t *gl,
+      const video_views_placement_t *p, math_matrix_4x4 *mvp)
+{
+   static const float turn_xy[4][2] = {
+      { 1.0f, 0.0f }, { 0.0f, 1.0f }, { -1.0f, 0.0f }, { 0.0f, -1.0f }
+   };
+   unsigned turn = VIDEO_VIEWS_PLACEMENT_TURN(p->flags);
+   float t00     = turn_xy[turn][0];
+   float t01     = -turn_xy[turn][1];
+   float t03     = 0.0f;
+   float t10     = turn_xy[turn][1];
+   float t11     = turn_xy[turn][0];
+   float t13     = 0.0f;
+   unsigned col;
+
+   if (p->flags & VIDEO_VIEWS_PLACEMENT_CUT)
+   {
+      t00 /= p->src.width;
+      t01 /= p->src.width;
+      t10 /= p->src.height;
+      t11 /= p->src.height;
+      t03  = (1.0f - 2.0f * p->src.x) / p->src.width - 1.0f;
+      t13  = (2.0f * p->src.y - 1.0f) / p->src.height + 1.0f;
+   }
+   *mvp = gl->mvp_no_rot;
+   for (col = 0; col < 4; col++)
+   {
+      float x = MAT_ELEM_4X4(gl->mvp_no_rot, 0, col);
+      float y = MAT_ELEM_4X4(gl->mvp_no_rot, 1, col);
+      float w = MAT_ELEM_4X4(gl->mvp_no_rot, 3, col);
+      MAT_ELEM_4X4(*mvp, 0, col) = t00 * x + t01 * y + t03 * w;
+      MAT_ELEM_4X4(*mvp, 1, col) = t10 * x + t11 * y + t13 * w;
+   }
+}
+
+static GL2_NOINLINE void gl2_views_compose_draw(gl2_t *gl, GLuint target,
+      GLuint src_tex, const GLfloat *coords, const float *clamp_v,
+      const float *tex_size, const GLint *vp, const GLint *sc,
+      const math_matrix_4x4 *mvp, bool smooth, const float *compose,
+      bool restore_frame_filter)
+{
+   unsigned style   = (unsigned)compose[1];
+   bool argb_linear = compose[2] > 0.5f && style != RETRO_VIDEO_SCREEN_BLEND_NONE
+      && compose[3] > 0.5f;
+   /* Four-tap straight-alpha filtering samples exact texel centres. */
+   GLint filter     = (argb_linear || !smooth) ? GL_NEAREST : GL_LINEAR;
+   GLint min_filter = gl->tex_min_filter;
+   GLint mag_filter = gl->tex_mag_filter;
+
+#ifdef HAVE_GL_PLANAR
+   if (restore_frame_filter && gl->movie_texture)
+      min_filter = mag_filter = GL_LINEAR;
+#endif
+
+   if (target)
+      gl2_bind_fb(target);
+   else
+      gl2_renderchain_bind_backbuffer();
+   glViewport(vp[0], vp[1], vp[2], vp[3]);
+   glEnable(GL_SCISSOR_TEST);
+   glScissor(sc[0], sc[1], sc[2], sc[3]);
+#if defined(GL_FRAMEBUFFER_SRGB) && !defined(HAVE_OPENGLES)
+   if (((gl2_renderchain_data_t*)gl->renderchain_data)->flags
+         & GL2_CHAIN_FLAG_HAS_SRGB_FBO)
+      glDisable(GL_FRAMEBUFFER_SRGB);
+#endif
+   glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+   glBlendEquation(GL_FUNC_ADD);
+   switch (style)
+   {
+      case RETRO_VIDEO_SCREEN_BLEND_ALPHA:
+         glEnable(GL_BLEND);
+         glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+         break;
+      case RETRO_VIDEO_SCREEN_BLEND_ADD:
+         glEnable(GL_BLEND);
+         glBlendFunc(GL_ONE, GL_ONE);
+         break;
+      case RETRO_VIDEO_SCREEN_BLEND_MULTIPLY:
+         glEnable(GL_BLEND);
+         glBlendFunc(GL_DST_COLOR, GL_ZERO);
+         break;
+      default:
+         glDisable(GL_BLEND);
+         break;
+   }
+   glActiveTexture(GL_TEXTURE0);
+   glBindTexture(GL_TEXTURE_2D, src_tex);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+   glUseProgram(gl->views.compose.prog);
+   if (gl->views.compose.loc_clamp >= 0)
+      glUniform4fv(gl->views.compose.loc_clamp, 1, clamp_v);
+   if (gl->views.compose.loc_tex_size >= 0)
+      glUniform4fv(gl->views.compose.loc_tex_size, 1, tex_size);
+   if (gl->views.compose.loc_compose >= 0)
+      glUniform4fv(gl->views.compose.loc_compose, 1, compose);
+   gl2_views_quad(gl, &gl->views.compose, mvp, coords);
+   glUseProgram(0);
+   if (restore_frame_filter)
+   {
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_filter);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag_filter);
+   }
+   glBindTexture(GL_TEXTURE_2D, gl->tex_info.tex);
+   glDisable(GL_SCISSOR_TEST);
+   glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+   glBlendEquation(GL_FUNC_ADD);
+   if (gl->views.alpha_blend)
+   {
+      glBlendFunc(GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA);
+      glEnable(GL_BLEND);
+   }
+   else
+   {
+      glDisable(GL_BLEND);
+      glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+   }
+}
+
+static GL2_NOINLINE void gl2_views_compose(gl2_t *gl,
+      const struct gl2_views_draw *d, const video_views_placement_t *p,
+      const video_views_rect_t *dst, const video_views_rect_t *cut,
+      void *chain, bool nearest, bool again)
+{
+   const video_views_map_t *map = &d->video_info->views;
+   unsigned flags               = p->flags;
+   bool image                   = (flags & VIDEO_VIEWS_PLACEMENT_IMAGE) != 0;
+   bool blank                   = (flags & VIDEO_VIEWS_PLACEMENT_BLANK) != 0;
+   bool layer                   = (flags & VIDEO_VIEWS_PLACEMENT_LAYER) != 0;
+   bool member                  = map->stack.count && d->compose_ready
+      && (layer || (flags & VIDEO_VIEWS_PLACEMENT_STACK_ROOT));
+   unsigned screen              = image ? p->view : map->views[p->view].screen;
+   unsigned style               = layer ? VIDEO_VIEWS_PLACEMENT_BLEND(flags)
+      : RETRO_VIDEO_SCREEN_BLEND_NONE;
+   GLint vp[4], sc[4];
+   GLfloat coords[8];
+   float clamp_v[4], tex_size[4], opts[4];
+   math_matrix_4x4 mvp;
+   GLuint src_tex;
+   bool restore_frame_filter    = false;
+
+   (void)again;
+   if (     d->only_placement
+         && (  d->only_placement == ~0u || !d->layout
+            || (unsigned)(p - d->layout->placements) + 1 != d->only_placement))
+      return;
+   if (image && !blank && !(d->images & (1u << p->view)))
+      return;
+   if (layer && !member)
+      return;
+
+   gl2_views_gl_rect(dst, d->target_height, vp);
+   gl2_views_gl_rect(cut, d->target_height, sc);
+   gl2_views_member_mvp(gl, p, &mvp);
+
+   if (chain)
+   {
+      if (!layer || style == RETRO_VIDEO_SCREEN_BLEND_NONE)
+      {
+         if (member)
+         {
+#if defined(GL_FRAMEBUFFER_SRGB) && !defined(HAVE_OPENGLES)
+            if (((gl2_renderchain_data_t*)gl->renderchain_data)->flags
+                  & GL2_CHAIN_FLAG_HAS_SRGB_FBO)
+               glDisable(GL_FRAMEBUFFER_SRGB);
+#endif
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+         }
+         gl2_views_draw_pass(gl, d, dst, cut, &mvp);
+         if (member)
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+         return;
+      }
+      if (!gl->views.member_target.made)
+         return;
+      {
+         struct gl2_views_draw md = *d;
+         video_views_rect_t mv;
+         unsigned dst_w = VIDEO_SCALE_W(dst->dims);
+         unsigned dst_h = VIDEO_SCALE_H(dst->dims);
+         float mw       = (float)VIDEO_SCALE_W(gl->views.member_target.dims);
+         float mh       = (float)VIDEO_SCALE_H(gl->views.member_target.dims);
+         float u1       = (float)dst_w / mw;
+         float v1       = (float)dst_h / mh;
+
+         mv.pos           = 0;
+         mv.dims          = dst->dims;
+         md.target        = gl->views.member.fbo;
+         md.target_height = dst_h;
+         gl2_bind_fb(gl->views.member.fbo);
+         glDisable(GL_BLEND);
+         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+         glEnable(GL_SCISSOR_TEST);
+         glScissor(0, 0, (GLsizei)dst_w, (GLsizei)dst_h);
+         glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+         glClear(GL_COLOR_BUFFER_BIT);
+         glDisable(GL_SCISSOR_TEST);
+         gl2_views_draw_pass(gl, &md, &mv, &mv, &mvp);
+
+         coords[0]   = 0.0f;
+         coords[1]   = 0.0f;
+         coords[2]   = u1;
+         coords[3]   = 0.0f;
+         coords[4]   = 0.0f;
+         coords[5]   = v1;
+         coords[6]   = u1;
+         coords[7]   = v1;
+         clamp_v[0]  = 0.5f / mw;
+         clamp_v[1]  = 0.5f / mh;
+         clamp_v[2]  = u1 - 0.5f / mw;
+         clamp_v[3]  = v1 - 0.5f / mh;
+         tex_size[0] = mw;
+         tex_size[1] = mh;
+         tex_size[2] = 1.0f / mw;
+         tex_size[3] = 1.0f / mh;
+         opts[0]     = map->stack.layers[screen].opacity;
+         opts[1]     = (float)style;
+         opts[2]     = (float)(image && (map->image_argb & (1u << p->view)));
+         opts[3]     = 0.0f;
+         gl2_views_compose_draw(gl, d->target, gl->views.member.tex, coords,
+               clamp_v, tex_size, vp, sc, &gl->mvp_no_rot, false, opts,
+               false);
+         return;
+      }
+   }
+
+   if (blank)
+   {
+      src_tex              = gl->white_texture ? gl->white_texture : gl->tex_info.tex;
+      restore_frame_filter = !gl->white_texture;
+      memcpy(coords, tex_coords, sizeof(coords));
+      clamp_v[0]  = 0.5f;
+      clamp_v[1]  = 0.5f;
+      clamp_v[2]  = 0.5f;
+      clamp_v[3]  = 0.5f;
+      tex_size[0] = 1.0f;
+      tex_size[1] = 1.0f;
+      tex_size[2] = 1.0f;
+      tex_size[3] = 1.0f;
+   }
+   else if (image)
+   {
+      float tw = (float)VIDEO_SCALE_W(map->image_dims[p->view]);
+      float th = (float)VIDEO_SCALE_H(map->image_dims[p->view]);
+      src_tex  = (GLuint)map->image_tex[p->view];
+      memcpy(coords, gl2_tex_coords, sizeof(coords));
+      clamp_v[0]  = 0.5f / tw;
+      clamp_v[1]  = 0.5f / th;
+      clamp_v[2]  = 1.0f - 0.5f / tw;
+      clamp_v[3]  = 1.0f - 0.5f / th;
+      tex_size[0] = tw;
+      tex_size[1] = th;
+      tex_size[2] = 1.0f / tw;
+      tex_size[3] = 1.0f / th;
+      gl->views.image_params[p->view] = 0;
+   }
+   else
+   {
+      const struct retro_video_view *v = &map->views[p->view];
+      float tw      = gl->tex_info.tex_size[0];
+      float th      = gl->tex_info.tex_size[1];
+      float frame_h = gl->tex_info.input_size[1];
+      float s0      = (float)v->x / tw;
+      float s1      = (float)(v->x + v->width) / tw;
+      float t0, t1;
+      if (gl->vertex_ptr == vertexes)
+      {
+         t0 = (frame_h - (float)(v->y + v->height)) / th;
+         t1 = (frame_h - (float)v->y) / th;
+      }
+      else
+      {
+         t0 = (float)(v->y + v->height) / th;
+         t1 = (float)v->y / th;
+      }
+      src_tex     = gl->tex_info.tex;
+      coords[0]   = s0;
+      coords[1]   = t0;
+      coords[2]   = s1;
+      coords[3]   = t0;
+      coords[4]   = s0;
+      coords[5]   = t1;
+      coords[6]   = s1;
+      coords[7]   = t1;
+      clamp_v[0]  = s0 + 0.5f / tw;
+      clamp_v[1]  = MIN(t0, t1) + 0.5f / th;
+      clamp_v[2]  = s1 - 0.5f / tw;
+      clamp_v[3]  = MAX(t0, t1) - 0.5f / th;
+      tex_size[0] = tw;
+      tex_size[1] = th;
+      tex_size[2] = 1.0f / tw;
+      tex_size[3] = 1.0f / th;
+      restore_frame_filter = true;
+   }
+
+   if (member && d->compose_ready)
+   {
+      opts[0] = layer ? map->stack.layers[screen].opacity : 1.0f;
+      opts[1] = (float)style;
+      opts[2] = blank ? -1.0f
+         : (float)(image && (map->image_argb & (1u << p->view)));
+      opts[3] = (float)(!nearest);
+      gl2_views_compose_draw(gl, d->target, src_tex, coords, clamp_v,
+            tex_size, vp, sc, &mvp, !nearest, opts, restore_frame_filter);
+      return;
+   }
+
+   if (!gl->views.rect.prog)
+      return;
+   {
+      GLint filter     = nearest ? GL_NEAREST : GL_LINEAR;
+      GLint min_filter = gl->tex_min_filter;
+      GLint mag_filter = gl->tex_mag_filter;
+#ifdef HAVE_GL_PLANAR
+      if (restore_frame_filter && gl->movie_texture)
+         min_filter = mag_filter = GL_LINEAR;
+#endif
+      if (d->target)
+         gl2_bind_fb(d->target);
+      else
+         gl2_renderchain_bind_backbuffer();
+      glViewport(vp[0], vp[1], vp[2], vp[3]);
+      glEnable(GL_SCISSOR_TEST);
+      glScissor(sc[0], sc[1], sc[2], sc[3]);
+      glActiveTexture(GL_TEXTURE0);
+      glBindTexture(GL_TEXTURE_2D, src_tex);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+      glUseProgram(gl->views.rect.prog);
+      if (gl->views.rect.loc_clamp >= 0)
+         glUniform4fv(gl->views.rect.loc_clamp, 1, clamp_v);
+      gl2_views_quad(gl, &gl->views.rect, &mvp, coords);
+      glUseProgram(0);
+      glDisable(GL_SCISSOR_TEST);
+      if (restore_frame_filter)
+      {
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_filter);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag_filter);
+      }
+      glBindTexture(GL_TEXTURE_2D, gl->tex_info.tex);
+   }
+}
+
+/* The preset's passes but its last drawn for view i, or with i past
+ * the views image screen i - RETRO_VIDEO_VIEWS_MAX, from its copy, at
  * the size of @vp_dims, its first placement: gl->tex_info is the
  * copy's until the caller puts the frame's back. */
 static void gl2_views_preset_view(gl2_t *gl,
@@ -6666,18 +7775,20 @@ static void gl2_views_preset_view(gl2_t *gl,
                                             0.0f, 0.0f, 0.0f, 0.0f };
    video_shader_ctx_params_t params;
    struct video_tex_info fbo_info[GFX_MAX_SHADERS];
-   const struct retro_video_view *v = &video_info->views.views[i];
    gl2_renderchain_data_t *chain    = (gl2_renderchain_data_t*)
       gl->renderchain_data;
-   unsigned dims                    = VIDEO_SCALE_PACK(v->width, v->height);
+   unsigned dims                    = (i < RETRO_VIDEO_VIEWS_MAX)
+      ? VIDEO_SCALE_PACK(video_info->views.views[i].width,
+            video_info->views.views[i].height)
+      : video_info->views.image_dims[i - RETRO_VIDEO_VIEWS_MAX];
    int p;
 
    gl->tex_info.tex           = gl->views.in_place_tex
       ? gl->views.in_place_tex : gl->views.tex[i][gl->views.head[i]];
-   gl->tex_info.input_size[0] = v->width;
-   gl->tex_info.input_size[1] = v->height;
-   gl->tex_info.tex_size[0]   = v->width;
-   gl->tex_info.tex_size[1]   = v->height;
+   gl->tex_info.input_size[0] = VIDEO_SCALE_W(dims);
+   gl->tex_info.input_size[1] = VIDEO_SCALE_H(dims);
+   gl->tex_info.tex_size[0]   = VIDEO_SCALE_W(dims);
+   gl->tex_info.tex_size[1]   = VIDEO_SCALE_H(dims);
    SET_TEXTURE_COORDS(gl->tex_info.coord, 1.0f, 1.0f);
    gl->tex_info.coord[0]      = 0.0f;
    gl->tex_info.coord[1]      = 0.0f;
@@ -6773,16 +7884,102 @@ static void gl2_views_preset_view(gl2_t *gl,
 #endif
 }
 
-/* Whether this frame draws its views, with each drawn view's chain
- * picked and the rectangle its first placement takes; in *blend
- * whether they draw into the canvas, in *direct whether straight from
- * the frame, else through the preset. */
-static bool gl2_views_setup(gl2_t *gl, const video_frame_info_t *video_info,
-      const void *frame, bool *blend, bool *direct, void **chains,
-      video_views_rect_t *rects)
+static bool gl2_views_has_stack(const video_views_layout_t *layout)
 {
    unsigned i;
-   bool views;
+   for (i = 0; i < layout->num_placements; i++)
+      if (layout->placements[i].flags & (VIDEO_VIEWS_PLACEMENT_LAYER
+               | VIDEO_VIEWS_PLACEMENT_STACK_ROOT))
+         return true;
+   return false;
+}
+
+static void *gl2_views_placement_chain(
+      const video_frame_info_t *info, const video_views_placement_t *p,
+      void *const *chains, const video_views_picks_t *picks,
+      unsigned direct)
+{
+   if (p->flags & VIDEO_VIEWS_PLACEMENT_IMAGE)
+      return info->views.image_tex[p->view]
+         ? picks->image[p->view] : NULL;
+   return (direct & (1u << p->view)) ? NULL : chains[p->view];
+}
+
+static bool gl2_views_prepare_compose(gl2_t *gl,
+      const video_frame_info_t *video_info, const video_views_layout_t *layout,
+      void *const *chains, const video_views_picks_t *picks, unsigned direct,
+      bool all_areas, unsigned target_dims, bool drop_unused,
+      bool views_stack, bool views_unorm, bool canvas_low_bpc)
+{
+   unsigned i;
+   unsigned member_dims = 0;
+
+   if (views_stack && canvas_low_bpc)
+      return false;
+
+   if (views_unorm)
+   {
+      if (!gl2_vv_target_ensure(gl, &gl->views.stack_target,
+               &gl->views.stack_canvas, target_dims))
+         return false;
+   }
+   else if (drop_unused && gl->views.stack_target.made)
+      gl2_vv_target_drop(gl, &gl->views.stack_target,
+            &gl->views.stack_canvas);
+
+   if (views_stack)
+   {
+      for (i = 0; i < layout->num_placements; i++)
+      {
+         video_views_rect_t cut;
+         const video_views_placement_t *p = &layout->placements[i];
+         if (     !(p->flags & VIDEO_VIEWS_PLACEMENT_LAYER)
+               || (p->flags & VIDEO_VIEWS_PLACEMENT_BLANK)
+               || VIDEO_VIEWS_PLACEMENT_BLEND(p->flags)
+                  == RETRO_VIDEO_SCREEN_BLEND_NONE
+               || (!all_areas && p->area)
+               || !video_views_visible(layout, p, target_dims, &cut)
+               || !gl2_views_placement_chain(video_info, p, chains,
+                     picks, direct))
+            continue;
+         member_dims = VIDEO_SCALE_MAX(member_dims, p->dst.dims);
+      }
+   }
+
+   if (member_dims)
+   {
+      unsigned w        = (VIDEO_SCALE_W(member_dims) + 63u) & ~63u;
+      unsigned h        = (VIDEO_SCALE_H(member_dims) + 63u) & ~63u;
+      unsigned capacity = VIDEO_SCALE_MAX(member_dims,
+            VIDEO_SCALE_MIN(target_dims, VIDEO_SCALE_PACK(w, h)));
+      if (!gl2_vv_target_ensure(gl, &gl->views.member_target,
+               &gl->views.member,
+               VIDEO_SCALE_MAX(gl->views.member_target.dims, capacity)))
+         return false;
+   }
+   else if (drop_unused && gl->views.member_target.made)
+      gl2_vv_target_drop(gl, &gl->views.member_target, &gl->views.member);
+
+   return true;
+}
+
+/* Whether this frame draws its views, with each drawn view's chain
+ * picked and the rectangle its first placement takes; in *blend
+ * whether they draw into the canvas, in *direct the views, a bit a
+ * view, drawn straight from the frame, the others through the preset;
+ * in *fallback whether a map, sent or not, is drawn whole. */
+static bool gl2_views_setup(gl2_t *gl, const video_frame_info_t *video_info,
+      const void *frame, bool *blend, unsigned *direct, bool *fallback,
+      void **chains, video_views_rect_t *rects, video_views_picks_t *picks,
+      bool *compose_retry)
+{
+   unsigned i;
+   bool views, whole;
+   bool all_areas, views_stack, views_unorm;
+   unsigned target_dims;
+   void *preset;
+   unsigned drawn                     = 0;
+   bool imaged                        = false;
    const video_views_layout_t *layout = &video_info->views_layout;
    bool offscreen = video_info->views.num_views && layout->offscreen;
    bool stock     = !video_info->shader_active || !gl->views.preset;
@@ -6797,36 +7994,76 @@ static bool gl2_views_setup(gl2_t *gl, const video_frame_info_t *video_info,
    /* A real frame without the blend modes frees the canvas. */
    if (frame && !offscreen)
       gl2_vv_target_drop(gl, &gl->views.canvas_target, &gl->views.canvas);
-   /* A preset that keeps frames from one draw to the next draws the
-    * frame whole. */
-   views = video_info->views.num_views
-      && gl2_views_allowed(gl)
-      && (stock ? !(gl->flags & GL2_FLAG_FBO_INITED)
-                : gl2_views_preset_ok(gl))
+   all_areas   = *blend || !layout->offscreen;
+   target_dims = *blend ? layout->canvas_dims : video_info->dims;
+   whole = gl2_views_whole(gl, stock);
+   views = video_info->views.num_views && gl2_views_allowed(gl)
       && video_views_fit_frame(&video_info->views, VIDEO_SCALE_PACK(
                (unsigned)gl->tex_info.input_size[0],
                (unsigned)gl->tex_info.input_size[1]));
+   /* A preset the views cannot be drawn through: a view that takes it
+    * has the map drawn whole */
+   preset = (stock || gl2_views_preset_ok(gl)) ? gl : NULL;
    for (i = 0; i < gl->views.chains.count; i++)
-      gl->views.chains.preset[i] = gl;
+      gl->views.chains.preset[i] = preset;
    views = views
       && gl2_vv_pick_chains(gl, &gl->views.chains, &video_info->views,
-            layout, stock, *blend || !layout->offscreen,
-            *blend ? layout->canvas_dims : video_info->dims, chains, rects);
-   *blend  = views && *blend;
-   *direct = views && stock;
+            layout, stock, all_areas, target_dims, chains, rects, picks);
+   for (i = 0; views && i < video_info->views.num_views; i++)
+      if (chains[i])
+         drawn |= 1u << i;
+   for (i = 0; views && i < RETRO_VIDEO_SCREENS_MAX; i++)
+      if (picks->image[i])
+         imaged = true;
+   *blend    = views && *blend;
+   *direct   = views ? picks->stocked : 0;
+   views_stack = views && gl2_views_blends_ready(gl)
+      && video_info->views.stack.count && gl2_views_has_stack(layout);
+   views_unorm = views_stack && !*blend && gl->views.backbuffer_low_bpc;
+   {
+      bool drop_unused = frame != NULL
+#ifdef HAVE_VIDEO_WINDOWS
+         && !(video_info->windows && video_info->windows->plan.separate_mask
+            && video_info->views.stack.count)
+#endif
+         ;
+      if (!gl2_views_prepare_compose(gl, video_info, layout, chains, picks,
+               *direct, all_areas, target_dims, drop_unused,
+               views_stack, views_unorm, *blend && gl->views.canvas.low_bpc))
+      {
+         gl2_views_compose_fail(gl, video_info->dims);
+         if (compose_retry)
+            *compose_retry = true;
+         *blend    = false;
+         *direct   = 0;
+         *fallback = false;
+         return false;
+      }
+   }
+   *fallback = video_info->views.num_views ? !views : whole;
    if (*direct && !gl->views.direct_seen)
    {
       gl->views.direct_seen = true;
       RARCH_LOG("[GL] Views drawn straight from the frame.\n");
    }
-   if (views && !stock && !gl->views.preset_seen)
+   if ((drawn & ~*direct) && !gl->views.preset_seen)
    {
       gl->views.preset_seen = true;
       RARCH_LOG("[GL] Views drawn through the preset, each from a "
             "copy.\n");
    }
-   if (!views || stock)
-      gl2_views_free_copies(gl);
+   /* Kept while a view or a picture draws through a screen's own file */
+   {
+      bool window_own = false;
+#ifdef HAVE_VIDEO_WINDOWS
+      if (video_info->windows)
+         window_own = (video_views_stack_members(&video_info->views,
+                  video_info->windows->plan.separate_mask)
+            & video_info->views.own) != 0;
+#endif
+      if (!views || (stock && !(drawn & ~*direct) && !imaged && !window_own))
+         gl2_views_free_copies(gl, ~0u);
+   }
    return views;
 }
 
@@ -6836,40 +8073,203 @@ static bool gl2_views_setup(gl2_t *gl, const video_frame_info_t *video_info,
  * frame, else each through the preset, one view after another, from
  * its view of software frame @sw written straight in or else a copy of
  * it. */
-/* Whether a preset reads a hardware frame's views where they lie,
- * through its first pass rewritten for it, not from copies: GLSL, no
- * earlier frames read (@depth 1), no mipmapped input */
+/* Whether the preset in place reads a hardware frame's views where they
+ * lie, through its first pass rewritten for it, not from copies: GLSL,
+ * no earlier frames read (@depth 1), no mipmapped input */
 static bool gl2_views_in_place(gl2_t *gl, unsigned depth, const void *sw)
 {
 #ifdef HAVE_GLSL
-   bool ok = !sw && depth == 1
+   return !sw && depth == 1
       && (gl->flags & GL2_FLAG_HW_RENDER_FBO_INIT)
       && !(gl->flags & GL2_FLAG_TEXTURE_MIPMAP)
       && gl->shader == &gl_glsl_backend && gl->tex_info.tex
       && gl_glsl_in_place(gl->shader_data, gl->tex_min_filter,
             gl->wrap_mode);
-   if (ok && !gl->views.in_place_seen)
-   {
-      gl->views.in_place_seen = true;
-      RARCH_LOG("[GL] Views' presets read the hardware frame where it "
-            "lies.\n");
-   }
-   return ok;
 #else
    return false;
 #endif
+}
+
+/* As gl2_views_in_place, for @own swapped in, its view sampled
+ * @nearest in @frame. Its rewrite is made for one filter: a view
+ * sampled otherwise than one read before it this frame (its file on
+ * two screens with different Filters) takes a copy, not a rewrite. */
+static bool gl2_views_own_in_place(gl2_t *gl, gl2_views_own_t *own,
+      unsigned depth, const void *sw, bool nearest, unsigned frame)
+{
+   if (     !own->first_filtered && own->in_place_read
+         && own->in_place_frame == frame && own->in_place_nearest != nearest)
+      return false;
+   if (!gl2_views_in_place(gl, depth, sw))
+      return false;
+   own->in_place_read    = true;
+   own->in_place_frame   = frame;
+   own->in_place_nearest = nearest;
+   if (!gl->views.own_in_place_seen)
+   {
+      gl->views.own_in_place_seen = true;
+      RARCH_LOG("[GL] Screen presets read the hardware frame where it "
+            "lies.\n");
+   }
+   return true;
+}
+
+/* Image screen @s at each of its placements through @chain, the driver
+ * or its file's instance: its picture read whole as a view's copy is,
+ * never turned, with earlier pictures and feedback of its own (slot
+ * RETRO_VIDEO_VIEWS_MAX + @s), the passes sized for @vp_dims. Copied
+ * only for a chain reading earlier pictures, and then only when new. */
+static void gl2_views_image_draw(gl2_t *gl, struct gl2_views_draw *d,
+      const video_views_layout_t *layout, unsigned s, void *chain,
+      unsigned vp_dims, bool all_areas, unsigned target_dims,
+      const video_views_picks_t *picks, bool blend)
+{
+   unsigned j, depth;
+   struct retro_video_view v;
+   const video_views_map_t *map = &d->video_info->views;
+   unsigned i                   = RETRO_VIDEO_VIEWS_MAX + s;
+   unsigned rotation            = gl->rotation;
+   struct video_tex_info frame  = gl->tex_info;
+   GLuint picture               = (GLuint)map->image_tex[s];
+   gl2_views_own_t *own         = (chain != (void*)gl)
+      ? (gl2_views_own_t*)chain : NULL;
+   bool ready                   = true;
+
+   memset(&v, 0, sizeof(v));
+   v.width      = VIDEO_SCALE_W(map->image_dims[s]);
+   v.height     = VIDEO_SCALE_H(map->image_dims[s]);
+   gl->rotation = 0;
+   if (own)
+      gl2_views_own_begin(gl, own, &v, vp_dims,
+            (map->nearest & (1u << s)) != 0);
+   else if (gl->flags & GL2_FLAG_FBO_INITED)
+   {
+      /* Made larger where the picture's passes need it */
+      gl2_renderchain_recompute_pass_sizes(gl,
+            (gl2_renderchain_data_t*)gl->renderchain_data,
+            map->image_dims[s], vp_dims);
+      gl2_renderchain_grow_fbos(gl,
+            (gl2_renderchain_data_t*)gl->renderchain_data);
+   }
+   if (gl->shader->set_media_source)
+      gl->shader->set_media_source(gl->shader_data, map->image_dims[s]);
+#ifdef HAVE_GLSL
+   /* OriginalAspect: the screen's, as the slang drivers give it */
+   if (gl->shader == &gl_glsl_backend)
+      gl_glsl_set_media_aspect(gl->shader_data, map->image_aspect[s]);
+#endif
+   depth = gl->shader->get_prev_textures(gl->shader_data) + 1;
+   if (depth > 1)
+   {
+      bool fresh = gl->views.image_copied[s] != map->image_gen[s]
+         || gl->views.image_copied_tex[s] != picture;
+      ready      = (!fresh && gl2_views_kept(gl, i, &v, depth))
+         || gl2_views_copy_into(gl,
+               gl2_views_slot(gl, i, &v, depth, fresh, false), &v,
+               picture, tex_coords, (map->image_argb & (1u << s)) != 0);
+      gl->views.image_copied[s]     = ready ? map->image_gen[s] : 0;
+      gl->views.image_copied_tex[s] = ready ? picture : 0;
+      /* Kept for many draws: each copy sampled as this one asks */
+      for (j = 0; ready && j < depth; j++)
+         if (gl->views.tex[i][j])
+            gl2_views_slot_params(gl, i, j);
+   }
+   else
+   {
+      /* Read where it lies, sampled as the first pass asks */
+      unsigned params = (unsigned)gl->tex_min_filter
+         | ((unsigned)gl->wrap_mode << 16);
+      gl->views.in_place_tex = picture;
+      if (     gl->views.image_params[s] != params
+            || gl->views.image_params_gen[s] != map->image_gen[s]
+            || gl->views.image_params_tex[s] != picture)
+      {
+         glBindTexture(GL_TEXTURE_2D, picture);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+               gl->tex_min_filter);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
+               gl->tex_mag_filter);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, gl->wrap_mode);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, gl->wrap_mode);
+         gl->views.image_params[s]     = params;
+         gl->views.image_params_gen[s] = map->image_gen[s];
+         gl->views.image_params_tex[s] = picture;
+      }
+   }
+   if (ready)
+   {
+      gl2_views_preset_view(gl, d->video_info, i, vp_dims, d->frame_count);
+      d->images = 1u << s;
+      gl2_vv_draw_placements(gl, d, layout, NULL, all_areas, target_dims,
+            picks, 0, blend);
+      d->images = 0;
+      if (!d->skip_advance)
+      {
+         if (depth > 1)
+            gl2_views_push_prev(gl, i);
+         if (     (gl->flags & GL2_FLAG_FBO_INITED)
+               && (gl->flags & GL2_FLAG_FBO_FEEDBACK_ENABLE))
+            gl2_views_swap_feedback(gl, i);
+      }
+   }
+   gl->views.in_place_tex = 0;
+   gl->tex_info           = frame;
+   if (gl->shader->set_media_source)
+      gl->shader->set_media_source(gl->shader_data, 0);
+   gl->rotation           = rotation;
+   if (own)
+      gl2_views_own_swap(gl, own);
+}
+
+static bool gl2_views_placement_inset_pass(const video_views_map_t *map,
+      const video_views_placement_t *p)
+{
+   if (p->flags & VIDEO_VIEWS_PLACEMENT_INSET)
+      return true;
+   if (p->flags & VIDEO_VIEWS_PLACEMENT_LAYER)
+   {
+      unsigned s = (p->flags & VIDEO_VIEWS_PLACEMENT_IMAGE)
+         ? p->view : map->views[p->view].screen;
+      if (s < RETRO_VIDEO_SCREENS_MAX)
+      {
+         unsigned r = map->stack.layers[s].root;
+         if (r < RETRO_VIDEO_SCREENS_MAX && (map->over & (1u << r)))
+            return true;
+      }
+   }
+   return false;
 }
 
 static void gl2_views_render(gl2_t *gl,
       const video_frame_info_t *video_info,
       const video_views_layout_t *layout, unsigned dims,
       const struct gl2_views_fbo *canvas, void *const *chains,
-      const video_views_rect_t *rects, bool blend, bool direct,
+      const video_views_picks_t *picks,
+      const video_views_rect_t *rects, bool blend, unsigned direct,
       bool fresh, const void *sw, unsigned pitch, bool use_rgba,
       unsigned frame_count)
 {
+   unsigned i;
    struct gl2_views_draw d;
+   void *image_chains[RETRO_VIDEO_SCREENS_MAX];
+   video_views_rect_t image_rects[RETRO_VIDEO_SCREENS_MAX];
+   bool main_chained                  = false;
+   bool views_stack                   = gl2_views_blends_ready(gl)
+      && video_info->views.stack.count && gl2_views_has_stack(layout);
+   bool views_unorm                   = views_stack && !blend
+      && gl->views.backbuffer_low_bpc && gl->views.stack_target.made;
    unsigned target_dims               = blend ? layout->canvas_dims : dims;
+   unsigned imaged                    = gl2_vv_imaged(layout,
+         &video_info->views, blend || !layout->offscreen, target_dims,
+         picks, image_chains, image_rects);
+   bool chained                       = imaged != 0;
+
+   for (i = 0; i < video_info->views.num_views; i++)
+      if (chains[i] && !(direct & (1u << i)))
+      {
+         chained      = true;
+         main_chained = main_chained || chains[i] == (void*)gl;
+      }
 
    /* The window's viewport and projection, which the preset's first
     * framebuffer took (gl2_renderchain_start_render), as its last pass
@@ -6877,102 +8277,284 @@ static void gl2_views_render(gl2_t *gl,
    if (gl->flags & GL2_FLAG_FBO_INITED)
       gl2_set_viewport(gl, gl->video_dims, false, true);
 
-   d.video_info    = video_info;
-   d.target        = blend ? canvas->fbo : 0;
-   d.target_height = VIDEO_SCALE_H(target_dims);
-   d.frame_count   = frame_count;
+   d.video_info     = video_info;
+   d.layout         = layout;
+   d.target         = blend ? canvas->fbo
+      : views_unorm ? gl->views.stack_canvas.fbo : 0;
+   d.target_height  = VIDEO_SCALE_H(target_dims);
+   d.frame_count    = frame_count;
+   d.views          = ~0u;
+   d.images         = chained ? 0 : ~0u;
+   d.fills          = chained ? 0 : ~0u;
+   d.only_placement = 0;
+   d.compose_ready  = views_stack;
+   d.skip_advance   = false;
 
-   if (blend)
-      gl2_bind_fb(canvas->fbo);
+   if (d.target)
+      gl2_bind_fb(d.target);
    else
       gl2_renderchain_bind_backbuffer();
    glDisable(GL_BLEND);
    glDisable(GL_SCISSOR_TEST);
-   glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+   glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+   glClearColor(0.0f, 0.0f, 0.0f, views_stack ? 1.0f : 0.0f);
    glClear(GL_COLOR_BUFFER_BIT);
    glActiveTexture(GL_TEXTURE0);
 
-   if (direct)
+   if (!chained)
    {
-      glBindTexture(GL_TEXTURE_2D, gl->tex_info.tex);
       gl2_vv_draw_placements(gl, &d, layout, chains,
-            blend || !layout->offscreen, target_dims, true, blend);
-   }
-   else
-   {
-      unsigned i, j;
-      void *one[RETRO_VIDEO_VIEWS_MAX];
-      struct video_tex_info frame = gl->tex_info;
-      /* The copies a preset reading earlier frames keeps: the newest
-       * and as many as it reads before it */
-      unsigned depth = gl->shader->get_prev_textures(gl->shader_data) + 1;
-      bool feedback  = (gl->flags & GL2_FLAG_FBO_INITED)
-         && (gl->flags & GL2_FLAG_FBO_FEEDBACK_ENABLE);
-      bool in_place  = gl2_views_in_place(gl, depth, sw);
-      (void)in_place;
-      for (i = 0; i < video_info->views.num_views; i++)
-      {
-         if (!chains[i])
-            continue;
-         if (sw)
-            gl2_views_write(gl, i, &video_info->views.views[i], depth,
-                  sw, pitch, use_rgba);
-         /* Written for this window by the main window's draw */
-         else if (gl->views.written & (1u << i))
-         {
-            if (!gl2_views_kept(gl, i, &video_info->views.views[i], depth))
-               continue;
-         }
-#ifdef HAVE_GLSL
-         /* Read where it lies in the hardware frame: no copy */
-         else if (in_place)
-         {
-            const struct retro_video_view *v = &video_info->views.views[i];
-            gl->views.in_place_tex = frame.tex;
-            gl_glsl_in_place_begin(gl->shader_data,
-                  gl->vertex_ptr == vertexes,
-                  VIDEO_POS_PACK(v->x, v->y),
-                  VIDEO_SCALE_PACK(v->width, v->height),
-                  (unsigned)frame.input_size[1],
-                  VIDEO_SCALE_PACK((unsigned)frame.tex_size[0],
-                     (unsigned)frame.tex_size[1]));
-         }
-#endif
-         else if (     !(!fresh && gl2_views_kept(gl, i,
-                        &video_info->views.views[i], depth))
-               && !gl2_views_copy(gl, i, &video_info->views.views[i],
-                  depth, fresh))
-            continue;
-         gl2_views_preset_view(gl, video_info, i, rects[i].dims,
-               frame_count);
-         for (j = 0; j < RETRO_VIDEO_VIEWS_MAX; j++)
-            one[j] = (j == i) ? chains[i] : NULL;
-         gl2_vv_draw_placements(gl, &d, layout, one,
-               blend || !layout->offscreen, target_dims, false, blend);
-#ifdef HAVE_GLSL
-         if (gl->views.in_place_tex)
-         {
-            gl_glsl_in_place_end(gl->shader_data);
-            gl->views.in_place_tex = 0;
-         }
-#endif
-         if (depth > 1)
-            gl2_views_push_prev(gl, i);
-         if (feedback)
-            gl2_views_swap_feedback(gl, i);
-         gl->tex_info = frame;
-      }
+            blend || !layout->offscreen, target_dims, picks, direct, blend);
 #ifdef HAVE_VIDEO_WINDOWS
-      /* The screens' own windows' views too, as the frame was not */
       if (sw && video_info->windows)
+      {
+         unsigned depth    = gl->shader->get_prev_textures(gl->shader_data) + 1;
+         unsigned windowed = video_views_stack_members(&video_info->views,
+               video_info->windows->plan.separate_mask)
+            & ~video_info->views.blank;
          for (i = 0; i < video_info->views.num_views; i++)
          {
             const struct retro_video_view *v = &video_info->views.views[i];
             if (     !chains[i] && v->screen < RETRO_VIDEO_VIEWS_MAX
-                  && (video_info->windows->plan.separate_mask
-                     & (1u << v->screen)))
-               gl2_views_write(gl, i, v, depth, sw, pitch, use_rgba);
+                  && (windowed & (1u << v->screen)))
+               gl2_views_write(gl, i, v, gl2_views_depth(gl, i, depth),
+                     sw, pitch, use_rgba);
          }
+      }
+#endif
+   }
+   else
+   {
+      unsigned k, vdepth;
+      bool ready;
+      gl2_views_own_t *own;
+      unsigned n                  = layout->num_placements;
+      unsigned started            = 0;
+      unsigned pictured           = 0;
+      uint8_t last_view[RETRO_VIDEO_VIEWS_MAX];
+      uint8_t last_image[RETRO_VIDEO_SCREENS_MAX];
+      bool all_areas              = blend || !layout->offscreen;
+      struct video_tex_info frame = gl->tex_info;
+      /* The copies a preset reading earlier frames keeps: the newest
+       * and as many as it reads before it */
+      unsigned depth = gl->shader->get_prev_textures(gl->shader_data) + 1;
+      /* Asked only for a view drawn through the main preset */
+      bool in_place  = main_chained && gl2_views_in_place(gl, depth, sw);
+      bool view_in_place;
+      memset(last_view, 0, sizeof(last_view));
+      memset(last_image, 0, sizeof(last_image));
+      if (views_stack)
+      {
+         for (k = 0; k < 2 * n; k++)
+         {
+            unsigned idx = k < n ? k : k - n;
+            const video_views_placement_t *p = &layout->placements[idx];
+            bool inset_pass = gl2_views_placement_inset_pass(
+                  &video_info->views, p);
+            bool is_compose = ((p->flags & (VIDEO_VIEWS_PLACEMENT_LAYER
+                        | VIDEO_VIEWS_PLACEMENT_STACK_ROOT)) != 0
+                  || (!(p->flags & VIDEO_VIEWS_PLACEMENT_INSET)
+                     && VIDEO_VIEWS_PLACEMENT_TURN(p->flags) != 0));
+            if ((k < n) == inset_pass || !is_compose
+                  || (!all_areas && p->area != 0))
+               continue;
+            if (     (p->flags & (VIDEO_VIEWS_PLACEMENT_BLANK
+                        | VIDEO_VIEWS_PLACEMENT_LAYER))
+                  == (VIDEO_VIEWS_PLACEMENT_BLANK
+                     | VIDEO_VIEWS_PLACEMENT_LAYER))
+               continue;
+            if (p->flags & VIDEO_VIEWS_PLACEMENT_IMAGE)
+            {
+               if (imaged & (1u << p->view))
+                  last_image[p->view] = (uint8_t)(k + 1);
+            }
+            else if (     p->view < video_info->views.num_views
+                  && chains[p->view] && !(direct & (1u << p->view)))
+               last_view[p->view] = (uint8_t)(k + 1);
+         }
+      }
+      if (in_place && !gl->views.in_place_seen)
+      {
+         gl->views.in_place_seen = true;
+         RARCH_LOG("[GL] Views' presets read the hardware frame where it "
+               "lies.\n");
+      }
+      /* The bases, then the insets in placement order, as one eye's
+       * inset is placed before the other eye's base: at a view's first
+       * placement its passes and its placements, at a blank inset its
+       * fill. Stack members draw one placement at a time in order, and
+       * advance history/feedback only after their last placement. */
+      for (k = 0; k < 2 * n; k++)
+      {
+         unsigned idx = k < n ? k : k - n;
+         const video_views_placement_t *p = &layout->placements[idx];
+         bool inset_pass = gl2_views_placement_inset_pass(
+               &video_info->views, p);
+         bool is_compose = views_stack
+            && ((p->flags & (VIDEO_VIEWS_PLACEMENT_LAYER
+                     | VIDEO_VIEWS_PLACEMENT_STACK_ROOT)) != 0
+               || (!(p->flags & VIDEO_VIEWS_PLACEMENT_INSET)
+                  && VIDEO_VIEWS_PLACEMENT_TURN(p->flags) != 0));
+         i = p->view;
+         if ((k < n) == inset_pass)
+            continue;
+         if (is_compose && !all_areas && p->area != 0)
+            continue;
+         d.only_placement = views_stack ? (is_compose ? idx + 1 : ~0u) : 0;
+         d.skip_advance   = false;
+         if (     (p->flags & (VIDEO_VIEWS_PLACEMENT_BLANK
+                     | VIDEO_VIEWS_PLACEMENT_INSET))
+               == (VIDEO_VIEWS_PLACEMENT_BLANK | VIDEO_VIEWS_PLACEMENT_INSET))
+         {
+            d.views  = 0;
+            d.images = 0;
+            d.fills  = 1u << idx;
+            gl2_vv_draw_placements(gl, &d, layout, NULL,
+                  all_areas, target_dims, picks, 0, blend);
+            d.fills  = 0;
+            continue;
+         }
+         if (     is_compose
+               && (p->flags & (VIDEO_VIEWS_PLACEMENT_BLANK
+                     | VIDEO_VIEWS_PLACEMENT_LAYER))
+                  == (VIDEO_VIEWS_PLACEMENT_BLANK
+                     | VIDEO_VIEWS_PLACEMENT_LAYER))
+         {
+            d.views  = 0;
+            d.images = 0;
+            d.fills  = 0;
+            gl2_vv_draw_placements(gl, &d, layout, chains,
+                  all_areas, target_dims, picks, direct, blend);
+            continue;
+         }
+         /* An image's placements at its first, as a view's; i is its
+          * screen */
+         if (p->flags & VIDEO_VIEWS_PLACEMENT_IMAGE)
+         {
+            bool seen = (pictured & (1u << i)) != 0;
+            if (seen && !is_compose)
+               continue;
+            pictured      |= 1u << i;
+            d.skip_advance = is_compose && last_image[i]
+               && (k + 1) != last_image[i];
+            d.views        = 0;
+            if (imaged & (1u << i))
+            {
+               gl2_views_image_draw(gl, &d, layout, i, image_chains[i],
+                     image_rects[i].dims, all_areas,
+                     target_dims, picks, blend);
+               continue;
+            }
+            d.images = 1u << i;
+            gl2_vv_draw_placements(gl, &d, layout, NULL,
+                  all_areas, target_dims, picks, 0, blend);
+            d.images = 0;
+            continue;
+         }
+         {
+            bool seen = (started & (1u << i)) != 0;
+            if (     i >= video_info->views.num_views || !chains[i]
+                  || (seen && !is_compose))
+               continue;
+            started  |= 1u << i;
+            d.views   = 1u << i;
+            d.images  = 0;
+            if (direct & (1u << i))
+            {
+               gl2_vv_draw_placements(gl, &d, layout, chains,
+                     all_areas, target_dims, picks, direct, blend);
+               d.views = 0;
+               continue;
+            }
+            /* A screen's own file: its instance in the main preset's place,
+             * reading copies */
+            own = chains[i] != (void*)gl ? (gl2_views_own_t*)chains[i] : NULL;
+            if (own)
+               gl2_views_own_begin(gl, own, &video_info->views.views[i],
+                     rects[i].dims, (picks->nearest & (1u << i)) != 0);
+            vdepth        = gl->shader->get_prev_textures(gl->shader_data) + 1;
+            view_in_place = own ? gl2_views_own_in_place(gl, own, vdepth, sw,
+                     (picks->nearest & (1u << i)) != 0, frame_count)
+               : in_place;
+            ready         = true;
+            (void)view_in_place;
+            if (seen && !view_in_place)
+               ready = gl2_views_kept(gl, i, &video_info->views.views[i],
+                     vdepth);
+            else if (sw)
+               gl2_views_write(gl, i, &video_info->views.views[i], vdepth,
+                     sw, pitch, use_rgba);
+            /* Written for this window by the main window's draw */
+            else if (gl->views.written & (1u << i))
+               ready = gl2_views_kept(gl, i, &video_info->views.views[i],
+                     vdepth);
+#ifdef HAVE_GLSL
+            /* Read where it lies in the hardware frame: no copy */
+            else if (view_in_place)
+            {
+               const struct retro_video_view *v = &video_info->views.views[i];
+               gl->views.in_place_tex = frame.tex;
+               gl_glsl_in_place_begin(gl->shader_data,
+                     gl->vertex_ptr == vertexes,
+                     VIDEO_POS_PACK(v->x, v->y),
+                     VIDEO_SCALE_PACK(v->width, v->height),
+                     (unsigned)frame.input_size[1],
+                     VIDEO_SCALE_PACK((unsigned)frame.tex_size[0],
+                        (unsigned)frame.tex_size[1]));
+            }
+#endif
+            /* A copy: for earlier frames, a second filter of one file, or
+             * a software frame uploaded whole for views drawn straight
+             * from it */
+            else
+               ready = (!fresh && gl2_views_kept(gl, i,
+                        &video_info->views.views[i], vdepth))
+                  || gl2_views_copy(gl, i, &video_info->views.views[i],
+                        vdepth, fresh);
+            if (ready)
+            {
+               gl2_views_preset_view(gl, video_info, i, rects[i].dims,
+                     frame_count);
+               gl2_vv_draw_placements(gl, &d, layout, chains,
+                     all_areas, target_dims, picks, 0, blend);
+#ifdef HAVE_GLSL
+               if (gl->views.in_place_tex)
+               {
+                  gl_glsl_in_place_end(gl->shader_data);
+                  gl->views.in_place_tex = 0;
+               }
+#endif
+               if (!is_compose || !last_view[i] || (k + 1) == last_view[i])
+               {
+                  if (vdepth > 1)
+                     gl2_views_push_prev(gl, i);
+                  if (     (gl->flags & GL2_FLAG_FBO_INITED)
+                        && (gl->flags & GL2_FLAG_FBO_FEEDBACK_ENABLE))
+                     gl2_views_swap_feedback(gl, i);
+               }
+               gl->tex_info = frame;
+            }
+            d.views = 0;
+            if (own)
+               gl2_views_own_swap(gl, own);
+         }
+      }
+#ifdef HAVE_VIDEO_WINDOWS
+      /* The screens' own windows' views too, as the frame was not */
+      if (sw && video_info->windows)
+      {
+         unsigned windowed = video_views_stack_members(&video_info->views,
+               video_info->windows->plan.separate_mask)
+            & ~video_info->views.blank;
+         for (i = 0; i < video_info->views.num_views; i++)
+         {
+            const struct retro_video_view *v = &video_info->views.views[i];
+            if (     !chains[i] && v->screen < RETRO_VIDEO_VIEWS_MAX
+                  && (windowed & (1u << v->screen)))
+               gl2_views_write(gl, i, v, gl2_views_depth(gl, i, depth),
+                     sw, pitch, use_rgba);
+         }
+      }
 #endif
       gl->coords.vertex    = gl->vertex_ptr;
       gl->coords.tex_coord = gl->tex_info.coord;
@@ -6987,6 +8569,9 @@ static void gl2_views_render(gl2_t *gl,
          ? &gl->views.interlaced : &gl->views.anaglyph;
       gl2_renderchain_bind_backbuffer();
       glViewport(0, 0, VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims));
+      glDisable(GL_SCISSOR_TEST);
+      glDisable(GL_BLEND);
+      glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
       glBindTexture(GL_TEXTURE_2D, canvas->tex);
       glUseProgram(p->prog);
       if (p->loc_height >= 0)
@@ -6994,10 +8579,26 @@ static void gl2_views_render(gl2_t *gl,
                (float)VIDEO_SCALE_H(layout->canvas_dims));
       gl2_views_quad(gl, p, &gl->mvp_no_rot, tex_coords);
    }
+   else if (views_unorm)
+   {
+      gl2_renderchain_bind_backbuffer();
+      glViewport(0, 0, VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims));
+      glDisable(GL_SCISSOR_TEST);
+      glDisable(GL_BLEND);
+      glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+      glBindTexture(GL_TEXTURE_2D, gl->views.stack_canvas.tex);
+      gl2_views_quad(gl, &gl->views.layer, &gl->mvp_no_rot, tex_coords);
+   }
 
    /* The frame's program, as the frame's own draw leaves it */
    gl->shader->use(gl, gl->shader_data, 1, true);
    glBindTexture(GL_TEXTURE_2D, gl->tex_info.tex);
+   glDisable(GL_SCISSOR_TEST);
+   glDisable(GL_BLEND);
+   glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+   glBlendEquation(GL_FUNC_ADD);
+   glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+   gl->views.alpha_blend = false;
    /* What follows, a non-fullscreen overlay for one, draws in the
     * current viewport. */
    glViewport(VIDEO_POS_X(gl->vp.pos), VIDEO_POS_Y(gl->vp.pos),
@@ -7410,7 +9011,7 @@ static void gl2_window_request(gl2_t *gl, const video_windows_frame_t *f,
 {
    memset(out, 0, sizeof(*out));
    out->screen     = w;
-   out->screens    = f->window_screens[w];
+   out->screens    = f->window_screens[w] & ~(f->core.over | f->core.layer);
    out->generation = gl->windows.win[w].native.generation;
    out->settings   = f->settings[w];
    out->display    = f->display;
@@ -7420,11 +9021,16 @@ static void gl2_window_request(gl2_t *gl, const video_windows_frame_t *f,
 static bool gl2_window_make(gl2_t *gl, const video_windows_frame_t *f,
       unsigned w)
 {
+   video_views_names_t names;
    video_window_request_t request;
    struct gl2_window *win = &gl->windows.win[w];
 
    memset(win, 0, sizeof(*win));
    gl2_window_request(gl, f, w, &request);
+   /* Read once: a rename shows when the window is made again */
+   video_driver_get_screen_names(&names);
+   strlcpy(request.name, names.name[video_window_title_screen(&request)],
+         sizeof(request.name));
    request.generation = video_driver_window_generation();
    if (     !request.generation
          || !gl->ctx_driver->windows->create(gl->ctx_data, &request,
@@ -7436,11 +9042,11 @@ static bool gl2_window_make(gl2_t *gl, const video_windows_frame_t *f,
 }
 
 /* The preset's targets made to hold its passes for each of @chains'
- * views at its rectangle in @rects, which a window larger than the main
- * one draws past */
+ * views but those in @direct at its rectangle in @rects, which a window
+ * larger than the main one draws past */
 static void gl2_windows_fit_chain(gl2_t *gl,
       const video_frame_info_t *video_info, void *const *chains,
-      const video_views_rect_t *rects)
+      const video_views_rect_t *rects, unsigned direct)
 {
    unsigned i;
    gl2_renderchain_data_t *chain = (gl2_renderchain_data_t*)
@@ -7450,12 +9056,23 @@ static void gl2_windows_fit_chain(gl2_t *gl,
    for (i = 0; i < video_info->views.num_views; i++)
    {
       const struct retro_video_view *v = &video_info->views.views[i];
-      if (!chains[i])
+      /* An own file's are fit as its view is drawn */
+      if (chains[i] != (void*)gl || (direct & (1u << i)))
          continue;
       gl2_renderchain_recompute_pass_sizes(gl, chain,
             VIDEO_SCALE_PACK(v->width, v->height), rects[i].dims);
       gl2_renderchain_grow_fbos(gl, chain);
    }
+}
+
+/* Whether a screen window shows a screen drawn without a shader, whose
+ * views it draws straight from the frame */
+static bool gl2_windows_unshaded(const video_frame_info_t *video_info)
+{
+   return video_info->windows
+      && (video_views_stack_members(&video_info->views,
+               video_info->windows->plan.separate_mask)
+         & video_info->views.unshaded) != 0;
 }
 
 /* Window @w drawn: its screens as the main window's views were this
@@ -7466,6 +9083,7 @@ static bool gl2_window_draw(gl2_t *gl,
 {
    void *chains[RETRO_VIDEO_VIEWS_MAX];
    video_views_rect_t rects[RETRO_VIDEO_VIEWS_MAX];
+   video_views_picks_t picks;
    bool blend                         = false;
    const video_windows_frame_t *f     = video_info->windows;
    const gfx_ctx_window_driver_t *ctx = gl->ctx_driver->windows;
@@ -7485,16 +9103,59 @@ static bool gl2_window_draw(gl2_t *gl,
       return false;
    if (screens)
    {
-      layout = video_driver_window_layout_lent(f, w, f->window_screens[w],
-            dims);
-      blend = layout->offscreen
-         && gl2_vv_target_ensure(gl, &win->canvas_target, &win->canvas,
-               layout->canvas_dims);
-      if (!layout->offscreen)
-         gl2_vv_target_drop(gl, &win->canvas_target, &win->canvas);
-      screens = gl2_vv_pick_chains(gl, &gl->views.chains,
-            &video_info->views, layout, stock, blend || !layout->offscreen,
-            blend ? layout->canvas_dims : dims, chains, rects);
+      bool can_compose;
+      if (     win->compose_failed
+            && (win->compose_failed_dims != dims
+               || win->compose_failed_stock != stock))
+      {
+         win->compose_failed       = false;
+         win->compose_failed_dims  = 0;
+         win->compose_failed_stock = false;
+         if (!gl->views.stack_target.made)
+            gl->views.stack_target.dims = 0;
+         if (!gl->views.member_target.made)
+            gl->views.member_target.dims = 0;
+      }
+      can_compose = gl2_views_blends_ready(gl) && !win->compose_failed
+         && video_info->views.stack.count != 0;
+      for (;;)
+      {
+         unsigned caps = can_compose ? f->core.stack.caps
+            : (f->core.stack.caps & ~VIDEO_VIEWS_CAP_BLENDS);
+         layout = video_driver_window_layout_lent_caps(f,
+               &video_info->views_settings, w, f->window_screens[w], dims,
+               caps);
+         blend = layout && layout->offscreen
+            && gl2_vv_target_ensure(gl, &win->canvas_target, &win->canvas,
+                  layout->canvas_dims);
+         if (layout && !layout->offscreen)
+            gl2_vv_target_drop(gl, &win->canvas_target, &win->canvas);
+         screens = layout && gl2_vv_pick_chains(gl, &gl->views.chains,
+               &video_info->views, layout, stock, blend || !layout->offscreen,
+               blend ? layout->canvas_dims : dims, chains, rects, &picks);
+         if (screens && can_compose)
+         {
+            bool win_stack = gl2_views_has_stack(layout);
+            bool win_unorm = win_stack && !blend
+               && gl->views.backbuffer_low_bpc;
+            if (!gl2_views_prepare_compose(gl, video_info, layout, chains,
+                     &picks, picks.stocked, blend || !layout->offscreen,
+                     blend ? layout->canvas_dims : dims, false,
+                     win_stack, win_unorm, blend && win->canvas.low_bpc))
+            {
+               /* Latch on this window only so main/other windows keep
+                * composing and this window won't retry each frame. */
+               win->compose_failed       = true;
+               win->compose_failed_dims  = dims;
+               win->compose_failed_stock = stock;
+               can_compose               = false;
+               continue;
+            }
+         }
+         break;
+      }
+      gl->windows.wanted[w]        = screens ? picks.wanted : 0;
+      gl->windows.images_wanted[w] = screens ? picks.images_wanted : 0;
    }
    if (!screens)
    {
@@ -7515,9 +9176,15 @@ static bool gl2_window_draw(gl2_t *gl,
    if (screens)
    {
       if (!stock)
-         gl2_windows_fit_chain(gl, video_info, chains, rects);
+         gl2_windows_fit_chain(gl, video_info, chains, rects, picks.stocked);
+      if (picks.stocked && !gl->windows.direct_seen)
+      {
+         gl->windows.direct_seen = true;
+         RARCH_LOG("[GL] Screen windows draw views straight from the "
+               "frame.\n");
+      }
       gl2_views_render(gl, video_info, layout, dims, &win->canvas, chains,
-            rects, blend, stock, new_frame, NULL, 0, false,
+            &picks, rects, blend, picks.stocked, new_frame, NULL, 0, false,
             gl->windows.frame_count);
    }
    else
@@ -7802,12 +9469,18 @@ static bool gl2_frame(void *data, const void *frame,
 #ifdef GL2_VIEWS
    void *view_chains[RETRO_VIDEO_VIEWS_MAX];
    video_views_rect_t view_rects[RETRO_VIDEO_VIEWS_MAX];
+   video_views_picks_t view_picks;
    bool views                          = false;
    bool views_blend                    = false;
-   bool views_direct                   = false;
+   unsigned views_direct               = 0;
+   bool views_fallback                 = false;
    /* A software frame put off until the views are known */
    const void *views_sw                = NULL;
+   unsigned views_placed               = 0;
+   unsigned views_images_placed        = 0;
+   unsigned views_images_wanted        = 0;
    bool views_ui                       = false;
+   bool views_compose_retry            = false;
 #endif
 #if (defined(HAVE_OPENXR) && defined(ANDROID) && defined(HAVE_OPENGLES3)) \
    || defined(HAVE_GL2_XR)
@@ -7885,6 +9558,32 @@ static bool gl2_frame(void *data, const void *frame,
    /* Before the frame draws into any framebuffer of its own */
    if (gl->flags & GL2_FLAG_HAVE_FBO)
       gfx_display_bloom_prepass(gl, video_info->frame_time);
+#endif
+#ifdef GL2_VIEWS
+   /* Before the frame binds what it draws into: a build binds its own */
+   if (     gl->views.compose_failed
+         && gl->views.compose_output_dims != video_info->dims)
+   {
+      gl2_views_compose_reset(gl);
+      gl2_views_publish(gl);
+   }
+   if (video_info->views.num_views && !gl->views.tried)
+   {
+      gl2_views_init(gl);
+      gl2_views_publish(gl);
+   }
+   if (video_info->views.stack.count && !gl2_views_blends_ready(gl))
+      video_driver_views_without_blends(video_info, video_info->dims);
+   views_placed        = gl2_views_placed(video_info);
+   views_images_placed = gl2_views_images_placed(video_info);
+   /* A build leaves its own bound: the frame's, as it expects */
+   if (gl2_vv_own_build(gl, &gl->views.own, &video_info->views,
+            gl->views.own_named,
+            video_info->views.num_views && gl2_views_allowed(gl)))
+      gl2_renderchain_bind_backbuffer();
+   /* Its image screens drawing stock: none, as no retire is refused */
+   gl2_vv_own_take(gl, &gl->views.own, &gl->views.chains,
+         &video_info->views, views_placed, views_images_placed);
 #endif
 
    gl->shader->use(gl, gl->shader_data, 1, true);
@@ -7999,6 +9698,10 @@ static bool gl2_frame(void *data, const void *frame,
       glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
       glBlendEquation(GL_FUNC_ADD);
       glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+
+      /* A core drawing in this context leaves its write state here */
+      if (!(gl->flags & GL2_FLAG_SHARED_CONTEXT_USE))
+         gl2_core_write_state_reset(gl);
    }
 
    gl->tex_info.tex           = gl->texture[gl->tex_index];
@@ -8040,11 +9743,27 @@ static bool gl2_frame(void *data, const void *frame,
 
 #ifdef GL2_VIEWS
    gl->views.written = 0;
+pick_views:
+   if (video_info->views.stack.count && !gl2_views_blends_ready(gl))
+   {
+      video_driver_views_without_blends(video_info, video_info->dims);
+      views_placed        = gl2_views_placed(video_info);
+      views_images_placed = gl2_views_images_placed(video_info);
+   }
+   views_compose_retry = false;
    views = gl2_views_setup(gl, video_info, frame, &views_blend,
-         &views_direct, view_chains, view_rects);
+         &views_direct, &views_fallback, view_chains, view_rects,
+         &view_picks, &views_compose_retry);
+   if (views_compose_retry)
+      goto pick_views;
    /* Views through the preset have theirs written straight in; drawn
-    * any other way the frame is written now. */
-   if (views_sw && (!views || views_direct))
+    * any other way, here or in a screen window, the frame is written
+    * now. */
+   if (     views_sw && (!views || views_direct
+#ifdef HAVE_VIDEO_WINDOWS
+         || gl2_windows_unshaded(video_info)
+#endif
+         ))
    {
       glBindTexture(GL_TEXTURE_2D, gl->texture[gl->tex_index]);
       gl2_renderchain_copy_frame(gl, chain, use_rgba,
@@ -8063,14 +9782,25 @@ static bool gl2_frame(void *data, const void *frame,
       gl->views.active = views;
       gl2_set_viewport(gl, VIDEO_SCALE_PACK(width, height), false, true);
    }
-   retro_atomic_store_release_int(&gl->views.fallback,
-         (video_info->views.num_views && !views) ? 1 : 0);
+   if (!video_views_chains_behind(&gl->views.chains, &video_info->views))
+      retro_atomic_store_release_int(&gl->views.fallback,
+            views_fallback ? 1 : 0);
    gl2_views_publish(gl);
+   views_images_wanted = (views ? view_picks.images_wanted : 0)
+      | gl2_views_windows_images_wanted(gl, video_info);
+   gl2_vv_own_settle_templates(gl, &gl->views.own, &gl->views.chains,
+         &video_info->views,
+         (views ? view_picks.wanted : 0)
+         | gl2_views_windows_wanted(gl, video_info), views_placed,
+         views_images_wanted, views_images_placed);
+   if (views)
+      gl2_vv_image_build(gl, &gl->views.own, &gl->views.chains,
+            &video_info->views, views_images_wanted, false);
    if (views)
       gl2_views_render(gl, video_info, &video_info->views_layout,
-            video_info->dims, &gl->views.canvas, view_chains, view_rects,
-            views_blend, views_direct, frame != NULL, views_sw, pitch,
-            use_rgba, (unsigned)frame_count);
+            video_info->dims, &gl->views.canvas, view_chains, &view_picks,
+            view_rects, views_blend, views_direct, frame != NULL, views_sw,
+            pitch, use_rgba, (unsigned)frame_count);
    else
 #endif
    {
@@ -8383,9 +10113,9 @@ static bool gl2_frame(void *data, const void *frame,
    gl_android_openxr_set_pacing(video_info->input_driver_nonblock_state
          ? 0 : video_info->headset_interval, video_info->headset_request_hz);
    gl_android_openxr_set_views(&video_info->views, dims, &xr_vp,
-         gl->rotation / 90, video_info->screen_layout,
-         video_info->stereo_swap_eyes, video_info->headset_screens,
-         video_info->headset_edit_seq, video_info->headset_editing);
+         gl->rotation / 90, &video_info->views_settings,
+         video_info->headset_screens, video_info->headset_edit_seq,
+         video_info->headset_editing);
    if (gl_android_openxr_active())
    {
       bool new_frame = (frame || movie_frame) && !video_info->frame_repeat;
@@ -8638,6 +10368,7 @@ static void gl2_free(void *data)
    /* Before the context, which sweeps what is left */
    gl2_windows_retire_all(gl);
 #endif
+   gl2_vv_own_clear(gl, &gl->views.own, &gl->views.chains);
    gl2_views_release(gl);
 #endif
 #ifdef HAVE_GL_PLANAR
@@ -8772,6 +10503,13 @@ static bool gl2_resolve_extensions(gl2_t *gl, const char *context_ident, const v
     */
    if (gl_check_capability(GL_CAPS_MIPMAP))
       gl->flags                 |=  GL2_FLAG_HAVE_MIPMAP;
+#if defined(_WIN32) && !defined(HAVE_OPENGLES) && !defined(HAVE_PSGL)
+   if (glTexStorage2D && gl2_tex_storage_allowed()
+         && gl_check_capability(GL_CAPS_TEX_STORAGE))
+      gl->flags                 |=  GL2_FLAG_ICON_STORAGE;
+   else
+      gl->flags                 &= ~GL2_FLAG_ICON_STORAGE;
+#endif
    if (gl_check_capability(GL_CAPS_ES2_COMPAT))
       gl->flags                 |=  GL2_FLAG_HAVE_ES2_COMPAT;
    else
@@ -8804,11 +10542,14 @@ static bool gl2_resolve_extensions(gl2_t *gl, const char *context_ident, const v
 #if defined(HAVE_OPENGLES) && !defined(HAVE_PSGL)
    if (!gl_check_capability(GL_CAPS_BGRA8888))
    {
+#ifndef __EMSCRIPTEN__
       gl2_renderchain_data_t *chain = (gl2_renderchain_data_t*)
          gl->renderchain_data;
+#endif
       video_driver_modify_disp_flags(VIDEO_FLAG_USE_RGBA, 0);
-      /* The frame textures swap R and B as they are sampled; a
-       * hardware core renders into them, so not for one */
+#ifndef __EMSCRIPTEN__
+      /* WebGL lacks texture swizzles. On GLES only software frames
+       * need red and blue exchanged when sampled. */
       if (     chain
             && gl_check_capability(GL_CAPS_GLES3_SUPPORTED)
             && !(gl->flags & GL2_FLAG_HW_RENDER_USE))
@@ -8818,6 +10559,7 @@ static bool gl2_resolve_extensions(gl2_t *gl, const char *context_ident, const v
                " extension; 32-bit frames are swizzled as sampled.\n");
       }
       else
+#endif
          RARCH_WARN("[GL] GLES implementation does not have BGRA8888 extension.\n"
                     "[GL] 32-bit path will require conversion.\n");
    }
@@ -9057,15 +10799,6 @@ static const gfx_ctx_driver_t *gl2_get_context(gl2_t *gl)
       RARCH_LOG("[GL] No shared context on \"%s\": the core shares this driver's.\n",
             gfx_ctx->ident);
    }
-
-   /* A kept context comes with the shared one it had, and the core is
-    * not reset: it goes on with the objects it made. That holds only
-    * if it renders in the same one of the two as before - framebuffer
-    * and vertex array objects are not shared between them, and a
-    * threaded video toggle moves the core from one to the other. */
-   if (gfx_ctx && hwr->context_type != RETRO_HW_CONTEXT_NONE)
-      video_driver_hw_context_shared_note(
-            (gl->flags & GL2_FLAG_SHARED_CONTEXT_USE) ? true : false);
 
    return gfx_ctx;
 }
@@ -9405,6 +11138,27 @@ static void *gl2_init(const video_info_t *video)
 
    hwr = video_driver_get_hw_context();
 
+   /* A context driver that makes its contexts with the window says
+    * only now that it could not share */
+   if (     (gl->flags & GL2_FLAG_SHARED_CONTEXT_USE)
+         && ctx_driver->get_flags
+         && BIT32_GET(ctx_driver->get_flags(gl->ctx_data),
+            GFX_CTX_FLAGS_NO_SHARED_CONTEXT))
+   {
+      gl->flags &= ~GL2_FLAG_SHARED_CONTEXT_USE;
+      RARCH_LOG("[GL] No shared context on \"%s\": the core shares this driver's.\n",
+            ctx_driver->ident);
+   }
+
+   /* A kept context comes with the shared one it had, and the core is
+    * not reset: it goes on with the objects it made. That holds only
+    * if it renders in the same one of the two as before - framebuffer
+    * and vertex array objects are not shared between them, and a
+    * threaded video toggle moves the core from one to the other. */
+   if (hwr->context_type != RETRO_HW_CONTEXT_NONE)
+      video_driver_hw_context_shared_note(
+            (gl->flags & GL2_FLAG_SHARED_CONTEXT_USE) ? true : false);
+
    if (hwr->context_type == RETRO_HW_CONTEXT_OPENGL_CORE)
    {
       gl_query_core_context_set(true);
@@ -9716,8 +11470,12 @@ static void *gl2_init(const video_info_t *video)
       gl->desktop_xr->window_interval = interval;
 #endif
 #ifdef GL2_VIEWS
-   /* get_flags reads it before the first frame too */
+   if (gl2_views_allowed(gl) && !gl->views.tried)
+      gl2_views_init(gl);
+   /* get_flags reads them before the first frame too */
    gl2_views_publish(gl);
+   retro_atomic_store_release_int(&gl->views.fallback,
+         gl2_views_whole(gl, !gl->views.preset) ? 1 : 0);
 #ifdef HAVE_VIDEO_WINDOWS
    gl2_windows_take(gl);
 #endif
@@ -9853,6 +11611,34 @@ static void gl2_init_hw_render_cb(void *data)
          VIDEO_SCALE_W(gl->tex_dims), VIDEO_SCALE_H(gl->tex_dims));
 }
 
+#if defined(GL2_VIEWS) && (defined(HAVE_GLSL) || defined(HAVE_CG))
+static void gl2_views_shader_changed(gl2_t *gl)
+{
+   unsigned i;
+   unsigned own = 0;
+   /* Screens' own GLSL presets run only through the GLSL backend */
+   if (gl->shader != &gl_glsl_backend)
+      gl2_vv_own_clear(gl, &gl->views.own, &gl->views.chains);
+   /* The earlier frames and feedback of the views and pictures the last
+    * preset drew, not of screens' own; Same as Game pictures' chains
+    * are made again from the new one */
+   for (i = 0; i < RETRO_VIDEO_VIEWS_MAX; i++)
+      if (gl->views.chains.own[i])
+         own |= 1u << i;
+   for (i = 0; i < RETRO_VIDEO_SCREENS_MAX; i++)
+   {
+      if (gl->views.chains.image_gen[i])
+         own |= 1u << (RETRO_VIDEO_VIEWS_MAX + i);
+      else
+         gl->views.chains.image[i] = NULL;
+   }
+   gl->views.own.image_failed = 0;
+   gl2_views_free_copies(gl, ~own);
+   gl2_views_compose_reset(gl);
+   gl2_views_publish(gl);
+}
+#endif
+
 static bool gl2_set_shader(void *data,
       enum rarch_shader_type type, const char *path)
 {
@@ -9888,6 +11674,7 @@ static bool gl2_set_shader(void *data,
 #endif
    gl->shader->deinit(gl->shader_data);
    gl->shader_data = NULL;
+   gl->views.main_shader_data = NULL;
 
    if (type != fallback)
    {
@@ -9920,6 +11707,13 @@ static bool gl2_set_shader(void *data,
       gl->shader       = init_data.shader;
       gl->shader_data  = init_data.shader_data;
       gl->views.preset = false;
+      gl->views.main_shader_data = init_data.shader_data;
+#ifdef GL2_VIEWS
+      gl2_views_shader_changed(gl);
+      if (!gl->views.chains.count)
+         retro_atomic_store_release_int(&gl->views.fallback,
+               gl2_views_whole(gl, !gl->views.preset) ? 1 : 0);
+#endif
 
       RARCH_WARN("[GL] Failed to set multipass shader. Falling back to stock.\n");
 
@@ -9929,9 +11723,9 @@ static bool gl2_set_shader(void *data,
    gl->shader       = init_data.shader;
    gl->shader_data  = init_data.shader_data;
    gl->views.preset = path && *path;
+   gl->views.main_shader_data = init_data.shader_data;
 #ifdef GL2_VIEWS
-   /* The views' earlier frames and feedback were the last preset's */
-   gl2_views_free_copies(gl);
+   gl2_views_shader_changed(gl);
 #endif
 
    gl2_update_tex_filter_frame(gl, video_smooth);
@@ -9977,6 +11771,12 @@ static bool gl2_set_shader(void *data,
    gl2_fbo_settings_latch(gl);
    gl2_renderchain_init(gl,
          (gl2_renderchain_data_t*)gl->renderchain_data);
+#ifdef GL2_VIEWS
+   /* With a map set, its next frame answers */
+   if (!gl->views.chains.count)
+      retro_atomic_store_release_int(&gl->views.fallback,
+            gl2_views_whole(gl, !gl->views.preset) ? 1 : 0);
+#endif
 
    /* Apparently need to set viewport for passes when we aren't using FBOs. */
    gl2_set_shader_viewports(gl, video_scale_integer);
@@ -10261,7 +12061,70 @@ static void gl2_load_texture_fp16(GLuint id,
 }
 #endif
 
-static void video_texture_load_gl2(
+#if defined(_WIN32) && !defined(HAVE_OPENGLES) && !defined(HAVE_PSGL)
+/* A 256px menu icon has eight smaller levels. On desktop Windows GL
+ * generating each chain on the driver can stall the next icon upload.
+ * The first reduced level needs size/2 * size/2 * 4 bytes, and
+ * subsequent levels reuse that same buffer. */
+static bool gl2_upload_icon_mips(gl2_t *gl, GLuint id, const void *pixels, unsigned size,
+      enum texture_filter_type filter, bool storage)
+{
+   unsigned level = 0;
+   GLenum format = (video_driver_get_disp_flags() & VIDEO_FLAG_USE_RGBA)
+         ? GL_RGBA : RARCH_GL_TEXTURE_TYPE32;
+   GLint internal = format == GL_RGBA ? GL_RGBA : RARCH_GL_INTERNAL_FORMAT32;
+   bool linear = filter == TEXTURE_FILTER_MIPMAP_LINEAR;
+   const uint8_t *src = (const uint8_t*)pixels;
+#ifdef GL2_MIP_AVX2
+   bool avx2 = !(size & 15) && (cpu_features_get() & RETRO_SIMD_AVX2);
+#endif
+   /* Frame conversion and icon uploads run serially on the GL thread.
+    * Both consume the conversion buffer before returning. */
+   uint8_t *scratch = (uint8_t*)gl->conv_buffer;
+   if (!scratch || VIDEO_SCALE_AREA(gl->tex_dims) < size * size / 4)
+      scratch = (uint8_t*)malloc(size * size);
+   if (!scratch)
+      return false;
+
+   GL2_BIND_TEXTURE(id, GL_CLAMP_TO_EDGE, linear ? GL_LINEAR : GL_NEAREST,
+         linear ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST);
+   glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+   /* This texture is new and its dimensions are fixed. Allocate the
+    * full chain once so each upload only fills an existing level. */
+   if (storage)
+   {
+      unsigned n, levels = 1;
+      for (n = size; n > 1; n >>= 1)
+         levels++;
+      glTexStorage2D(GL_TEXTURE_2D, levels, GL_RGBA8, size, size);
+   }
+   for (;;)
+   {
+      if (storage)
+         glTexSubImage2D(GL_TEXTURE_2D, level, 0, 0, size, size,
+               format, RARCH_GL_FORMAT32, src);
+      else
+         glTexImage2D(GL_TEXTURE_2D, level, internal, size, size, 0,
+               format, RARCH_GL_FORMAT32, src);
+      level++;
+      if (size == 1)
+         break;
+#ifdef GL2_MIP_AVX2
+      if (avx2 && !(size & 15))
+         gl2_icon_mip_avx2(scratch, src, size);
+      else
+#endif
+         gl2_icon_mip_downsample(scratch, src, size);
+      size >>= 1;
+      src = scratch;
+   }
+   if (scratch != gl->conv_buffer)
+      free(scratch);
+   return true;
+}
+#endif
+
+static void video_texture_load_gl2(gl2_t *gl,
       const struct texture_image *ti,
       enum texture_filter_type filter_type,
       uintptr_t *idptr)
@@ -10293,6 +12156,17 @@ static void video_texture_load_gl2(
       pixels          = ti->pixels;
    }
 
+#if defined(_WIN32) && !defined(HAVE_OPENGLES) && !defined(HAVE_PSGL)
+   if (gl && pixels && !ti->pix10 && width == height
+         && width >= 2 && width <= 256
+         && !(width & 1)
+         && (filter_type == TEXTURE_FILTER_MIPMAP_LINEAR
+            || filter_type == TEXTURE_FILTER_MIPMAP_NEAREST)
+         && (gl->flags & GL2_FLAG_HAVE_MIPMAP)
+         && gl2_upload_icon_mips(gl, id, pixels, width, filter_type,
+               (gl->flags & GL2_FLAG_ICON_STORAGE) != 0))
+      return;
+#endif
    gl_load_texture_data(id,
          RARCH_WRAP_EDGE, filter_type,
          4 /* TODO/FIXME - dehardcode */,
@@ -10351,7 +12225,7 @@ static void gl2_texture_load(gl2_t *gl, const struct texture_image *ti,
 #endif
    }
    else
-      video_texture_load_gl2(ti, filter_type, id);
+      video_texture_load_gl2(gl, ti, filter_type, id);
    if (*id)
    {
 #if defined(HAVE_OPENGLES) && !defined(HAVE_PSGL)
@@ -11506,7 +13380,13 @@ video_driver_t video_gl2 = {
    gl2_set_vr_content_info,
 #endif
    gl2_read_viewport_bgrx,
-   true /* max_geometry_in_place */
+   true, /* max_geometry_in_place */
+   true, /* views_images */
+#ifdef GL2_VIEWS
+   1u << RARCH_SHADER_GLSL /* screen_presets */
+#else
+   0    /* screen_presets */
+#endif
 };
 
 #ifdef HAVE_GL_MENU_BLOOM

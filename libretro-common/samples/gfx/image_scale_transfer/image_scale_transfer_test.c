@@ -325,6 +325,73 @@ done:
    live = 0;
 }
 
+static void row_storage(unsigned factor, unsigned cap)
+{
+   size_t before = live;
+   unsigned start = calls;
+   image_box_rows_t *b = image_box_rows_new(40 * factor, 32 * factor, cap);
+   size_t bytes = factor <= 16 ? sizeof(uint64_t) : 4 * sizeof(uint32_t);
+   assert(b && b->f == factor && b->bw == 40);
+   assert(b->mode == (cap == 40 ? BOX_ROWS_EXACT : BOX_ROWS_UNDECIDED));
+   assert(calls == start + 2);
+   assert(live - before == 40 * bytes + (size_t)b->dw * b->dh * sizeof(uint32_t));
+   image_box_rows_free(b);
+   assert(live == before);
+}
+
+static void row_alignment(void)
+{
+   uint32_t src[41], *ref = NULL;
+   unsigned pass, y, x, rw = 0, rh = 0;
+   size_t before = live;
+   for (pass = 0; pass < 4; pass++)
+   {
+      uint32_t *out = NULL;
+      unsigned ow = 0, oh = 0;
+      image_box_rows_t *b = image_box_rows_new(40, 32, 33);
+      assert(b && b->f == 1 && !b->work);
+      for (y = 0; y < 32; y++)
+      {
+         unsigned row = pass == 1 ? 31 - y : pass == 2 ? (y ^ 1) : y;
+         uint8_t *px = (uint8_t*)src + (pass ? y % 4 : 0);
+         for (x = 0; x < 160; x++)
+            px[x] = (uint8_t)(row * 17 + x);
+         if (pass == 3)
+            budget = (int)calls;
+         image_box_rows_put(b, row, px);
+         budget = -1;
+      }
+      if (pass == 3)
+      {
+         assert(b->failed && !image_box_rows_finish(b, &out, &ow, &oh));
+         assert(!out);
+      }
+      else
+      {
+         assert(image_box_rows_finish(b, &out, &ow, &oh));
+         if (!pass)
+         {
+#ifndef MSB_FIRST
+            assert(!b->work);
+#endif
+            ref = out;
+            rw = ow;
+            rh = oh;
+         }
+         else
+         {
+            assert(ow == rw && oh == rh);
+            assert(!memcmp(ref, out, (size_t)ow * oh * sizeof(*out)));
+            assert((pass == 1) == (b->work != NULL));
+            image_free(out);
+         }
+      }
+      image_box_rows_free(b);
+   }
+   image_free(ref);
+   assert(live == before);
+}
+
 static void rows(void)
 {
    static const unsigned sizes[][2] = {
@@ -376,6 +443,10 @@ int main(int argc, char **argv)
    large_box(4096, 1, 0xc0000000u | (1000u << 20) | (511u << 10) | 777u);
    large_box(4096, 0, 0xffffffffu);
    large_box(8192, 0, 0xf1e2d3c4u);
+   row_alignment();
+   row_storage(2, 40);
+   row_storage(16, 33);
+   row_storage(32, 33);
    rows();
    puts("PASS: 8/10-bit box and upscale pixels, ownership, bounds, failure/retry, large-factor sums, row-fed downscale");
    return 0;

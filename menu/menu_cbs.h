@@ -163,6 +163,7 @@ enum
    ACTION_OK_DL_VIDEO_HEADSET_SETTINGS_LIST,
    ACTION_OK_DL_VIDEO_SCREEN_SETTINGS_LIST,
    ACTION_OK_DL_VIDEO_HDR_DISPLAY_SETTINGS_LIST,
+   ACTION_OK_DL_VIDEO_SCREEN_SHADER_LIST,
    ACTION_OK_DL_VIDEO_DLSS_NR_SETTINGS_LIST,
    ACTION_OK_DL_CRT_SWITCHRES_SETTINGS_LIST,
    ACTION_OK_DL_AUDIO_SETTINGS_LIST,
@@ -210,6 +211,8 @@ enum
    ACTION_OK_DL_DISK_IMAGE_APPEND_LIST,
    ACTION_OK_DL_SUBSYSTEM_ADD_LIST,
    ACTION_OK_DL_SUBSYSTEM_LOAD,
+   ACTION_OK_DL_SESSION_CORE_LIST,
+   ACTION_OK_DL_SESSION_ADD_ROM,
    ACTION_OK_DL_PLAYLIST_COLLECTION,
    ACTION_OK_DL_CONTENT_COLLECTION_LIST,
    ACTION_OK_DL_CHEAT_FILE,
@@ -279,6 +282,7 @@ enum
    ACTION_OK_DL_WIFI_NETWORKS_LIST,
    ACTION_OK_DL_NETWORK_SETTINGS_LIST,
    ACTION_OK_DL_SUBSYSTEM_SETTINGS_LIST,
+   ACTION_OK_DL_SESSION_SETUP,
    ACTION_OK_DL_NETWORK_HOSTING_SETTINGS_LIST,
    ACTION_OK_DL_NETPLAY_KICK_LIST,
    ACTION_OK_DL_NETPLAY_BAN_LIST,
@@ -360,21 +364,40 @@ bool menu_shader_preset_save_as(const char *name);
 
 /* End of function callbacks */
 
+/* Parent menu distinctions shared by both directional binders. */
+enum menu_cbs_parent
+{
+   MENU_CBS_PARENT_OTHER,
+   MENU_CBS_PARENT_CORE,
+   MENU_CBS_PARENT_MAIN,
+   MENU_CBS_PARENT_TAB,
+   MENU_CBS_PARENT_PLAYLISTS
+};
+
+enum menu_cbs_navigation
+{
+   MENU_CBS_NAV_DEFAULT,
+   MENU_CBS_NAV_MAIN,
+   MENU_CBS_NAV_GROUP,
+   MENU_CBS_NAV_SCROLL
+};
+
 int menu_cbs_init_bind_left(menu_file_list_cbs_t *cbs,
-      const char *path,
-      const char *label, size_t lbl_len,
-      unsigned type, size_t idx,
-      const char *menu_label, size_t menu_lbl_len);
+      unsigned type, enum menu_cbs_parent parent, enum menu_cbs_navigation nav);
 
 int menu_cbs_init_bind_right(menu_file_list_cbs_t *cbs,
-      const char *path,
-      const char *label, size_t lbl_len,
-      unsigned type, size_t idx,
-      const char *menu_label, size_t menu_lbl_len);
+      unsigned type, enum menu_cbs_parent parent, enum menu_cbs_navigation nav);
 
 int menu_cbs_init_bind_get_string_representation(menu_file_list_cbs_t *cbs,
-      const char *path, const char *label, size_t lbl_len,
+      const char *path, const char *label,
       unsigned type, size_t idx);
+
+bool menu_cbs_plain_playlist_value(const menu_file_list_cbs_t *cbs,
+      unsigned *width, char *value, size_t len);
+
+/* Borrow an unformatted browser filename with no separate description.
+ * NULL means the caller must resolve the title and sublabel normally. */
+const char *menu_cbs_get_file_caption(const struct item_file *item);
 
 int menu_cbs_init_bind_label(menu_file_list_cbs_t *cbs,
       const char *path, const char *label, unsigned type, size_t idx);
@@ -389,7 +412,7 @@ size_t menu_cbs_sublabel_for_enum(enum msg_hash_enums enum_idx,
       unsigned type, size_t size, char *s, size_t len);
 
 int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
-      const char *path, const char *label, size_t lbl_len,
+      const char *path, const char *label,
       unsigned type, size_t idx);
 
 int menu_cbs_init_bind_info(menu_file_list_cbs_t *cbs,
@@ -401,18 +424,19 @@ int menu_cbs_init_bind_start(menu_file_list_cbs_t *cbs,
 int menu_cbs_init_bind_drag(menu_file_list_cbs_t *cbs,
       const char *path, const char *label, unsigned type, size_t idx);
 
+void menu_apply_wallpaper_path(const char *path);
 int menu_cbs_init_bind_drop(menu_file_list_cbs_t *cbs,
       const char *path, const char *label, unsigned type, size_t idx);
 
 int menu_cbs_init_bind_cancel(menu_file_list_cbs_t *cbs,
       const char *path,
-      const char *label, size_t lbl_len,
+      const char *label,
       unsigned type, size_t idx,
       const char *menu_label, size_t menu_lbl_len);
 
 int menu_cbs_init_bind_ok(menu_file_list_cbs_t *cbs,
       const char *path,
-      const char *label, size_t lbl_len,
+      const char *label,
       unsigned type, size_t idx,
       const char *menu_label, size_t menu_lbl_len);
 
@@ -438,6 +462,11 @@ int action_scan_file(const char *path,
 
 /* Loads menu->scratch2_buf (directory) + menu->scratch_buf (file),
  * detecting the core. */
+int menu_load_content_file(const char *file, const char *path,
+      const char *label, unsigned type, size_t idx, size_t entry_idx, bool file_reference);
+int menu_load_content_path(const char *path, unsigned core_type);
+int menu_load_core_path(const char *path);
+
 int action_ok_load_archive_detect_core(const char *path,
       const char *label, unsigned type, size_t idx, size_t entry_idx);
 

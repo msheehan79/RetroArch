@@ -107,13 +107,7 @@ int alsa_init_pcm(snd_pcm_t **pcm,
       goto error;
    }
 
-   if ((errnum = snd_pcm_hw_params_malloc(&params)) < 0)
-   {
-      RARCH_ERR("[ALSA] Failed to allocate hardware parameters: %s.\n",
-            snd_strerror(errnum));
-
-      goto error;
-   }
+   snd_pcm_hw_params_alloca(&params);
 
    if ((errnum = snd_pcm_hw_params_any(*pcm, params)) < 0)
    {
@@ -390,13 +384,7 @@ int alsa_init_pcm(snd_pcm_t **pcm,
    if (stream_info->mmap)
       RARCH_LOG("[ALSA] Opened for mmap: the threaded pipeline writes into the device's buffer.\n");
 
-   if ((errnum = snd_pcm_sw_params_malloc(&sw_params)) < 0)
-   {
-      RARCH_ERR("[ALSA] Failed to allocate software parameters: %s.\n",
-            snd_strerror(errnum));
-
-      goto error;
-   }
+   snd_pcm_sw_params_alloca(&sw_params);
 
    if ((errnum = snd_pcm_sw_params_current(*pcm, sw_params)) < 0)
    {
@@ -431,8 +419,6 @@ int alsa_init_pcm(snd_pcm_t **pcm,
       goto error;
    }
 
-   snd_pcm_hw_params_free(params);
-   snd_pcm_sw_params_free(sw_params);
 
    RARCH_LOG("[ALSA] Initialized %s device \"%s\".\n",
          snd_pcm_stream_name(stream),
@@ -441,12 +427,6 @@ int alsa_init_pcm(snd_pcm_t **pcm,
    return 0;
 
 error:
-   if (params)
-      snd_pcm_hw_params_free(params);
-
-   if (sw_params)
-      snd_pcm_sw_params_free(sw_params);
-
    if (*pcm)
    {
       alsa_free_pcm(*pcm);
@@ -496,6 +476,11 @@ bool alsa_start_pcm(snd_pcm_t *pcm)
             goto error;
 
          break;
+      case SND_PCM_STATE_SETUP:
+         /* A capture device that refused pause was stopped with drop. */
+         if ((errnum = snd_pcm_prepare(pcm)) < 0)
+            goto error;
+         /* fall through */
       case SND_PCM_STATE_PREPARED:
          /* If we're starting this stream for the first time... */
          if ((errnum = snd_pcm_start(pcm)) < 0) /* ..but we failed... */
@@ -544,6 +529,8 @@ bool alsa_stop_pcm(snd_pcm_t *pcm)
    pcm_state = snd_pcm_state(pcm);
    switch (pcm_state)
    {
+      case SND_PCM_STATE_SETUP:
+         return true;
       case SND_PCM_STATE_PAUSED:
          RARCH_DBG("[ALSA] %s stream \"%s\" is already paused, no action needed.\n",
             snd_pcm_stream_name(snd_pcm_stream(pcm)),
@@ -555,8 +542,8 @@ bool alsa_stop_pcm(snd_pcm_t *pcm)
             snd_pcm_name(pcm));
          return true;
       case SND_PCM_STATE_RUNNING:
-         /* If we're pausing an active stream... */
-         if ((errnum = snd_pcm_pause(pcm, true)) < 0) /* ...but we failed... */
+         /* Stop recording even when the device cannot preserve its queue. */
+         if (snd_pcm_pause(pcm, true) < 0 && (errnum = snd_pcm_drop(pcm)) < 0)
             goto error;
 
          break;
@@ -587,6 +574,35 @@ error:
    return false;
 }
 
+#ifdef HAVE_RAC3
+/* Only digital aliases accept the IEC958 channel status arguments.
+ * The selector may supply a card and device, never another PCM chain. */
+bool alsa_ac3_device(const char *device, unsigned rate, char *out, size_t cap)
+{
+   const char *args;
+   size_t base;
+   int n;
+   if (!device || !*device)
+      device = "iec958";
+   base = strcspn(device, ":");
+   if (!((base == 6 && !strncmp(device, "iec958", 6))
+         || (base == 5 && !strncmp(device, "spdif", 5))
+         || (base == 4 && !strncmp(device, "hdmi", 4))))
+      return false;
+   args = device + base;
+   if (*args && (strspn(args + 1,
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-,=")
+            != strlen(args + 1) || strstr(args, "AES")))
+      return false;
+   n = snprintf(out, cap, "%s%sAES0=0x06,AES3=0x%02x", device,
+         *args ? (args[1] ? "," : "") : ":",
+         (unsigned)(rate == 44100 ? IEC958_AES3_CON_FS_44100 :
+                    rate == 32000 ? IEC958_AES3_CON_FS_32000 : IEC958_AES3_CON_FS_48000));
+   return n >= 0 && (size_t)n < cap;
+}
+
+#endif
+
 struct string_list *alsa_device_list_type_new(const char* type)
 {
    void **hints, **n;
@@ -608,22 +624,31 @@ struct string_list *alsa_device_list_type_new(const char* type)
 
    while (*n)
    {
-      char *name = snd_device_name_get_hint(*n, "NAME");
-      char *io   = snd_device_name_get_hint(*n, "IOID");
-      char *desc = snd_device_name_get_hint(*n, "DESC");
+      char *io = snd_device_name_get_hint(*n, "IOID");
 
-      /* description of device IOID - input / output identification
-       * ("Input" or "Output"), NULL means both) */
-
-      if (!io || (string_is_equal(io, type)))
-         string_list_append(s, name, attr);
-
-      if (name)
-         free(name);
-      if (io)
-         free(io);
-      if (desc)
-         free(desc);
+      /* A missing direction means the PCM supports both. */
+      if (!io || string_is_equal(io, type))
+      {
+         char *name = snd_device_name_get_hint(*n, "NAME");
+         if (name)
+         {
+            string_list_append(s, name, attr);
+#ifdef HAVE_RAC3
+            if (*name && string_is_equal(type, "Output"))
+            {
+               char device[256];
+               if (alsa_ac3_device(name, 48000, device, sizeof(device)))
+               {
+                  /* The validated carrier name includes longer AES arguments. */
+                  snprintf(device, sizeof(device), "ac3:%s", name);
+                  string_list_append(s, device, attr);
+               }
+            }
+#endif
+            free(name);
+         }
+      }
+      free(io);
 
       n++;
    }

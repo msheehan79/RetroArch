@@ -54,6 +54,9 @@ void rtga_set_avail(rtga_t *rtga, size_t avail);
 
 /** True when the last rtga_process_image() stopped at the frontier
  * set by rtga_set_avail() rather than finishing. */
+/* Discard bytes before the result except the borrowed palette [lo, hi). */
+size_t rtga_consumed(const rtga_t *tga, size_t *lo, size_t *hi);
+
 bool rtga_need_more(rtga_t *rtga);
 
 int rtga_process_image(rtga_t *rtga, void **buf,
@@ -76,7 +79,9 @@ bool rtga_set_buf_ptr(rtga_t *rtga, void *data);
  *         (NULL: not told)
  *
  * Each row is asked for once and told done once, in the file's order:
- * bottom to top for a TGA stored bottom-up.  y counts from the top.
+ * bottom to top for a TGA stored bottom-up, by passes for legacy
+ * interleaved images. y counts from the top.
+ * Pixels within each output row always run from left to right.
  * Pixels are BGRA, or RGBA with @rgba, in byte order.  A file that
  * ends early is finished as rtga_process_image() finishes it. */
 struct rtga_rows

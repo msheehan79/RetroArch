@@ -31,6 +31,7 @@ SRCS="ui/companion/companion_core.c \
       gfx/gfx_thumbnail_match.c \
       ui/companion/companion_thumbs.c \
       ui/companion/companion_dock.c \
+      ui/companion/companion_controls.c \
       gfx/gfx_anim_preview.c \
       $LC/memory/mem_stats.c \
       $LC/formats/tga/rtga.c \
@@ -48,6 +49,7 @@ SRCS="ui/companion/companion_core.c \
       $LC/formats/video_player.c \
       $LC/formats/data_transfer.c $LC/streams/data_transfer_file.c \
       $LC/formats/png/rpng.c \
+      $LC/formats/image/image_cms.c \
       $LC/formats/png/rpng_apng.c \
       $LC/formats/png/rpng_encode.c \
       $LC/file/rpng_file.c \

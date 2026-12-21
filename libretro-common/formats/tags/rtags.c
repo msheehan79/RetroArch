@@ -29,6 +29,14 @@
  * character by character into the caller's buffer, which is where the
  * value is cut when it does not fit. Nothing is copied but the value. */
 
+/*
+ * What it implements: title, artist, album, genre, track, disc and date
+ * extraction from ID3, APE, Vorbis, MP4, ASF and WAVE tags.
+ *
+ * What it does not implement: tag writing, arbitrary metadata
+ * enumeration or embedded artwork extraction.
+ */
+
 #include <string.h>
 
 #include <formats/rtags.h>
@@ -476,7 +484,8 @@ static void get_text(rtags_src *s, size_t *left, int enc, rtags_out *o)
 }
 
 /* A number at the start of @t, as sscanf's "%d" takes one: blanks,
- * a sign, digits. Returns 1 for one, with @v (0 past 0x7fffffff) */
+ * a sign, digits. A magnitude above 0x7fffffff is not a genre number;
+ * return 0 so that the original tag text is kept on every long width. */
 static int lead_int(const char *t, long *v)
 {
    int neg = 0, any = 0;
@@ -487,8 +496,9 @@ static int lead_int(const char *t, long *v)
    *v = 0;
    while (*t >= '0' && *t <= '9')
    {
-      if (*v < 0x10000000L)
-         *v = *v * 10 + (*t - '0');
+      if (*v > (0x7fffffffL - (*t - '0')) / 10)
+         return 0;
+      *v = *v * 10 + (*t - '0');
       any = 1;
       t++;
    }
@@ -775,6 +785,88 @@ static size_t id3v1_get(const uint8_t *data, size_t len, int field, rtags_out *o
    }
    out_trim(o);
    return o->n;
+}
+
+/* ---------------------------------------------------------------- */
+/* APE                                                              */
+/* ---------------------------------------------------------------- */
+
+/* the date as APE has it, "Year", or as some taggers write it */
+static const char *const ape_keys[RTAGS_FIELDS][2] = {
+   { "TITLE", NULL }, { "ARTIST", NULL }, { "ALBUM", NULL },
+   { "GENRE", NULL }, { "TRACK", NULL }, { "DISC", NULL },
+   { "YEAR", "DATE" }
+};
+
+static int ape_key_is(const uint8_t *k, size_t n, const char *want)
+{
+   size_t i;
+   if (!want)
+      return 0;
+   for (i = 0; i < n; i++)
+   {
+      int c = k[i] >= 'a' && k[i] <= 'z' ? k[i] - 32 : k[i];
+      if (!want[i] || want[i] != c)
+         return 0;
+   }
+   return !want[n];
+}
+
+/* An APE tag's (v1, v2) text item for @field: the tag ends the file, or
+ * sits before its Lyrics3 v2 and ID3v1 tags. Of a list, the first. */
+static size_t ape_get(const uint8_t *d, size_t len, int field, rtags_out *o)
+{
+   size_t   end = len, at, stop, i;
+   uint32_t size, count;
+
+   if (end >= 128 && !memcmp(d + end - 128, "TAG", 3))
+      end -= 128;
+   if (end >= 15 && !memcmp(d + end - 9, "LYRICS200", 9))
+   {
+      size_t t = 0;
+      for (i = 0; i < 6; i++)
+      {
+         uint8_t c = d[end - 15 + i];
+         if (c < '0' || c > '9')
+            return 0;
+         t = t * 10 + (size_t)(c - '0');
+      }
+      if (t + 15 > end)
+         return 0;
+      end -= t + 15;
+   }
+   if (end < 32 || memcmp(d + end - 32, "APETAGEX", 8))
+      return 0;
+   size  = rd_le32(d + end - 32 + 12);
+   count = rd_le32(d + end - 32 + 16);
+   if (size < 32 || size > end)
+      return 0;
+   stop = end - 32;
+   at   = end - size;
+   for (i = 0; i < count && stop - at > 8; i++)
+   {
+      uint32_t vlen  = rd_le32(d + at);
+      uint32_t flags = rd_le32(d + at + 4);
+      size_t   key   = at + 8, k = key;
+      while (k < stop && d[k])
+         k++;
+      if (k >= stop || vlen > stop - k - 1)
+         return 0;
+      /* text items only: not binary, not a link */
+      if (!(flags & 6) && (ape_key_is(d + key, k - key, ape_keys[field][0])
+               || ape_key_is(d + key, k - key, ape_keys[field][1])))
+      {
+         rtags_src s;
+         size_t    left = vlen;
+         out_clear(o);
+         src_span(&s, d + k + 1, vlen, 0);
+         get_text(&s, &left, TXT_UTF8, o);
+         if (o->n)
+            return o->n;
+      }
+      at = k + 1 + vlen;
+   }
+   return 0;
 }
 
 /* ---------------------------------------------------------------- */
@@ -1313,6 +1405,9 @@ size_t rtags_get(const uint8_t *data, size_t len, enum rtags_field field,
          return o.n;
 
    if (cont == CONT_RAW && id3v1_get(data, len, field, &o))
+      return o.n;
+
+   if (cont == CONT_RAW && ape_get(data, len, field, &o))
       return o.n;
 
    out_clear(&o);

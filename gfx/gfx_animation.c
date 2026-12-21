@@ -533,6 +533,8 @@ static void gfx_animation_ticker_smooth_loop_fw(uint64_t idx,
        * is known a priori, so we can just subtract the string width
        * + offset here, and perform an 'if (remaining_width > glyph_width)'
        * for strings 2 and 3 */
+      if (*x_offset >= remaining_width)
+         return;
       remaining_width -= (*x_offset + (*num_chars_to_copy1 * glyph_width));
    }
 
@@ -584,75 +586,42 @@ static void ticker_smooth_scan_characters(
       unsigned *x_offset, unsigned *str_width,
       unsigned *display_width)
 {
+   unsigned first = 0;
+   unsigned offset = 0;
+   unsigned width = 0;
    unsigned i;
-   unsigned text_width     = 0;
-   unsigned scroll_pos     = scroll_offset;
-   bool deferred_str_width = true;
 
-   /* Initialise output variables to 'sane' values */
-   *char_offset       = 0;
-   *num_chars_to_copy = 0;
-   *x_offset          = 0;
-   if (str_width)
-      *str_width      = 0;
-   if (display_width)
-      *display_width  = 0;
-
-   /* Determine index of first character to copy */
-   if (scroll_pos > 0)
-   {
+   /* Skip the partially visible glyph at the left edge. */
+   if (scroll_offset)
       for (i = 0; i < num_chars; i++)
       {
-         if (scroll_pos > char_widths[i])
-            scroll_pos -= char_widths[i];
-         else
+         if (scroll_offset <= char_widths[i])
          {
-            /* Note: It's okay for char_offset to go out
-             * of range here (num_chars_to_copy will be zero
-             * in this case) */
-            *char_offset = i + 1;
-            *x_offset    = char_widths[i] - scroll_pos;
+            first  = i + 1;
+            offset = char_widths[i] - scroll_offset;
             break;
          }
+         scroll_offset -= char_widths[i];
       }
-   }
 
-   /* Determine number of characters to copy */
-   for (i = *char_offset; i < num_chars; i++)
+   /* Keep the scan local. A clipped glyph reserves the remaining
+    * field for layout, but contributes nothing to the drawn width. */
+   for (i = first; i < num_chars; i++)
    {
-      text_width += char_widths[i];
-
-      if (*x_offset + text_width <= field_width)
-         (*num_chars_to_copy)++;
-      else
-      {
-         /* Get actual width of resultant string
-          * (excluding x offset + end padding)
-          * Note that this is only set if we exceed the
-          * field width - if all characters up to the end
-          * of the string are copied... */
-         if (str_width)
-         {
-            deferred_str_width = false;
-            *str_width         = text_width - char_widths[i];
-         }
+      unsigned next = width + char_widths[i];
+      if (offset + next > field_width)
          break;
-      }
+      width = next;
    }
 
-   /* ...then we have to update str_width here instead */
+   *char_offset       = first;
+   *num_chars_to_copy = i - first;
+   *x_offset          = offset;
    if (str_width)
-      if (deferred_str_width)
-         *str_width = text_width;
-
-   /* Get total display width of resultant string
-    * (x offset + text width + end padding) */
+      *str_width = width;
    if (display_width)
-   {
-      *display_width    = *x_offset + text_width;
-      if (*display_width > field_width)
-         *display_width = field_width;
-   }
+      *display_width = (i < num_chars || offset + width > field_width)
+            ? field_width : offset + width;
 }
 
 static void gfx_animation_ticker_smooth_generic(uint64_t idx,
@@ -780,16 +749,14 @@ static void gfx_animation_ticker_smooth_loop(uint64_t idx,
       {
          text_width += char_widths[i];
 
-         if (text_width <= remaining_width)
-            (*num_chars_to_copy3)++;
-         else
+         if (text_width > remaining_width)
          {
-            /* Update dst_str_width */
             if (dst_str_width)
                *dst_str_width += text_width - char_widths[i];
             break;
          }
       }
+      *num_chars_to_copy3 = i;
    }
 }
 
@@ -1177,29 +1144,6 @@ void gfx_animation_widgets_own(bool worker)
    }
 }
 
-static size_t build_ticker_loop_string(
-      const char* src_str, const char *spacer,
-      size_t char_offset1, size_t num_chars1,
-      size_t char_offset2, size_t num_chars2,
-      size_t char_offset3, size_t num_chars3,
-      char *s, size_t len)
-{
-   size_t _len = 0;
-   /* Copy 'trailing' chunk of source string, if required */
-   if (num_chars1 > 0)
-      _len += utf8cpy(s + _len, len - _len,
-            utf8skip(src_str, char_offset1), num_chars1);
-   /* Copy chunk of spacer string, if required */
-   if (num_chars2 > 0)
-      _len += utf8cpy(s + _len, len - _len,
-            utf8skip(spacer, char_offset2), num_chars2);
-   /* Copy 'leading' chunk of source string, if required */
-   if (num_chars3 > 0)
-      _len += utf8cpy(s + _len, len - _len,
-            utf8skip(src_str, char_offset3), num_chars3);
-   return _len;
-}
-
 /* utf8cpy() for a run of n one-byte characters: copies what fits of
  * them to s, len bytes, terminates it and returns the bytes copied */
 static size_t ticker_cpy_bytes(char *s, size_t len, const char *in,
@@ -1212,6 +1156,31 @@ static size_t ticker_cpy_bytes(char *s, size_t len, const char *in,
    memcpy(s, in, n);
    s[n] = '\0';
    return n;
+}
+
+static size_t build_ticker_loop_string(
+      const char* src_str, const char *spacer, bool spacer_is_bytes,
+      size_t char_offset1, size_t num_chars1,
+      size_t char_offset2, size_t num_chars2,
+      size_t char_offset3, size_t num_chars3,
+      char *s, size_t len)
+{
+   size_t _len = 0;
+   /* Copy 'trailing' chunk of source string, if required */
+   if (num_chars1 > 0)
+      _len += utf8cpy(s + _len, len - _len,
+            utf8skip(src_str, char_offset1), num_chars1);
+   /* Copy chunk of spacer string, if required */
+   if (num_chars2 > 0)
+      _len += spacer_is_bytes
+            ? ticker_cpy_bytes(s + _len, len - _len, spacer + char_offset2, num_chars2)
+            : utf8cpy(s + _len, len - _len,
+                  char_offset2 ? utf8skip(spacer, char_offset2) : spacer, num_chars2);
+   /* Copy 'leading' chunk of source string, if required */
+   if (num_chars3 > 0)
+      _len += utf8cpy(s + _len, len - _len,
+            char_offset3 ? utf8skip(src_str, char_offset3) : src_str, num_chars3);
+   return _len;
 }
 
 /* utf8cpy() of the characters of in that end n bytes in, n at a
@@ -1281,7 +1250,7 @@ static INLINE size_t ticker_scan(const char *s, size_t *len,
    }
    for (; p < e; p++)
    {
-      if (*p & 0x80)
+      if (flags && (*p & 0x80))
       {
          f |= TICKER_SCAN_HIGH;
          if (*p - 0xD6u < 6)
@@ -1290,7 +1259,8 @@ static INLINE size_t ticker_scan(const char *s, size_t *len,
       chars += ((*p & 0xC0) != 0x80);
    }
    *len   = n;
-   *flags = f;
+   if (flags)
+      *flags = f;
    return chars;
 }
 
@@ -1298,12 +1268,101 @@ static INLINE size_t ticker_scan(const char *s, size_t *len,
 static int ticker_stepped_rtl(gfx_animation_ctx_ticker_t *ticker);
 #endif
 
+/* Write the two visible spans directly into the ticker destination.
+ * Reserve roughly two fifths for the distinguishing filename suffix.
+ * Proportional fonts reuse the ticker's cached glyph advances. */
+static bool ticker_filename(char *dst, size_t cap, const char *src,
+      size_t room, const unsigned *widths, size_t count, unsigned *used,
+      size_t bytes)
+{
+   const char *end = src + bytes;
+   const char *tail = end;
+   const char *head = src;
+   size_t left = 0, right = 0, i = 0;
+   size_t a, b;
+   /* For fixed columns and single-byte glyphs both cuts are offsets.
+    * Reuse the scan that established overflow. */
+   if (!widths && count == bytes)
+   {
+      b = room * 2 / 5;
+      if (src[bytes - b] == '.')
+         b++;
+      a = room - b;
+      tail = end - b;
+      goto emit;
+   }
+   if (!widths)
+   {
+      while (tail > src && (right < room * 2 / 5 || *tail == '.') && right < room)
+      {
+         right++;
+         do { tail--; } while (tail > src && ((unsigned char)*tail & 0xc0) == 0x80);
+      }
+      while (head < tail && i < room - right)
+      {
+         i++;
+         do { head++; } while (((unsigned char)*head & 0xc0) == 0x80);
+      }
+   }
+   else if (count == bytes)
+   {
+      /* Width indices are byte offsets. Only the extension boundary
+       * needs a string read. */
+      while (count && (right < room * 2 / 5 || src[count] == '.'))
+      {
+         unsigned w = widths[count - 1];
+         if (w > room - right)
+            break;
+         right += w;
+         count--;
+      }
+      while (i < count && widths[i] <= room - right - left)
+         left += widths[i++];
+      head = src + i;
+      tail = src + count;
+   }
+   else
+   {
+      while (tail > src && count && (right < room * 2 / 5 || *tail == '.'))
+      {
+         unsigned w = widths[--count];
+         if (w > room - right)
+            break;
+         right += w;
+         do { tail--; } while (tail > src && ((unsigned char)*tail & 0xc0) == 0x80);
+      }
+      while (head < tail && i < count && widths[i] <= room - right - left)
+      {
+         left += widths[i++];
+         do { head++; } while (((unsigned char)*head & 0xc0) == 0x80);
+      }
+   }
+   a = head - src;
+   b = end - tail;
+   if (i < 3 || !b)
+      return false;
+emit:
+   if (a + b + 4 > cap)
+      return false;
+   memcpy(dst, src, a);
+   memcpy(dst + a, "...", 3);
+   memcpy(dst + a + 3, tail, b + 1);
+   if (used)
+      *used = (unsigned)(left + right);
+   return true;
+}
+
 static bool gfx_animation_ticker_in(gfx_animation_t *p_anim,
-      gfx_animation_ctx_ticker_t *ticker)
+      gfx_animation_ctx_ticker_t *ticker, const char **text, bool filename)
 {
    size_t   str_len = 0;
    size_t   bytes   = 0;
    unsigned flags   = TICKER_SCAN_HIGH;
+   /* Below 13 columns there is no filename suffix to locate. */
+   bool keep_suffix = filename && ticker->len >= 13;
+
+   if (text)
+      *text = ticker->s;
 
    /* utf8cpy() computes its clamp as (len - 1), so a zero here
     * underflows to SIZE_MAX and the clamp never fires.  A caller that
@@ -1316,6 +1375,8 @@ static bool gfx_animation_ticker_in(gfx_animation_t *p_anim,
       ;
    else if (ticker->selected)
       str_len = ticker_scan(ticker->str, &bytes, &flags);
+   else if (keep_suffix)
+      str_len = ticker_scan(ticker->str, &bytes, NULL);
    else
    {
       const unsigned char *p = (const unsigned char*)ticker->str;
@@ -1338,7 +1399,12 @@ static bool gfx_animation_ticker_in(gfx_animation_t *p_anim,
    {
       if (     ticker->str
             && ((unsigned char)*ticker->str & 0xC0) != 0x80)
-         ticker_cpy_cut(ticker->s, ticker->s_len, ticker->str, bytes);
+      {
+         if (text && bytes < ticker->s_len)
+            *text = ticker->str;
+         else
+            ticker_cpy_cut(ticker->s, ticker->s_len, ticker->str, bytes);
+      }
       else
          utf8cpy(ticker->s,
                ticker->s_len,
@@ -1350,7 +1416,16 @@ static bool gfx_animation_ticker_in(gfx_animation_t *p_anim,
    if (!ticker->selected)
    {
       size_t _len;
-      if (     ticker->len >= 3
+      if (filename && ticker->len < 3)
+      {
+         utf8cpy(ticker->s, ticker->s_len, ticker->str, ticker->len);
+         return false;
+      }
+      if (keep_suffix && ticker_filename(ticker->s,
+               ticker->s_len, ticker->str, ticker->len - 3, NULL, str_len, NULL,
+               bytes))
+         return false;
+      if (     !keep_suffix && ticker->len >= 3
             && ((unsigned char)*ticker->str & 0xC0) != 0x80)
       {
          /* The count stopped past the lead byte of character len + 1;
@@ -1431,7 +1506,7 @@ static bool gfx_animation_ticker_in(gfx_animation_t *p_anim,
                      ticker->s, ticker->s_len);
             else
                build_ticker_loop_string(
-                     ticker->str, ticker->spacer,
+                     ticker->str, ticker->spacer, spacer_len == spacer_bytes,
                      offset1, width1,
                      offset2, width2,
                      offset3, width3,
@@ -1467,12 +1542,22 @@ static bool gfx_animation_ticker_in(gfx_animation_t *p_anim,
 
 bool gfx_animation_ticker(gfx_animation_ctx_ticker_t *ticker)
 {
-   return gfx_animation_ticker_in(&anim_st, ticker);
+   return gfx_animation_ticker_in(&anim_st, ticker, NULL, false);
+}
+
+bool gfx_animation_ticker_view(gfx_animation_ctx_ticker_t *ticker, const char **text)
+{
+   return gfx_animation_ticker_in(&anim_st, ticker, text, false);
+}
+
+bool gfx_animation_ticker_filename(gfx_animation_ctx_ticker_t *ticker, const char **text)
+{
+   return gfx_animation_ticker_in(&anim_st, ticker, text, true);
 }
 
 bool gfx_animation_ticker_widget(gfx_animation_ctx_ticker_t *ticker)
 {
-   return gfx_animation_ticker_in(anim_widgets, ticker);
+   return gfx_animation_ticker_in(anim_widgets, ticker, NULL, false);
 }
 
 /* Smooth ticker glyph width cache
@@ -1506,8 +1591,8 @@ bool gfx_animation_ticker_widget(gfx_animation_ctx_ticker_t *ticker)
 
 typedef struct
 {
-   char *str;             /* owned copy of the source string */
-   unsigned *widths;      /* owned per-character advance widths */
+   char *str;             /* source copy after the padded widths */
+   unsigned *widths;      /* allocation base, also owns str and layout */
    font_data_t *font;     /* compared, never dereferenced */
    size_t num_chars;
    size_t len;            /* bytes in str */
@@ -1516,6 +1601,7 @@ typedef struct
    uint32_t last_use;     /* lookup sequence stamp for eviction */
    unsigned total_width;
    float font_scale;
+   uint16_t capacity;     /* bytes reusable on eviction, zero for oversized blocks */
    bool has_vis;          /* laid out as drawn: see ticker_vis_t */
 } ticker_wcache_entry_t;
 
@@ -1561,6 +1647,9 @@ typedef struct
 static ticker_wcache_entry_t ticker_wcache
       [TICKER_WCACHE_SETS][TICKER_WCACHE_WAYS];
 static uint32_t ticker_wcache_seq = 0;
+static const char ticker_default_spacer[] = TICKER_SPACER_DEFAULT;
+static ticker_wcache_entry_t *ticker_spacer_entry;
+static ticker_wcache_entry_t *ticker_period_entry;
 
 /* FNV-1a for the spacers and ellipses, XXH64 for the labels */
 static uint32_t ticker_wcache_hash(const char *s, size_t len)
@@ -1576,8 +1665,10 @@ static uint32_t ticker_wcache_hash(const char *s, size_t len)
 
 static void ticker_wcache_entry_clear(ticker_wcache_entry_t *e)
 {
-   if (e->str)
-      free(e->str);
+   if (e == ticker_spacer_entry)
+      ticker_spacer_entry = NULL;
+   if (e == ticker_period_entry)
+      ticker_period_entry = NULL;
    if (e->widths)
       free(e->widths);
    memset(e, 0, sizeof(*e));
@@ -1595,14 +1686,14 @@ static void ticker_wcache_flush(void)
 /* Lays out the line of an entry holding right-to-left text as it is
  * drawn. Every other line, and any failure, leaves the entry as typed. */
 static TICKER_NOINLINE void ticker_wcache_layout(
-      ticker_wcache_entry_t *e)
+      ticker_wcache_entry_t *e, size_t prefix)
 {
    char          buf[FONT_LAYOUT_LINE_SIZE];
    bool          rtl   = false;
-   size_t        i, n, cap, hdr;
+   size_t        i, n, cap, hdr, extra;
    unsigned      total = 0;
    const char   *p;
-   char         *str;
+   unsigned     *block;
    ticker_vis_t *v;
    unsigned     *offs;
    unsigned     *widths;
@@ -1616,14 +1707,23 @@ static TICKER_NOINLINE void ticker_wcache_layout(
       cap += ((buf[i] & 0xC0) != 0x80);
    if (cap > e->num_chars)
       return;
-   hdr = (e->len + sizeof(size_t)) & ~(sizeof(size_t) - 1);
-   if (!(str = (char*)realloc(e->str, hdr + sizeof(ticker_vis_t)
-               + (2 * cap + 1) * sizeof(unsigned) + n)))
+   /* Keep the original widths valid if layout fails after resizing. */
+   extra  = sizeof(ticker_vis_t) + (2 * cap + 1) * sizeof(unsigned) + n;
+   if ((size_t)-1 - prefix - e->len < sizeof(size_t) + extra)
       return;
-   e->str = str;
-   v      = (ticker_vis_t*)(str + hdr);
-   offs   = (unsigned*)(v + 1);
-   widths = offs + cap + 1;
+   hdr = (e->len + sizeof(size_t)) & ~(sizeof(size_t) - 1);
+   if (prefix + hdr + extra > e->capacity)
+   {
+      size_t size = prefix + hdr + extra;
+      if (!(block = (unsigned*)realloc(e->widths, size)))
+         return;
+      e->widths   = block;
+      e->str      = (char*)block + prefix;
+      e->capacity = size <= UINT16_MAX ? (uint16_t)size : 0;
+   }
+   v         = (ticker_vis_t*)(e->str + hdr);
+   offs      = (unsigned*)(v + 1);
+   widths    = offs + cap + 1;
 
    /* A glyph with no advance, a mark, stays with the glyph before it.
     * Without a font every other glyph is one cell wide. */
@@ -1793,13 +1893,13 @@ static TICKER_NOINLINE void ticker_vis_write(
  * Failures are never cached. The returned entry remains valid
  * until the second-next lookup at the earliest; callers may
  * safely hold the results of two consecutive lookups. */
-static const ticker_wcache_entry_t *ticker_wcache_get(
+static ticker_wcache_entry_t *ticker_wcache_get(
       font_data_t *font, float font_scale, const char *str)
 {
    size_t i;
    const char *str_ptr;
    ticker_wcache_entry_t *victim;
-   size_t num_chars;
+   size_t num_chars, prefix, size;
    unsigned *widths;
    unsigned total     = 0;
    size_t len         = strlen(str);
@@ -1832,8 +1932,35 @@ static const ticker_wcache_entry_t *ticker_wcache_get(
    if ((num_chars = utf8len(str)) < 1)
       return NULL;
 
-   if (!(widths = (unsigned*)malloc(num_chars * sizeof(unsigned))))
+   /* A cache miss needs both the advances and a stable string key.
+    * Align the string so an optional ticker_vis_t can follow it. */
+   if (num_chars > ((size_t)-1 - (sizeof(size_t) - 1)) / sizeof(unsigned))
       return NULL;
+   prefix = (num_chars * sizeof(unsigned) + sizeof(size_t) - 1)
+         & ~(sizeof(size_t) - 1);
+   if (len >= (size_t)-1 - prefix)
+      return NULL;
+   size = prefix + len + 1;
+
+   /* Choose the least recently stamped way. The way
+    * touched by the immediately preceding lookup carries the
+    * previous sequence value and is therefore never selected */
+   victim = &set[0];
+   for (i = 1; i < TICKER_WCACHE_WAYS; i++)
+      if (set[i].last_use < victim->last_use)
+         victim = &set[i];
+
+   /* Reuse similarly sized blocks while scrolling. Limit slack to
+    * 64 bytes per way so one long title cannot pin a large allocation. */
+   if (size <= victim->capacity && victim->capacity - size <= 64)
+   {
+      widths = victim->widths;
+      size   = victim->capacity;
+      victim->widths = NULL;
+   }
+   else if (!(widths = (unsigned*)malloc(size)))
+      return NULL;
+   ticker_wcache_entry_clear(victim);
 
    /* Without a font, as for the stepped ticker, a character is a cell */
    str_ptr = str;
@@ -1851,27 +1978,22 @@ static const ticker_wcache_entry_t *ticker_wcache_get(
       widths[i]  = (unsigned)glyph_width;
       total     += (unsigned)glyph_width;
 
-      str_ptr    = utf8skip(str_ptr, 1);
+      /* The cache key already gives us the byte limit. Match utf8skip
+       * for short tails and malformed leads without stepping past NUL. */
+      if (str + len - str_ptr >= 4 && (unsigned char)*str_ptr < 0xf8)
+      {
+         unsigned char c = (unsigned char)*str_ptr;
+         str_ptr += c < 0xc0 ? 1 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+      }
+      else
+         str_ptr = utf8skip(str_ptr, 1);
    }
 
-   /* Insert - evict the least recently stamped way. The way
-    * touched by the immediately preceding lookup carries the
-    * previous sequence value and is therefore never selected */
-   victim = &set[0];
-   for (i = 1; i < TICKER_WCACHE_WAYS; i++)
-      if (set[i].last_use < victim->last_use)
-         victim = &set[i];
-
-   ticker_wcache_entry_clear(victim);
-
-   if (!(victim->str = (char*)malloc(len + 1)))
-   {
-      free(widths);
-      return NULL;
-   }
+   victim->str = (char*)widths + prefix;
    memcpy(victim->str, str, len + 1);
 
    victim->widths      = widths;
+   victim->capacity    = size <= UINT16_MAX ? (uint16_t)size : 0;
    victim->font        = font;
    victim->num_chars   = num_chars;
    victim->len         = len;
@@ -1882,10 +2004,26 @@ static const ticker_wcache_entry_t *ticker_wcache_get(
    victim->font_scale  = font_scale;
 
 #ifdef HAVE_LANGEXTRA
-   ticker_wcache_layout(victim);
+   ticker_wcache_layout(victim, prefix);
 #endif
 
    return victim;
+}
+
+/* Borrow a fixed string's slot until eviction. The source lookup
+ * already sampled the font generation for this frame. */
+static INLINE const ticker_wcache_entry_t *ticker_wcache_literal(
+      const ticker_wcache_entry_t *src, const char *literal,
+      ticker_wcache_entry_t **slot)
+{
+   ticker_wcache_entry_t *e = *slot;
+
+   if (e && e->font == src->font && e->generation == src->generation
+         && e->font_scale == src->font_scale)
+      e->last_use = ++ticker_wcache_seq;
+   else
+      *slot = ticker_wcache_get(src->font, src->font_scale, literal);
+   return *slot;
 }
 
 #ifdef HAVE_LANGEXTRA
@@ -1985,16 +2123,46 @@ static TICKER_NOINLINE int ticker_stepped_rtl(
 }
 #endif
 
+/* Fixed-width scrolling only needs byte and character counts.
+ * Check the final word against the end of the string so an ASCII
+ * tail need not be counted one byte at a time. */
+static INLINE size_t ticker_fixed_length(const char *s, size_t *bytes)
+{
+   const size_t mask = (size_t)-1 / 0xff * 0x80;
+   size_t n = strlen(s);
+   size_t i = 0;
+   size_t count = n;
+   *bytes = n;
+   while (n - i >= sizeof(size_t))
+   {
+      size_t w;
+      memcpy(&w, s + i, sizeof(w));
+      if (w & mask)
+         goto scan_bytes;
+      i += sizeof(w);
+   }
+   if (i && i < n)
+   {
+      size_t w;
+      memcpy(&w, s + n - sizeof(w), sizeof(w));
+      if (!(w & mask))
+         return n;
+   }
+scan_bytes:
+   for (; i < n; i++)
+      count -= ((unsigned char)s[i] & 0xc0) == 0x80;
+   return count;
+}
+
 /* 'Fixed width' font version of gfx_animation_ticker_smooth() */
 static bool gfx_animation_ticker_smooth_fw(
       gfx_animation_t *p_anim,
-      gfx_animation_ctx_ticker_smooth_t *ticker)
+      gfx_animation_ctx_ticker_smooth_t *ticker,
+      const char **text, bool filename)
 {
-   size_t src_str_len;
-   size_t spacer_len            = 0;
+   size_t src_str_len, bytes;
    unsigned glyph_width         = ticker->glyph_width;
    unsigned src_str_width       = 0;
-   unsigned spacer_width        = 0;
    bool success                 = false;
    bool is_active               = false;
 
@@ -2003,7 +2171,7 @@ static bool gfx_animation_ticker_smooth_fw(
     * repeat */
 
    /* Get length + width of src string */
-   src_str_len                  = utf8len(ticker->src_str);
+   src_str_len = ticker_fixed_length(ticker->src_str, &bytes);
    if (src_str_len < 1)
       goto end;
 
@@ -2013,8 +2181,11 @@ static bool gfx_animation_ticker_smooth_fw(
     * can just copy the entire string */
    if (src_str_width <= ticker->field_width)
    {
-      utf8cpy(ticker->dst_str, ticker->dst_str_len,
-            ticker->src_str, src_str_len);
+      if (text && bytes < ticker->dst_str_len)
+         *text = ticker->src_str;
+      else
+         utf8cpy(ticker->dst_str, ticker->dst_str_len,
+               ticker->src_str, src_str_len);
       if (ticker->dst_str_width)
          *ticker->dst_str_width = src_str_width;
       *ticker->x_offset         = 0;
@@ -2037,8 +2208,16 @@ static bool gfx_animation_ticker_smooth_fw(
 
       /* Determine number of characters to copy */
       num_chars = (ticker->field_width - suffix_width) / glyph_width;
+      if (filename && num_chars >= 10 && ticker_filename(ticker->dst_str,
+               ticker->dst_str_len, ticker->src_str, num_chars, NULL, src_str_len, NULL,
+               bytes))
+         goto fixed_done;
       /* Copy string segment + add suffix */
-      _len      = utf8cpy(ticker->dst_str, ticker->dst_str_len, ticker->src_str, num_chars);
+      _len = src_str_len == bytes
+         ? ticker_cpy_bytes(ticker->dst_str, ticker->dst_str_len,
+               ticker->src_str, num_chars)
+         : utf8cpy(ticker->dst_str, ticker->dst_str_len,
+               ticker->src_str, num_chars);
       if (_len + 4 <= ticker->dst_str_len)
       {
          ticker->dst_str[  _len] = '.';
@@ -2049,6 +2228,7 @@ static bool gfx_animation_ticker_smooth_fw(
       else if (ticker->dst_str_len > 0)
          ticker->dst_str[ticker->dst_str_len - 1] = '\0';
 
+fixed_done:
       if (ticker->dst_str_width)
          *ticker->dst_str_width = (num_chars * glyph_width) + suffix_width;
       *ticker->x_offset         = 0;
@@ -2058,16 +2238,6 @@ static bool gfx_animation_ticker_smooth_fw(
 
    /* If we get this far, then a scrolling animation
     * is required... */
-
-   /* Use default spacer, if none is provided */
-   if (!ticker->spacer)
-      ticker->spacer     = TICKER_SPACER_DEFAULT;
-
-   /* Get length + width of spacer */
-   if ((spacer_len = utf8len(ticker->spacer)) < 1)
-      goto end;
-
-   spacer_width          = (unsigned)(spacer_len * glyph_width);
 
    /* Determine animation type */
    switch (ticker->type_enum)
@@ -2081,6 +2251,19 @@ static bool gfx_animation_ticker_smooth_fw(
          unsigned char_offset3 = 0;
          unsigned num_chars3   = 0;
 
+         const char *spacer = ticker->spacer;
+         size_t spacer_len = sizeof(TICKER_SPACER_DEFAULT) - 1;
+         size_t spacer_bytes = spacer_len;
+         unsigned spacer_flags;
+         unsigned spacer_width;
+         if (spacer)
+            spacer_len = ticker_scan(spacer, &spacer_bytes, &spacer_flags);
+         else
+            spacer = TICKER_SPACER_DEFAULT;
+         spacer_width = (unsigned)(spacer_len * glyph_width);
+         if (!spacer_len)
+            goto end;
+
          gfx_animation_ticker_smooth_loop_fw(
                ticker->idx,
                src_str_width, src_str_len, spacer_width, spacer_len,
@@ -2090,12 +2273,23 @@ static bool gfx_animation_ticker_smooth_fw(
                &char_offset3, &num_chars3,
                ticker->x_offset);
 
-         build_ticker_loop_string(
-               ticker->src_str, ticker->spacer,
-               char_offset1, num_chars1,
-               char_offset2, num_chars2,
-               char_offset3, num_chars3,
-               ticker->dst_str, ticker->dst_str_len);
+         /* The scans already establish when character offsets are bytes. */
+         if (!(num_chars1 | num_chars2 | num_chars3))
+            ticker->dst_str[0] = 0;
+         else if (src_str_len == bytes && spacer_len == spacer_bytes)
+            build_ticker_loop_bytes(
+                  ticker->src_str, spacer,
+                  char_offset1, num_chars1,
+                  char_offset2, num_chars2,
+                  char_offset3, num_chars3,
+                  ticker->dst_str, ticker->dst_str_len);
+         else
+            build_ticker_loop_string(
+                  ticker->src_str, spacer, spacer_len == spacer_bytes,
+                  char_offset1, num_chars1,
+                  char_offset2, num_chars2,
+                  char_offset3, num_chars3,
+                  ticker->dst_str, ticker->dst_str_len);
 
          if (ticker->dst_str_width)
             *ticker->dst_str_width = (num_chars1 + num_chars2 + num_chars3) * glyph_width;
@@ -2114,7 +2308,10 @@ static bool gfx_animation_ticker_smooth_fw(
                &char_offset, &num_chars, ticker->x_offset);
 
          /* Copy required substring */
-         if (num_chars > 0)
+         if (src_str_len == bytes)
+            ticker_cpy_bytes(ticker->dst_str, ticker->dst_str_len,
+                  ticker->src_str + char_offset, num_chars);
+         else if (num_chars > 0)
             utf8cpy(
                   ticker->dst_str, ticker->dst_str_len,
                   utf8skip(ticker->src_str, char_offset), num_chars);
@@ -2136,6 +2333,8 @@ end:
    if (!success)
    {
       *ticker->x_offset = 0;
+      if (ticker->dst_str_width)
+         *ticker->dst_str_width = 0;
 
       if (ticker->dst_str_len > 0)
          ticker->dst_str[0] = '\0';
@@ -2144,19 +2343,19 @@ end:
    return is_active;
 }
 
-bool gfx_animation_ticker_smooth(gfx_animation_ctx_ticker_smooth_t *ticker)
+static bool ticker_smooth_view(gfx_animation_ctx_ticker_smooth_t *ticker,
+      const char **text, bool filename)
 {
    size_t src_str_len           = 0;
-   size_t spacer_len            = 0;
    unsigned src_str_width       = 0;
-   unsigned spacer_width        = 0;
    const unsigned *src_char_widths    = NULL;
-   const unsigned *spacer_char_widths = NULL;
    const ticker_wcache_entry_t *src_entry    = NULL;
-   const ticker_wcache_entry_t *spacer_entry = NULL;
    bool success                 = false;
    bool is_active               = false;
    gfx_animation_t *p_anim      = &anim_st;
+
+   if (text)
+      *text = ticker->dst_str;
 
    /* Sanity check */
    if (    (!ticker->src_str || !*ticker->src_str)
@@ -2168,7 +2367,7 @@ bool gfx_animation_ticker_smooth(gfx_animation_ctx_ticker_smooth_t *ticker)
    /* If we are using a fixed width font (ticker->font == NULL),
     * switch to optimised code path */
    if (!ticker->font)
-      return gfx_animation_ticker_smooth_fw(p_anim, ticker);
+      return gfx_animation_ticker_smooth_fw(p_anim, ticker, text, filename);
 
    /* Get the display width of each character in the src
     * string + total width (cached across frames) */
@@ -2184,7 +2383,9 @@ bool gfx_animation_ticker_smooth(gfx_animation_ctx_ticker_smooth_t *ticker)
     * can just copy the entire string */
    if (src_str_width <= ticker->field_width)
    {
-      if (TICKER_WCACHE_IS_BYTES(src_entry))
+      if (text && src_entry->len < ticker->dst_str_len)
+         *text = ticker->src_str;
+      else if (TICKER_WCACHE_IS_BYTES(src_entry))
          ticker_cpy_bytes(ticker->dst_str, ticker->dst_str_len,
                ticker->src_str, src_entry->len);
       else
@@ -2208,7 +2409,7 @@ bool gfx_animation_ticker_smooth(gfx_animation_ctx_ticker_smooth_t *ticker)
       unsigned num_chars     = 0;
       unsigned period_width;
       const ticker_wcache_entry_t *period_entry =
-            ticker_wcache_get(ticker->font, ticker->font_scale, ".");
+            ticker_wcache_literal(src_entry, ".", &ticker_period_entry);
 
       /* Sanity check */
       if (!period_entry)
@@ -2221,6 +2422,11 @@ bool gfx_animation_ticker_smooth(gfx_animation_ctx_ticker_smooth_t *ticker)
 
       /* Determine number of characters to copy */
       text_width = ticker->field_width - (3 * period_width);
+
+      if (filename && text_width >= 10 * period_width &&
+            ticker_filename(ticker->dst_str, ticker->dst_str_len, ticker->src_str,
+               text_width, src_char_widths, src_str_len, &current_width, src_entry->len))
+         goto variable_done;
 
       for (;;)
       {
@@ -2253,6 +2459,7 @@ bool gfx_animation_ticker_smooth(gfx_animation_ctx_ticker_smooth_t *ticker)
       else if (ticker->dst_str_len > 0)
          ticker->dst_str[ticker->dst_str_len - 1] = '\0';
 
+variable_done:
       if (ticker->dst_str_width)
          *ticker->dst_str_width = current_width + (3 * period_width);
       *ticker->x_offset = 0;
@@ -2265,17 +2472,7 @@ bool gfx_animation_ticker_smooth(gfx_animation_ctx_ticker_smooth_t *ticker)
 
    /* Use default spacer, if none is provided */
    if (!ticker->spacer)
-      ticker->spacer = TICKER_SPACER_DEFAULT;
-
-   /* Get the display width of each character in the
-    * spacer (cached across frames) */
-   if (!(spacer_entry = ticker_wcache_get(
-         ticker->font, ticker->font_scale, ticker->spacer)))
-      goto end;
-
-   spacer_len         = spacer_entry->num_chars;
-   spacer_char_widths = spacer_entry->widths;
-   spacer_width       = spacer_entry->total_width;
+      ticker->spacer = ticker_default_spacer;
 
    /* Determine animation type */
    switch (ticker->type_enum)
@@ -2289,17 +2486,27 @@ bool gfx_animation_ticker_smooth(gfx_animation_ctx_ticker_smooth_t *ticker)
          unsigned char_offset3 = 0;
          unsigned num_chars3   = 0;
 
+         const ticker_wcache_entry_t *spacer_entry =
+               ticker->spacer == ticker_default_spacer
+               ? ticker_wcache_literal(src_entry, ticker_default_spacer,
+                     &ticker_spacer_entry)
+               : ticker_wcache_get(ticker->font, ticker->font_scale, ticker->spacer);
+         if (!spacer_entry)
+            goto end;
+
          gfx_animation_ticker_smooth_loop(
                ticker->idx,
                src_char_widths, src_str_len,
-               spacer_char_widths, spacer_len,
-               src_str_width, spacer_width, ticker->field_width,
+               spacer_entry->widths, spacer_entry->num_chars,
+               src_str_width, spacer_entry->total_width, ticker->field_width,
                &char_offset1, &num_chars1,
                &char_offset2, &num_chars2,
                &char_offset3, &num_chars3,
                ticker->x_offset, ticker->dst_str_width);
 
-         if (     TICKER_WCACHE_IS_BYTES(src_entry)
+         if (!(num_chars1 | num_chars2 | num_chars3))
+            ticker->dst_str[0] = '\0';
+         else if (TICKER_WCACHE_IS_BYTES(src_entry)
                && TICKER_WCACHE_IS_BYTES(spacer_entry))
             build_ticker_loop_bytes(
                   ticker->src_str, ticker->spacer,
@@ -2311,13 +2518,13 @@ bool gfx_animation_ticker_smooth(gfx_animation_ctx_ticker_smooth_t *ticker)
          /* A line holding right-to-left text scrolls over what it
           * draws */
          else if (src_entry->has_vis)
-            ticker_vis_write(ticker, src_entry, spacer_char_widths,
-                  spacer_len, char_offset1, num_chars1, char_offset2,
+            ticker_vis_write(ticker, src_entry, spacer_entry->widths,
+                  spacer_entry->num_chars, char_offset1, num_chars1, char_offset2,
                   num_chars2, num_chars3);
 #endif
          else
             build_ticker_loop_string(
-               ticker->src_str, ticker->spacer,
+               ticker->src_str, ticker->spacer, TICKER_WCACHE_IS_BYTES(spacer_entry),
                char_offset1, num_chars1,
                char_offset2, num_chars2,
                char_offset3, num_chars3,
@@ -2367,12 +2574,31 @@ end:
    if (!success)
    {
       *ticker->x_offset = 0;
+      if (ticker->dst_str_width)
+         *ticker->dst_str_width = 0;
 
       if (ticker->dst_str_len > 0)
          ticker->dst_str[0] = '\0';
    }
 
    return is_active;
+}
+
+bool gfx_animation_ticker_smooth_view(gfx_animation_ctx_ticker_smooth_t *ticker,
+      const char **text)
+{
+   return ticker_smooth_view(ticker, text, false);
+}
+
+bool gfx_animation_ticker_smooth_filename(gfx_animation_ctx_ticker_smooth_t *ticker,
+      const char **text)
+{
+   return ticker_smooth_view(ticker, text, true);
+}
+
+bool gfx_animation_ticker_smooth(gfx_animation_ctx_ticker_smooth_t *ticker)
+{
+   return gfx_animation_ticker_smooth_view(ticker, NULL);
 }
 
 static bool gfx_animation_kill_by_tag_in(gfx_animation_t *p_anim,
@@ -2567,7 +2793,7 @@ static const ticker_lcache_entry_t *ticker_lcache_get(
 static size_t gfx_animation_line_ticker_loop(uint64_t idx,
       size_t line_len, size_t num_lines)
 {
-   size_t line_ticks    =  TICKER_LINE_DISPLAY_TICKS(line_len);
+   size_t line_ticks    = MAX((size_t)1, TICKER_LINE_DISPLAY_TICKS(line_len));
    size_t ticker_period = num_lines + 1;
    size_t phase         = (idx / line_ticks) % ticker_period;
    /* In this case, line_offset is simply equal to the phase */
@@ -2577,7 +2803,7 @@ static size_t gfx_animation_line_ticker_loop(uint64_t idx,
 static size_t gfx_animation_line_ticker_generic(uint64_t idx,
       size_t line_len, size_t max_lines, size_t num_lines)
 {
-   size_t line_ticks    =  TICKER_LINE_DISPLAY_TICKS(line_len);
+   size_t line_ticks    = MAX((size_t)1, TICKER_LINE_DISPLAY_TICKS(line_len));
    /* Note: This function is only called if num_lines > max_lines */
    size_t excess_lines  = num_lines - max_lines;
    /* Ticker will pause for one line duration when the first
@@ -2600,6 +2826,16 @@ static size_t gfx_animation_line_ticker_generic(uint64_t idx,
       return phase;
    /* Lines scrolling downwards */
    return (excess_lines * 2) - phase;
+}
+
+/* A fitting cached layout already includes its terminating byte. */
+static void ticker_copy_wrapped(char *dst, size_t capacity,
+      const char *wrapped, const ticker_lcache_entry_t *layout)
+{
+   if (layout && layout->wrapped_len < capacity)
+      memcpy(dst, wrapped, layout->wrapped_len + 1);
+   else
+      strlcpy(dst, wrapped, capacity);
 }
 
 bool gfx_animation_line_ticker(gfx_animation_t *p_anim, gfx_animation_ctx_line_ticker_t *line_ticker)
@@ -2630,12 +2866,7 @@ bool gfx_animation_line_ticker(gfx_animation_t *p_anim, gfx_animation_ctx_line_t
    layout = ticker_lcache_get(NULL, 1.0f, line_ticker->str,
          line_ticker_str_len, wrapped_str_len, line_ticker->line_len,
          100, false, NULL);
-   if (layout)
-   {
-      wrapped_str = layout->wrapped;
-      total_lines = layout->num_lines;
-   }
-   else
+   if (!layout)
    {
       if (wrapped_str_len > *line_ticker->wrap_scratch_cap)
       {
@@ -2660,36 +2891,41 @@ bool gfx_animation_line_ticker(gfx_animation_t *p_anim, gfx_animation_ctx_line_t
       if (!wrapped_str || !*wrapped_str)
          goto end;
 
-      /* Count total number of lines */
-      {
-         size_t slen      = strlen(wrapped_str);
-         const char *p    = wrapped_str;
-         size_t remaining = slen;
-         total_lines      = 1;
-
-         while (remaining > 0)
-         {
-            const char *nl = (const char *)memchr(p, '\n', remaining);
-            if (!nl)
-               break;
-            total_lines++;
-            nl++;
-            remaining -= (size_t)(nl - p);
-            p = nl;
-         }
-      }
       layout = ticker_lcache_get(NULL, 1.0f, line_ticker->str,
             line_ticker_str_len, wrapped_str_len, line_ticker->line_len,
             100, false, wrapped_str);
-      if (layout)
-         wrapped_str = layout->wrapped;
+   }
+   if (layout)
+   {
+      wrapped_str = layout->wrapped;
+      total_lines = layout->num_lines;
+   }
+   else
+   {
+      /* Only scan the wrapped text here if caching failed. */
+      size_t slen      = strlen(wrapped_str);
+      const char *p    = wrapped_str;
+      size_t remaining = slen;
+      total_lines      = 1;
+
+      while (remaining > 0)
+      {
+         const char *nl = (const char *)memchr(p, '\n', remaining);
+         if (!nl)
+            break;
+         total_lines++;
+         nl++;
+         remaining -= (size_t)(nl - p);
+         p = nl;
+      }
    }
 
    /* Check whether total number of lines fits within
     * the set limit */
    if (total_lines <= line_ticker->max_lines)
    {
-      strlcpy(line_ticker->s, wrapped_str, line_ticker->len);
+      ticker_copy_wrapped(line_ticker->s, line_ticker->len,
+            wrapped_str, layout);
       ret = true;
       goto end;
    }
@@ -3086,15 +3322,7 @@ bool gfx_animation_line_ticker_smooth(gfx_animation_t *p_anim, gfx_animation_ctx
    layout = ticker_lcache_get(line_ticker->font, line_ticker->font_scale,
          line_ticker->src_str, line_ticker_src_len, wrapped_str_len,
          line_len, wideglyph_width, wideglyph_str != NULL, NULL);
-   if (layout)
-   {
-      wrapped_str = layout->wrapped;
-      lines       = layout->lines;
-      num_lines   = layout->num_lines;
-      if (wrapped_str[layout->wrapped_len - 1] == '\n')
-         num_lines--;
-   }
-   else
+   if (!layout)
    {
       wrapped_buf[0] = '\0';
 
@@ -3109,34 +3337,38 @@ bool gfx_animation_line_ticker_smooth(gfx_animation_t *p_anim, gfx_animation_ctx
       if (!*wrapped_str)
          goto fail;
 
-      /* Split into lines using memchr */
-      {
-         const char *p       = wrapped_str;
-         const char *end_ptr = wrapped_str + strlen(wrapped_str);
-
-         while (p < end_ptr)
-         {
-            const char *nl = (const char*)memchr(p, '\n', end_ptr - p);
-            if (!nl)
-               nl = end_ptr;
-
-            if (num_lines >= GFX_LINE_TICKER_MAX_LINES)
-               break;
-
-            line_storage[num_lines].start = p;
-            line_storage[num_lines].len   = (size_t)(nl - p);
-            num_lines++;
-
-            p = nl + 1;
-         }
-      }
       layout = ticker_lcache_get(line_ticker->font, line_ticker->font_scale,
             line_ticker->src_str, line_ticker_src_len, wrapped_str_len,
             line_len, wideglyph_width, wideglyph_str != NULL, wrapped_str);
-      if (layout)
+   }
+   if (layout)
+   {
+      wrapped_str = layout->wrapped;
+      lines       = layout->lines;
+      num_lines   = layout->num_lines;
+      if (wrapped_str[layout->wrapped_len - 1] == '\n')
+         num_lines--;
+   }
+   else
+   {
+      /* Only scan the wrapped text here if caching failed. */
+      const char *p       = wrapped_str;
+      const char *end_ptr = wrapped_str + strlen(wrapped_str);
+
+      while (p < end_ptr)
       {
-         wrapped_str = layout->wrapped;
-         lines       = layout->lines;
+         const char *nl = (const char*)memchr(p, '\n', end_ptr - p);
+         if (!nl)
+            nl = end_ptr;
+
+         if (num_lines >= GFX_LINE_TICKER_MAX_LINES)
+            break;
+
+         line_storage[num_lines].start = p;
+         line_storage[num_lines].len   = (size_t)(nl - p);
+         num_lines++;
+
+         p = nl + 1;
       }
    }
 
@@ -3147,7 +3379,8 @@ bool gfx_animation_line_ticker_smooth(gfx_animation_t *p_anim, gfx_animation_ctx
     * the set field limit */
    if (num_lines <= max_display_lines)
    {
-      strlcpy(line_ticker->dst_str, wrapped_str, line_ticker->dst_str_len);
+      ticker_copy_wrapped(line_ticker->dst_str, line_ticker->dst_str_len,
+            wrapped_str, layout);
       *line_ticker->y_offset = 0.0f;
 
       if (line_ticker->fade_enabled)
@@ -3206,29 +3439,46 @@ bool gfx_animation_line_ticker_smooth(gfx_animation_t *p_anim, gfx_animation_ctx
       size_t dst_offset = 0;
       bool is_loop      = (line_ticker->type_enum == TICKER_TYPE_LOOP);
 
-      for (i = 0; i < num_display_lines; i++)
+      /* Adjacent lines already have newlines between them. Keep the
+       * per-line path for wrapping and short destination buffers. */
+      if (num_display_lines > 1 && line_offset + num_display_lines <= num_lines)
       {
-         size_t line_idx = line_offset + i;
-         size_t copy_len;
+         const ticker_line_t *last = &lines[line_offset + num_display_lines - 1];
+         const char *start = lines[line_offset].start;
+         size_t len = (size_t)(last->start + last->len - start);
+         if (len < line_ticker->dst_str_len)
+         {
+            memcpy(line_ticker->dst_str, start, len);
+            dst_offset = len;
+         }
+      }
 
-         /* Only wrap around for loop ticker mode;
-          * for bounce/generic mode, clamp to valid range */
-         if (is_loop)
-            line_idx %= num_lines;
-         else if (line_idx >= num_lines)
-            break;
+      if (!dst_offset)
+      {
+         for (i = 0; i < num_display_lines; i++)
+         {
+            size_t line_idx = line_offset + i;
+            size_t copy_len;
 
-         copy_len = lines[line_idx].len;
+            /* Only wrap around for loop ticker mode;
+             * for bounce/generic mode, clamp to valid range */
+            if (is_loop)
+               line_idx %= num_lines;
+            else if (line_idx >= num_lines)
+               break;
 
-         if (dst_offset + copy_len + 2 > line_ticker->dst_str_len)
-            break;
+            copy_len = lines[line_idx].len;
 
-         if (i > 0)
-            line_ticker->dst_str[dst_offset++] = '\n';
+            if (dst_offset + copy_len + 2 > line_ticker->dst_str_len)
+               break;
 
-         memcpy(line_ticker->dst_str + dst_offset,
-               lines[line_idx].start, copy_len);
-         dst_offset += copy_len;
+            if (i > 0)
+               line_ticker->dst_str[dst_offset++] = '\n';
+
+            memcpy(line_ticker->dst_str + dst_offset,
+                  lines[line_idx].start, copy_len);
+            dst_offset += copy_len;
+         }
       }
 
       if (dst_offset < line_ticker->dst_str_len)

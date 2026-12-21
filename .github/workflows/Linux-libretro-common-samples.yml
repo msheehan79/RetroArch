@@ -145,6 +145,7 @@ jobs:
             # G.711 mu-law; a step below compares it with FFmpeg's.
             float_to_ulaw_test
             compat_fnmatch_test
+            compat_getopt_test
             snprintf
             unbase64_test
             crc32_test
@@ -204,6 +205,7 @@ jobs:
             # what the YAML writer writes reads back the same, over
             # tricky scalars and 3000 random documents
             ryaml_writer_test
+            ryaml_writer_limits_test
             rzip_chunk_size_test
             rzip_matches_buf_test
             rzip_codec_test
@@ -268,6 +270,9 @@ jobs:
             rmp3_frame_test
             # rmp3's gapless trimming against ffmpeg's, and its tag parser.
             rmp3_gapless_test
+            # The frames between ID3v2, APE, Lyrics3 and ID3v1 tags that
+            # hold bytes passing for frames.
+            rmp3_tags_test
             # raac_last_size over units followed by more.
             raac_size_test
             # raac's savestates: saved between units, loaded into a new decoder.
@@ -345,6 +350,13 @@ jobs:
             vfs_positional_size_test
             cdrom_cuesheet_overflow_test
             rdvd_h262_test
+            rdvd_decoder_test
+            rdvd_vm_test
+            rdvd_nav_test
+            rdvd_overlay_test
+            rdvd_css_test
+            rdvd_css_disc_test
+            rdvd_keycheck_test
             rdvd_lpcm_test
             rdvd_ac3_test
             rdvd_packet_test
@@ -395,6 +407,7 @@ jobs:
             rm3u_test
             rmp4_fragment_test
             rmp4_language_test
+            rmp4_vorbis_test
             rav1_test
             rav1_picture_test
             rav1_reference_test
@@ -416,6 +429,10 @@ jobs:
             rtga_test
             rbmp_test
             rbmp_encode_test
+            # Colour spaces to sRGB, pinned to LittleCMS, through rpng
+            # (gAMA/cHRM/sRGB/iCCP/cICP, every colour type, Adam7, rows,
+            # APNG) and left alone where nothing would change.
+            image_cms_test
             # Every 16-bit input through each pixconv converter, with
             # SSE2, with MMX only, and with no SIMD at all; the wide
             # build also runs each AVX2 / AVX-512 tier the runner has.
@@ -542,6 +559,10 @@ jobs:
             # A writer updates a record two million times while three
             # threads copy it: no copy torn, none going back.
             retro_seqlock_test
+            # The same over two copies behind one stamp: each copy is the
+            # update its stamp names, and a writer stopped part way holds
+            # no reader up.
+            retro_seqlatch_test
             # Twenty threads change one record two million times in all
             # while three copy it: no change lost, no copy torn.
             retro_cas_record_test
@@ -553,10 +574,14 @@ jobs:
             memshm_test
             fastjmp_test
             context_test
+            # Win32 x86 only; elsewhere it builds and skips.
+            seh_test
             # The link bus alone, one check per rule.
             link_bus_test
             # The link scheduler: consoles on libco cothreads over the bus.
             link_sched_test
+            # Its cothreads' guarded stacks: a fault below one kills a child.
+            link_cothread_test
             rdds_block_test
             faulthandler_test
             memshm_area_test
@@ -642,6 +667,16 @@ jobs:
           # self-contained regression tests came to be compiled every
           # run and never executed.
           declare -a NORUN_TARGETS=(
+            # Requires an encoded input and output path; the native DTS
+            # step below generates fixtures and checks independent PCM.
+            rdts_decode_test
+            # Creates DVD-named fixtures in the working directory. The
+            # DVD VOB step below runs it in a fresh temporary directory.
+            rdvd_disc_test
+            # Decodes the streams check.py generates and compares them
+            # with their reference PCM; with no arguments it only says
+            # so. The native DTS step below runs it.
+            rdts_decode_test
             # Benchmarks: C runtime streams (VFS_WIN32_NO_NATIVE)
             # against the stream's own handle, for timing on Windows.
             vfs_native_bench
@@ -813,12 +848,32 @@ jobs:
             exit 1
           fi
 
+      - name: HEVC tiles against independent reconstruction
+        if: matrix.group == 'codecs'
+        working-directory: libretro-common/samples/formats/h265
+        run: make -j2 tiles-check SANITIZER=address,undefined
+
+      - name: Native DTS core PCM and streaming mixer
+        if: matrix.group == 'formats'
+        working-directory: libretro-common/samples/formats/dts
+        run: make -j2 check check-matroska SANITIZER=address,undefined
+
+      - name: Borrowed Matroska preview packets and direct WAVE output
+        if: matrix.group == 'formats'
+        working-directory: libretro-common/samples/formats/rvorbis_codebook
+        run: make -j2 check-preview SANITIZER=address,undefined
+
       - name: Indexed Matroska AAC seeks
         if: matrix.group == 'formats'
         working-directory: libretro-common/samples/formats/audio_transfer_tracks
         run: |
           make -j2 SANITIZER=address,undefined
           python3 indexed_seek.py ./audio_transfer_tracks_test
+          make adts-check SANITIZER=address,undefined
+          make loas-check SANITIZER=address,undefined
+          make adts-crc-check SANITIZER=address,undefined
+          make sbr-crc-check SANITIZER=address,undefined
+          make latm-crc-check SANITIZER=address,undefined
       # The runner's C locale always has AM and PM. de_DE, en_ZA and
       # fr_FR have no designators, ja_JP non-ASCII ones; a locale that
       # failed to generate would test C again, so that fails too.
@@ -892,10 +947,20 @@ jobs:
           set -euo pipefail
           fixture=$(mktemp --suffix=.vob)
           trap 'rm -f "$fixture"' EXIT
+          make SANITIZER=address,undefined check-dts
           ffmpeg -hide_banner -loglevel error -f lavfi -i color=size=720x576:rate=25 \
             -f lavfi -i sine=sample_rate=48000 -t 0.4 \
             -c:v mpeg2video -b:v 2000k -c:a ac3 -ac 2 -ar 48000 -f dvd -y "$fixture"
           ./rdvd_packet_test "$fixture"
+          ./rdvd_decoder_test "$fixture"
+          make SANITIZER=address,undefined -f Makefile -f ../../../../cores/libretro-media/dvd_test.mk dvdworker-test
+          ./dvdworker_test "$fixture"
+          sh ../../../../cores/libretro-media/dvd_fixtures.sh ./dvdworker_test
+          python3 ../../../../cores/libretro-media/dvd_content_test.py
+          source_test="$PWD/rdvd_disc_test"
+          source_dir=$(mktemp -d)
+          (cd "$source_dir" && "$source_test")
+          rmdir "$source_dir"
           ./rdvd_vfs_real_test "$fixture"
           reference=$(mktemp --suffix=.f32)
           trap 'rm -f "$fixture" "$reference"' EXIT
@@ -907,7 +972,25 @@ jobs:
             ffmpeg -hide_banner -loglevel error -i "$fixture" -map 0:a:0 \
               -c:a pcm_f32le -f f32le -y "$reference"
             ./rdvd_vfs_real_test "$fixture" "$reference"
+            ./rdvd_decoder_test "$fixture"
           done
+          make SANITIZER=address,undefined DVD_TEST_DTS=1 -f Makefile -f ../../../../cores/libretro-media/dvd_test.mk dvdworker-test
+          python3 check_dts.py ./rdvd_dts_test ./dvdworker_test
+
+      - name: Author and navigate an original DVD menu fixture
+        if: matrix.group == 'formats'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh .github/workflows/scripts/apt-install.sh dvdauthor genisoimage
+          fixture=$(mktemp -d)
+          trap 'rm -rf "$fixture"' EXIT
+          python3 cores/libretro-media/dvd_menu_fixture.py "$fixture"
+          cd libretro-common/samples/formats/dvd
+          make SANITIZER=address,undefined -f Makefile -f ../../../../cores/libretro-media/dvd_navigation_test.mk dvdnavigation-test
+          timeout 120 ./dvdnavigation_test "$fixture/dvd-menu.iso" "$fixture/dvd/VIDEO_TS"
+          make SANITIZER=address,undefined rdvd_css_disc_setup_test
+          ./rdvd_css_disc_setup_test --image "$fixture/dvd-menu.iso"
 
       - name: Reconstruct progressive H262 I pictures against a reference
         if: matrix.group == 'formats'
@@ -1238,6 +1321,14 @@ jobs:
           for f in id3.mp3 bare.mp3; do
             ffmpeg -nostdin -hide_banner -loglevel error -i "$work/$f" -f f32le -y "$work/$f.f32"
             ./audio_transfer_sniff_test --file "$work/$f" mp3 --pcm "$work/$f.f32"
+          done
+          # The same streams in tags holding copies of their own frames
+          # (ID3v2 in front; APE, Lyrics3 and ID3v1 behind): the samples
+          # of the stream alone
+          make -C ../mp3 -j2 SANITIZER=address,undefined rmp3_tags_test
+          for f in id3.mp3 bare.mp3; do
+            ../mp3/rmp3_tags_test --wrap "$work/$f" "$work/tagged_$f"
+            ./audio_transfer_sniff_test --file "$work/tagged_$f" mp3 --pcm "$work/$f.f32"
           done
           # WMA: the length the ASF header states, as ffprobe reads it
           for f in v1.wma v2.wma; do
@@ -2078,7 +2169,7 @@ jobs:
     name: task_queue samples under mingw-w64 + Wine
     runs-on: ubuntu-latest
     env:
-      APT_PKGS: build-essential gcc-mingw-w64-x86-64 wine wine64
+      APT_PKGS: build-essential gcc-mingw-w64-x86-64 libz-mingw-w64-dev wine wine64
     timeout-minutes: 15
 
     steps:
@@ -2139,6 +2230,25 @@ jobs:
             else
               rc=$?
               printf '::error title=Test failed under Wine::%s exited with status %d\n' "$t" "$rc"
+              fails=$((fails+1))
+            fi
+          done
+          [[ $fails -eq 0 ]]
+
+      - name: Build the image decoder samples for Windows
+        shell: bash
+        working-directory: libretro-common/samples/formats
+        run: |
+          set -u
+          # The decoders' tests are required to build for Windows too;
+          # jpeg, jpeg_encode and one png test did not link there
+          # (retro_sleep_us lives in time/rtime.c on Win32) and nothing
+          # noticed.
+          fails=0
+          for d in bmp jpeg jpeg_encode png image_cms; do
+            printf '\n[build] %s\n' "$d"
+            if ! ( cd "$d" && make clean && make CC=x86_64-w64-mingw32-gcc all ); then
+              printf '::error title=mingw build failed::%s does not build for Windows\n' "$d"
               fails=$((fails+1))
             fi
           done
@@ -2300,6 +2410,35 @@ jobs:
           . "$GITHUB_WORKSPACE/.github/workflows/scripts/wine-server.sh"
           make CC=x86_64-w64-mingw32-gcc EXE=.exe all
           timeout 120 wine ./rdvd_h262_test.exe
+          timeout 120 wine ./rdvd_decoder_test.exe
+          timeout 120 wine ./rdvd_vm_test.exe
+          timeout 120 wine ./rdvd_nav_test.exe
+          make CC=x86_64-w64-mingw32-gcc EXE=.exe rdvd_dts_test.exe rdvd_dts_nav_test.exe
+          dts_fixture=$(mktemp --suffix=.dts)
+          trap 'rm -f "$dts_fixture"' EXIT
+          ffmpeg -hide_banner -loglevel error -f lavfi -i sine=sample_rate=48000:duration=0.07 \
+            -ac 6 -c:a dca -strict -2 -b:a 768k -y "$dts_fixture"
+          timeout 120 wine ./rdvd_dts_test.exe "$(winepath -w "$dts_fixture")"
+          timeout 120 wine ./rdvd_dts_nav_test.exe
+          rm -f "$dts_fixture"
+          timeout 120 wine ./rdvd_overlay_test.exe
+          timeout 120 wine ./rdvd_css_test.exe
+          timeout 120 wine ./rdvd_css_disc_test.exe
+          timeout 120 wine ./rdvd_keycheck_test.exe
+          make CC=x86_64-w64-mingw32-gcc EXE=.exe -f Makefile -f rdvd_css_disc_test.mk css-win32-test
+          timeout 120 wine ./rdvd_css_win32_test.exe
+          make CC=x86_64-w64-mingw32-gcc EXE=.exe -f Makefile -f ../../../../cores/libretro-media/dvd_test.mk dvdworker-test
+          fixture=$(mktemp --suffix=.vob)
+          trap 'rm -f "$fixture"' EXIT
+          ffmpeg -hide_banner -loglevel error -f lavfi -i color=size=720x576:rate=25 \
+            -f lavfi -i sine=sample_rate=48000 -t 1 \
+            -c:v mpeg2video -b:v 2000k -c:a ac3 -ac 2 -ar 48000 -f dvd -y "$fixture"
+          timeout 120 wine ./dvdworker_test.exe "$(winepath -w "$fixture")"
+          DVD_TEST_WINE=1 sh ../../../../cores/libretro-media/dvd_fixtures.sh ./dvdworker_test.exe
+          source_test="$PWD/rdvd_disc_test.exe"
+          source_dir=$(mktemp -d)
+          (cd "$source_dir" && timeout 120 wine "$source_test")
+          rmdir "$source_dir"
           timeout 120 wine ./rdvd_lpcm_test.exe
           timeout 120 wine ./rdvd_ac3_test.exe
           timeout 120 wine ./rdvd_packet_test.exe
@@ -2445,6 +2584,134 @@ jobs:
       - name: Save ccache
         # Only master's pushes keep a cache: pull requests restore
         # master's, so one push does not evict the next one's.
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ github.workflow }}-${{ github.job }}-${{ matrix.arch }}-${{ github.sha }}
+
+  libco-cross:
+    name: Cross-arch libco and link_sched (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    env:
+      APT_PKGS: build-essential ${{ matrix.apt_pkgs }} qemu-user ccache
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            cc: aarch64-linux-gnu-gcc
+            apt_pkgs: gcc-aarch64-linux-gnu
+            qemu: qemu-aarch64
+            sysroot: /usr/aarch64-linux-gnu
+          - arch: armv7-arm
+            cc: arm-linux-gnueabihf-gcc -marm
+            apt_pkgs: gcc-arm-linux-gnueabihf
+            qemu: qemu-arm
+            sysroot: /usr/arm-linux-gnueabihf
+          - arch: armv7-thumb
+            cc: arm-linux-gnueabihf-gcc -mthumb
+            apt_pkgs: gcc-arm-linux-gnueabihf
+            qemu: qemu-arm
+            sysroot: /usr/arm-linux-gnueabihf
+          - arch: ppc64le
+            cc: powerpc64le-linux-gnu-gcc
+            apt_pkgs: gcc-powerpc64le-linux-gnu
+            qemu: qemu-ppc64le
+            sysroot: /usr/powerpc64le-linux-gnu
+          - arch: riscv64
+            cc: riscv64-linux-gnu-gcc
+            apt_pkgs: gcc-riscv64-linux-gnu
+            qemu: qemu-riscv64
+            sysroot: /usr/riscv64-linux-gnu
+          - arch: s390x
+            cc: s390x-linux-gnu-gcc
+            apt_pkgs: gcc-s390x-linux-gnu
+            qemu: qemu-s390x
+            sysroot: /usr/s390x-linux-gnu
+          - arch: loongarch64
+            cc: loongarch64-linux-gnu-gcc
+            apt_pkgs: gcc-loongarch64-linux-gnu
+            qemu: qemu-loongarch64
+            sysroot: /usr/loongarch64-linux-gnu
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Apt cache key
+        id: apt
+        run: sh .github/workflows/scripts/apt-cache-key.sh "$APT_PKGS"
+
+      - name: Restore apt cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.apt-cache
+          key: ${{ steps.apt.outputs.key }}
+          restore-keys: ${{ steps.apt.outputs.prefix }}
+
+      - name: Install dependencies
+        timeout-minutes: 20
+        run: sh .github/workflows/scripts/apt-install.sh $APT_PKGS
+
+      - name: Save apt cache
+        if: env.APT_CACHE_SAVE == '1'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.apt-cache
+          key: ${{ steps.apt.outputs.key }}
+
+      - name: Link with lld
+        run: sh .github/workflows/scripts/use-lld.sh
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ github.workflow }}-${{ github.job }}-${{ matrix.arch }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ github.workflow }}-${{ github.job }}-${{ matrix.arch }}-
+
+      - name: Enable ccache
+        run: |
+          set -eu
+          export CCACHE_DIR="$HOME/.ccache"
+          echo "CCACHE_DIR=$CCACHE_DIR" >> "$GITHUB_ENV"
+          echo "/usr/lib/ccache" >> "$GITHUB_PATH"
+          ccache -M 250M
+          ccache -z
+
+      - name: Build and run libco context_test for ${{ matrix.arch }}
+        shell: bash
+        working-directory: libretro-common/samples/libco/context
+        run: |
+          set -euo pipefail
+          make clean
+          make CC="${{ matrix.cc }}" RUNNER="${{ matrix.qemu }} -L ${{ matrix.sysroot }}" check
+
+      - name: Build and run link_sched_test for ${{ matrix.arch }}
+        shell: bash
+        working-directory: libretro-common/samples/link/link_sched_test
+        run: |
+          set -euo pipefail
+          make clean
+          make CC="${{ matrix.cc }}" RUNNER="${{ matrix.qemu }} -L ${{ matrix.sysroot }}" check
+
+      - name: Build and run link_cothread_test for ${{ matrix.arch }}
+        shell: bash
+        working-directory: libretro-common/samples/link/link_cothread_test
+        run: |
+          set -euo pipefail
+          make clean
+          make CC="${{ matrix.cc }}" RUNNER="${{ matrix.qemu }} -L ${{ matrix.sysroot }}" check
+
+      - name: ccache statistics
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: ccache -sv
+
+      - name: Save ccache
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/master'
         uses: actions/cache/save@v4
         with:

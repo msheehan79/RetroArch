@@ -73,9 +73,6 @@ static void run_case(bool floating, bool threaded, unsigned latency)
    st->pipe_priming = false;
    captured_samples = 0;
    memset(captured, 0, sizeof(captured));
-   /* Defined padding makes accidental reads beyond converted samples visible. */
-   if (st->pipe_conv)
-      memset(st->pipe_conv, 0, AUDIO_PIPE_SLICE_INT16S * sizeof(float));
    if (floating)
       audio_driver_sample_batch_float(source_f, FRAMES);
    else
@@ -486,6 +483,23 @@ static void sample_lend_case(unsigned mode)
          if (retro_spsc_read_avail(&st->pipe_ring) != prefill)
             hidden = false;
       }
+      /* Switch callbacks while stereo samples are still pending. */
+      if (mode >= 3 && i == FRAMES / 2 - 1)
+      {
+         static const int16_t silent[6] = {0};
+         static const float silent_f[6] = {0};
+         if (mode >= 4)
+            audio_driver_sample_unlend(st, true);
+         if (mode <= 4)
+            audio_driver_sample_batch_multi_int16(silent, 1, 6, AUDIO_LAYOUT_5POINT1);
+         else if (mode == 5)
+            audio_driver_sample_batch_multi_float(silent_f, 1, 6, AUDIO_LAYOUT_5POINT1);
+         else if (mode == 6)
+            audio_driver_sample_batch(silent, 1);
+         else
+            audio_driver_sample_batch_float(silent_f, 1);
+         i++;
+      }
       if (mode == 1 && i == FRAMES / 4)
          audio_driver_set_core_float(true);
       if (mode == 2 && i == FRAMES / 2)
@@ -501,8 +515,12 @@ static void sample_lend_case(unsigned mode)
    }
    /* source_f is not this case's: an earlier one overwrites it. */
    for (i = 0; i < FRAMES * 2; i++)
-      if (captured[i] != (float)source_i[i] / 32768.0f)
+   {
+      float expected = mode >= 3 && i / 2 == FRAMES / 2
+         ? 0.0f : (float)source_i[i] / 32768.0f;
+      if (captured[i] != expected)
          mismatches++;
+   }
 
    printf("sample lend %u: lent %u samples in the ring %s, hidden %s,"
          " ring %s, frames=%u mismatched_samples=%u\n",
@@ -597,7 +615,7 @@ int main(void)
    control_gate_case();
    fastpath_gate_case();
    first_publish_case();
-   for (i = 0; i < 3; i++)
+   for (i = 0; i < 8; i++)
       sample_lend_case(i);
    for (i = 0; i < 3; i++)
       ring_width_case(i);

@@ -32,6 +32,7 @@
 #include <retro_miscellaneous.h>
 
 #include "../connect/joypad_connection.h"
+#include "usb_hid_state.h"
 #include "../input_defines.h"
 #include "../../tasks/tasks_internal.h"
 #include "../input_driver.h"
@@ -61,6 +62,7 @@
 typedef struct libusb_hid
 {
    libusb_context *ctx;
+   struct libusb_adapter *active;
    joypad_connection_t *slots;
    sthread_t *poll_thread;
    int can_hotplug;
@@ -69,7 +71,7 @@ typedef struct libusb_hid
 #else
    int hp; /* libusb_hotplug_callback_handle is just int */
 #endif
-   int quit;
+   retro_atomic_int_t quit;
 } libusb_hid_t;
 
 /* Each pad is driven by libusb's asynchronous transfers, completed on
@@ -86,16 +88,17 @@ typedef struct libusb_hid
  * come back - by the poll thread between event batches, never from a
  * callback. Nothing waits on a transfer, and nothing takes a lock. */
 
-/* One queued command; the payload follows. */
+/* Both pooled and heap commands carry their payload after the header. */
 typedef struct libusb_command
 {
    mpsc_stack_node_t link;   /* first: a node is its command */
-   size_t len;
-   uint8_t data[1];
+   uint16_t len;             /* bounded by LIBUSB_SEND_QUEUE_MAX */
+   uint16_t capacity;        /* heap payload space across reuses */
 } libusb_command_t;
 
 /* Bytes of commands an adapter holds before it drops new ones. */
 #define LIBUSB_SEND_QUEUE_MAX 4096
+#define LIBUSB_HID_SHORT_BYTES 64
 #define LIBUSB_REMOVING 1
 #define LIBUSB_SENDER   2
 
@@ -105,15 +108,9 @@ struct libusb_adapter
    struct libusb_device *device;
    libusb_device_handle *handle;
    int interface_number;
-   int endpoint_in;
    int endpoint_out;
-   int endpoint_in_max_size;
-   int endpoint_out_max_size;
 
-   uint8_t manufacturer_name[NAME_MAX_LENGTH];
    uint8_t name[NAME_MAX_LENGTH];
-   uint8_t data[2048];
-   uint8_t send_buf[4096];
 
    int32_t slot;
 
@@ -124,9 +121,15 @@ struct libusb_adapter
     * handler on the event-handling thread - and are pushed on
     * 'pending'. Whichever thread holds 'out_busy' sends them, one at a
     * time and in order: it alone touches 'queue' (those taken off
-    * 'pending', in send order) and 'send_buf'. */
+    * 'pending', in send order) and 'in_flight'. */
    mpsc_stack_t pending;
    libusb_command_t *queue;
+   libusb_command_t *in_flight;
+   /* One short command in flight and another waiting. Each slot stays
+    * claimed through the transfer callback, including cancellation. */
+   retro_atomic_int_t short_busy[2];
+   /* One completed short overflow command, claimed by exchange. */
+   retro_atomic_ptr_t short_spare;
    retro_atomic_int_t out_busy;
    retro_atomic_int_t queued_bytes;
    /* Removal (bit 0) and send_control() calls (increments of 2). */
@@ -137,7 +140,6 @@ struct libusb_adapter
    struct libusb_adapter *next;
 };
 
-static struct libusb_adapter adapters;
 /* Removed adapters whose transfers have not all come back yet. Only
  * the event-handling thread touches it. */
 static struct libusb_adapter *retiring = NULL;
@@ -156,29 +158,62 @@ static void libusb_hid_wake(libusb_hid_t *hid)
 #endif
 }
 
+/* Place command headers before the variable-length IN buffer so an
+ * odd endpoint size cannot misalign them. The 64-byte payload keeps
+ * the next header aligned as well. */
+#define LIBUSB_HID_SHORT_STRIDE (sizeof(libusb_command_t) + LIBUSB_HID_SHORT_BYTES)
+
+static libusb_command_t *libusb_hid_short_command(
+      struct libusb_adapter *adapter, unsigned index)
+{
+   return (libusb_command_t*)((uint8_t*)(adapter + 1)
+         + index * LIBUSB_HID_SHORT_STRIDE);
+}
+
+static void libusb_command_release(struct libusb_adapter *adapter,
+      libusb_command_t *cmd)
+{
+   unsigned i;
+   for (i = 0; i < ARRAY_SIZE(adapter->short_busy); i++)
+      if (cmd == libusb_hid_short_command(adapter, i))
+      {
+         retro_atomic_store_release_int(&adapter->short_busy[i], 0);
+         return;
+      }
+   if (     cmd->capacity <= LIBUSB_HID_SHORT_BYTES
+         && !retro_atomic_load_relaxed_ptr(&adapter->short_spare)
+         && retro_atomic_cas_ptr(&adapter->short_spare, NULL, cmd))
+      return;
+   free(cmd);
+}
+
 /* The holder of out_busy: the next command in send order, or NULL. */
 static libusb_command_t *libusb_adapter_next_command(
       struct libusb_adapter *adapter)
 {
    libusb_command_t *cmd;
+   mpsc_stack_node_t *node, *order = NULL;
 
-   if (!adapter->queue)
-   {
-      /* Pushed newest first: reversed into send order. */
-      mpsc_stack_node_t *l     = mpsc_stack_drain(&adapter->pending);
-      mpsc_stack_node_t *order = NULL;
-      while (l)
-      {
-         mpsc_stack_node_t *next = l->next;
-         l->next = order;
-         order   = l;
-         l       = next;
-      }
-      adapter->queue = (libusb_command_t*)order;
-   }
    if ((cmd = adapter->queue))
+   {
       adapter->queue = (libusb_command_t*)cmd->link.next;
-   return cmd;
+      return cmd;
+   }
+   if (mpsc_stack_empty(&adapter->pending))
+      return NULL;
+
+   /* Pushed newest first. Return the oldest directly and reverse
+    * only the commands that will wait behind it. */
+   node = mpsc_stack_drain(&adapter->pending);
+   while (node && node->next)
+   {
+      mpsc_stack_node_t *next = node->next;
+      node->next = order;
+      order      = node;
+      node       = next;
+   }
+   adapter->queue = (libusb_command_t*)order;
+   return (libusb_command_t*)node;
 }
 
 /* The holder of out_busy: sends the next command, or lets go of the
@@ -198,19 +233,22 @@ static void libusb_adapter_send_next(struct libusb_adapter *adapter)
          retro_atomic_fetch_sub_int(&adapter->queued_bytes, (int)_len);
          if (retro_atomic_load_seq_cst_int(&adapter->sender_gate) & LIBUSB_REMOVING)
          {
-            free(cmd);
+            libusb_command_release(adapter, cmd);
             continue;
          }
-         memcpy(adapter->send_buf, cmd->data, _len);
-         free(cmd);
+         /* The transfer borrows the payload until its callback, even
+          * on cancellation. Publish ownership before submission. */
+         adapter->in_flight = cmd;
          libusb_fill_interrupt_transfer(adapter->out_transfer,
                adapter->handle, (unsigned char)adapter->endpoint_out,
-               adapter->send_buf, (int)_len,
+               (unsigned char*)(cmd + 1), (int)_len,
                libusb_adapter_out_cb, adapter, 1000);
          /* The callback sends the next one. A command that fails to
           * go is dropped, as one that fails on the wire is. */
          if (libusb_submit_transfer(adapter->out_transfer) == LIBUSB_SUCCESS)
             return;
+         adapter->in_flight = NULL;
+         libusb_command_release(adapter, cmd);
       }
 
       retro_atomic_store_release_int(&adapter->out_busy, 0);
@@ -223,9 +261,13 @@ static void libusb_adapter_send_next(struct libusb_adapter *adapter)
 
 static void LIBUSB_CALL libusb_adapter_out_cb(struct libusb_transfer *transfer)
 {
+   struct libusb_adapter *adapter = (struct libusb_adapter*)transfer->user_data;
+   libusb_command_release(adapter, adapter->in_flight);
+   adapter->in_flight = NULL;
+
    /* Whatever happened to this one, send the next. A command that
     * failed or timed out is dropped, as it was when sent inline. */
-   libusb_adapter_send_next((struct libusb_adapter*)transfer->user_data);
+   libusb_adapter_send_next(adapter);
 }
 
 static void LIBUSB_CALL libusb_adapter_in_cb(struct libusb_transfer *transfer)
@@ -249,7 +291,7 @@ static void LIBUSB_CALL libusb_adapter_in_cb(struct libusb_transfer *transfer)
          && transfer->actual_length > 0
          && hid && hid->slots)
       pad_connection_packet(&hid->slots[adapter->slot], adapter->slot,
-            adapter->data, transfer->actual_length);
+            transfer->buffer, transfer->actual_length);
 
    /* Anything else - the device went away, an error, a cancel - ends
     * the reads. */
@@ -269,7 +311,7 @@ static void libusb_hid_device_send_control(void *data,
       uint8_t *s, size_t len)
 {
    struct libusb_adapter *adapter = (struct libusb_adapter*)data;
-   libusb_command_t *cmd;
+   libusb_command_t *cmd = NULL;
 
    if (!adapter || !adapter->endpoint_out)
       return;
@@ -278,23 +320,47 @@ static void libusb_hid_device_send_control(void *data,
          & LIBUSB_REMOVING)
       goto done;
 
-   if (     len > sizeof(adapter->send_buf)
+   if (     len > LIBUSB_SEND_QUEUE_MAX
          || retro_atomic_fetch_add_int(&adapter->queued_bytes, (int)len)
             + len > LIBUSB_SEND_QUEUE_MAX)
    {
-      if (len <= sizeof(adapter->send_buf))
+      if (len <= LIBUSB_SEND_QUEUE_MAX)
          retro_atomic_fetch_sub_int(&adapter->queued_bytes, (int)len);
       RARCH_WARN("[libusb] Adapter write buffer is full, cannot write send control.\n");
       goto done;
    }
-   if (!(cmd = (libusb_command_t*)malloc(
-               offsetof(libusb_command_t, data) + len)))
+   if (len <= LIBUSB_HID_SHORT_BYTES)
    {
-      retro_atomic_fetch_sub_int(&adapter->queued_bytes, (int)len);
-      goto done;
+      unsigned i;
+      for (i = 0; i < ARRAY_SIZE(adapter->short_busy); i++)
+         if (     !retro_atomic_load_relaxed_int(&adapter->short_busy[i])
+               && !retro_atomic_exchange_int(&adapter->short_busy[i], 1))
+         {
+            cmd = libusb_hid_short_command(adapter, i);
+            break;
+         }
+      if (!cmd && retro_atomic_load_relaxed_ptr(&adapter->short_spare))
+      {
+         cmd = (libusb_command_t*)retro_atomic_exchange_ptr(
+               &adapter->short_spare, NULL);
+         if (cmd && cmd->capacity < len)
+         {
+            free(cmd);
+            cmd = NULL;
+         }
+      }
    }
-   cmd->len = len;
-   memcpy(cmd->data, s, len);
+   if (!cmd)
+   {
+      if (!(cmd = (libusb_command_t*)malloc(sizeof(*cmd) + len)))
+      {
+         retro_atomic_fetch_sub_int(&adapter->queued_bytes, (int)len);
+         goto done;
+      }
+      cmd->capacity = (uint16_t)len;
+   }
+   cmd->len = (uint16_t)len;
+   memcpy(cmd + 1, s, len);
    mpsc_stack_push(&adapter->pending, &cmd->link);
 
    /* Sends it now if no send is in flight; else the holder will. */
@@ -333,8 +399,9 @@ static void libusb_adapter_destroy(struct libusb_adapter *adapter)
    {
       libusb_command_t *cmd;
       while ((cmd = libusb_adapter_next_command(adapter)))
-         free(cmd);
+         libusb_command_release(adapter, cmd);
    }
+   free(retro_atomic_load_relaxed_ptr(&adapter->short_spare));
    free(adapter);
 }
 
@@ -380,8 +447,18 @@ static void libusb_hid_device_add_autodetect(unsigned idx,
          );
 }
 
+#define LIBUSB_HID_INPUT_MAX 2048
+
+struct libusb_hid_endpoints
+{
+   int interface_number;
+   int endpoint_in;
+   int endpoint_out;
+   int endpoint_in_max_size;
+};
+
 static void libusb_get_description(struct libusb_device *device,
-      struct libusb_adapter *adapter)
+      struct libusb_hid_endpoints *ep)
 {
    int j;
    unsigned i, k;
@@ -408,7 +485,7 @@ static void libusb_get_description(struct libusb_device *device,
          if (interdesc->bInterfaceClass == LIBUSB_CLASS_HID)
 #endif
          {
-            adapter->interface_number = (int)interdesc->bInterfaceNumber;
+            ep->interface_number = (int)interdesc->bInterfaceNumber;
 
             for (k = 0; k < (int)interdesc->bNumEndpoints; k++)
             {
@@ -425,14 +502,11 @@ static void libusb_get_description(struct libusb_device *device,
                {
                   if (is_in)
                   {
-                     adapter->endpoint_in = epdesc->bEndpointAddress;
-                     adapter->endpoint_in_max_size = epdesc->wMaxPacketSize;
+                     ep->endpoint_in = epdesc->bEndpointAddress;
+                     ep->endpoint_in_max_size = epdesc->wMaxPacketSize;
                   }
                   if (is_out)
-                  {
-                     adapter->endpoint_out = epdesc->bEndpointAddress;
-                     adapter->endpoint_out_max_size = epdesc->wMaxPacketSize;
-                  }
+                     ep->endpoint_out = epdesc->bEndpointAddress;
                }
             }
          }
@@ -448,90 +522,91 @@ ret:
 static int add_adapter(void *data, struct libusb_device *dev)
 {
    int rc;
+   libusb_device_handle *device_handle = NULL;
    struct libusb_device_descriptor desc;
    const char *device_name         = NULL;
-   struct libusb_adapter *old_head = NULL;
    struct libusb_hid          *hid = (struct libusb_hid*)data;
-   struct libusb_adapter *adapter  = (struct libusb_adapter*)
-      calloc(1, sizeof(struct libusb_adapter));
-
-   if (!adapter)
-      return -1;
+   struct libusb_adapter *adapter;
+   struct libusb_hid_endpoints ep = {0};
+   size_t command_bytes;
 
    if (!hid)
+      return -1;
+
+   /* Enumeration and the hotplug queue can announce the same device.
+    * Only an active handle owns its slot. A later replug is valid. */
+   for (adapter = hid->active; adapter; adapter = adapter->next)
+      if (adapter->device == dev)
+         return 0;
+
+   if (libusb_get_device_descriptor(dev, &desc) != LIBUSB_SUCCESS)
    {
-      free(adapter);
-      RARCH_ERR("[libusb] Allocation of adapter failed.\n");
+      RARCH_ERR("[libusb] Error getting device descriptor.\n");
       return -1;
    }
 
+   /* Preserve the startup scan's ID filter without fetching the
+    * descriptor a second time. Hotplug accepts devices with zero IDs. */
+   if (!hid->can_hotplug && (!desc.idVendor || !desc.idProduct))
+      return -1;
+
+   /* Pad matching requires a nonempty product name. */
+   if (!desc.iProduct)
+      return -1;
+
+   libusb_get_description(dev, &ep);
+   if (!ep.endpoint_in || !ep.endpoint_in_max_size)
+   {
+      RARCH_ERR("[libusb] Could not find HID config for device.\n");
+      return -1;
+   }
+
+   if (libusb_open(dev, &device_handle) != LIBUSB_SUCCESS)
+   {
+      RARCH_ERR("[libusb] Error opening device 0x%p (VID/PID: %04x:%04x).\n",
+            (void*)dev, desc.idVendor, desc.idProduct);
+      return -1;
+   }
+
+   /* The optional OUT slots and the IN buffer remain owned by the
+    * adapter through transfer completion or cancellation. */
+   if (ep.endpoint_in_max_size > LIBUSB_HID_INPUT_MAX)
+      ep.endpoint_in_max_size = LIBUSB_HID_INPUT_MAX;
+   command_bytes = ep.endpoint_out
+      ? ARRAY_SIZE(adapter->short_busy) * LIBUSB_HID_SHORT_STRIDE : 0;
+   adapter = (struct libusb_adapter*)calloc(1, sizeof(*adapter)
+         + command_bytes + ep.endpoint_in_max_size);
+   if (!adapter)
+   {
+      libusb_close(device_handle);
+      return -1;
+   }
+   adapter->handle           = device_handle;
+   adapter->device           = dev;
+   adapter->interface_number = ep.interface_number;
+   adapter->endpoint_out     = ep.endpoint_out;
+   adapter->slot             = -1;
+
    mpsc_stack_init(&adapter->pending);
-   retro_atomic_int_init(&adapter->out_busy, 0);
+   retro_atomic_ptr_init(&adapter->short_spare, NULL);
+   if (ep.endpoint_out)
+   {
+      unsigned i;
+      for (i = 0; i < ARRAY_SIZE(adapter->short_busy); i++)
+         retro_atomic_int_init(&adapter->short_busy[i], 0);
+   }
+   /* A handler may queue commands during init. Hold the sender
+    * until the interface is claimed and the first read is live. */
+   adapter->hid = hid;
+   retro_atomic_int_init(&adapter->out_busy, 1);
    retro_atomic_int_init(&adapter->queued_bytes, 0);
    retro_atomic_int_init(&adapter->sender_gate, 0);
 
-   rc = libusb_get_device_descriptor(dev, &desc);
-
-   if (rc != LIBUSB_SUCCESS)
-   {
-      RARCH_ERR("[libusb] Error getting device descriptor.\n");
+   if (libusb_get_string_descriptor_ascii(adapter->handle,
+            desc.iProduct, adapter->name, sizeof(adapter->name)) <= 0
+         || !adapter->name[0])
       goto error;
-   }
-
-   adapter->device = dev;
-
-   libusb_get_description(adapter->device, adapter);
-
-   if (adapter->endpoint_in == 0)
-   {
-      RARCH_ERR("[libusb] Could not find HID config for device.\n");
-      goto error;
-   }
-
-   rc = libusb_open (adapter->device, &adapter->handle);
-
-   if (rc != LIBUSB_SUCCESS)
-   {
-      RARCH_ERR("[libusb] Error opening device 0x%p (VID/PID: %04x:%04x).\n",
-            (void*)adapter->device, desc.idVendor, desc.idProduct);
-      goto error;
-   }
-
-   if (desc.iManufacturer)
-   {
-      libusb_get_string_descriptor_ascii(adapter->handle,
-            desc.iManufacturer, adapter->manufacturer_name,
-            sizeof(adapter->manufacturer_name));
-#if 0
-      RARCH_ERR("[libusb] Adapter manufacturer name: %s\n",
-            adapter->manufacturer_name);
-#endif
-   }
-
-   if (desc.iProduct)
-   {
-      libusb_get_string_descriptor_ascii(adapter->handle,
-            desc.iProduct, adapter->name,
-            sizeof(adapter->name));
-#if 0
-      RARCH_ERR("[libusb] Adapter name: %s\n", adapter->name);
-#endif
-   }
-
-   device_name   = (const char*)adapter->name;
-
-   if (!*(const char*)adapter->name)
-      goto error;
-
-   adapter->slot                = -1;
-   adapter->in_transfer         = libusb_alloc_transfer(0);
-   adapter->out_transfer        = libusb_alloc_transfer(0);
-
-   if (!adapter->in_transfer || !adapter->out_transfer)
-   {
-      RARCH_ERR("[libusb] Error allocating transfers.\n");
-      goto error;
-   }
+   device_name = (const char*)adapter->name;
 
    adapter->slot = pad_connection_pad_init(hid->slots,
          device_name, desc.idVendor, desc.idProduct,
@@ -548,6 +623,16 @@ static int add_adapter(void *data, struct libusb_device *dev)
    }
 
    RARCH_LOG("[libusb] Interface found: \"%s\".\n", adapter->name);
+
+   adapter->in_transfer = libusb_alloc_transfer(0);
+   if (ep.endpoint_out)
+      adapter->out_transfer = libusb_alloc_transfer(0);
+
+   if (!adapter->in_transfer || (ep.endpoint_out && !adapter->out_transfer))
+   {
+      RARCH_ERR("[libusb] Error allocating transfers.\n");
+      goto error;
+   }
 
    if (libusb_kernel_driver_active(adapter->handle, 0) == 1
          && libusb_detach_kernel_driver(adapter->handle, 0))
@@ -567,16 +652,9 @@ static int add_adapter(void *data, struct libusb_device *dev)
    RARCH_LOG("[libusb] Device 0x%p attached (VID/PID: %04x:%04x).\n",
          adapter->device, desc.idVendor, desc.idProduct);
 
-   libusb_hid_device_add_autodetect(adapter->slot,
-         device_name, libusb_hid.ident, desc.idVendor, desc.idProduct);
-
-   adapter->hid = hid;
-
-   if (adapter->endpoint_in_max_size > (int)sizeof(adapter->data))
-      adapter->endpoint_in_max_size = (int)sizeof(adapter->data);
    libusb_fill_interrupt_transfer(adapter->in_transfer, adapter->handle,
-         (unsigned char)adapter->endpoint_in, adapter->data,
-         adapter->endpoint_in_max_size, libusb_adapter_in_cb, adapter, 0);
+         (unsigned char)ep.endpoint_in, (unsigned char*)(adapter + 1) + command_bytes,
+         ep.endpoint_in_max_size, libusb_adapter_in_cb, adapter, 0);
    if (libusb_submit_transfer(adapter->in_transfer) != LIBUSB_SUCCESS)
    {
       RARCH_ERR("[libusb] Error starting reads from the adapter.\n");
@@ -584,14 +662,17 @@ static int add_adapter(void *data, struct libusb_device *dev)
    }
    adapter->in_busy = true;
 
-   old_head      = adapters.next;
-   adapters.next = adapter;
-   adapter->next = old_head;
+   adapter->next = hid->active;
+   hid->active   = adapter;
+   libusb_adapter_send_next(adapter);
+
+   libusb_hid_device_add_autodetect(adapter->slot,
+         device_name, libusb_hid.ident, desc.idVendor, desc.idProduct);
 
    return 0;
 
 error:
-   /* Nothing is in flight: the read is the last thing started. */
+   /* Startup commands are still queued, with no transfer in flight. */
    if (adapter->slot >= 0 && hid->slots)
       pad_connection_pad_deinit(&hid->slots[adapter->slot], adapter->slot);
    libusb_adapter_destroy(adapter);
@@ -602,26 +683,19 @@ error:
  * only stopping, as every joypad driver does at a restart. */
 static int remove_adapter(void *data, struct libusb_device *dev, bool gone)
 {
-   struct libusb_adapter     *prev = &adapters;
-   struct libusb_hid          *hid = (struct libusb_hid*)data;
+   libusb_hid_t *hid = (libusb_hid_t*)data;
+   struct libusb_adapter **link;
 
-   /* Walk the whole list: the device that left is whichever one it
-    * is, not necessarily the last one plugged in.  This used to look
-    * at the head only, so unplugging any pad but the most recent was
-    * ignored - its thread went on issuing transfers to a device that
-    * was gone, its slot stayed connected, its handle leaked. */
-   for (; prev->next; prev = prev->next)
+   if (!hid)
+      return -1;
+
+   for (link = &hid->active; *link; link = &(*link)->next)
    {
-      struct libusb_adapter *adapter = prev->next;
+      struct libusb_adapter *adapter = *link;
 
       if (adapter->device != dev)
          continue;
 
-      /* Everything below is the removed adapter's own.  It used to
-       * read slot, the send lock and the send queue from
-       * the list's sentinel head instead - slot 0, NULL, NULL - so
-       * it disconnected and deinitialised slot 0 whatever pad had
-       * left, freed nothing, and left the real slot connected. */
       if (gone)
          input_autoconfigure_disconnect(adapter->slot,
                (const char*)adapter->name);
@@ -641,10 +715,10 @@ static int remove_adapter(void *data, struct libusb_device *dev, bool gone)
       if (retro_atomic_load_seq_cst_int(&adapter->out_busy))
          libusb_cancel_transfer(adapter->out_transfer);
 
-      if (hid && hid->slots && adapter->slot >= 0)
+      if (hid->slots && adapter->slot >= 0)
          pad_connection_pad_deinit(&hid->slots[adapter->slot], adapter->slot);
 
-      prev->next    = adapter->next;
+      *link         = adapter->next;
       adapter->next = retiring;
       retiring      = adapter;
       return 0;
@@ -731,22 +805,9 @@ static int16_t libusb_hid_joypad_axis(void *data,
       unsigned port, uint32_t joyaxis)
 {
    libusb_hid_t *hid = (libusb_hid_t*)data;
-   int16_t val;
    if (!hid || port >= MAX_USERS)
       return 0;
-   /* the sticks, then what a handler has past them: a DualShock 3's
-    * pressures */
-   if (AXIS_NEG_GET(joyaxis) < 16)
-   {
-      val = pad_connection_get_axis(&hid->slots[port], port, AXIS_NEG_GET(joyaxis));
-      return (val < 0) ? val : 0;
-   }
-   if (AXIS_POS_GET(joyaxis) < 16)
-   {
-      val = pad_connection_get_axis(&hid->slots[port], port, AXIS_POS_GET(joyaxis));
-      return (val > 0) ? val : 0;
-   }
-   return 0;
+   return usb_hid_bound_axis(&hid->slots[port], port, joyaxis);
 }
 
 static int16_t libusb_hid_joypad_state(
@@ -756,25 +817,11 @@ static int16_t libusb_hid_joypad_state(
       const uint32_t *joyaxes,
       unsigned port)
 {
-   unsigned i;
-   int16_t ret                          = 0;
-   uint16_t port_idx                    = joypad_info->joy_idx;
-
-   for (i = 0; i < RARCH_FIRST_CUSTOM_BIND; i++)
-   {
-      const uint64_t joykey  = joykeys[i];
-      const uint32_t joyaxis = joyaxes[i];
-      if (
-               (uint16_t)joykey != NO_BTN
-            && libusb_hid_joypad_button(data, port_idx, (uint16_t)joykey))
-         ret |= ( 1 << i);
-      else if (joyaxis != AXIS_NONE &&
-            ((float)abs(libusb_hid_joypad_axis(data, port_idx, joyaxis))
-             / 0x8000) > joypad_info->axis_threshold)
-         ret |= (1 << i);
-   }
-
-   return ret;
+   libusb_hid_t *hid = (libusb_hid_t*)data;
+   unsigned idx = joypad_info->joy_idx;
+   if (!hid || idx >= MAX_USERS)
+      return 0;
+   return usb_hid_bound_state(&hid->slots[idx], joypad_info, joykeys, joyaxes);
 }
 
 static void libusb_hid_free(const void *data)
@@ -787,7 +834,7 @@ static void libusb_hid_free(const void *data)
     * after, with the callbacks racing the loop below.) */
    if (hid->poll_thread)
    {
-      hid->quit = 1;
+      retro_atomic_store_release_int(&hid->quit, 1);
 #ifdef LIBUSB_HID_CAN_INTERRUPT
       /* Wakes the poll thread out of its wait for events, so the join
        * below returns as soon as it has seen the flag. If it is not in
@@ -805,14 +852,14 @@ static void libusb_hid_free(const void *data)
       hid->can_hotplug = 0;
    }
 
-   while (adapters.next)
+   while (hid->active)
    {
-      if (remove_adapter(hid, adapters.next->device, false) == -1)
+      if (remove_adapter(hid, hid->active->device, false) == -1)
       {
          /* Cannot happen - the head is on the list - but the old
           * loop would have spun here forever if it did. */
          RARCH_ERR("[libusb] Could not remove device %p.\n",
-               adapters.next->device);
+               hid->active->device);
          break;
       }
    }
@@ -855,14 +902,12 @@ static void poll_thread(void *data)
 {
    libusb_hid_t *hid = (libusb_hid_t*)data;
 
-   while (!hid->quit)
+   while (!retro_atomic_load_acquire_int(&hid->quit))
    {
 #ifdef LIBUSB_HID_CAN_INTERRUPT
-      /* Block until there are events to handle - transfers, hotplug -
-       * with no timeout to wake for. libusb_hid_free() sets hid->quit
-       * and interrupts this wait, and libusb checks the completed flag
-       * on the way out. */
-      libusb_handle_events_completed(hid->ctx, &hid->quit);
+      /* Shutdown interrupts this wait. Only the loop reads quit,
+       * since libusb would read a completion flag non-atomically. */
+      libusb_handle_events_completed(hid->ctx, NULL);
       libusb_hid_reap();
 #else
       /* No way to interrupt the wait: block for up to 100 ms per lap
@@ -873,7 +918,7 @@ static void poll_thread(void *data)
       timeout.tv_sec  = 0;
       timeout.tv_usec = 100000;
       libusb_handle_events_timeout_completed(hid->ctx,
-            &timeout, &hid->quit);
+            &timeout, NULL);
       libusb_hid_reap();
 #endif
    }
@@ -881,14 +926,13 @@ static void poll_thread(void *data)
 
 static void *libusb_hid_init(void)
 {
-   unsigned i, count;
    int ret;
-   struct libusb_device **devices;
    libusb_hid_t *hid = (libusb_hid_t*)calloc(1, sizeof(*hid));
 
    if (!hid)
       goto error;
 
+   retro_atomic_int_init(&hid->quit, 0);
    ret = libusb_init(&hid->ctx);
 
    if (ret < 0)
@@ -950,18 +994,17 @@ static void *libusb_hid_init(void)
    {
       /* No hotplug: one scan at start is all the devices there will
        * ever be. */
-      count = libusb_get_device_list(hid->ctx, &devices);
-
-      for (i = 0; i < count; i++)
+      struct libusb_device **devices = NULL;
+      ssize_t i, count = libusb_get_device_list(hid->ctx, &devices);
+      if (count < 0)
       {
-         struct libusb_device_descriptor desc;
-         libusb_get_device_descriptor(devices[i], &desc);
-
-         if (desc.idVendor > 0 && desc.idProduct > 0)
-            add_adapter(hid, devices[i]);
+         RARCH_ERR("[libusb] Error listing devices (%d).\n", (int)count);
+         goto error;
       }
+      for (i = 0; i < count; i++)
+         add_adapter(hid, devices[i]);
 
-      if (count > 0)
+      if (devices)
          libusb_free_device_list(devices, 1);
    }
 

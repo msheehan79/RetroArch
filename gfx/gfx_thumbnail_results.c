@@ -50,11 +50,12 @@ struct gfx_thumbnail_results
 {
    gfx_thumb_result_t *recs;
    gfx_thumb_results_block_t *blocks;
-   gfx_thumb_result_t *scratch; /* set while sorting */
+   gfx_thumb_result_t *scratch; /* Owned merge buffer only. */
    gfx_thumbnail_match_sort_t sort;
    size_t count;
    size_t capacity;
    bool sorted;
+   bool sorting; /* Includes the ordered scan before scratch is needed. */
 };
 
 typedef struct gfx_thumb_results_slot
@@ -108,21 +109,42 @@ unsigned gfx_thumbnail_result_type_of(const char *dir)
    return GFX_THUMBNAIL_RESULT_TYPES;
 }
 
-size_t gfx_thumbnail_scrub_name(char *s, size_t len, const char *src)
+#define GFX_THUMB_INVALID_CHARS "&*/:`\"<>?\\|"
+
+void gfx_thumbnail_scrub_name_in_place(char *s)
 {
    char *p;
+   for (p = s; (p = strpbrk(p, GFX_THUMB_INVALID_CHARS)); p++)
+      *p = '_';
+}
+
+size_t gfx_thumbnail_scrub_name(char *s, size_t len, const char *src)
+{
+   size_t n;
    if (!s || !len)
       return 0;
-   strlcpy(s, src ? src : "", len);
-   for (p = s; (p = strpbrk(p, "&*/:`\"<>?\\|")); p++)
-      *p = '_';
-   return strlen(s);
+   n = strlcpy(s, src ? src : "", len);
+   gfx_thumbnail_scrub_name_in_place(s);
+   return n < len ? n : len - 1;
+}
+
+const char *gfx_thumbnail_name_span(const char *src, char *scratch,
+      size_t capacity, size_t *length)
+{
+   size_t clean = strcspn(src, GFX_THUMB_INVALID_CHARS);
+   if (clean >= capacity - 1 || !src[clean])
+   {
+      *length = clean < capacity ? clean : capacity - 1;
+      return src;
+   }
+   *length = gfx_thumbnail_scrub_name(scratch, capacity, src);
+   return scratch;
 }
 
 size_t gfx_thumbnail_system_name(char *s, size_t len, const char *db_name)
 {
-   char tmp_buf[NAME_MAX_LENGTH];
-   const char *pos;
+   size_t n = 0;
+   char *ext;
 
    if (!s || !len)
       return 0;
@@ -132,30 +154,41 @@ size_t gfx_thumbnail_system_name(char *s, size_t len, const char *db_name)
    /* There is only one MAME thumbnail repo */
    if (strncmp(db_name, "MAME", 4) == 0)
       return strlcpy(s, "MAME", len);
-   /* Core info lists several databases: the first one */
-   pos = strchr(db_name, '|');
-   if (pos && (size_t)(pos - db_name) + 1 < sizeof(tmp_buf))
-      strlcpy(tmp_buf, db_name, (size_t)(pos - db_name) + 1);
-   else
-      strlcpy(tmp_buf, db_name, sizeof(tmp_buf));
-   fill_pathname(s, tmp_buf, "", len);
-   return strlen(s);
+   /* Clip the first database before removing its extension. */
+   if (len > NAME_MAX_LENGTH)
+      len = NAME_MAX_LENGTH;
+   for (; n < len - 1 && db_name[n] && db_name[n] != '|'; n++)
+      s[n] = db_name[n];
+   s[n] = '\0';
+   if ((ext = path_get_extension_mutable(s)))
+   {
+      *ext = '\0';
+      n = (size_t)(ext - s);
+   }
+   return n;
 }
 
-const char *const gfx_thumbnail_image_exts[] =
+#define GFX_THUMB_EXT(s) { s, sizeof(s) - 1 }
+const struct gfx_thumbnail_extension gfx_thumbnail_image_exts[] =
 {
-   ".png", ".jpg", ".jpeg", ".bmp", ".tga",
+   GFX_THUMB_EXT(".png"),
+   GFX_THUMB_EXT(".jpg"),
+   GFX_THUMB_EXT(".jpeg"),
+   GFX_THUMB_EXT(".bmp"),
+   GFX_THUMB_EXT(".tga"),
 #ifdef HAVE_RWEBP
-   ".webp",
+   GFX_THUMB_EXT(".webp"),
 #endif
 #ifdef HAVE_RWEBM
-   ".webm", ".mkv",
+   GFX_THUMB_EXT(".webm"),
+   GFX_THUMB_EXT(".mkv"),
 #endif
 #ifdef HAVE_RMP4
-   ".mp4",
+   GFX_THUMB_EXT(".mp4"),
 #endif
-   NULL
+   GFX_THUMB_EXT("")
 };
+#undef GFX_THUMB_EXT
 
 bool gfx_thumbnail_name_allowed(const char *name, bool allow_non_png)
 {
@@ -165,12 +198,12 @@ bool gfx_thumbnail_name_allowed(const char *name, bool allow_non_png)
    /* A damaged cache must not name a file outside its folder */
    if (!ext || !*ext || strchr(name, '/') || strchr(name, '\\'))
       return false;
-   if (string_is_equal_noncase(ext, gfx_thumbnail_image_exts[0] + 1))
+   if (string_is_equal_noncase(ext, gfx_thumbnail_image_exts[0].suffix + 1))
       return true;
    if (!allow_non_png)
       return false;
-   for (i = 1; gfx_thumbnail_image_exts[i]; i++)
-      if (string_is_equal_noncase(ext, gfx_thumbnail_image_exts[i] + 1))
+   for (i = 1; gfx_thumbnail_image_exts[i].len; i++)
+      if (string_is_equal_noncase(ext, gfx_thumbnail_image_exts[i].suffix + 1))
          return true;
    return false;
 }
@@ -258,7 +291,7 @@ size_t gfx_thumbnail_results_add(gfx_thumbnail_results_t *t,
    gfx_thumb_result_t *rec;
    const gfx_thumb_result_t *prev;
 
-   if (     !t || t->sorted || t->scratch
+   if (     !t || t->sorted || t->sorting
          || !content_path || !label || !system)
       return (size_t)-1;
    if (t->count == t->capacity)
@@ -289,7 +322,7 @@ const char *gfx_thumbnail_results_keep(gfx_thumbnail_results_t *t,
       unsigned key, const char *s)
 {
    const gfx_thumb_result_t *prev;
-   if (!t || t->sorted || t->scratch || key >= 4 || !s)
+   if (!t || t->sorted || t->sorting || key >= 4 || !s)
       return NULL;
    prev = t->count ? &t->recs[t->count - 1] : NULL;
    /* A crc32 or system is mostly the last record's */
@@ -304,7 +337,7 @@ size_t gfx_thumbnail_results_add_kept(gfx_thumbnail_results_t *t,
    unsigned i;
    gfx_thumb_result_t *rec;
 
-   if (     !t || t->sorted || t->scratch
+   if (     !t || t->sorted || t->sorting
          || !key[0] || !key[1] || !key[2] || !key[3])
       return (size_t)-1;
    if (t->count == t->capacity)
@@ -328,27 +361,54 @@ size_t gfx_thumbnail_results_add_kept(gfx_thumbnail_results_t *t,
 bool gfx_thumbnail_results_set(gfx_thumbnail_results_t *t, size_t rec,
       unsigned type, const char *name)
 {
-   if (     !t || t->scratch || rec >= t->count || !name
+   const char **names;
+   unsigned i;
+   if (     !t || t->sorting || rec >= t->count || !name
          || type >= GFX_THUMBNAIL_RESULT_TYPES)
       return false;
-   return (t->recs[rec].names[type] = gfx_thumb_results_intern(t, name))
-      != NULL;
+   /* Cache reads and note merges deliver one folder at a time.
+    * All names in this record live until the table is freed. */
+   names = t->recs[rec].names;
+   for (i = 0; i < GFX_THUMBNAIL_RESULT_TYPES; i++)
+      if (names[i] && string_is_equal(names[i], name))
+      {
+         names[type] = names[i];
+         return true;
+      }
+   return (names[type] = gfx_thumb_results_intern(t, name)) != NULL;
 }
 
 bool gfx_thumbnail_results_sort_step(gfx_thumbnail_results_t *t)
 {
    if (!t || t->sorted)
       return false;
-   if (!t->scratch && t->count > 1)
+   if (t->count > 1)
    {
-      if (!(t->scratch = (gfx_thumb_result_t*)malloc(
-            t->count * sizeof(*t->scratch))))
-         return false;
-      gfx_thumbnail_match_sort_begin(&t->sort, t->recs, t->scratch,
-            t->count, sizeof(*t->recs), gfx_thumb_results_cmp_rec);
+      if (!t->sorting)
+      {
+         /* Sorting freezes the array. Lend its unused tail directly
+          * to the sorter when both ranges fit without overlap. */
+         gfx_thumb_result_t *tail = t->count <= t->capacity - t->count
+               ? t->recs + t->count : NULL;
+         gfx_thumbnail_match_sort_begin(&t->sort, t->recs, tail,
+               t->count, sizeof(*t->recs), gfx_thumb_results_cmp_rec);
+         t->sorting = true;
+      }
+      if (t->sort.width == 1 && !t->sort.dst)
+      {
+         if (!(t->scratch = (gfx_thumb_result_t*)malloc(
+               t->count * sizeof(*t->scratch))))
+         {
+            /* No moves yet. Keep linear lookup available on failure. */
+            t->sorting = false;
+            return false;
+         }
+         t->sort.dst = (char*)t->scratch;
+      }
+      if (gfx_thumbnail_match_sort_step(&t->sort))
+         return true;
+      t->sorting = false;
    }
-   if (t->scratch && gfx_thumbnail_match_sort_step(&t->sort))
-      return true;
    free(t->scratch);
    t->scratch = NULL;
    t->sorted  = true;
@@ -369,7 +429,7 @@ void gfx_thumbnail_results_get(const gfx_thumbnail_results_t *t,
       size_t rec, const char **key, const char **names)
 {
    unsigned i;
-   const gfx_thumb_result_t *r = (t && !t->scratch && rec < t->count)
+   const gfx_thumb_result_t *r = (t && !t->sorting && rec < t->count)
       ? &t->recs[rec] : NULL;
    for (i = 0; i < 4; i++)
       key[i] = r ? r->key[i] : NULL;
@@ -384,7 +444,7 @@ const char *gfx_thumbnail_results_find(const gfx_thumbnail_results_t *t,
    const char *key[4];
    size_t i;
 
-   if (     !t || t->scratch || !content_path || !label || !system
+   if (     !t || t->sorting || !content_path || !label || !system
          || type >= GFX_THUMBNAIL_RESULT_TYPES)
       return NULL;
    key[0] = content_path;
@@ -721,37 +781,60 @@ bool gfx_thumbnail_results_take(gfx_thumbnail_results_save_t *save,
    return false;
 }
 
-bool gfx_thumbnail_results_note(const char *playlist_path,
+bool gfx_thumbnail_results_note_types(const char *playlist_path,
       const char *content_path, const char *label, const char *system,
-      unsigned type, const char *name)
+      unsigned types, const char *name)
 {
    const char *key[4];
+   const char *stored = NULL;
+   unsigned type;
    gfx_thumbnail_results_t *n;
    size_t rec;
    gfx_thumb_results_slot_t *slot = gfx_thumb_results_slot(playlist_path);
 
    if (     !slot || !content_path || !label || !system || !name
-         || type >= GFX_THUMBNAIL_RESULT_TYPES)
+         || !types || types >> GFX_THUMBNAIL_RESULT_TYPES)
       return false;
    if (!slot->notes && !(slot->notes = gfx_thumbnail_results_new()))
       return false;
    n      = slot->notes;
+   if (n->sorting)
+      return false;
    key[0] = content_path;
    key[1] = label;
    key[2] = "";
    key[3] = system;
    if ((rec = gfx_thumb_results_note_rec(n, key)) < n->count)
    {
-      if (string_is_equal(n->recs[rec].names[type], name))
+      for (type = 0; type < GFX_THUMBNAIL_RESULT_TYPES; type++)
+         if ((types & (1u << type))
+               && string_is_equal(n->recs[rec].names[type], name))
+         {
+            stored = n->recs[rec].names[type];
+            types &= ~(1u << type);
+         }
+      if (!types)
          return true;
    }
    else if ((rec = gfx_thumbnail_results_add(n, content_path, label,
          "", system)) == (size_t)-1)
       return false;
-   if (!gfx_thumbnail_results_set(n, rec, type, name))
+   if (!stored && !(stored = gfx_thumb_results_intern(n, name)))
       return false;
+   for (type = 0; type < GFX_THUMBNAIL_RESULT_TYPES; type++)
+      if (types & (1u << type))
+         n->recs[rec].names[type] = stored;
    slot->dirty = true;
    return true;
+}
+
+bool gfx_thumbnail_results_note(const char *playlist_path,
+      const char *content_path, const char *label, const char *system,
+      unsigned type, const char *name)
+{
+   return type < GFX_THUMBNAIL_RESULT_TYPES
+         && gfx_thumbnail_results_note_types(playlist_path, content_path,
+               label, system, 1u << type, name);
 }
 
 const char *gfx_thumbnail_results_lookup(const char *content_path,

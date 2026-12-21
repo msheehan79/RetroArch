@@ -594,30 +594,78 @@ void core_option_manager_free_converted(
 /**************************************/
 
 /* Generates a hash key for the specified string */
-static uint32_t core_option_manager_hash_string(const char *str)
+static INLINE uint32_t core_option_manager_hash_end(const char *str,
+      const char **end)
 {
    unsigned char c;
    uint32_t hash = (uint32_t)0x811c9dc5;
    while ((c = (unsigned char)*(str++)) != '\0')
       hash = ((hash * (uint32_t)0x01000193) ^ (uint32_t)c);
+   if (end)
+      *end = str;
    return (hash ? hash : 1);
+}
+
+static uint32_t core_option_manager_hash_string(const char *str)
+{
+   return core_option_manager_hash_end(str, NULL);
 }
 
 /* Up to this many options are looked for in order, which is quicker
  * than probing the slots */
 #define CORE_OPTION_SCAN_MAX 64
 
-/* The slots of every keyed option, the first of a key kept */
-static bool core_option_manager_index_keys(core_option_manager_t *opt)
+/* Options, optional key slots and value hashes share a lifetime.
+ * Only the first two need clearing. Parsing fills the hashes. */
+static uint32_t *core_option_manager_alloc_options(core_option_manager_t *opt,
+      size_t count, size_t values)
 {
-   size_t cap = 4, i;
-   if (opt->size <= CORE_OPTION_SCAN_MAX)
-      return true;
-   while (cap < 2 * opt->size)
-      cap <<= 1;
-   if (!(opt->key_slots = (uint32_t*)calloc(cap, sizeof(uint32_t))))
-      return false;
-   opt->key_mask = cap - 1;
+   size_t bytes, slots = 0;
+   size_t slot_size = count <= UINT16_MAX ? sizeof(uint16_t) : sizeof(uint32_t);
+
+   if (count > UINT32_MAX || count > SIZE_MAX / sizeof(*opt->opts))
+      return NULL;
+   bytes = count * sizeof(*opt->opts);
+   if (count > CORE_OPTION_SCAN_MAX)
+   {
+      slots = 2 * CORE_OPTION_SCAN_MAX;
+      while (slots < 2 * count)
+         slots <<= 1;
+   }
+   if (slots > (SIZE_MAX - bytes) / slot_size)
+      return NULL;
+   bytes += slots * slot_size;
+   if (values > (SIZE_MAX - bytes) / sizeof(uint32_t))
+      return NULL;
+
+   opt->opts = (struct core_option*)malloc(bytes + values * sizeof(uint32_t));
+   if (!opt->opts)
+      return NULL;
+   memset(opt->opts, 0, bytes);
+   opt->size = count;
+   if (slots)
+   {
+      opt->key_slots = opt->opts + count;
+      opt->key_mask  = slots - 1;
+   }
+   /* Slot counts are even, keeping the value hashes aligned. */
+   return (uint32_t*)((char*)opt->opts + bytes);
+}
+
+static INLINE uint32_t core_option_manager_slot(
+      const core_option_manager_t *opt, size_t at, bool wide)
+{
+   return !wide
+      ? ((const uint16_t*)opt->key_slots)[at]
+      : ((const uint32_t*)opt->key_slots)[at];
+}
+
+/* The slots of every keyed option, the first of a key kept */
+static void core_option_manager_index_keys(core_option_manager_t *opt)
+{
+   size_t i;
+   if (!opt->key_slots)
+      return;
    for (i = 0; i < opt->size; i++)
    {
       const struct core_option *option = &opt->opts[i];
@@ -626,10 +674,13 @@ static bool core_option_manager_index_keys(core_option_manager_t *opt)
          continue;
       for (;;)
       {
-         uint32_t slot = opt->key_slots[at];
+         uint32_t slot = core_option_manager_slot(opt, at, opt->size > UINT16_MAX);
          if (!slot)
          {
-            opt->key_slots[at] = (uint32_t)(i + 1);
+            if (opt->size <= UINT16_MAX)
+               ((uint16_t*)opt->key_slots)[at] = (uint16_t)(i + 1);
+            else
+               ((uint32_t*)opt->key_slots)[at] = (uint32_t)(i + 1);
             break;
          }
          if (     opt->opts[slot - 1].key_hash == option->key_hash
@@ -638,7 +689,22 @@ static bool core_option_manager_index_keys(core_option_manager_t *opt)
          at = (at + 1) & opt->key_mask;
       }
    }
-   return true;
+}
+
+/* Select the slot width once before probing a collision chain. */
+static INLINE size_t core_option_manager_probe(
+      const core_option_manager_t *opt, const char *key, uint32_t hash, bool wide)
+{
+   size_t at;
+   for (at = hash & opt->key_mask; ; at = (at + 1) & opt->key_mask)
+   {
+      uint32_t slot = core_option_manager_slot(opt, at, wide);
+      if (!slot)
+         return (size_t)-1;
+      if (     opt->opts[slot - 1].key_hash == hash
+            && string_is_equal(key, opt->opts[slot - 1].key))
+         return slot - 1;
+   }
 }
 
 /* The index of the option of @key, or -1 */
@@ -655,15 +721,9 @@ static INLINE size_t core_option_manager_find(
             return at;
       return (size_t)-1;
    }
-   for (at = hash & opt->key_mask; ; at = (at + 1) & opt->key_mask)
-   {
-      uint32_t slot = opt->key_slots[at];
-      if (!slot)
-         return (size_t)-1;
-      if (     opt->opts[slot - 1].key_hash == hash
-            && string_is_equal(key, opt->opts[slot - 1].key))
-         return slot - 1;
-   }
+   if (opt->size <= UINT16_MAX)
+      return core_option_manager_probe(opt, key, hash, false);
+   return core_option_manager_probe(opt, key, hash, true);
 }
 
 /* Sanitises a core option value label, handling the case
@@ -677,14 +737,14 @@ static const char *core_option_manager_parse_value_label(
    const char *label = (value_label && *value_label)
          ? value_label : value;
    if (!label || !*label)
-      return NULL;
+      return value;
    /* Any label starting with a digit (or +/-)
     * cannot be a boolean string, and requires
     * no further processing */
    if (     ISDIGIT((unsigned char)*label)
          || (*label == '+')
          || (*label == '-'))
-      return label;
+      return label == value || string_is_equal(label, value) ? value : label;
 
    /* Core devs have a habit of using arbitrary
     * strings to label boolean values (i.e. enabled,
@@ -716,7 +776,8 @@ static const char *core_option_manager_parse_value_label(
          || string_is_equal_noncase(label, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_FALSE)))
       label = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_OFF);
 
-   return label;
+   return !label || !*label || label == value || string_is_equal(label, value)
+         ? value : label;
 }
 
 /* Returns the start of the value list of a legacy
@@ -739,7 +800,7 @@ static const char *core_option_manager_var_values(
    return NULL;
 }
 
-/* Upper bound on the number of values string_split()
+/* Upper bound on the number of values string_split_packed()
  * extracts from a legacy value list */
 static size_t core_option_manager_var_num_values(const char *val_start)
 {
@@ -748,6 +809,56 @@ static size_t core_option_manager_var_num_values(const char *val_start)
       if (*val_start == '|')
          n++;
    return n;
+}
+
+/* Keep the key and description in one allocation. A legacy description
+ * is a span ending before the option values, not a terminated string. */
+static bool core_option_manager_copy_key_desc(struct core_option *option,
+      const char *key, const char *desc, size_t desc_len)
+{
+   const char *end;
+   size_t key_size = 0;
+   size_t desc_size = desc_len ? desc_len + 1 : 0;
+   char *text;
+
+   if (*key)
+   {
+      /* The hash scan already advances past the terminator. */
+      option->key_hash = core_option_manager_hash_end(key, &end);
+      key_size = (size_t)(end - key);
+   }
+   if (!key_size && !desc_size)
+      return true;
+   if (key_size > SIZE_MAX - desc_size)
+      return false;
+   if (!(text = (char*)malloc(key_size + desc_size)))
+      return false;
+
+   if (key_size)
+   {
+      option->key = text;
+      memcpy(text, key, key_size);
+   }
+   if (desc_size)
+   {
+      option->desc = text + key_size;
+      memcpy(option->desc, desc, desc_len);
+      option->desc[desc_len] = '\0';
+   }
+   return true;
+}
+
+/* A missing or unrecognized config value leaves the default intact. */
+static void core_option_manager_apply_config(core_option_manager_t *opt,
+      size_t idx, config_file_t *config_src)
+{
+   struct core_option *option = &opt->opts[idx];
+   struct config_entry_list *entry;
+   if (!option->key)
+      return;
+   entry = config_get_entry(config_src ? config_src : opt->conf, option->key);
+   if (entry)
+      core_option_manager_get_val_idx(opt, idx, entry->value, &option->index);
 }
 
 /* Parses a single legacy core options interface
@@ -761,70 +872,46 @@ static bool core_option_manager_parse_variable(
       uint32_t *val_hashes)
 {
    size_t i;
-   union string_list_elem_attr attr;
    size_t desc_len            = 0;
    const char *val_start      = NULL;
    struct core_option *option = (struct core_option*)&opt->opts[idx];
-   struct config_entry_list
-         *entry               = NULL;
-
-   /* Record option index (required to facilitate
-    * option map handling) */
-   option->opt_idx            = idx;
 
    /* All options are visible by default */
    option->visible            = true;
 
-   if (var->key && *var->key)
-   {
-      option->key             = strdup(var->key);
-      option->key_hash        = core_option_manager_hash_string(var->key);
-   }
-
    if (!(val_start = core_option_manager_var_values(var->value, &desc_len)))
       return false;
+   if (!core_option_manager_copy_key_desc(option, var->key, var->value, desc_len))
+      return false;
 
-   if (desc_len > 0)
+   /* Packed splitting skips empty tokens. A legacy option with
+    * no tokens (e.g. link_test_dupe_frames) still needs a readable
+    * default at index zero. */
+   while (*val_start == '|')
+      val_start++;
+   if (*val_start)
+      option->vals = string_split_packed(val_start, "|");
+   else
    {
-      if (!(option->desc = (char*)malloc(desc_len + 1)))
+      char *empty;
+      if (!(option->vals = string_list_new_packed(1, 1, &empty)))
          return false;
-      memcpy(option->desc, var->value, desc_len);
-      option->desc[desc_len] = '\0';
+      *empty = '\0';
+      option->vals->elems[0].data     = empty;
+      option->vals->elems[0].userdata = NULL;
    }
-
-   option->vals       = string_split(val_start, "|");
 
    if (!option->vals)
       return false;
 
-   /* Legacy core option interface has no concept
-    * of value labels
-    * > Use actual values for display purposes */
-   attr.i             = 0;
-   option->val_labels = string_list_new();
    option->val_hashes = val_hashes;
-
-   if (!option->val_labels)
-      return false;
-
-   /* > Loop over values and:
-    *   - Set value hashes
-    *   - 'Extract' labels */
    for (i = 0; i < option->vals->size; i++)
    {
-      const char *value       = option->vals->elems[i].data;
-      const char *value_label = core_option_manager_parse_value_label(
-            value, NULL);
-
-      val_hashes[i]           = core_option_manager_hash_string(value);
-
-      /* Redundant safely check... */
-      if (!value_label || !*value_label)
-         value_label = value;
-
-      /* Append value label string */
-      if (!string_list_append(option->val_labels, value_label, attr))
-         return false;
+      const char *value = option->vals->elems[i].data;
+      val_hashes[i]     = core_option_manager_hash_string(value);
+      /* Legacy labels are the packed value or a static translation. */
+      option->vals->elems[i].attr.str =
+            core_option_manager_parse_value_label(value, NULL);
    }
 
    /* Legacy core option interface always uses first
@@ -832,34 +919,52 @@ static bool core_option_manager_parse_variable(
    option->default_index = 0;
    option->index         = 0;
 
-   if (config_src)
-      entry              = config_get_entry(config_src, option->key);
-   else
-      entry              = config_get_entry(opt->conf,  option->key);
-
-   /* Set current config value */
-   if (entry && entry->value && *entry->value)
-   {
-      uint32_t entry_value_hash = core_option_manager_hash_string(entry->value);
-
-      for (i = 0; i < option->vals->size; i++)
-      {
-         if (     val_hashes[i] == entry_value_hash
-               && string_is_equal(option->vals->elems[i].data, entry->value))
-         {
-            option->index = i;
-            break;
-         }
-      }
-   }
-
-   /* Legacy core option interface has no concept
-    * of categories */
-   option->desc_categorized = NULL;
-   option->info_categorized = NULL;
-   option->category_key     = NULL;
-
+   core_option_manager_apply_config(opt, idx, config_src);
    return true;
+}
+
+static core_option_manager_t *core_option_manager_init(
+      const char *conf_path, const char *src_conf_path, config_file_t **config_src)
+{
+   core_option_manager_t *opt;
+
+   if (!(opt = (core_option_manager_t*)malloc(sizeof(*opt))))
+      return NULL;
+
+   opt->conf                         = NULL;
+   opt->conf_path[0]                 = '\0';
+   opt->cats                         = NULL;
+   opt->cats_size                    = 0;
+   opt->opts                         = NULL;
+   opt->size                         = 0;
+   opt->key_slots                    = NULL;
+   opt->key_mask                     = 0;
+   opt->option_map                   = nested_list_init();
+   opt->serial                       = core_option_manager_new_serial();
+   opt->updated                      = false;
+   opt->log                          = true;
+
+   if (!opt->option_map)
+      goto error;
+
+   /* Lookups and later flushes need a config even without a path. */
+   if (conf_path && *conf_path)
+   {
+      opt->conf = config_file_new_from_path_to_string(conf_path);
+      strlcpy(opt->conf_path, conf_path, sizeof(opt->conf_path));
+   }
+   if (!opt->conf && !(opt->conf = config_file_new_alloc()))
+      goto error;
+
+   /* Load source config file, if required */
+   if (src_conf_path && *src_conf_path)
+      *config_src = config_file_new_from_path_to_string(src_conf_path);
+
+   return opt;
+
+error:
+   core_option_manager_free(opt);
+   return NULL;
 }
 
 /**
@@ -886,45 +991,14 @@ core_option_manager_t *core_option_manager_new_vars(
    size_t _len                      = 0;
    size_t num_vals                  = 0;
    config_file_t *config_src        = NULL;
+   uint32_t *hashes;
    core_option_manager_t *opt       = NULL;
 
    if (!vars)
       return NULL;
 
-   if (!(opt = (core_option_manager_t*)malloc(sizeof(*opt))))
+   if (!(opt = core_option_manager_init(conf_path, src_conf_path, &config_src)))
       return NULL;
-
-   opt->conf                        = NULL;
-   opt->conf_path[0]                = '\0';
-   /* Legacy core option interface has no concept
-    * of categories, so leave opt->cats as NULL
-    * and opt->cats_size as zero */
-   opt->cats                        = NULL;
-   opt->cats_size                   = 0;
-   opt->opts                        = NULL;
-   opt->size                        = 0;
-   opt->val_hashes                  = NULL;
-   opt->key_slots                   = NULL;
-   opt->key_mask                    = 0;
-   opt->option_map                  = nested_list_init();
-   opt->serial                      = core_option_manager_new_serial();
-   opt->updated                     = false;
-   opt->log                         = true;
-
-   if (!opt->option_map)
-      goto error;
-
-   /* Open 'output' config file */
-   if (conf_path && *conf_path)
-      if (!(opt->conf = config_file_new_from_path_to_string(conf_path)))
-         if (!(opt->conf = config_file_new_alloc()))
-            goto error;
-
-   strlcpy(opt->conf_path, conf_path, sizeof(opt->conf_path));
-
-   /* Load source config file, if required */
-   if (src_conf_path && *src_conf_path)
-      config_src = config_file_new_from_path_to_string(src_conf_path);
 
    /* Get number of variables and values */
    for (var = vars; var->key && var->value; var++)
@@ -933,28 +1007,28 @@ core_option_manager_t *core_option_manager_new_vars(
       const char *val_start = core_option_manager_var_values(
             var->value, &desc_len);
       if (val_start)
-         num_vals          += core_option_manager_var_num_values(val_start);
+      {
+         size_t count = core_option_manager_var_num_values(val_start);
+         if (count > SIZE_MAX - num_vals)
+            goto error;
+         num_vals += count;
+      }
       _len++;
    }
 
    if (_len == 0 || num_vals == 0)
       goto error;
 
-   /* Create options array and value hash pool */
-   if (!(opt->opts = (struct core_option*)calloc(_len, sizeof(*opt->opts))))
-      goto error;
-   if (!(opt->val_hashes = (uint32_t*)malloc(num_vals * sizeof(uint32_t))))
+   if (!(hashes = core_option_manager_alloc_options(opt, _len, num_vals)))
       goto error;
 
-   opt->size = _len;
-   _len      = 0;
-   num_vals  = 0;
+   _len = 0;
 
    /* Parse each variable */
    for (var = vars; var->key && var->value; _len++, var++)
    {
       if (core_option_manager_parse_variable(opt, _len, var, config_src,
-               opt->val_hashes + num_vals))
+               hashes))
       {
          size_t __len = 0;
          /* If variable is read correctly, add it to
@@ -976,14 +1050,13 @@ core_option_manager_t *core_option_manager_new_vars(
          if (!nested_list_add_item(opt->option_map,
                address, NULL, (const void*)&opt->opts[_len]))
             goto error;
-         num_vals += opt->opts[_len].vals->size;
+         hashes += opt->opts[_len].vals->size;
       }
       else
          goto error;
    }
 
-   if (!core_option_manager_index_keys(opt))
-      goto error;
+   core_option_manager_index_keys(opt);
 
    if (config_src)
       config_file_free(config_src);
@@ -1016,12 +1089,14 @@ static bool core_option_manager_parse_option(
       core_option_manager_t *opt, size_t idx,
       const struct retro_core_option_v2_definition *option_def,
       config_file_t *config_src,
-      uint32_t *val_hashes)
+      uint32_t *val_hashes, const char **matched_category)
 {
    size_t i;
-   union string_list_elem_attr attr;
-   struct config_entry_list
-         *entry               = NULL;
+   const char *displays[RETRO_NUM_CORE_OPTION_VALUES_MAX];
+   uint16_t value_sizes[RETRO_NUM_CORE_OPTION_VALUES_MAX];
+   uint16_t label_sizes[RETRO_NUM_CORE_OPTION_VALUES_MAX];
+   size_t bytes = 0;
+   char *data;
    size_t num_vals            = 0;
    struct core_option *option = (struct core_option*)&opt->opts[idx];
    const char *key            = option_def->key;
@@ -1029,18 +1104,13 @@ static bool core_option_manager_parse_option(
    const struct retro_core_option_value
          *values              = option_def->values;
 
-   /* Record option index (required to facilitate
-    * option map handling) */
-   option->opt_idx            = idx;
-
    /* All options are visible by default */
    option->visible            = true;
 
-   if (option_def->desc && *option_def->desc)
-      option->desc            = strdup(option_def->desc);
-
    if (option_def->info && *option_def->info)
       option->info            = strdup(option_def->info);
+
+   *matched_category = NULL;
 
    /* Set category-related parameters
     * > Ignore if specified category key does not
@@ -1060,7 +1130,7 @@ static bool core_option_manager_parse_option(
 
          if (string_is_equal(search_key, category_key))
          {
-            option->category_key        = strdup(category_key);
+            *matched_category = search_key;
 
             if (option_def->desc_categorized && *option_def->desc_categorized)
                option->desc_categorized = strdup(option_def->desc_categorized);
@@ -1073,61 +1143,47 @@ static bool core_option_manager_parse_option(
       }
    }
 
-   /* Have to set key *after* checking for option
-    * categories */
-   if (option_def->key && *option_def->key)
-   {
-      /* If option has a category, option key
-       * cannot contain a map delimiter character */
-      if (     (option->category_key && *option->category_key)
-            && strchr(key, ':'))
-         return false;
-
-      option->key      = strdup(key);
-      option->key_hash = core_option_manager_hash_string(key);
-   }
-
-   if ((num_vals = core_option_manager_def_num_values(values)) < 1)
+   /* Categorized keys cannot contain the map delimiter. */
+   if (*matched_category && strchr(key, ':'))
+      return false;
+   if (!core_option_manager_copy_key_desc(option, key, option_def->desc,
+            strlen(option_def->desc)))
       return false;
 
-   /* Initialise string lists */
-   attr.i             = 0;
-   option->vals       = string_list_new();
-   option->val_labels = string_list_new();
+   /* Size the block while hashing. Cache common lengths separately
+    * from pointers to avoid padding. UINT16_MAX means remeasure on
+    * copy, so the cache imposes no limit on core strings. */
    option->val_hashes = val_hashes;
-
-   if (!option->vals || !option->val_labels)
-      return false;
 
    /* Initialise default value */
    option->default_index = 0;
    option->index         = 0;
 
-   /* Extract value/label pairs */
-   for (i = 0; i < num_vals; i++)
+   /* Count the values during extraction instead of walking them again. */
+   for (i = 0; i < RETRO_NUM_CORE_OPTION_VALUES_MAX
+         && values[i].value && *values[i].value; i++)
    {
       const char *value       = values[i].value;
-      const char *value_label = values[i].label;
+      const char *display     = core_option_manager_parse_value_label(
+            value, values[i].label);
+      const char *end;
+      size_t value_size, label_size = 0;
 
-      /* Append value string
-       * > We know that 'value' is always valid */
-      if (!string_list_append(option->vals, value, attr))
+      /* The hash scan includes the terminator. Keep a distinct core
+       * label after the value and borrow static ON/OFF translations. */
+      val_hashes[i] = core_option_manager_hash_end(value, &end);
+      value_size    = (size_t)(end - value);
+      if (display == value)
+         display = NULL;
+      else if (display == values[i].label)
+         label_size = strlen(display) + 1;
+
+      if (value_size > SIZE_MAX - bytes || label_size > SIZE_MAX - bytes - value_size)
          return false;
-
-      /* > Set value hash */
-      val_hashes[i] = core_option_manager_hash_string(value);
-
-      /* Value label requires additional processing */
-      value_label = core_option_manager_parse_value_label(
-            value, value_label);
-
-      /* > Redundant safely check... */
-      if (!value_label || !*value_label)
-         value_label = value;
-
-      /* Append value label string */
-      if (!string_list_append(option->val_labels, value_label, attr))
-         return false;
+      bytes += value_size + label_size;
+      value_sizes[i] = value_size < UINT16_MAX ? (uint16_t)value_size : UINT16_MAX;
+      label_sizes[i] = label_size < UINT16_MAX ? (uint16_t)label_size : UINT16_MAX;
+      displays[i]    = display;
 
       /* Check whether this value is the default setting */
       if (option_def->default_value && *option_def->default_value)
@@ -1140,27 +1196,33 @@ static bool core_option_manager_parse_option(
       }
    }
 
-   if (config_src)
-      entry              = config_get_entry(config_src, option->key);
-   else
-      entry              = config_get_entry(opt->conf,  option->key);
-
-   /* Set current config value */
-   if (entry && entry->value && *entry->value)
+   num_vals = i;
+   if (!num_vals || !(option->vals = string_list_new_packed(num_vals, bytes, &data)))
+      return false;
+   for (i = 0; i < num_vals; i++)
    {
-      uint32_t entry_value_hash = core_option_manager_hash_string(entry->value);
-
-      for (i = 0; i < option->vals->size; i++)
+      struct string_list_elem *elem = &option->vals->elems[i];
+      size_t value_size = value_sizes[i];
+      size_t label_size = label_sizes[i];
+      if (value_size == UINT16_MAX)
+         value_size = strlen(values[i].value) + 1;
+      elem->data     = data;
+      elem->userdata = NULL;
+      memcpy(data, values[i].value, value_size);
+      data += value_size;
+      if (label_size)
       {
-         if (     val_hashes[i] == entry_value_hash
-               && string_is_equal(option->vals->elems[i].data, entry->value))
-         {
-            option->index = i;
-            break;
-         }
+         if (label_size == UINT16_MAX)
+            label_size = strlen(displays[i]) + 1;
+         elem->attr.str = data;
+         memcpy(data, displays[i], label_size);
+         data += label_size;
       }
+      else
+         elem->attr.str = displays[i] ? displays[i] : elem->data;
    }
 
+   core_option_manager_apply_config(opt, idx, config_src);
    return true;
 }
 
@@ -1197,6 +1259,7 @@ core_option_manager_t *core_option_manager_new(
    size_t _len                                              = 0;
    size_t num_vals                                          = 0;
    config_file_t *config_src                                = NULL;
+   uint32_t *hashes;
    core_option_manager_t *opt                               = NULL;
 
    if (     !options_v2
@@ -1206,37 +1269,8 @@ core_option_manager_t *core_option_manager_new(
    option_cats = options_v2->categories;
    option_defs = options_v2->definitions;
 
-   if (!(opt = (core_option_manager_t*)malloc(sizeof(*opt))))
+   if (!(opt = core_option_manager_init(conf_path, src_conf_path, &config_src)))
       return NULL;
-
-   opt->conf                         = NULL;
-   opt->conf_path[0]                 = '\0';
-   opt->cats                         = NULL;
-   opt->cats_size                    = 0;
-   opt->opts                         = NULL;
-   opt->size                         = 0;
-   opt->val_hashes                   = NULL;
-   opt->key_slots                    = NULL;
-   opt->key_mask                     = 0;
-   opt->option_map                   = nested_list_init();
-   opt->serial                       = core_option_manager_new_serial();
-   opt->updated                      = false;
-   opt->log                          = true;
-
-   if (!opt->option_map)
-      goto error;
-
-   /* Open 'output' config file */
-   if (conf_path && *conf_path)
-      if (!(opt->conf = config_file_new_from_path_to_string(conf_path)))
-         if (!(opt->conf = config_file_new_alloc()))
-            goto error;
-
-   strlcpy(opt->conf_path, conf_path, sizeof(opt->conf_path));
-
-   /* Load source config file, if required */
-   if (src_conf_path && *src_conf_path)
-      config_src = config_file_new_from_path_to_string(src_conf_path);
 
    /* Get number of categories, if required
     * > Note: 'option_cat->info == NULL' is valid */
@@ -1255,7 +1289,10 @@ core_option_manager_t *core_option_manager_new(
          option_def->key && option_def->desc && option_def->values[0].value;
          option_def++)
    {
-      num_vals += core_option_manager_def_num_values(option_def->values);
+      size_t count = core_option_manager_def_num_values(option_def->values);
+      if (count > SIZE_MAX - num_vals)
+         goto error;
+      num_vals += count;
       _len++;
    }
 
@@ -1288,15 +1325,10 @@ core_option_manager_t *core_option_manager_new(
       }
    }
 
-   /* Create options array and value hash pool */
-   if (!(opt->opts = (struct core_option*)calloc(_len, sizeof(*opt->opts))))
-      goto error;
-   if (!(opt->val_hashes = (uint32_t*)malloc(num_vals * sizeof(uint32_t))))
+   if (!(hashes = core_option_manager_alloc_options(opt, _len, num_vals)))
       goto error;
 
-   opt->size = _len;
-   _len      = 0;
-   num_vals  = 0;
+   _len = 0;
 
    /* Parse each option
     * > Note: 'option_def->info == NULL' is valid */
@@ -1304,12 +1336,13 @@ core_option_manager_t *core_option_manager_new(
          option_def->key && option_def->desc && option_def->values[0].value;
          _len++, option_def++)
    {
+      /* Borrow the matched key only while constructing the map address. */
+      const char *category_key;
       if (core_option_manager_parse_option(opt, _len, option_def, config_src,
-               opt->val_hashes + num_vals))
+               hashes, &category_key))
       {
          /* If option is read correctly, add it to
           * the map */
-         const char *category_key = opt->opts[_len].category_key;
          char address[256];
          size_t __len = 0;
 
@@ -1318,7 +1351,7 @@ core_option_manager_t *core_option_manager_new(
           * ...where <tag> is prepended to the option
           * key in order to avoid category/option key
           * collisions */
-         if (!category_key || !*category_key)
+         if (!category_key)
             address[  __len] = '#';
          else
          {
@@ -1333,14 +1366,13 @@ core_option_manager_t *core_option_manager_new(
                address, ":",
                (const void*)&opt->opts[_len]))
             goto error;
-         num_vals += opt->opts[_len].vals->size;
+         hashes += opt->opts[_len].vals->size;
       }
       else
          goto error;
    }
 
-   if (!core_option_manager_index_keys(opt))
-      goto error;
+   core_option_manager_index_keys(opt);
 
    if (config_src)
       config_file_free(config_src);
@@ -1376,43 +1408,21 @@ void core_option_manager_free(core_option_manager_t *opt)
          free(opt->cats[i].desc);
       if (opt->cats[i].info)
          free(opt->cats[i].info);
-
-      opt->cats[i].key  = NULL;
-      opt->cats[i].desc = NULL;
-      opt->cats[i].info = NULL;
    }
 
    for (i = 0; i < opt->size; i++)
    {
-      struct core_option *option = (struct core_option*)&opt->opts[i];
-      if (option)
-      {
-         if (option->desc)
-            free(option->desc);
-         if (option->desc_categorized)
-            free(option->desc_categorized);
-         if (option->info)
-            free(option->info);
-         if (option->info_categorized)
-            free(option->info_categorized);
-         if (option->key)
-            free(option->key);
-         if (option->category_key)
-            free(option->category_key);
-
-         if (option->vals)
-            string_list_free(option->vals);
-         if (option->val_labels)
-            string_list_free(option->val_labels);
-
-         option->desc             = NULL;
-         option->desc_categorized = NULL;
-         option->info             = NULL;
-         option->info_categorized = NULL;
-         option->key              = NULL;
-         option->category_key     = NULL;
-         option->vals             = NULL;
-      }
+      struct core_option *option = &opt->opts[i];
+      /* With an empty key the description owns the allocation. */
+      free(option->key ? option->key : option->desc);
+      if (option->desc_categorized)
+         free(option->desc_categorized);
+      if (option->info)
+         free(option->info);
+      if (option->info_categorized)
+         free(option->info_categorized);
+      if (option->vals)
+         string_list_free(option->vals);
    }
 
    if (opt->option_map)
@@ -1423,8 +1433,6 @@ void core_option_manager_free(core_option_manager_t *opt)
 
    free(opt->cats);
    free(opt->opts);
-   free(opt->val_hashes);
-   free(opt->key_slots);
    free(opt);
 }
 
@@ -1761,7 +1769,7 @@ const char *core_option_manager_get_val_label(core_option_manager_t *opt,
 
    option = (struct core_option*)&opt->opts[idx];
 
-   return option->val_labels->elems[option->index].data;
+   return core_option_value_label(option, option->index);
 }
 
 /**

@@ -157,6 +157,8 @@ ifeq ($(VFS_NATIVE),0)
    CFLAGS += -DVFS_WIN32_NO_NATIVE
 endif
 
+# FAKE_CFR=0 declines the first request with EXDEV.
+# FAKE_CFR=3 declines after a short successful request.
 # FAKE_CFR=1 stands in a copy_file_range that copies to EOF whatever
 # len it was given (what gVisor was observed doing); FAKE_CFR=2 one
 # that copies three times len.  Both exercise vfs_v5_metadata_test's
@@ -168,6 +170,9 @@ endif
 # stderr (which path, what was asked, what came back); a frontend
 # build never defines this.
 CFLAGS += -DVFS_COPY_DEBUG
+
+# Match file_stream.c's callback handle type. Its local define is empty.
+CFLAGS += -DVFS_FRONTEND=
 CFLAGS += -Wall -pedantic -std=gnu99 -g1 -I$(LIBRETRO_COMM_DIR)/include
 
 # The samples workflow passes SANITIZER=address,undefined to every
@@ -210,6 +215,11 @@ $(TARGET_TEST8): vfs_prefetch_test.o $(COMMON_OBJS)
 
 $(TARGET_TEST13): vfs_descriptor_rw_test.o $(COMMON_OBJS)
 	$(CC) -o $@ $^ $(LDFLAGS)
+
+# Linux with GNU ld: interrupt descriptor calls without actual signals.
+vfs_eintr_test: vfs_descriptor_rw_test.c $(COMMON_OBJS)
+	$(CC) $(CFLAGS) -DVFS_TEST_EINTR -o $@ $^ $(LDFLAGS) \
+		-Wl,--wrap=read,--wrap=write,--wrap=pread,--wrap=pwrite,--wrap=writev
 
 $(TARGET_TEST14): vfs_positional_test.o $(COMMON_OBJS)
 	$(CC) -o $@ $^ $(LDFLAGS) -lpthread
@@ -392,6 +402,7 @@ $(TARGET_TEST12): vfs_close_result_test.o $(CLOSE_OBJS)
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 clean:
+	rm -f vfs_eintr_test
 	rm -rf $(SAMPLE_OBJDIR)
 	rm -f $(TARGET) $(TARGET_TEST) $(TARGET_TEST2) $(TARGET_TEST3) \
 		$(TARGET_TEST4) $(TARGET_TEST5) $(TARGET_TEST6) \

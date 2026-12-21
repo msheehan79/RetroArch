@@ -22,6 +22,7 @@
 #include <stdlib.h>
 
 #include <boolean.h>
+#include <retro_atomic.h>
 #include <retro_common_api.h>
 
 RETRO_BEGIN_DECLS
@@ -56,6 +57,8 @@ void mmdevice_com_uninit(bool init);
  * COM up on the calling thread for its own duration if needed.
  */
 void *mmdevice_list_new(const void *u, unsigned data_flow);
+/* Store the native rate for the first matching name and its fallback index. */
+void *mmdevice_list_new_with_rate(unsigned data_flow, const char *name, int index);
 
 /**
  * Gets the friendly name of the provided IMMDevice.
@@ -67,18 +70,6 @@ char* mmdevice_name(void *data);
  * Gets the samplerate of the provided IMMDevice.
  */
 size_t mmdevice_samplerate(void *data);
-
-/**
- * Gets the handle of the IMMDevice.  The caller must hold COM on the
- * calling thread (see mmdevice_com_init()) for as long as it keeps
- * the returned device.
- */
-void *mmdevice_handle(int id, unsigned data_flow);
-
-/**
- * Self-contained like mmdevice_list_new().
- */
-size_t mmdevice_get_samplerate(int id);
 
 const char *mmdevice_hresult_name(int hr);
 
@@ -103,9 +94,17 @@ void *mmdevice_init_device(const char *id, unsigned data_flow);
  **/
 void mmdevice_set_active_device(void *data, unsigned data_flow);
 
+typedef struct
+{
+   HANDLE stop;
+   retro_atomic_int_t *reinit_request;
+} mmdevice_watch_t;
+
 #ifdef HAVE_THREADS
+void mmdevice_watch_thread(void *data);
 void mmdevice_thread(void *data);
 #else
+DWORD CALLBACK mmdevice_watch_thread(PVOID data);
 DWORD CALLBACK mmdevice_thread(PVOID data);
 #endif
 

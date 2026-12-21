@@ -338,6 +338,21 @@ static void test_title_screen(void)
    CHECK(video_window_title_screen(&r) == 1);
 }
 
+static void test_title(void)
+{
+   char s[64];
+   video_window_request_t r;
+   memset(&r, 0, sizeof(r));
+   r.screen  = 3;
+   r.screens = 0x2;
+   strcpy(r.name, "VMU A1");
+   CHECK(video_window_title(&r, s, sizeof(s)) == strlen(s));
+   CHECK(!strcmp(s, "RetroArch - VMU A1"));
+   r.name[0] = '\0';
+   CHECK(video_window_title(&r, s, sizeof(s)) == strlen(s));
+   CHECK(!strcmp(s, "RetroArch - Screen 2"));
+}
+
 static void test_display_own(void)
 {
    char keys[RETRO_VIDEO_VIEWS_MAX][VIDEO_WINDOW_DISPLAY_NAME_SIZE];
@@ -2254,6 +2269,57 @@ static void test_place_list_held(void)
    CHECK(placed(2, 0u, 0u, PLACE_MENU | PLACE_NOTE, 0) && place_r.menu == 2);
 }
 
+/* An inset is placed as its base: no display or Presentation of its
+ * own, its Auto its base's */
+static void test_place_inset(void)
+{
+   /* The core's Game Screen 2 over Game Screen 1 on the panels: both in
+    * the main window, the bottom panel left to blank */
+   place_reset(1, 2);
+   place_d[0].type = VIDEO_WINDOW_TYPE_INTERNAL;
+   place_d[1].type = VIDEO_WINDOW_TYPE_INTERNAL;
+   place_game(2, false);
+   place_in.over   = 0x2u;
+   place_in.base   = 0u;
+   place_at(0);
+   CHECK(placed(0, 0u, 3u, 0u, 0));
+   CHECK(place_r.target[0] == 1 && place_r.target[1] == 1);
+   CHECK(video_windows_blank_ids(place_d, 2, place_r.display, NULL) == 1);
+   /* The user's Game Screen 1 over Game Screen 2: RetroArch goes where
+    * Game Screen 2 is */
+   place_reset(1, 2);
+   place_game(2, false);
+   place_in.over   = 0x1u;
+   place_in.base   = 1u;
+   place_at(0);
+   CHECK(placed(0, 0u, 3u, 0u, 2));
+   CHECK(place_r.target[0] == 2 && place_r.target[1] == 2);
+   place_own(2);
+   place_at(100000);
+   CHECK(placed(0, 0u, 3u, 0u, 0) && !place_host.moving);
+   /* ... and stays off a monitor Game Screen 1 alone would have had */
+   place_reset(1, 3);
+   place_d[2].type = VIDEO_WINDOW_TYPE_EXTERNAL;
+   place_game(2, false);
+   place_in.over   = 0x1u;
+   place_in.base   = 1u;
+   place_at(0);
+   CHECK(placed(0, 0u, 3u, 0u, 0));
+   CHECK(place_r.target[0] == 1 && place_r.target[1] == 1);
+   CHECK(!place_host.make && !place_host.moving);
+   /* The same choice made mid-game moves RetroArch too */
+   place_reset(1, 2);
+   place_game(2, false);
+   place_at(0);
+   place_in.shown = 2;
+   place_at(VIDEO_WINDOWS_MOVE_USEC);
+   CHECK(!place_r.move);
+   place_in.over  = 0x1u;
+   place_in.base  = 1u;
+   place_at(VIDEO_WINDOWS_MOVE_USEC + 100000);
+   CHECK(placed(2, 0u, 3u, 0u, 2));
+}
+
 /* The Thor as Android 12 and later types it, with its display ids */
 static void blank_thor(video_window_display_t *d, unsigned own)
 {
@@ -2439,6 +2505,7 @@ static void test_selected_layout(void)
    p.dims = VIDEO_SCALE_PACK(650, 450);
    p.exclude_screens = 5u;
    p.scale_integer = true;
+   map.integer = 0x2u;
    video_views_layout(&p, &layout);
    CHECK(layout.num_placements == 1 && layout.placements[0].view == 3);
    CHECK(layout.placements[0].dst.dims == VIDEO_SCALE_PACK(400, 400));
@@ -2448,6 +2515,7 @@ static void test_selected_layout(void)
    CHECK(VIDEO_POS_X(point) > 16500 && VIDEO_POS_X(point) < 16700);
    CHECK(VIDEO_POS_Y(point) > 0 && VIDEO_POS_Y(point) < 200);
    p.scale_integer = false;
+   map.integer = 0;
    p.stretch = true;
    video_views_layout(&p, &layout);
    CHECK(layout.placements[0].dst.dims == p.dims);
@@ -3737,6 +3805,432 @@ static void test_place_both(void)
 #undef BOTH_KEYS
 }
 
+/* A screen without views goes in no window, whatever its mode. */
+static void test_plan_viewless(void)
+{
+   struct retro_video_view v[2];
+   struct retro_video_screen scr[3];
+   struct retro_video_views in;
+   video_views_map_t map;
+   video_window_settings_t screens[RETRO_VIDEO_VIEWS_MAX];
+   video_windows_plan_t plan;
+   unsigned mode;
+   memset(v, 0, sizeof(v));
+   memset(scr, 0, sizeof(scr));
+   memset(&in, 0, sizeof(in));
+   memset(screens, 0, sizeof(screens));
+   /* Views on screens 0 and 2; screen 1 ABSENT with none */
+   v[0].width     = v[0].height = 100;
+   v[1]           = v[0];
+   v[1].y         = 100;
+   v[1].screen    = 2;
+   scr[1].state   = RETRO_VIDEO_SCREEN_STATE_ABSENT;
+   in.views       = v;
+   in.num_views   = 2;
+   in.flags       = RETRO_VIDEO_VIEWS_FLAG_SCREENS;
+   in.screens     = scr;
+   in.num_screens = 3;
+   CHECK(video_views_validate_map(&in, &map, NULL));
+   CHECK(map.num_screens == 3 && map.viewless == 0x2u);
+   for (mode = VIDEO_WINDOW_ATTACHED; mode <= VIDEO_WINDOW_HIDDEN; mode++)
+   {
+      screens[1].mode = mode;
+      video_windows_plan(&map, screens, true, true, 0, NULL, &plan);
+      CHECK(!((plan.main_mask | plan.separate_mask | plan.hidden_mask) & 0x2u));
+      CHECK(plan.main_mask == 5u);
+   }
+}
+
+/* A left-out screen is hidden, screen 0 too. */
+static void test_plan_left_out(void)
+{
+   struct retro_video_view v[2];
+   struct retro_video_views in;
+   video_views_map_t map;
+   video_window_settings_t screens[RETRO_VIDEO_VIEWS_MAX];
+   video_windows_plan_t plan;
+   memset(v, 0, sizeof(v));
+   memset(&in, 0, sizeof(in));
+   memset(screens, 0, sizeof(screens));
+   v[0].width      = v[0].height = 100;
+   v[1]            = v[0];
+   v[1].y          = 100;
+   v[1].screen     = 1;
+   in.views        = v;
+   in.num_views    = 2;
+   CHECK(video_views_validate_map(&in, &map, NULL));
+   CHECK(map.num_screens == 2);
+   screens[1].mode = VIDEO_WINDOW_SEPARATE;
+   map.left_out    = 0x3u;
+   video_windows_plan(&map, screens, true, true, 0, NULL, &plan);
+   CHECK(plan.hidden_mask == 0x3u);
+   CHECK(plan.main_mask == 0u && plan.separate_mask == 0u);
+   map.left_out    = 0x2u;
+   video_windows_plan(&map, screens, true, true, 0, NULL, &plan);
+   CHECK(plan.main_mask == 0x1u && plan.hidden_mask == 0x2u);
+   CHECK(plan.separate_mask == 0u);
+}
+
+/* @num_screens screens of a view each, screen 1 Separate */
+static void plan_inset_map(video_views_map_t *map,
+      video_window_settings_t *screens, unsigned num_screens)
+{
+   struct retro_video_view v[3];
+   struct retro_video_views in;
+   unsigned i;
+   memset(v, 0, sizeof(v));
+   memset(&in, 0, sizeof(in));
+   memset(screens, 0, RETRO_VIDEO_VIEWS_MAX * sizeof(*screens));
+   for (i = 0; i < num_screens; i++)
+   {
+      v[i].y      = i * 100;
+      v[i].width  = v[i].height = 100;
+      v[i].screen = i;
+   }
+   in.views     = v;
+   in.num_views = num_screens;
+   CHECK(video_views_validate_map(&in, map, NULL));
+   CHECK(map->num_screens == num_screens);
+   screens[1].mode = VIDEO_WINDOW_SEPARATE;
+}
+
+/* An inset goes in no mask, and screen 0 stays in the main window only
+ * while it is a root */
+static void test_plan_inset(void)
+{
+   video_views_map_t map;
+   video_window_settings_t screens[RETRO_VIDEO_VIEWS_MAX];
+   video_windows_plan_t plan;
+   plan_inset_map(&map, screens, 2);
+   map.over = 0x2u;
+   map.base = 0u;
+   video_windows_plan(&map, screens, true, true, 0, NULL, &plan);
+   CHECK(plan.separate_mask == 0u && plan.main_mask == 0x1u);
+   CHECK(plan.hidden_mask == 0u);
+   map.over = 0x1u;
+   map.base = 1u;
+   video_windows_plan(&map, screens, true, true, 0, NULL, &plan);
+   CHECK(plan.separate_mask == 0x2u && plan.main_mask == 0u);
+   CHECK(plan.hidden_mask == 0u);
+}
+
+/* A window forced back to the main window takes its base's inset in
+ * with it, and out again */
+static void test_plan_inset_forced_attached(void)
+{
+   video_views_map_t map;
+   video_window_settings_t screens[RETRO_VIDEO_VIEWS_MAX];
+   video_windows_plan_t plan;
+   plan_inset_map(&map, screens, 3);
+   /* As routed: with its base's value */
+   screens[2].mode = VIDEO_WINDOW_SEPARATE;
+   map.over        = 0x4u;
+   map.base        = 1u << 8;
+   video_windows_plan(&map, screens, true, true, 0x2u, NULL, &plan);
+   CHECK(plan.main_mask == 0x3u && plan.separate_mask == 0u);
+   CHECK(video_views_with_insets(&map, plan.main_mask) == 0x7u);
+   video_windows_plan(&map, screens, true, true, 0, NULL, &plan);
+   CHECK(plan.main_mask == 0x1u && plan.separate_mask == 0x2u);
+   CHECK(video_views_with_insets(&map, plan.main_mask) == 0x1u);
+   CHECK(video_views_with_insets(&map, plan.separate_mask) == 0x6u);
+}
+
+/* An inset joining a window keeps it: it was made for its roots */
+static void test_windows_steps_inset(void)
+{
+   video_windows_frame_t frame;
+   video_windows_held_t held;
+   unsigned retire, create;
+   memset(&frame, 0, sizeof(frame));
+   memset(&held, 0, sizeof(held));
+   frame.monitors          = true;
+   frame.core.num_screens  = 3;
+   frame.core.over         = 0x4u;
+   frame.core.base         = 1u << 8;
+   frame.window_screens[1] = 0x6u;
+   video_windows_steps(&held, &frame, &retire, &create);
+   CHECK(retire == 0 && create == 0x2u);
+   CHECK(held.made_screens[1] == 0x2u);
+   held.live               = 0x2u;
+   /* ... and leaving it */
+   frame.core.over         = 0;
+   frame.window_screens[1] = 0x2u;
+   video_windows_steps(&held, &frame, &retire, &create);
+   CHECK(retire == 0 && create == 0);
+   /* Another root is another window */
+   frame.window_screens[1] = 0x6u;
+   video_windows_steps(&held, &frame, &retire, &create);
+   CHECK(retire == 0x2u);
+}
+
+/* An image screen gets a window like one with views, and goes with its
+ * base as an inset */
+static void test_plan_image_screen(void)
+{
+   static uint32_t pixels[48 * 32];
+   struct retro_video_view v[2];
+   struct retro_video_screen scr[3];
+   struct retro_video_screen_image image;
+   struct retro_video_views in;
+   video_views_map_t map;
+   video_window_settings_t screens[RETRO_VIDEO_VIEWS_MAX];
+   video_windows_plan_t plan;
+   memset(v, 0, sizeof(v));
+   memset(scr, 0, sizeof(scr));
+   memset(&image, 0, sizeof(image));
+   memset(&in, 0, sizeof(in));
+   memset(screens, 0, sizeof(screens));
+   /* "dsi": two stacked screens and a 48x32 picture as screen 2 */
+   v[0].width      = 256;
+   v[0].height     = 192;
+   v[1]            = v[0];
+   v[1].y          = 192;
+   v[1].screen     = 1;
+   image.data      = pixels;
+   image.width     = 48;
+   image.height    = 32;
+   image.pitch     = 48 * sizeof(uint32_t);
+   image.format    = RETRO_PIXEL_FORMAT_XRGB8888;
+   image.serial    = 1;
+   scr[2].image    = &image;
+   in.views        = v;
+   in.num_views    = 2;
+   in.flags        = RETRO_VIDEO_VIEWS_FLAG_SCREENS;
+   in.screens      = scr;
+   in.num_screens  = 3;
+   CHECK(video_views_validate_map(&in, &map, NULL));
+   CHECK(map.num_screens == 3 && map.image == 0x4u);
+   screens[2].mode = VIDEO_WINDOW_SEPARATE;
+   video_windows_plan(&map, screens, true, true, 0, NULL, &plan);
+   CHECK(plan.separate_mask == 0x4u && plan.main_mask == 0x3u);
+   CHECK(video_views_with_insets(&map, plan.separate_mask) == 0x4u);
+   map.left_out    = 0x4u;
+   video_windows_plan(&map, screens, true, true, 0, NULL, &plan);
+   CHECK(plan.hidden_mask & 0x4u);
+   CHECK(!((plan.main_mask | plan.separate_mask) & 0x4u));
+   map.left_out    = 0;
+   map.over        = 0x4u;
+   map.base        = 0;
+   video_windows_plan(&map, screens, true, true, 0, NULL, &plan);
+   CHECK(!((plan.main_mask | plan.separate_mask | plan.hidden_mask) & 0x4u));
+   CHECK(video_views_with_insets(&map, plan.main_mask) == 0x7u);
+}
+
+/* A map with only image screens is planned too */
+static void test_plan_image_alone(void)
+{
+   video_views_map_t map;
+   video_window_settings_t screens[RETRO_VIDEO_VIEWS_MAX];
+   video_windows_plan_t plan;
+   memset(&map, 0, sizeof(map));
+   memset(screens, 0, sizeof(screens));
+   map.num_screens = 2;
+   map.image       = 0x3u;
+   screens[1].mode = VIDEO_WINDOW_SEPARATE;
+   video_windows_plan(&map, screens, true, true, 0, NULL, &plan);
+   CHECK(plan.main_mask == 0x1u && plan.separate_mask == 0x2u);
+   CHECK(plan.hidden_mask == 0u);
+}
+
+/* A stack routes by its root alone: no independent layer windows, no
+ * duplicate main-window art, stack aspect and pointer hits across
+ * resize, retained bezel rect update, root hide, and close/reopen. */
+static void test_stack_window_route(void)
+{
+   static uint32_t art[4];
+   const uint32_t oob = VIDEO_POS_PACK(-0x8000, -0x8000);
+   struct retro_video_view v[3];
+   struct retro_video_screen scr[6];
+   struct retro_video_screen_image img[3];
+   struct retro_video_views in;
+   video_views_map_t map;
+   video_views_screens_t vscr;
+   video_window_settings_t ws[RETRO_VIDEO_VIEWS_MAX];
+   video_windows_plan_t plan;
+   video_views_layout_params_t lp;
+   video_views_layout_t main_l, win_l, win_l2, win_l3;
+   video_windows_frame_t frame;
+   video_windows_held_t held;
+   unsigned retire, create, i, root_idx;
+   uint32_t pt = 0;
+
+   memset(v, 0, sizeof(v));
+   memset(scr, 0, sizeof(scr));
+   memset(img, 0, sizeof(img));
+   memset(&in, 0, sizeof(in));
+   memset(ws, 0, sizeof(ws));
+   /* Screen 0: main root; Screen 1: separate stack root; Screen 2:
+    * independent separate root; Screens 3-5: layers of Screen 1
+    * (left/right bezels extending [-0.25, 1.25], plus an absent layer). */
+   for (i = 0; i < 3; i++)
+   {
+      v[i].y      = i * 192;
+      v[i].width  = 256;
+      v[i].height = 192;
+      v[i].screen = i;
+   }
+   for (i = 0; i < 3; i++)
+   {
+      img[i].data   = art;
+      img[i].width  = 2;
+      img[i].height = 2;
+      img[i].pitch  = 8;
+      img[i].format = RETRO_PIXEL_FORMAT_XRGB8888;
+      img[i].serial = 1;
+   }
+   scr[3].show   = RETRO_VIDEO_SCREEN_SHOW_LAYER;
+   scr[3].base   = 1;
+   scr[3].blend  = RETRO_VIDEO_SCREEN_BLEND_NONE;
+   scr[3].z      = 0;
+   scr[3].x      = -0.25f;
+   scr[3].y      = 0.0f;
+   scr[3].width  = 0.25f;
+   scr[3].height = 1.0f;
+   scr[3].image  = &img[0];
+
+   scr[4].show   = RETRO_VIDEO_SCREEN_SHOW_LAYER;
+   scr[4].base   = 1;
+   scr[4].blend  = RETRO_VIDEO_SCREEN_BLEND_NONE;
+   scr[4].z      = 1;
+   scr[4].x      = 1.0f;
+   scr[4].y      = 0.0f;
+   scr[4].width  = 0.25f;
+   scr[4].height = 1.0f;
+   scr[4].image  = &img[1];
+
+   scr[5].show   = RETRO_VIDEO_SCREEN_SHOW_LAYER;
+   scr[5].base   = 1;
+   scr[5].blend  = RETRO_VIDEO_SCREEN_BLEND_MULTIPLY;
+   scr[5].state  = RETRO_VIDEO_SCREEN_STATE_ABSENT;
+   scr[5].z      = 2;
+   scr[5].x      = 0.0f;
+   scr[5].y      = 0.0f;
+   scr[5].width  = 0.0f;
+   scr[5].height = 0.0f;
+
+   in.views       = v;
+   in.num_views   = 3;
+   in.flags       = RETRO_VIDEO_VIEWS_FLAG_SCREENS;
+   in.screens     = scr;
+   in.num_screens = 6;
+   CHECK(video_views_validate_map(&in, &map, &vscr));
+   video_views_stack_resolve(&map, &vscr, VIDEO_VIEWS_CAP_BLENDS);
+
+   /* Default desktop-like modes: screens >= 1 separate. Layers must never
+    * get independent windows or appear in main/hidden masks; unrelated
+    * root 2 keeps its own routing. */
+   for (i = 1; i < RETRO_VIDEO_VIEWS_MAX; i++)
+      ws[i].mode = VIDEO_WINDOW_SEPARATE;
+   video_windows_plan(&map, ws, true, true, 0, NULL, &plan);
+   CHECK(plan.main_mask == 0x1u);
+   CHECK(plan.separate_mask == 0x6u);
+   CHECK(plan.hidden_mask == 0u);
+   /* Drawn member expansion pulls layers in for their root only. */
+   CHECK(video_views_stack_members(&map, 0x2u) == 0x1au);
+   CHECK(video_views_stack_members(&map, 0x1u) == 0x1u);
+   CHECK(video_views_stack_members(&map, 0x8u) == 0u);
+
+   /* Main window shows only root 0, never root 1's art. */
+   memset(&lp, 0, sizeof(lp));
+   lp.map             = &map;
+   lp.dims            = VIDEO_SCALE_PACK(1600, 960);
+   lp.exclude_screens = (plan.separate_mask & ~plan.main_mask)
+      | plan.hidden_mask;
+   video_views_layout(&lp, &main_l);
+   CHECK(main_l.num_placements == 1);
+   CHECK(main_l.placements[0].view == 0);
+   CHECK(!(main_l.placements[0].flags & VIDEO_VIEWS_PLACEMENT_LAYER));
+
+   /* Screen 1's window at 1600x960: 2:1 stack fills 1600x800 at y=80..880,
+    * root at x=267..1333, bezels at x=0..267 and x=1333..1600. */
+   lp.exclude_screens = ~0x2u;
+   video_views_layout(&lp, &win_l);
+   CHECK(win_l.num_placements == 3);
+   root_idx = 0;
+   CHECK(win_l.placements[root_idx].view == 1);
+   CHECK((win_l.placements[root_idx].flags & VIDEO_VIEWS_PLACEMENT_STACK_ROOT) != 0);
+   CHECK(VIDEO_POS_Y(win_l.placements[root_idx].dst.pos) == 80);
+   CHECK(VIDEO_SCALE_H(win_l.placements[root_idx].dst.dims) == 800);
+   CHECK(VIDEO_POS_X(win_l.placements[root_idx].dst.pos) >= 266
+         && VIDEO_POS_X(win_l.placements[root_idx].dst.pos) <= 268);
+   CHECK(VIDEO_SCALE_W(win_l.placements[root_idx].dst.dims) >= 1066
+         && VIDEO_SCALE_W(win_l.placements[root_idx].dst.dims) <= 1068);
+   /* Pointer inside game hits Screen 1's packed band (y=192..384 of 576);
+    * pointer on left bezel or letterbox is off-screen. */
+   CHECK(video_views_map_point(&win_l, &map, VIDEO_SCALE_PACK(256, 576),
+            800, 480, true, &pt));
+   CHECK(VIDEO_POS_X(pt) > -300 && VIDEO_POS_X(pt) < 300);
+   CHECK(VIDEO_POS_Y(pt) > -300 && VIDEO_POS_Y(pt) < 300);
+   CHECK(video_views_map_point(&win_l, &map, VIDEO_SCALE_PACK(256, 576),
+            130, 480, true, &pt));
+   CHECK(pt == oob);
+   CHECK(video_views_map_point(&win_l, &map, VIDEO_SCALE_PACK(256, 576),
+            800, 20, true, &pt));
+   CHECK(pt == oob);
+
+   /* Resize window to 1200x400: 2:1 stack pillarboxed at x=200..1000,
+    * root at x=333..867, y=0..400. */
+   lp.dims = VIDEO_SCALE_PACK(1200, 400);
+   video_views_layout(&lp, &win_l2);
+   CHECK(win_l2.num_placements == 3);
+   CHECK(VIDEO_POS_Y(win_l2.placements[0].dst.pos) == 0);
+   CHECK(VIDEO_SCALE_H(win_l2.placements[0].dst.dims) == 400);
+   CHECK(VIDEO_POS_X(win_l2.placements[0].dst.pos) >= 332
+         && VIDEO_POS_X(win_l2.placements[0].dst.pos) <= 334);
+   CHECK(video_views_map_point(&win_l2, &map, VIDEO_SCALE_PACK(256, 576),
+            600, 200, true, &pt));
+   CHECK(VIDEO_POS_X(pt) > -300 && VIDEO_POS_X(pt) < 300);
+   CHECK(VIDEO_POS_Y(pt) > -300 && VIDEO_POS_Y(pt) < 300);
+   CHECK(video_views_map_point(&win_l2, &map, VIDEO_SCALE_PACK(256, 576),
+            260, 200, true, &pt));
+   CHECK(pt == oob);
+
+   /* Change only retained right bezel rect (x=1, w=1.0 -> total width 2.25,
+    * aspect 3:1): at 1200x400 it fills full width, shifting root left. */
+   map.stack.layers[4].width = 1.0f;
+   video_views_layout(&lp, &win_l3);
+   CHECK(!video_views_layout_same(&win_l2, &win_l3));
+   CHECK(VIDEO_POS_X(win_l3.placements[0].dst.pos)
+         < VIDEO_POS_X(win_l2.placements[0].dst.pos));
+   /* Old right-bezel/root center x=600 is now right of center in root. */
+   CHECK(video_views_map_point(&win_l3, &map, VIDEO_SCALE_PACK(256, 576),
+            400, 200, true, &pt));
+   CHECK(VIDEO_POS_X(pt) > -500 && VIDEO_POS_X(pt) < 500);
+   CHECK(video_views_map_point(&win_l3, &map, VIDEO_SCALE_PACK(256, 576),
+            800, 200, true, &pt));
+   CHECK(pt == oob);
+
+   /* Hide root 1: no window for root 1 or any of its layers. */
+   ws[1].mode = VIDEO_WINDOW_HIDDEN;
+   video_windows_plan(&map, ws, true, true, 0, NULL, &plan);
+   CHECK(plan.main_mask == 0x1u && plan.separate_mask == 0x4u
+         && plan.hidden_mask == 0x2u);
+   ws[1].mode = VIDEO_WINDOW_SEPARATE;
+
+   /* Close window 1 (forced_attached): root 1 and its stack return to main;
+    * reopen restores separate routing without remaking unrelated window 2. */
+   video_windows_plan(&map, ws, true, true, 0x2u, NULL, &plan);
+   CHECK(plan.main_mask == 0x3u && plan.separate_mask == 0x4u);
+   memset(&frame, 0, sizeof(frame));
+   memset(&held, 0, sizeof(held));
+   frame.monitors          = true;
+   frame.core              = map;
+   frame.window_screens[1] = 0x2u;
+   frame.window_screens[2] = 0x4u;
+   video_windows_steps(&held, &frame, &retire, &create);
+   CHECK(retire == 0u && create == 0x6u);
+   held.live               = 0x6u;
+   /* Closing window 1 retires only window 1; reopening creates only 1. */
+   frame.window_screens[1] = 0u;
+   video_windows_steps(&held, &frame, &retire, &create);
+   CHECK(retire == 0x2u && create == 0u);
+   held.live              &= ~retire;
+   frame.window_screens[1] = 0x2u;
+   frame.restore++;
+   video_windows_steps(&held, &frame, &retire, &create);
+   CHECK(retire == 0u && create == 0x2u);
+}
+
 int main(void)
 {
    test_windows_policy();
@@ -3744,6 +4238,7 @@ int main(void)
    test_resolve();
    test_spare_window();
    test_title_screen();
+   test_title();
    test_display_own();
    test_display_key();
    test_display_key_unnamed();
@@ -3770,6 +4265,7 @@ int main(void)
    test_place_monitor_unplug_own();
    test_place_monitor_unplug_two_screen();
    test_place_list_held();
+   test_place_inset();
    test_blank_wanted();
    test_blank_ids();
    test_blank_state();
@@ -3788,6 +4284,14 @@ int main(void)
    test_windows_held_saved();
    test_windows_steps_ui();
    test_window_ui_drawn();
+   test_plan_viewless();
+   test_plan_left_out();
+   test_plan_inset();
+   test_plan_inset_forced_attached();
+   test_windows_steps_inset();
+   test_plan_image_screen();
+   test_plan_image_alone();
+   test_stack_window_route();
    if (failures)
       return 1;
    puts("video_windows: ok");

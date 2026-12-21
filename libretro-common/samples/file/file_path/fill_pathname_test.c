@@ -269,6 +269,14 @@ static void set_home(const char *home)
 #endif
 }
 
+static int path_same(const char *a, const char *b);
+
+#ifdef _WIN32
+#define TEST_DRIVE "C:"
+#else
+#define TEST_DRIVE ""
+#endif
+
 /* fill_pathname_abbreviated_or_relative() resolves a relative @in_path
  * against @in_refpath's directory before choosing between the
  * relative and abbreviated forms.  That join still carries its '..'
@@ -285,13 +293,13 @@ static void test_abbreviated_or_relative_long_join(void)
 
    set_home("/nonexistent-home");
 
-   _len = strlcpy(refpath, "/r/s/t/u/v/w/", sizeof(refpath));
+   _len = strlcpy(refpath, TEST_DRIVE "/r/s/t/u/v/w/", sizeof(refpath));
    for (i = 0; i < 230; i++)
       refpath[_len++] = 'a';
    strlcpy(refpath + _len, "/b/c/d/preset_a.slangp", sizeof(refpath) - _len);
 
    _len = fill_pathname_abbreviated_or_relative(out, refpath, rel, sizeof(out));
-   if (_len != strlen(rel) || strcmp(out, rel))
+   if (_len != strlen(rel) || !path_same(out, rel))
    {
       printf("[FAILED] long-join reference gave \"%s\" (%zu)\n", out, _len);
       failures++;
@@ -299,12 +307,155 @@ static void test_abbreviated_or_relative_long_join(void)
    else
       printf("[SUCCESS] long-join reference kept intact\n");
 
+   /* A same-directory reference wins even when the destination
+    * cannot hold the full filename. */
+   _len = fill_pathname_abbreviated_or_relative(out,
+         TEST_DRIVE "/r/a/preset_a.slangp", TEST_DRIVE "/r/a/preset_b.slangp", 8);
+   if (_len != strlen("preset_b.slangp") || strcmp(out, "preset_"))
+   {
+      printf("[FAILED] clipped sibling reference gave \"%s\" (%zu)\n", out, _len);
+      failures++;
+   }
+
+   _len = fill_pathname_abbreviated_or_relative(out,
+         TEST_DRIVE "/r/a/preset_a.slangp", "preset_b.slangp", sizeof(out));
+   if (_len != strlen("preset_b.slangp") || strcmp(out, "preset_b.slangp"))
+   {
+      printf("[FAILED] sibling reference gave \"%s\" (%zu)\n", out, _len);
+      failures++;
+   }
+
+   /* Shorten in place, keeping the native separator even when
+    * the leaf is clipped. */
+   strlcpy(out, TEST_DRIVE "/r/a/dir/preset.slangp", sizeof(out));
+   _len = fill_pathname_abbreviated_or_relative(out,
+         TEST_DRIVE "/r/a/base.slangp", out, 6);
+   if (_len != strlen("dir/preset.slangp")
+         || strcmp(out, "dir" PATH_DEFAULT_SLASH() "p"))
+   {
+      printf("[FAILED] clipped absolute child gave \"%s\" (%zu)\n", out, _len);
+      failures++;
+   }
+
+   /* A shared backslash becomes a directory boundary on normalization. */
+   _len = fill_pathname_abbreviated_or_relative(out,
+         TEST_DRIVE "/r/a\\base.slangp", TEST_DRIVE "/r/a\\other.slangp",
+         sizeof(out));
+   if (_len != strlen("other.slangp") || strcmp(out, "other.slangp"))
+   {
+      printf("[FAILED] shared separator gave \"%s\" (%zu)\n", out, _len);
+      failures++;
+   }
+
+   /* Native absolute paths can be borrowed only if writing the
+    * abbreviation cannot overwrite either input. */
+   strlcpy(refpath, TEST_DRIVE "/r/a/base.slangp", sizeof(refpath));
+   pathname_conform_slashes_to_os(refpath);
+   strlcpy(out, TEST_DRIVE "/r/b/c/other.slangp", sizeof(out));
+   pathname_conform_slashes_to_os(out);
+   _len = fill_pathname_abbreviated_or_relative(out + 2, refpath,
+         out, sizeof(out) - 2);
+   if (_len != strlen("../b/c/other.slangp")
+         || !path_same(out + 2, "../b/c/other.slangp"))
+   {
+      printf("[FAILED] output inside path gave \"%s\" (%zu)\n", out + 2, _len);
+      failures++;
+   }
+
+   strlcpy(out + 2, refpath, sizeof(out) - 2);
+   strlcpy(refpath, TEST_DRIVE "/r/b/c/other.slangp", sizeof(refpath));
+   pathname_conform_slashes_to_os(refpath);
+   _len = fill_pathname_abbreviated_or_relative(out, out + 2,
+         refpath, sizeof(out));
+   if (_len != strlen("../b/c/other.slangp")
+         || !path_same(out, "../b/c/other.slangp"))
+   {
+      printf("[FAILED] base inside output gave \"%s\" (%zu)\n", out, _len);
+      failures++;
+   }
+
+   /* The relative form needs the original base even after the
+    * abbreviation has overwritten the output. */
+   strlcpy(out, TEST_DRIVE "/r/a/base.slangp", sizeof(out));
+   _len = fill_pathname_abbreviated_or_relative(out, out,
+         TEST_DRIVE "/r/b/c/other.slangp", sizeof(out));
+   if (_len != strlen("../b/c/other.slangp")
+         || !path_same(out, "../b/c/other.slangp"))
+   {
+      printf("[FAILED] overlapping base gave \"%s\" (%zu)\n", out, _len);
+      failures++;
+   }
+
+#ifdef _WIN32
+   _len = fill_pathname_abbreviated_or_relative(out,
+         "C:/r/a/base.slangp", "D:/r/b/c/other.slangp", sizeof(out));
+   if (_len != strlen("D:/r/b/c/other.slangp")
+         || !path_same(out, "D:/r/b/c/other.slangp"))
+   {
+      printf("[FAILED] different drives gave \"%s\" (%zu)\n", out, _len);
+      failures++;
+   }
+#endif
+
+   /* The filename can overlap the output when shortening in place. */
+   strlcpy(out, TEST_DRIVE "/r/long-sibling-name.slangp", sizeof(out));
+   _len = fill_pathname_abbreviated_or_relative(out,
+         TEST_DRIVE "/r/base.slangp", out, sizeof(out));
+   if (_len != strlen("long-sibling-name.slangp")
+         || strcmp(out, "long-sibling-name.slangp"))
+   {
+      printf("[FAILED] in-place sibling gave \"%s\" (%zu)\n", out, _len);
+      failures++;
+   }
+
+#if !defined(_WIN32) && !defined(RARCH_CONSOLE) && defined(RARCH_INTERNAL)
+   /* Strip the leading ./ in place and report the full filename length. */
+   strlcpy(out, "./preset_b.slangp", sizeof(out));
+   _len = fill_pathname_abbreviated_or_relative(out,
+         "/r/a/preset_a.slangp", out, 8);
+   if (_len != strlen("preset_b.slangp") || strcmp(out, "preset_"))
+   {
+      printf("[FAILED] truncated relative sibling gave \"%s\" (%zu)\n", out, _len);
+      failures++;
+   }
+
+   /* A relative path one directory down wins the tie even when
+    * clipped to two characters. The input may alias the output. */
+   strlcpy(out, "./shaders/test.slangp", sizeof(out));
+   _len = fill_pathname_abbreviated_or_relative(out,
+         "/r/a/base.slangp", out, 3);
+   if (_len != strlen("shaders/test.slangp") || strcmp(out, "sh"))
+   {
+      printf("[FAILED] clipped child reference gave \"%s\" (%zu)\n", out, _len);
+      failures++;
+   }
+
+   _len = fill_pathname_abbreviated_or_relative(out,
+         "/r/a/base.slangp", "shaders/..", sizeof(out));
+   if (!strcmp(out, "shaders/.."))
+   {
+      printf("[FAILED] child reference skipped parent resolution\n");
+      failures++;
+   }
+
+   /* Going above root fails lexical resolution. Keep the original
+    * join instead of publishing a partially resolved path. */
+   _len = fill_pathname_abbreviated_or_relative(out,
+         "/r/a/base.slangp", "../../../other.slangp", sizeof(out));
+   if (_len != strlen("../../../other.slangp")
+         || strcmp(out, "../../../other.slangp"))
+   {
+      printf("[FAILED] unresolved reference gave \"%s\" (%zu)\n", out, _len);
+      failures++;
+   }
+#endif
+
    /* Same reference from a shallow preset: the absolute form is
     * shallower than the relative one, so it is chosen. */
    _len = fill_pathname_abbreviated_or_relative(out,
-         "/r/a/b/c/d/preset_a.slangp", rel, sizeof(out));
-   if (     _len != strlen("/r/x/preset_b.slangp")
-         || strcmp(out, "/r/x/preset_b.slangp"))
+         TEST_DRIVE "/r/a/b/c/d/preset_a.slangp", rel, sizeof(out));
+   if (     _len != strlen(TEST_DRIVE "/r/x/preset_b.slangp")
+         || !path_same(out, TEST_DRIVE "/r/x/preset_b.slangp"))
    {
       printf("[FAILED] short reference gave \"%s\" (%zu)\n", out, _len);
       failures++;
@@ -315,8 +466,8 @@ static void test_abbreviated_or_relative_long_join(void)
    /* An absolute path sharing no directory with the preset stays
     * absolute when the relative form would be deeper. */
    _len = fill_pathname_abbreviated_or_relative(out,
-         "/r/a/b/c/d/preset_a.slangp", "/z/p.slangp", sizeof(out));
-   if (strcmp(out, "/z/p.slangp"))
+         TEST_DRIVE "/r/a/b/c/d/preset_a.slangp", TEST_DRIVE "/z/p.slangp", sizeof(out));
+   if (!path_same(out, TEST_DRIVE "/z/p.slangp"))
    {
       printf("[FAILED] absolute reference gave \"%s\"\n", out);
       failures++;
@@ -325,6 +476,8 @@ static void test_abbreviated_or_relative_long_join(void)
       printf("[SUCCESS] absolute reference preferred over deeper relative\n");
 }
 
+#undef TEST_DRIVE
+
 /* Equal but for which slash separates. */
 static int path_same(const char *a, const char *b)
 {
@@ -332,6 +485,33 @@ static int path_same(const char *a, const char *b)
       if (*a != *b && !(PATH_CHAR_IS_SLASH(*a) && PATH_CHAR_IS_SLASH(*b)))
          return 0;
    return *a == *b;
+}
+
+static void test_abbreviated_length(void)
+{
+   char out[32];
+   size_t len;
+   unsigned i;
+   for (i = 0; i < 2; i++)
+   {
+      set_home(i ? "/h/" : "/h");
+      for (len = 0; len <= sizeof(out); len++)
+      {
+         size_t got;
+         memset(out, SENTINEL, sizeof(out));
+         got = fill_pathname_abbreviate_special(out, "/h/file", len);
+         if (   (len <= 6 ? got < len : got != 6 || !path_same(out, "~/file"))
+             || (len && len <= 6 && out[len - 1] != '\0')
+             || (len < sizeof(out) && (unsigned char)out[len] != SENTINEL))
+         {
+            printf("[FAILED] abbreviated length %u at capacity %u\n",
+                  (unsigned)got, (unsigned)len);
+            failures++;
+            return;
+         }
+      }
+   }
+   printf("[SUCCESS] abbreviated lengths include the prefix\n");
 }
 
 /* fill_pathname_expand_special() replaces '~' and the slash after it.
@@ -452,6 +632,19 @@ static void test_parent_dir_name_saf(void)
 
 int main(void)
 {
+   {
+      char out[32];
+      fill_pathname_join_sanitized(out, "core/", "P<>:\"/\\|?*ad", sizeof(out));
+      if (strcmp(out, "core/Pad"))
+         failures++;
+      fill_pathname_join_sanitized(out, "core", NULL, sizeof(out));
+      if (strcmp(out, "core"))
+         failures++;
+      fill_pathname_join_sanitized(out, "core/", "P?ad", 8);
+      if (strcmp(out, "core/Pa"))
+         failures++;
+   }
+
    /* Documented semantics. */
    check_spec("normal extension replacement preserved",
          "/foo/bar/baz/boo.c", ".asm", "/foo/bar/baz/boo.asm");
@@ -470,6 +663,7 @@ int main(void)
    test_overlong_input_no_dot();
    test_join_truncation();
    test_abbreviated_or_relative_long_join();
+   test_abbreviated_length();
    test_expand_special_home();
    test_expand_special_truncation();
    test_parent_dir_name_saf();

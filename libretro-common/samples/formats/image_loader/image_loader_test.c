@@ -27,7 +27,18 @@
 #include <boolean.h>
 #include <encodings/crc32.h>
 #include <formats/image.h>
+#include <formats/data_transfer.h>
+#include <formats/rjpeg_encode.h>
+#include <formats/image_orientation.h>
+#include <formats/rwebp.h>
+#include <formats/rvp8.h>
+#include <retro_endianness.h>
+#include "../image_cms/jpeg_fixtures.h"
+#include "../image_cms/webp_fixtures.h"
 #include <streams/image_texture_file.h>
+#ifdef HAVE_THREADS
+#include <rthreads/rthreads.h>
+#endif
 
 #define W 24
 #define H 16
@@ -87,25 +98,26 @@ static uint32_t expect_rgba(unsigned x, unsigned y)
    return v;
 }
 
-static uint8_t *make_png(size_t *out_len, bool apng)
+static uint8_t *make_png_size(size_t *out_len, bool apng,
+      unsigned width, unsigned height, size_t split)
 {
    static const uint8_t sig[8] = { 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a };
-   size_t raw_len = (size_t)H * (W * 3 + 1);
+   size_t raw_len = (size_t)height * (width * 3 + 1);
    uint8_t *raw   = (uint8_t*)malloc(raw_len);
    size_t zcap    = raw_len + (raw_len / 65535 + 2) * 5 + 8;
    uint8_t *z     = (uint8_t*)malloc(zcap);
-   uint8_t *png   = (uint8_t*)malloc(zcap + 4096 + (zcap / IDAT_SPLIT + 2) * 12);
+   uint8_t *png   = (uint8_t*)malloc(zcap + 4096 + (zcap / split + 2) * 12);
    size_t zlen = 0, off, len = 0;
    uint32_t s1 = 1, s2 = 0;
    unsigned x, y;
 
    if (!raw || !z || !png)
       exit(1);
-   for (y = 0; y < H; y++)
+   for (y = 0; y < height; y++)
    {
-      uint8_t *row = raw + y * (W * 3 + 1);
+      uint8_t *row = raw + y * (width * 3 + 1);
       row[0] = 0;
-      for (x = 0; x < W; x++)
+      for (x = 0; x < width; x++)
       {
          row[1 + x * 3] = (uint8_t)x;
          row[2 + x * 3] = (uint8_t)y;
@@ -140,8 +152,8 @@ static uint8_t *make_png(size_t *out_len, bool apng)
    len = 8;
    {
       uint8_t ihdr[13];
-      put_be32(ihdr,     W);
-      put_be32(ihdr + 4, H);
+      put_be32(ihdr,     width);
+      put_be32(ihdr + 4, height);
       ihdr[8]  = 8;
       ihdr[9]  = 2;   /* RGB */
       ihdr[10] = 0;
@@ -156,11 +168,11 @@ static uint8_t *make_png(size_t *out_len, bool apng)
       put_be32(actl + 4, 0);   /* plays  */
       len += png_chunk(png + len, "acTL", actl, 8);
    }
-   for (off = 0; off < zlen; off += IDAT_SPLIT)
+   for (off = 0; off < zlen; off += split)
    {
       size_t c = zlen - off;
-      if (c > IDAT_SPLIT)
-         c = IDAT_SPLIT;
+      if (c > split)
+         c = split;
       len += png_chunk(png + len, "IDAT", z + off, c);
    }
    len += png_chunk(png + len, "IEND", NULL, 0);
@@ -168,6 +180,11 @@ static uint8_t *make_png(size_t *out_len, bool apng)
    free(z);
    *out_len = len;
    return png;
+}
+
+static uint8_t *make_png(size_t *out_len, bool apng)
+{
+   return make_png_size(out_len, apng, W, H, IDAT_SPLIT);
 }
 
 static int pixels_match(const struct texture_image *img, bool rgba)
@@ -190,6 +207,31 @@ static int64_t fake_now(void)
    return fake_now_v;
 }
 
+typedef struct
+{
+   struct texture_image *imgs;
+   unsigned calls;
+   bool ready;
+} prefix_test_t;
+
+static void check_prefix(void *ud)
+{
+   prefix_test_t *test = (prefix_test_t*)ud;
+   test->calls++;
+   test->ready = test->imgs[0].pixels && test->imgs[1].pixels
+         && pixels_match(&test->imgs[0], false)
+         && pixels_match(&test->imgs[1], false);
+}
+
+static void caller_work(void *ud)
+{
+   uintptr_t *state = (uintptr_t*)ud;
+   state[0]++;
+#ifdef HAVE_THREADS
+   state[1] = sthread_get_current_thread_id();
+#endif
+}
+
 static void set_hit(unsigned i, void *ud)
 {
    ((unsigned*)ud)[i]++;
@@ -207,7 +249,7 @@ static bool abort_now(void *ud)
  * into; one from a caller's buffer takes a copy of them. */
 static void check_compressed_source(void)
 {
-   static uint8_t dds[128 + 8];
+   static uint8_t dds[128 + 24];
    static const char *path = "image_loader_keep.dds";
    struct texture_image img;
    image_texture_request_t req;
@@ -219,10 +261,13 @@ static void check_compressed_source(void)
    dds[8]  = 0x07; dds[9] = 0x10; /* caps, height, width, pixel format */
    dds[12] = 4;                   /* height */
    dds[16] = 4;                   /* width */
+   dds[28] = 3;                   /* 4x4, 2x2 and 1x1 */
    dds[76] = 32;                  /* pixel format size */
    dds[80] = 4;                   /* fourcc */
    memcpy(dds + 84, "DXT1", 4);
    memset(dds + 128, 0x5a, 8);
+   memset(dds + 136, 0xa5, 8);
+   memset(dds + 144, 0x33, 8);
 
    memset(&req, 0, sizeof(req));
    req.want_compressed = true;
@@ -232,8 +277,20 @@ static void check_compressed_source(void)
             sizeof(dds), &req, NULL, NULL) && img.compressed,
          "a DDS from a buffer gives its compressed payload");
    if (img.compressed)
+   {
+      struct texture_compressed *tc = img.compressed;
       CHECK(!img.compressed->source && img.compressed->storage != dds,
             "and copies it: the buffer is the caller's");
+      CHECK(tc->mips == (struct texture_mip*)(tc + 1) && tc->num_mips == 3
+            && tc->storage == tc->mips + 3, "one allocation for private mips");
+      dds[144] = 0;
+      CHECK(tc->num_mips == 3 && tc->mips[2].width == 1
+            && *(const uint8_t*)tc->mips[2].data == 0x33,
+            "last mip survives caller buffer reuse");
+      dds[144] = 0x33;
+      CHECK(image_texture_realize_rgba(&img) && img.pixels,
+            "private mip CPU fallback");
+   }
    image_texture_free(&img);
 
    if (!(f = fopen(path, "wb")))
@@ -249,9 +306,58 @@ static void check_compressed_source(void)
             "and keeps the bytes it was read into");
       CHECK(!memcmp(img.compressed->mips[0].data, dds + 128, 8),
             "where the first mip lies");
+      CHECK(img.compressed->mips == (struct texture_mip*)(img.compressed + 1)
+            && img.compressed->num_mips == 3
+            && !memcmp(img.compressed->mips[2].data, dds + 144, 8),
+            "file mip table points into retained source");
+      CHECK(image_texture_realize_rgba(&img) && img.pixels,
+            "retained mip CPU fallback");
    }
    image_texture_free(&img);
    remove(path);
+
+   /* Callers can still supply independently owned parts. */
+   img.compressed = (struct texture_compressed*)calloc(1, sizeof(*img.compressed));
+   if (img.compressed)
+   {
+      img.compressed->mips = (struct texture_mip*)calloc(1, sizeof(struct texture_mip));
+      img.compressed->storage = malloc(sizeof(dds));
+      image_texture_free(&img);
+      CHECK(!img.compressed, "release separately allocated compressed payload");
+   }
+}
+
+static void *rows_begin(void *user, unsigned w, unsigned h)
+{
+   return w == W && h == H ? user : NULL;
+}
+
+static void rows_put(void *user, unsigned y, const uint8_t *px)
+{
+   memcpy((uint8_t*)user + y * W * 4, px, W * 4);
+}
+
+static bool rows_finish(void *user, uint32_t **pixels, unsigned *w, unsigned *h)
+{
+   (void)user;
+   *pixels = NULL;
+   *w = W;
+   *h = H;
+   return true;
+}
+
+static unsigned rows_declined;
+
+static bool rows_decline(void *user, uint32_t **pixels, unsigned *w, unsigned *h)
+{
+   rows_declined++;
+   rows_finish(user, pixels, w, h);
+   return false;
+}
+
+static void rows_release(void *user)
+{
+   (void)user;
 }
 
 /* Loads capped through image_texture_downscale_sink, from a buffer and
@@ -287,6 +393,30 @@ static void check_capped(const uint8_t *png, size_t len)
                   &image_texture_downscale_sink)
             && image_texture_load_request_sink(&file, path, &req, caps[i],
                   &image_texture_downscale_sink);
+         if (ok && !i)
+         {
+            static uint32_t dst[W * H];
+            struct texture_image result;
+            struct image_row_sink_context ctx = {
+               { NULL, rows_put, rows_finish, rows_release }, rows_begin, dst
+            };
+            memset(&result, 0, sizeof(result));
+            CHECK(image_texture_load_request_sink(&result, path, &req, 1,
+                     &ctx.sink) && !result.pixels && result.width == W
+                  && result.height == H && !memcmp(dst, ref.pixels, sizeof(dst)),
+                  "external rows match the whole decode in either channel order");
+            image_texture_free(&result);
+            ctx.sink.finish = rows_decline;
+            rows_declined = 0;
+            memset(&result, 0, sizeof(result));
+            CHECK(image_texture_load_buffer_sink(NULL, NULL, &result,
+                     IMAGE_TYPE_PNG, png, len, &req, 1, &ctx.sink)
+                  && rows_declined == 1 && result.pixels
+                  && result.width == W && result.height == H
+                  && !memcmp(result.pixels, ref.pixels, sizeof(dst)),
+                  "declined row finish retries with a full decode");
+            image_texture_free(&result);
+         }
          image_texture_scale(&ref,  0, caps[i]);
          image_texture_scale(&buf,  0, caps[i]);
          image_texture_scale(&file, 0, caps[i]);
@@ -305,6 +435,901 @@ static void check_capped(const uint8_t *png, size_t len)
    remove(path);
 }
 
+static void exif16(uint8_t *p, unsigned value, int le)
+{
+   p[le ? 0 : 1] = (uint8_t)value; p[le ? 1 : 0] = (uint8_t)(value >> 8);
+}
+
+static void exif32(uint8_t *p, unsigned value, int le)
+{
+   unsigned i;
+   for (i = 0; i < 4; i++) p[le ? i : 3 - i] = (uint8_t)(value >> (i * 8));
+}
+
+static uint8_t *tag_orientation(const uint8_t *source, size_t len, int jpeg,
+      unsigned orientation, int le, unsigned malformed, size_t *size)
+{
+   uint8_t metadata[32], *out;
+   memset(metadata, 0, sizeof(metadata)); memcpy(metadata, "Exif\0\0", 6);
+   metadata[6] = metadata[7] = le ? 'I' : 'M';
+   exif16(metadata + 8, 42, le); exif32(metadata + 10, 8, le);
+   exif16(metadata + 14, 1, le); exif16(metadata + 16, 0x112, le);
+   exif16(metadata + 18, 3, le); exif32(metadata + 20, 1, le);
+   exif16(metadata + 24, orientation, le);
+   switch (malformed)
+   {
+      case 1: exif32(metadata + 10, 0xFFFFFFFFu, le); break;
+      case 2: exif16(metadata + 18, 4, le); break;
+      case 3: exif32(metadata + 20, 2, le); break;
+      case 4: exif16(metadata + 14, 65535, le); break;
+      case 5: metadata[6] = 'Z'; break;
+   }
+   *size = len + (jpeg ? 36 : 40);
+   out = (uint8_t*)malloc(*size); if (!out) exit(2);
+   if (jpeg)
+   {
+      memcpy(out, source, 2); out[2] = 255; out[3] = 225;
+      out[4] = 0; out[5] = 34; memcpy(out + 6, metadata, 32);
+      memcpy(out + 38, source + 2, len - 2);
+   }
+   else
+   {
+      memcpy(out, source, len); exif32(out + 4, (unsigned)*size - 8, 1);
+      if (len >= 30 && !memcmp(out + 12, "VP8X", 4)) out[20] |= 8;
+      memcpy(out + len, "EXIF", 4); exif32(out + len + 4, 32, 1);
+      memcpy(out + len + 8, metadata, 32);
+   }
+   return out;
+}
+
+/* Destination-to-source table, independent of the forward permutation. */
+static size_t orientation_source(unsigned x, unsigned y, unsigned w, unsigned h, unsigned ori)
+{
+   unsigned sx = x, sy = y;
+   switch (ori)
+   {
+      case 2: sx = w - 1 - x; break;
+      case 3: sx = w - 1 - x; sy = h - 1 - y; break;
+      case 4: sy = h - 1 - y; break;
+      case 5: sx = y; sy = x; break;
+      case 6: sx = y; sy = h - 1 - x; break;
+      case 7: sx = w - 1 - y; sy = h - 1 - x; break;
+      case 8: sx = w - 1 - y; sy = x; break;
+   }
+   return (size_t)sy * w + sx;
+}
+
+static int orientation_matches(const struct texture_image *got, const struct texture_image *ref, unsigned ori)
+{
+   unsigned x, y, w = ori >= 5 ? ref->height : ref->width, h = ori >= 5 ? ref->width : ref->height;
+   if (got->width != w || got->height != h || !got->pixels) return 0;
+   for (y = 0; y < h; y++) for (x = 0; x < w; x++)
+      if (got->pixels[(size_t)y * w + x] != ref->pixels[orientation_source(x, y, ref->width, ref->height, ori)]) return 0;
+   return 1;
+}
+
+static void test_orientation(void)
+{
+   static const uint8_t *sources[] = {jpg_rgb, jpg_prog, webp_lossy_p3, webp_lossless_p3};
+   static const size_t lengths[] = {sizeof(jpg_rgb), sizeof(jpg_prog), sizeof(webp_lossy_p3), sizeof(webp_lossless_p3)};
+   unsigned f, order, ori, le, malformed, cap, bad = 0;
+   for (f = 0; f < 4; f++) for (order = 0; order < 2; order++) for (cap = 0; cap < 2; cap++)
+   {
+      struct texture_image ref;
+      image_texture_request_t req;
+      memset(&req, 0, sizeof(req)); memset(&ref, 0, sizeof(ref)); req.rgba = order != 0;
+      if (!image_texture_load_buffer_sink(NULL, NULL, &ref, f < 2 ? IMAGE_TYPE_JPEG : IMAGE_TYPE_WEBP,
+               sources[f], lengths[f], &req, cap ? 13 : 0,
+               cap ? &image_texture_downscale_sink : NULL)) { bad++; continue; }
+      for (ori = 1; ori <= 8; ori++) for (le = 0; le < 2; le++)
+      {
+         size_t size;
+         uint8_t *tagged = tag_orientation(sources[f], lengths[f], f < 2, ori, le, 0, &size);
+         struct texture_image got;
+         memset(&got, 0, sizeof(got));
+         if (!image_texture_load_buffer_sink(NULL, NULL, &got, f < 2 ? IMAGE_TYPE_JPEG : IMAGE_TYPE_WEBP,
+                  tagged, size, &req, cap ? 13 : 0, cap ? &image_texture_downscale_sink : NULL)
+               || !orientation_matches(&got, &ref, ori)) bad++;
+         image_texture_free(&got); free(tagged);
+      }
+      for (malformed = 0; malformed < 6; malformed++)
+      {
+         size_t size;
+         uint8_t *tagged = tag_orientation(sources[f], lengths[f], f < 2, malformed ? 6 : 9, 1, malformed, &size);
+         struct texture_image got;
+         memset(&got, 0, sizeof(got));
+         if (!image_texture_load_buffer_sink(NULL, NULL, &got, f < 2 ? IMAGE_TYPE_JPEG : IMAGE_TYPE_WEBP,
+                  tagged, size, &req, cap ? 13 : 0, cap ? &image_texture_downscale_sink : NULL)
+               || !orientation_matches(&got, &ref, 1)) bad++;
+         image_texture_free(&got); free(tagged);
+      }
+      image_texture_free(&ref);
+   }
+   for (f = 0; f < 4; f++)
+   {
+      size_t size, avail;
+      uint8_t *tagged = tag_orientation(sources[f], lengths[f], f < 2, 6, 1, 0, &size);
+      image_texture_request_t req;
+      struct texture_image ref, got;
+      image_loader_t *loader;
+      enum image_loader_state status;
+      memset(&req, 0, sizeof(req)); memset(&ref, 0, sizeof(ref)); memset(&got, 0, sizeof(got));
+      if (!image_texture_load_buffer_request(&ref, f < 2 ? IMAGE_TYPE_JPEG : IMAGE_TYPE_WEBP,
+               sources[f], lengths[f], &req, NULL, NULL)) { bad++; free(tagged); continue; }
+      loader = image_loader_new(f < 2 ? IMAGE_TYPE_JPEG : IMAGE_TYPE_WEBP, &req);
+      for (avail = 1; avail < size; avail++)
+         if (image_loader_ready(f < 2 ? IMAGE_TYPE_JPEG : IMAGE_TYPE_WEBP, tagged, avail)) break;
+      if (!loader || !image_loader_start(loader, tagged, size, avail)) bad++;
+      else
+      {
+         status = IMAGE_LOADER_WAIT;
+         for (; avail <= size; avail++)
+         {
+            image_loader_set_avail(loader, avail);
+            do { status = image_loader_step(loader, NULL, 0); } while (status == IMAGE_LOADER_RUNNING);
+            if (status == IMAGE_LOADER_ERROR || status == IMAGE_LOADER_DONE) break;
+         }
+         if (status != IMAGE_LOADER_DONE || !image_loader_finish(loader, &got)
+               || !orientation_matches(&got, &ref, 6)) bad++;
+      }
+      image_loader_free(loader); image_texture_free(&got); image_texture_free(&ref); free(tagged);
+   }
+   {
+      size_t size, at = 0;
+      uint8_t *tagged = tag_orientation(jpg_rgb, sizeof(jpg_rgb), 1, 8, 0, 0, &size);
+      uint8_t *many = (uint8_t*)malloc(size + 160);
+      unsigned marker, ori = 0;
+      struct texture_image ref, got;
+      image_texture_request_t req;
+      int scan;
+      memcpy(many, tagged, 2);
+      for (marker = 0; marker < 40; marker++) { many[2 + marker * 4] = 255; many[3 + marker * 4] = 254; many[4 + marker * 4] = 0; many[5 + marker * 4] = 2; }
+      memcpy(many + 162, tagged + 2, size - 2);
+      scan = image_orientation_scan(tagged, size, 12, 1, &at, &ori);
+      if (scan != -1 || ori) bad++;
+      do { scan = image_orientation_scan(tagged, size, size, 1, &at, &ori); } while (!scan);
+      if (scan != 1 || ori != 8) bad++;
+      memset(&ref, 0, sizeof(ref)); memset(&got, 0, sizeof(got)); memset(&req, 0, sizeof(req));
+      if (!image_texture_load_buffer_request(&ref, IMAGE_TYPE_JPEG, jpg_rgb, sizeof(jpg_rgb), &req, NULL, NULL)
+            || !image_texture_load_buffer_request(&got, IMAGE_TYPE_JPEG, many, size + 160, &req, NULL, NULL)
+            || !orientation_matches(&got, &ref, 8)) bad++;
+      image_texture_free(&ref); image_texture_free(&got); free(many); free(tagged);
+   }
+   CHECK(!bad, "JPEG/WebP orientation: eight transforms, endian variants, row sinks and malformed metadata");
+   {
+      unsigned w = 257, h = 263, x, y, steps = 0;
+      uint32_t *p = (uint32_t*)malloc((size_t)w * h * 4);
+      struct image_orientation_pixels state;
+      int status;
+      memset(&state, 0, sizeof(state));
+      for (x = 0; x < w * h; x++) p[x] = x;
+      do { status = image_orientation_pixels_step(&state, p, &w, &h, 6); steps++; } while (!status);
+      bad = status != 1 || steps <= 1 || w != 263 || h != 257;
+      for (y = 0; y < h; y++) for (x = 0; x < w; x++) if (p[(size_t)y * w + x] != orientation_source(x, y, 257, 263, 6)) bad++;
+      free(p); CHECK(!bad, "orientation permutation resumes a long rectangular cycle across bounded steps");
+   }
+}
+
+static void test_animation_orientation(void)
+{
+   unsigned ori, order, frame, bad = 0;
+   for (ori = 1; ori <= 8; ori++) for (order = 0; order < 2; order++)
+   {
+      size_t size;
+      uint8_t *tagged = tag_orientation(webp_anim_p3, sizeof(webp_anim_p3), 0, ori, 0, 0, &size);
+      rwebp_anim_stream_t *a = rwebp_anim_stream_open(webp_anim_p3, sizeof(webp_anim_p3));
+      rwebp_anim_stream_t *b = rwebp_anim_stream_open(tagged, size), *partial;
+      unsigned aw, ah, bw, bh;
+      int more = 0, ad, bd;
+      const uint32_t *ap, *bp;
+      partial = rwebp_anim_stream_open_avail(tagged, size, sizeof(webp_anim_p3), &more);
+      if (partial || !more) bad++;
+      rwebp_anim_stream_close(partial);
+      if (!a || !b) { bad++; rwebp_anim_stream_close(a); rwebp_anim_stream_close(b); free(tagged); continue; }
+      rwebp_anim_stream_set_argb(a, order); rwebp_anim_stream_set_argb(b, order);
+      rwebp_anim_stream_get_info(a, &aw, &ah, NULL, NULL); rwebp_anim_stream_get_info(b, &bw, &bh, NULL, NULL);
+      if (bw != (ori >= 5 ? ah : aw) || bh != (ori >= 5 ? aw : ah)) bad++;
+      for (frame = 0; frame < 2; frame++)
+      {
+         while ((ap = rwebp_anim_stream_next(a, &ad)) != NULL)
+         {
+            struct texture_image ref, got;
+            bp = rwebp_anim_stream_next(b, &bd);
+            memset(&ref, 0, sizeof(ref)); memset(&got, 0, sizeof(got));
+            ref.pixels = (uint32_t*)ap; ref.width = aw; ref.height = ah;
+            got.pixels = (uint32_t*)bp; got.width = bw; got.height = bh;
+            if (!bp || ad != bd || !orientation_matches(&got, &ref, ori)) bad++;
+         }
+         if (rwebp_anim_stream_next(b, &bd)) bad++;
+         rwebp_anim_stream_rewind(a); rwebp_anim_stream_rewind(b);
+      }
+      rwebp_anim_stream_close(a); rwebp_anim_stream_close(b); free(tagged);
+   }
+   CHECK(!bad, "animated WebP orientation preserves canvas composition, frame delays, channel orders and rewind");
+}
+
+/* The ten-scan fixture has low luma, chroma and successive refinement
+ * scans. Rotate it to exercise the same orientation path as final output. */
+static void check_jpeg_previews(bool rgba)
+{
+   size_t len, avail;
+   unsigned count = 0, calls = 0;
+   bool valid = true;
+   uint8_t *buf = tag_orientation(jpg_prog_p3, sizeof(jpg_prog_p3),
+         1, 6, 0, 0, &len);
+   struct texture_image ref = {0}, out = {0}, prev = {0};
+   image_texture_request_t req = {0};
+   enum image_loader_state st = IMAGE_LOADER_ERROR;
+   image_loader_t *l;
+   req.rgba = rgba;
+   l = image_loader_new(IMAGE_TYPE_JPEG, &req);
+   image_loader_enable_jpeg_previews(l);
+   if (!buf || !l) abort();
+   CHECK(image_texture_load_buffer_request(&ref, IMAGE_TYPE_JPEG, buf, len,
+            &req, NULL, NULL), "progressive preview reference");
+   for (avail = 1; avail < len; avail++)
+      if (image_loader_ready(IMAGE_TYPE_JPEG, buf, avail)) break;
+   if (image_loader_start(l, buf, len, avail))
+      do
+      {
+         struct texture_image next = {0}, duplicate = {0};
+         st = image_loader_step(l, fake_now, fake_now_v + 100000);
+         if (image_loader_jpeg_preview(l, &next))
+         {
+            unsigned d = count == 0 ? 8 : count == 1 ? 4 : 2;
+            if (next.width != (ref.width + d - 1) / d
+                  || next.height != (ref.height + d - 1) / d
+                  || next.supports_rgba != rgba || count >= 4
+                  || image_loader_jpeg_preview(l, &duplicate))
+               valid = false;
+            if (count == 3 && next.width == prev.width && next.height == prev.height
+                  && !memcmp(next.pixels, prev.pixels, next.width * next.height * 4))
+               valid = false;
+            image_texture_free(&duplicate);
+            image_texture_free(&prev);
+            prev = next;
+            count++;
+         }
+         if (st == IMAGE_LOADER_WAIT && avail < len)
+            image_loader_set_avail(l, ++avail);
+         else if (st != IMAGE_LOADER_RUNNING)
+            break;
+      } while (++calls < len * 2);
+   CHECK(valid && count == 4, "distinct oriented DC, luma, colour and refinement previews");
+   CHECK(st == IMAGE_LOADER_DONE && image_loader_finish(l, &out)
+         && out.width == ref.width && out.height == ref.height
+         && out.pixels && ref.pixels && !memcmp(out.pixels, ref.pixels,
+            (size_t)out.width * out.height * 4),
+         "one-byte preview polling preserves final colour-managed pixels");
+   image_texture_free(&prev);
+   image_texture_free(&ref);
+   image_texture_free(&out);
+   image_loader_free(l);
+   free(buf);
+}
+
+struct window_input
+{
+   const uint8_t *bytes;
+   size_t frontier;
+};
+
+static int64_t window_read(void *ud, uint64_t off, uint8_t *dst, size_t n)
+{
+   struct window_input *input = (struct window_input*)ud;
+   input->frontier = (size_t)off + n;
+   memcpy(dst, input->bytes + off, n);
+   return (int64_t)n;
+}
+
+static void check_gif_window(void)
+{
+   static const uint8_t gif[] = {
+      'G','I','F','8','9','a', 1,0,1,0,128,0,0, 0,0,0,255,255,255,
+      44,0,0,0,0,1,0,1,0,0, 2,2,68,1,0,59
+   };
+   size_t len = 327680;
+   uint8_t *data = (uint8_t*)calloc(len, 1);
+   struct window_input input = {data, 0};
+   data_transfer_t *dt = data_transfer_open_window_reader(len, 0, window_read, &input);
+   image_loader_t *l = image_loader_new(IMAGE_TYPE_GIF, NULL);
+   struct texture_image img = {0};
+   size_t i, at = sizeof(gif) - 5;
+   enum image_loader_state st;
+   if (!data) exit(2);
+   memcpy(data, gif, at);
+   /* 512 sub-blocks of packed clear codes span two refills. */
+   for (i = 0; i < 512; i++)
+   {
+      unsigned j;
+      data[at++] = 255;
+      for (j = 0; j < 85; j++)
+      {
+         data[at++] = 0x24;
+         data[at++] = 0x49;
+         data[at++] = 0x92;
+      }
+   }
+   memcpy(data + at, gif + sizeof(gif) - 5, 5);
+   st = image_loader_step_window(l, dt, NULL, 0);
+   CHECK(st == IMAGE_LOADER_RUNNING && (!data_transfer_window_is_reserved(dt)
+         || data_transfer_window_resident(dt) < input.frontier),
+         "GIF releases compressed input inside the first image");
+   while (st == IMAGE_LOADER_RUNNING)
+      st = image_loader_step_window(l, dt, NULL, 0);
+   CHECK(st == IMAGE_LOADER_DONE
+         && input.frontier < len && image_loader_finish(l, &img)
+         && img.width == 1 && img.height == 1, "GIF still skips the remaining file");
+   image_loader_free(l);
+   data_transfer_free(dt);
+   image_texture_free(&img);
+   free(data);
+}
+
+static void check_still_window(enum image_type_enum type, const uint8_t *data,
+      size_t len, const uint8_t *src, size_t size)
+{
+   unsigned steps = 0;
+   bool released = false;
+   struct window_input input = {data, 0};
+   data_transfer_t *dt = data_transfer_open_window_reader(len, 0, window_read, &input);
+   image_loader_t *l = image_loader_new(type, NULL);
+   struct image_row_sink sink = image_texture_downscale_sink;
+   struct texture_image img = {0}, ref = {0};
+   enum image_loader_state st;
+   CHECK(image_texture_load_buffer_request(&ref, type, src, size, NULL, NULL, NULL),
+         "whole still reference");
+   rows_declined = 0;
+   sink.finish = rows_decline;
+   image_loader_set_row_sink(l, 8, &sink);
+   do
+   {
+      st = image_loader_step_window(l, dt, fake_now, fake_now_v + 1);
+      if (!rows_declined && ((type == IMAGE_TYPE_WEBP && data != src) || input.frontier < len)
+            && data_transfer_window_resident(dt) < input.frontier)
+         released = true;
+   } while (st == IMAGE_LOADER_RUNNING && ++steps < 10000);
+   CHECK(!data_transfer_window_is_reserved(dt) || released,
+         "still releases input before sink replay");
+   CHECK(st == IMAGE_LOADER_DONE
+         && rows_declined == 1 && image_loader_finish(l, &img)
+         && img.width == ref.width && img.height == ref.height
+         && ref.pixels && img.pixels
+         && !memcmp(ref.pixels, img.pixels, (size_t)img.width * img.height * 4),
+         "window replay preserves still pixels");
+   image_loader_free(l);
+   data_transfer_free(dt);
+   image_texture_free(&ref);
+   image_texture_free(&img);
+}
+
+struct webp_rows_test
+{
+   unsigned sizes, rows, width, height;
+   uint8_t *pixels;
+};
+
+static bool webp_size(void *ud, unsigned w, unsigned h)
+{
+   struct webp_rows_test *t = (struct webp_rows_test*)ud;
+   t->sizes++;
+   return w == t->width && h == t->height;
+}
+
+static void webp_row(void *ud, unsigned y, const uint8_t *row)
+{
+   struct webp_rows_test *t = (struct webp_rows_test*)ud;
+   if (y != t->rows || y >= t->height) return;
+#ifdef MSB_FIRST
+   {
+      size_t i;
+      for (i = 0; i < (size_t)t->width * 4; i++)
+         t->pixels[(size_t)y * t->width * 4 + i] = row[i ^ 3];
+   }
+#else
+   memcpy(t->pixels + (size_t)y * t->width * 4, row, (size_t)t->width * 4);
+#endif
+   t->rows++;
+}
+
+static void check_webp_prefix(const uint8_t *src, size_t len, size_t step)
+{
+   struct texture_image ref = {0};
+   unsigned mode;
+   if (!image_texture_load_buffer_request(&ref, IMAGE_TYPE_WEBP, src, len, NULL, NULL, NULL))
+   {
+      CHECK(false, "WebP reference");
+      return;
+   }
+   for (mode = 0; mode < 2; mode++)
+   {
+      rwebp_t *r = rwebp_alloc();
+      size_t at = 0, released = 0, bytes = (size_t)ref.width * ref.height * 4;
+      uint8_t *data = (uint8_t*)calloc(len, 1);
+      void *out = NULL;
+      unsigned w = 0, h = 0;
+      int rc = IMAGE_PROCESS_WAIT;
+      bool early = false;
+      struct webp_rows_test t = {0, 0, ref.width, ref.height, NULL};
+      struct rwebp_rows rows = {webp_size, webp_row, &t};
+      t.pixels = (uint8_t*)malloc(bytes);
+      if (!data || !r || !t.pixels) exit(2);
+      rwebp_set_buf_ptr(r, data, len);
+      if (mode) rwebp_set_rows(r, &rows);
+      while (at < len && rc == IMAGE_PROCESS_WAIT)
+      {
+         size_t n = len - at < step ? len - at : step;
+         size_t off;
+         memcpy(data + at, src + at, n);
+         at += n;
+         rwebp_set_avail(r, at);
+         do
+            rc = rwebp_process_image(r, &out, len, &w, &h, false);
+         while (rc == IMAGE_PROCESS_NEXT);
+         if (rc != IMAGE_PROCESS_WAIT) break;
+         if (t.rows && at < len) early = true;
+         off = rwebp_still_consumed(r);
+         if (off < released || off > at || out) break;
+         memset(data + released, 0xa5, off - released);
+         released = off;
+      }
+      if (mode && len > 65536)
+         CHECK(early, "WebP emits rows before the final refill");
+      CHECK(rc == IMAGE_PROCESS_END && released && w == ref.width && h == ref.height
+            && (mode ? (!out && t.sizes == 1 && t.rows == h) : out != NULL)
+            && !memcmp(mode ? t.pixels : out, ref.pixels, bytes),
+            "WebP refills preserve whole pixels and streamed rows");
+      rwebp_free(r);
+      free(out);
+      free(t.pixels);
+      free(data);
+   }
+   image_texture_free(&ref);
+}
+
+/* Wrap two frames without changing their image subchunks. The second
+ * blends over the first. Poison every retired byte between refills. */
+static void check_anmf_prefix(const uint8_t *chunks, size_t n,
+      unsigned w, unsigned h)
+{
+   size_t frame = 24 + n, len = 44 + 2 * frame, second = 44 + frame;
+   size_t at = second + 8, floor = second, bytes = (size_t)w * h * 4;
+   uint8_t *src = (uint8_t*)calloc(len, 1);
+   uint8_t *data = (uint8_t*)calloc(len, 1);
+   rwebp_anim_stream_t *ref, *s;
+   const uint32_t *first, *expected, *got = NULL;
+   int i, delay = 0, want = 0;
+   bool advanced = false, stable = true;
+   if (!src || !data) exit(2);
+   memcpy(src, "RIFF", 4);
+   exif32(src + 4, (unsigned)len - 8, 1);
+   memcpy(src + 8, "WEBPVP8X", 8);
+   src[16] = 10;
+   src[20] = 18;
+   exif32(src + 24, w - 1, 1);
+   exif32(src + 27, h - 1, 1);
+   memcpy(src + 30, "ANIM", 4);
+   src[34] = 6;
+   for (i = 0; i < 2; i++)
+   {
+      uint8_t *p = src + 44 + i * frame;
+      memcpy(p, "ANMF", 4);
+      exif32(p + 4, (unsigned)n + 16, 1);
+      exif32(p + 14, w - 1, 1);
+      exif32(p + 17, h - 1, 1);
+      p[20] = (uint8_t)(30 + i);
+      memcpy(p + 24, chunks, n);
+   }
+   memcpy(data, src, at);
+   ref = rwebp_anim_stream_open(src, len);
+   s = rwebp_anim_stream_open_avail(data, len, at, NULL);
+   first = rwebp_anim_stream_next(s, &delay);
+   expected = rwebp_anim_stream_next(ref, &want);
+   CHECK(first && expected && delay == want && !memcmp(first, expected, bytes),
+         "ANMF first frame matches");
+   while (at < len && !got)
+   {
+      size_t lo, hi;
+      size_t add = len - at < 4093 ? len - at : 4093;
+      memcpy(data + at, src + at, add);
+      at += add;
+      rwebp_anim_stream_set_avail(s, at);
+      got = rwebp_anim_stream_next(s, &delay);
+      if (got) break;
+      rwebp_anim_stream_next_span(s, &lo, &hi);
+      if (!rwebp_anim_stream_waiting(s) || lo < floor || lo > at
+            || hi != len || lo != rwebp_anim_stream_consumed(s)
+            || !first || !expected || memcmp(first, expected, bytes))
+      {
+         stable = false;
+         break;
+      }
+      if (lo > second + 24) advanced = true;
+      memset(data + floor, 0xa5, lo - floor);
+      floor = lo;
+   }
+   expected = rwebp_anim_stream_next(ref, &want);
+   CHECK(stable && advanced && at == len && !rwebp_anim_stream_waiting(s)
+         && got && expected && delay == want && !memcmp(got, expected, bytes),
+         "ANMF releases input while preserving canvas, blend and delay");
+   CHECK(!rwebp_anim_stream_next(s, NULL) && !rwebp_anim_stream_waiting(s),
+         "ANMF end is distinct from a refill");
+   memcpy(data, src, len);
+   rwebp_anim_stream_rewind(s);
+   rwebp_anim_stream_set_avail(s, second + n - 128);
+   CHECK(rwebp_anim_stream_next(s, NULL) && !rwebp_anim_stream_next(s, NULL)
+         && rwebp_anim_stream_waiting(s), "ANMF pauses before rewind");
+   rwebp_anim_stream_rewind(s);
+   rwebp_anim_stream_set_avail(s, len);
+   first = rwebp_anim_stream_next(s, NULL);
+   got = rwebp_anim_stream_next(s, &delay);
+   CHECK(first && got && expected && delay == want && !memcmp(got, expected, bytes),
+         "ANMF rewind drops partial decode state");
+   if (!memcmp(chunks, "VP8 ", 4))
+   {
+      uint32_t *slot = (uint32_t*)malloc(bytes);
+      uint32_t *replacement = (uint32_t*)malloc(bytes);
+      if (!slot || !replacement) exit(2);
+      for (i = 0; i < 2; i++)
+      {
+         size_t consumed, j;
+         memset(slot, 0x5a, bytes);
+         memcpy(data, src, len);
+         rwebp_anim_stream_rewind(s);
+         rwebp_anim_stream_set_avail(s, len - 65536);
+         CHECK(rwebp_anim_stream_set_output_stride(s, NULL, 0)
+               && rwebp_anim_stream_next(s, NULL)
+               && rwebp_anim_stream_set_output_stride(s, slot, w),
+               "ANMF accepts a lend for a partial opaque frame");
+         CHECK(!rwebp_anim_stream_next(s, NULL) && rwebp_anim_stream_waiting(s),
+               "ANMF pauses with a lend");
+         consumed = rwebp_anim_stream_consumed(s);
+         CHECK(consumed > second + 24 && consumed <= len - 65536,
+               "ANMF retires bytes before publishing a lend");
+         if (consumed > len - 65536) break;
+         memset(data, 0xa5, consumed);
+         CHECK(rwebp_anim_stream_set_output_stride(s, i ? NULL : replacement, w),
+               "ANMF replaces or withdraws a lend while paused");
+         rwebp_anim_stream_set_avail(s, len);
+         got = rwebp_anim_stream_next(s, &delay);
+         for (j = 0; j < bytes / 4 && slot[j] == 0x5a5a5a5au; j++) {}
+         CHECK(j == bytes / 4 && got && got != slot && (i || got == replacement)
+               && expected && delay == want && !memcmp(got, expected, bytes),
+               "ANMF writes only the final destination");
+      }
+      free(slot);
+      free(replacement);
+   }
+   memcpy(data, src, len);
+   rwebp_anim_stream_rewind(s);
+   rwebp_anim_stream_set_avail(s, len - 65536);
+   CHECK(rwebp_anim_stream_next(s, NULL) && !rwebp_anim_stream_next(s, NULL)
+         && rwebp_anim_stream_waiting(s), "ANMF pauses before changing order");
+   rwebp_anim_stream_set_avail(s, second + 8);
+   CHECK(!rwebp_anim_stream_next(s, NULL) && rwebp_anim_stream_waiting(s),
+         "ANMF respects a lowered input bound");
+   rwebp_anim_stream_set_argb(s, 1);
+   rwebp_anim_stream_rewind(ref);
+   rwebp_anim_stream_set_argb(ref, 1);
+   rwebp_anim_stream_next(ref, NULL);
+   expected = rwebp_anim_stream_next(ref, &want);
+   rwebp_anim_stream_set_avail(s, len);
+   got = rwebp_anim_stream_next(s, &delay);
+   CHECK(got && expected && delay == want && !memcmp(got, expected, bytes),
+         "ANMF resumes in the changed canvas order");
+   rwebp_anim_stream_close(s);
+   rwebp_anim_stream_close(ref);
+   free(data);
+   free(src);
+}
+
+static void check_vp8_window(void)
+{
+   /* A key frame with eight token partitions. Keep the final partition
+    * long enough to cross a refill after the first seven rows. */
+   size_t alpha = 512 * 384, start = 48 + alpha;
+   size_t first = 4096, table = start + 10 + first;
+   size_t len = table + 21 + 7 * 2048 + 131072;
+   uint8_t *data = (uint8_t*)calloc(len + 1, 1);
+   size_t i;
+   if (!data) exit(2);
+   memcpy(data, "RIFF", 4);
+   exif32(data + 4, (unsigned)len + 1 - 8, 1);
+   memcpy(data + 8, "WEBPVP8X", 8);
+   data[16] = 10;
+   data[20] = 16;
+   exif32(data + 24, 511, 1);
+   exif32(data + 27, 383, 1);
+   memcpy(data + 30, "ALPH", 4);
+   exif32(data + 34, (unsigned)alpha + 1, 1);
+   for (i = 0; i < alpha; i++) data[39 + i] = (uint8_t)(i * 73 + i / 512);
+   memcpy(data + start - 8, "VP8 ", 4);
+   exif32(data + start - 4, (unsigned)(len - start), 1);
+   exif32(data + start, ((unsigned)first << 5) | 16, 1);
+   data[start + 3] = 0x9d;
+   data[start + 4] = 1;
+   data[start + 5] = 0x2a;
+   exif32(data + start + 6, 512u | (384u << 16), 1);
+   data[start + 11] = 3; /* log2 partition count after 14 zero bits */
+   for (i = 0; i < 7; i++) data[table + 3 * i + 1] = 8;
+   {
+      rvp8_dec dec = {0};
+      CHECK(rvp8_begin_prefix(data + start, len - start, table + 20 - start,
+               &dec, 0) == 1, "VP8 waits for the full partition table");
+      CHECK(rvp8_begin_prefix(data + start, len - start, table + 21 - start,
+               &dec, 0) == 0 && dec.num_parts == 8,
+            "VP8 initializes eight readers before token data arrives");
+      rvp8_abort(&dec);
+   }
+   check_anmf_prefix(data + 30, len + 1 - 30, 512, 384);
+   check_anmf_prefix(data + start - 8, len + 1 - (start - 8), 512, 384);
+   check_webp_prefix(data, len + 1, 4093);
+   check_still_window(IMAGE_TYPE_WEBP, data, len + 1, data, len + 1);
+   free(data);
+}
+
+static void check_vp8l_window(void)
+{
+   /* Two green literals (0 and 255), fixed red/blue/alpha and distance.
+    * 38 tree bits followed by one bit per pixel. Exceed the row ring. */
+   static const uint8_t trees[] = {0x98, 0xff, 0x88, 0xfe, 0x07};
+   size_t i, len = 30 + 2048 * 1024 / 8;
+   uint8_t *data = (uint8_t*)calloc(len, 1);
+   if (!data) exit(2);
+   memcpy(data, "RIFF", 4);
+   exif32(data + 4, (unsigned)len - 8, 1);
+   memcpy(data + 8, "WEBPVP8L", 8);
+   exif32(data + 16, (unsigned)len - 20, 1);
+   data[20] = 0x2f;
+   exif32(data + 21, 2047u | (1023u << 14), 1);
+   memcpy(data + 25, trees, sizeof(trees));
+   for (i = 30; i < len; i++) data[i] = (uint8_t)(i * 73 + i / 513);
+   check_anmf_prefix(data + 12, len - 12, 2048, 1024);
+   check_webp_prefix(data, len, 4093);
+   check_still_window(IMAGE_TYPE_WEBP, data, len, data, len);
+   free(data);
+}
+
+static void check_webp_window(const uint8_t *src, size_t size)
+{
+   /* Place the profile and image beyond two reclaimable pages. */
+   size_t pad = 131072, len = size + pad;
+   uint8_t *data = (uint8_t*)calloc(len, 1);
+   if (!data) exit(2);
+   memcpy(data, src, 30);
+   exif32(data + 4, (unsigned)len - 8, 1);
+   memcpy(data + 30, "JUNK", 4);
+   exif32(data + 34, (unsigned)pad - 8, 1);
+   memcpy(data + 30 + pad, src + 30, size - 30);
+   check_still_window(IMAGE_TYPE_WEBP, data, len, src, size);
+   free(data);
+}
+
+static void check_raster_window(bool bmp, bool indexed)
+{
+   size_t header = bmp ? 54 : indexed ? 18 + 3 * 32768 : 18;
+   size_t len = header + 512 * 384 * (indexed ? 2 : 3);
+   uint8_t *data = (uint8_t*)calloc(len, 1);
+   size_t i;
+   enum image_type_enum type = bmp ? IMAGE_TYPE_BMP : IMAGE_TYPE_TGA;
+   if (!data) exit(2);
+   if (bmp)
+   {
+      memcpy(data, "BM", 2);
+      exif32(data + 2, (unsigned)len, 1);
+      data[10] = 54;
+      data[14] = 40;
+      exif32(data + 18, 512, 1);
+      exif32(data + 22, 384, 1);
+      data[26] = 1;
+      data[28] = 24;
+   }
+   else
+   {
+      data[1] = indexed;
+      data[2] = indexed ? 1 : 2;
+      if (indexed)
+      {
+         data[6] = 128;
+         data[7] = 24;
+      }
+      exif32(data + 12, 512 + (384u << 16), 1);
+      data[16] = indexed ? 16 : 24;
+   }
+   for (i = indexed ? 18 : header; i < len; i++)
+      data[i] = (uint8_t)((i * 73 + i / 513) & (indexed ? 127 : 255));
+   check_still_window(type, data, len, data, len);
+   free(data);
+}
+
+static void check_png_window(bool apng)
+{
+   size_t len;
+   unsigned steps = 0;
+   bool released = false;
+   uint8_t *png = make_png_size(&len, apng, 513, 385, apng ? 8192 : 1048576);
+   struct window_input input = {png, 0};
+   data_transfer_t *dt = data_transfer_open_window_reader(len, 0, window_read, &input);
+   image_loader_t *l = image_loader_new(IMAGE_TYPE_PNG, NULL);
+   struct image_row_sink sink = image_texture_downscale_sink;
+   struct texture_image img = {0}, ref = {0};
+   enum image_loader_state st;
+   CHECK(image_texture_load_buffer(&ref, IMAGE_TYPE_PNG, png, len),
+         "whole PNG reference");
+   rows_declined = 0;
+   sink.finish = rows_decline;
+   image_loader_set_row_sink(l, 32, &sink);
+   do
+   {
+      st = image_loader_step_window(l, dt, fake_now, fake_now_v + 2000);
+      if (!rows_declined && input.frontier < len
+            && data_transfer_window_resident(dt) < input.frontier)
+         released = true;
+   } while (st == IMAGE_LOADER_RUNNING && ++steps < 10000);
+   CHECK(!data_transfer_window_is_reserved(dt) || released,
+         "PNG releases compressed input before the final refill");
+   CHECK(st == IMAGE_LOADER_DONE && image_loader_png_probe(l) == (int)apng
+         && rows_declined == 1 && image_loader_finish(l, &img)
+         && img.width == ref.width && img.height == ref.height
+         && ref.pixels && img.pixels
+         && !memcmp(ref.pixels, img.pixels, (size_t)img.width * img.height * 4),
+         "window replay preserves PNG pixels and animation verdict");
+   image_loader_free(l);
+   data_transfer_free(dt);
+   image_texture_free(&ref);
+   image_texture_free(&img);
+   free(png);
+}
+
+enum { JPEG_W = 513, JPEG_H = 385 };
+
+enum jpeg_test_mode { TEST_PROGRESSIVE, TEST_BASELINE, TEST_GREY };
+
+static void grey_block(void *ud, unsigned c, unsigned x, unsigned y, uint8_t *px)
+{
+   unsigned i;
+   (void)c;
+   for (i = 0; i < 64; i++)
+   {
+      unsigned col = x + i % 8, row = y + i / 8;
+      if (row >= JPEG_H) row = JPEG_H - 1;
+      if (col >= JPEG_W) col = JPEG_W - 1;
+      px[i] = ((const uint8_t*)ud)[row * JPEG_W + col];
+   }
+}
+
+static void check_jpeg_window(enum jpeg_test_mode mode, bool profile)
+{
+   struct window_input input = {0};
+   size_t extra = profile ? sizeof(jpg_rgb_p3_split) - sizeof(jpg_rgb) : 0;
+   size_t cap = rjpeg_encode_bound(JPEG_W, JPEG_H), n, i;
+   uint8_t *buf = (uint8_t*)malloc(cap);
+   uint8_t *src = (uint8_t*)malloc(JPEG_W * JPEG_H);
+   rjpeg_encoder_t e;
+   unsigned seed = 1, steps = 0;
+   struct texture_image ref = {0}, out = {0}, preview = {0};
+   struct image_row_sink sink = image_texture_downscale_sink;
+   image_texture_request_t req = {0};
+   image_loader_t *l;
+   enum image_loader_state st;
+   data_transfer_t *dt;
+   bool released = false;
+   if (!src || !buf) abort();
+   for (i = 0; i < JPEG_W * JPEG_H; i++)
+   {
+      seed = seed * 1664525u + 1013904223u;
+      src[i] = seed >> 24;
+   }
+   rjpeg_encoder_init(&e, 92);
+   if (mode == TEST_GREY)
+   {
+      struct rjpeg_encode_source blocks = {0};
+      blocks.block = grey_block;
+      blocks.user = src;
+      blocks.grey = 1;
+      blocks.restart_interval = 17;
+      n = rjpeg_encode_blocks(&e, buf, cap, JPEG_W, JPEG_H, &blocks);
+   }
+   else
+      n = (mode == TEST_PROGRESSIVE ? rjpeg_encode_progressive : rjpeg_encode)(
+            &e, buf + extra, cap - extra, JPEG_W, JPEG_H,
+            RJPEG_ENCODE_420, src, JPEG_W, src, JPEG_W, src, JPEG_W);
+   if (extra && n)
+   {
+      CHECK(image_texture_load_buffer(&out, IMAGE_TYPE_JPEG, buf + extra, n),
+            "untagged comparison image");
+      /* Insert the three out-of-order APP2 segments after SOI. */
+      memcpy(buf, jpg_rgb_p3_split, 2);
+      memcpy(buf + 2, jpg_rgb_p3_split + 20, extra);
+      n += extra;
+   }
+   CHECK(n > 131072 && image_texture_load_buffer(&ref, IMAGE_TYPE_JPEG, buf, n),
+         "JPEG reference spans multiple refills");
+   if (extra)
+   {
+      CHECK(ref.pixels && out.pixels && memcmp(ref.pixels, out.pixels, JPEG_W * JPEG_H * 4),
+            "split P3 profile changes the reference pixels");
+      image_texture_free(&out);
+   }
+   CHECK(!image_loader_ready(IMAGE_TYPE_PNG, buf, 2)
+         && image_loader_ready(IMAGE_TYPE_PNG, buf, n),
+         "JPEG with PNG extension waits for its header");
+   CHECK(image_texture_load_buffer(&out, IMAGE_TYPE_PNG, buf, n)
+         && ref.pixels && out.pixels && out.width == ref.width
+         && out.height == ref.height
+         && !memcmp(ref.pixels, out.pixels, JPEG_W * JPEG_H * 4),
+         "JPEG with PNG extension matches JPEG reference");
+   image_texture_free(&out);
+   req.jpeg_thumbnail = true;
+   req.want_fp16 = req.want_10bit = true;
+   for (i = 32; mode == TEST_PROGRESSIVE && i <= 128; i *= 2)
+   {
+      CHECK(image_texture_load_buffer_sink(NULL, NULL, &out, IMAGE_TYPE_JPEG,
+               buf, n, &req, (unsigned)i, &image_texture_downscale_sink)
+            && out.pixels && out.width == i && out.height == 3*i/4
+            && !out.pix10 && !out.fp16, "compact JPEG feeds capped rows on HDR displays");
+      image_texture_free(&out);
+   }
+   l = image_loader_new(IMAGE_TYPE_JPEG, &req);
+   input.bytes = buf;
+   dt = data_transfer_open_window_reader(n, 0, window_read, &input);
+   rows_declined = 0;
+   sink.finish = rows_decline;
+   image_loader_set_row_sink(l, 32, &sink);
+   do
+   {
+      st = image_loader_step_jpeg_window(l, dt, fake_now, fake_now_v + 2000);
+      if (!preview.pixels && st == IMAGE_LOADER_RUNNING)
+         image_loader_jpeg_preview(l, &preview);
+      if ((mode != TEST_PROGRESSIVE || preview.pixels) && !rows_declined
+            && input.frontier < n && data_transfer_window_resident(dt) < input.frontier)
+         released = true;
+   } while (st == IMAGE_LOADER_RUNNING && ++steps < 10000);
+   if (mode == TEST_PROGRESSIVE)
+      CHECK(preview.pixels && preview.width == 65 && preview.height == 49,
+            "DC preview before final output");
+   else
+      CHECK(!preview.pixels, "baseline decode has no progressive preview");
+   CHECK(!data_transfer_window_is_reserved(dt) || released,
+         "JPEG releases input pages before the last refill");
+   CHECK(st == IMAGE_LOADER_DONE && image_loader_finish(l, &out)
+         && rows_declined == 1 && out.width == JPEG_W && out.height == JPEG_H
+         && ref.pixels && out.pixels && !memcmp(ref.pixels, out.pixels, JPEG_W * JPEG_H * 4),
+         "window replay after sink decline matches full JPEG decode");
+   image_loader_free(l);
+   if (mode == TEST_PROGRESSIVE && profile)
+   {
+      unsigned stages = 0;
+      image_texture_free(&out);
+      image_texture_free(&preview);
+      data_transfer_window_rewind(dt);
+      l = image_loader_new(IMAGE_TYPE_JPEG, NULL);
+      image_loader_enable_jpeg_previews(l);
+      steps = 0;
+      do
+      {
+         st = image_loader_step_jpeg_window(l, dt, fake_now, fake_now_v + 2000);
+         if (image_loader_jpeg_preview(l, &preview))
+         {
+            if (preview.width <= 512 && preview.height <= 512)
+               stages++;
+            image_texture_free(&preview);
+         }
+      } while (st == IMAGE_LOADER_RUNNING && ++steps < 10000);
+      CHECK(stages == 3 && st == IMAGE_LOADER_DONE && image_loader_finish(l, &out)
+            && out.width == JPEG_W && out.height == JPEG_H && out.pixels && ref.pixels
+            && !memcmp(out.pixels, ref.pixels, JPEG_W * JPEG_H * 4),
+            "windowed DC and AC previews preserve the final profiled image");
+      image_loader_free(l);
+   }
+   data_transfer_free(dt);
+   image_texture_free(&ref);
+   image_texture_free(&out);
+   image_texture_free(&preview);
+   free(src);
+   free(buf);
+}
+
 int main(void)
 {
    size_t len = 0, apng_len = 0;
@@ -314,6 +1339,23 @@ int main(void)
    image_texture_request_t req;
    image_loader_t *l;
 
+   check_webp_prefix(webp_lossless_p3, sizeof(webp_lossless_p3), 1);
+   check_vp8_window();
+   check_vp8l_window();
+   check_webp_window(webp_lossy_p3, sizeof(webp_lossy_p3));
+   check_webp_window(webp_lossless_p3, sizeof(webp_lossless_p3));
+   check_gif_window();
+   check_raster_window(true, false);
+   check_raster_window(false, false);
+   check_raster_window(false, true);
+   check_png_window(false);
+   check_png_window(true);
+   check_jpeg_previews(false);
+   check_jpeg_previews(true);
+   check_jpeg_window(TEST_PROGRESSIVE, false);
+   check_jpeg_window(TEST_PROGRESSIVE, true);
+   check_jpeg_window(TEST_BASELINE, true);
+   check_jpeg_window(TEST_GREY, false);
    check_compressed_source();
    check_capped(png, len);
 
@@ -376,6 +1418,27 @@ int main(void)
             "two-step decode equals the reference");
       image_loader_free(l);
       image_texture_free(&img);
+   }
+
+   /* Split chunk headers, compressed data and CRCs at every byte. */
+   {
+      size_t avail = 33;
+      enum image_loader_state st;
+      memset(&img, 0, sizeof(img));
+      l = image_loader_new(IMAGE_TYPE_PNG, &req);
+      CHECK(image_loader_start(l, png, len, avail), "start bytewise PNG");
+      while ((st = image_loader_step(l, NULL, 0)) == IMAGE_LOADER_WAIT && avail < len)
+         image_loader_set_avail(l, ++avail);
+      CHECK(st == IMAGE_LOADER_DONE && avail == len && image_loader_finish(l, &img)
+            && pixels_match(&img, false), "one-byte PNG refills match full output");
+      image_texture_free(&img);
+      image_loader_free(l);
+      l = image_loader_new(IMAGE_TYPE_PNG, &req);
+      CHECK(image_loader_start(l, png, len - 12, 33), "start PNG without IEND");
+      image_loader_set_avail(l, len - 12);
+      CHECK(image_loader_step(l, NULL, 0) == IMAGE_LOADER_ERROR,
+            "complete pixels alone do not accept a missing IEND");
+      image_loader_free(l);
    }
 
    /* 3: a prefix that grows */
@@ -478,6 +1541,15 @@ int main(void)
                NULL, &probe_anim) && probe_anim == 1,
             "an APNG file decodes its first frame and says it is animated");
       image_texture_free(&img);
+      probe_still = probe_anim = -2;
+      CHECK(image_texture_load_request_sink_probe(&img, still_name, &req,
+               NULL, NULL, &probe_still, 2, &image_texture_downscale_sink)
+            && probe_still == 0, "row sink identifies a still PNG");
+      image_texture_free(&img);
+      CHECK(image_texture_load_request_sink_probe(&img, anim_name, &req,
+               NULL, NULL, &probe_anim, 2, &image_texture_downscale_sink)
+            && probe_anim == 1, "row sink identifies an animated PNG");
+      image_texture_free(&img);
       remove(still_name);
       remove(anim_name);
    }
@@ -489,7 +1561,7 @@ int main(void)
          "image_loader_none.png", "", "image_loader_set_2.png" };
       const char *paths[6];
       struct texture_image imgs[6];
-      unsigned i, ok = 1, got;
+      unsigned i, ok = 1, batch;
       for (i = 0; i < 5; i++)
       {
          FILE *f;
@@ -504,15 +1576,39 @@ int main(void)
       }
       paths[5] = NULL;
       req.rgba = false;
-      got = image_texture_load_set(paths, imgs, 6, &req);
-      for (i = 0; i < 6; i++)
+      /* Exercise successive joins with the same output storage. */
+      for (batch = 0; batch < 16; batch++)
       {
-         bool want = (i == 0 || i == 1 || i == 4);
-         if (want ? !pixels_match(&imgs[i], false) : (imgs[i].pixels != NULL))
+         if (batch & 2)
+         {
+            prefix_test_t test = {imgs, 0, false};
+            image_texture_load_set_split(paths, imgs, 6, &req,
+                  batch / 2 + 1, check_prefix, &test);
+            if (test.calls != 1 || !test.ready)
+               ok = 0;
+         }
+         else if (batch & 1)
+         {
+            uintptr_t state[2] = {0, 0};
+            if (image_texture_load_set_with_work(paths, imgs, 6, &req,
+                     caller_work, state) != 3 || state[0] != 1)
+               ok = 0;
+#ifdef HAVE_THREADS
+            if (state[1] != sthread_get_current_thread_id())
+               ok = 0;
+#endif
+         }
+         else if (image_texture_load_set(paths, imgs, 6, &req) != 3)
             ok = 0;
-         image_texture_free(&imgs[i]);
+         for (i = 0; i < 6; i++)
+         {
+            bool want = (i == 0 || i == 1 || i == 4);
+            if (want ? !pixels_match(&imgs[i], false) : (imgs[i].pixels != NULL))
+               ok = 0;
+            image_texture_free(&imgs[i]);
+         }
       }
-      CHECK(got == 3 && ok, "a set decodes its files; missing, empty and NULL paths stay empty");
+      CHECK(ok, "successive sets decode their files; missing, empty and NULL paths stay empty");
       for (i = 0; i < 5; i++)
          if (i != 2 && i != 3)
             remove(names[i]);
@@ -528,6 +1624,8 @@ int main(void)
       CHECK(ok, "image_texture_set_run calls every index exactly once");
    }
 
+   test_orientation();
+   test_animation_orientation();
    image_texture_free(&ref);
    free(png);
    free(apng);

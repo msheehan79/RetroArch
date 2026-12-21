@@ -28,7 +28,7 @@
 #include <link/link_bus.h>
 #include <link/link_sched.h>
 
-/* A sanitizer's frames are larger, and libco's stacks have no guard */
+/* A sanitizer's frames are larger */
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 #define CORE_SESSION_BUS_STACK 8388608
 #elif defined(__has_feature)
@@ -36,8 +36,9 @@
 #define CORE_SESSION_BUS_STACK 8388608
 #endif
 #endif
+/* else a thread's default, guarded: see link_cothread_create */
 #ifndef CORE_SESSION_BUS_STACK
-#define CORE_SESSION_BUS_STACK LINK_SCHED_DEFAULT_STACK
+#define CORE_SESSION_BUS_STACK 0
 #endif
 
 /* The ports kept of a console's port list */
@@ -85,7 +86,8 @@ unsigned core_session_bus_cable(void);
 void core_session_bus_end(void);
 
 /* As the session comes up, nothing in flight: rewind's ceiling on the
- * blob, the empty bus plus an allowance per port that joins a bus */
+ * blob, the empty bus plus an allowance per port that joins a bus and
+ * room for what each reply-only one owes, up to its reserve */
 void core_session_bus_up(void);
 size_t core_session_bus_ceiling(void);
 /* Off by default: the sends of this bus and every bus made after are

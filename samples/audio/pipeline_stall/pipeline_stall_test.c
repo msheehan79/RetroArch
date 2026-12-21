@@ -184,7 +184,6 @@ static bool pipeline_up(size_t ring_bytes)
    st->buffer_size        = scripted_driver.buffer_size(st->context_audio_data);
    st->output_samples_buf = (float*)malloc(65536);
    st->pipe_scratch       = (uint8_t*)malloc(65536);
-   st->pipe_conv          = (uint8_t*)malloc(65536);
    st->pipe_pass_frames   = 800;
    st->pipe_frame_bytes   = 2 * sizeof(int16_t);
    if (!retro_spsc_init(&st->pipe_ring, ring_bytes))
@@ -208,7 +207,6 @@ static void pipeline_down(void)
    slock_free(st->state_lock);
    free(st->output_samples_buf);
    free(st->pipe_scratch);
-   free(st->pipe_conv);
 }
 
 /* pipe_stalled is written by both threads; read it the
@@ -277,12 +275,40 @@ static int ff_run(void)
    return retro_atomic_load_acquire_int(&dev_frames_took) - before;
 }
 
+/* One synchronous pass at unity ratio. The output bound adds 17
+ * frames, so 127 and 463 input frames fit 3 and 10 ms respectively. */
+static void check_period_pass(size_t period, int snapshot, size_t expected)
+{
+   audio_driver_state_t *st = &audio_driver_st;
+   size_t remaining;
+
+   if (!pipeline_up(16384))
+   {
+      CHECK(false, "period test fixture");
+      return;
+   }
+   audio_driver_set_device_period(period);
+   retro_atomic_store_release_int(&st->runloop_snapshot, snapshot);
+   retro_spsc_write(&st->pipe_ring, frame_audio, sizeof(frame_audio));
+   audio_driver_pipeline_consume(st);
+   remaining = retro_spsc_read_avail(&st->pipe_ring) / st->pipe_frame_bytes;
+   CHECK(800 - remaining == expected, "period %zu: consumed %zu, expected %zu",
+         period, 800 - remaining, expected);
+   pipeline_down();
+}
+
 int main(void)
 {
    pthread_t dog, cons;
    unsigned i;
    double   t, worst;
    int      took_before, limited, unlimited;
+
+   check_period_pass(144, AUDIO_SNAP_SYNC, 127);
+   check_period_pass(480, AUDIO_SNAP_SYNC, 463);
+   check_period_pass(16,  AUDIO_SNAP_SYNC, 800);
+   check_period_pass(0,   AUDIO_SNAP_SYNC, 800);
+   check_period_pass(144, 0, 800);
 
    pthread_create(&dog, NULL, watchdog, NULL);
 

@@ -76,14 +76,14 @@ enum gfx_display_flags
    GFX_DISP_FLAG_FB_DIRTY         = (1 << 2)
 };
 
-enum menu_driver_id_type
+/* Optional, borrowed for the lifetime of the active menu driver.
+ * Scale callbacks run only on cache misses. */
+typedef struct gfx_display_scale_policy
 {
-   MENU_DRIVER_ID_UNKNOWN = 0,
-   MENU_DRIVER_ID_RGUI,
-   MENU_DRIVER_ID_OZONE,
-   MENU_DRIVER_ID_GLUI,
-   MENU_DRIVER_ID_XMB
-};
+   float (*limit)(unsigned dims, float scale);
+   float (*widget_base)(unsigned dims);
+   bool fixed_auto_widgets;
+} gfx_display_scale_policy_t;
 
 enum gfx_display_driver_type
 {
@@ -352,17 +352,14 @@ struct gfx_display
    /* Height of the display header */
    unsigned header_height;
 
-   enum menu_driver_id_type menu_driver_id;
+   const gfx_display_scale_policy_t *scale_policy;
 
    /* Quads waiting to go out as one strip. A quad drawn while the
     * batch holds quads of the same texture joins it; anything else
     * sends what is held first, so what is drawn stays in the order it
     * was asked for. Allocated when the first quad is gathered. */
-   /* One allocation, carved into the three the coords want: they are
-    * filled together and read together, so they are kept together. */
-   float    *batch_mem;
+   /* Positions and colours share one allocation. */
    float    *batch_vertex;
-   float    *batch_tex;
    float    *batch_color;
    unsigned  batch_quads;
    uintptr_t batch_texture;
@@ -437,6 +434,15 @@ void gfx_display_draw_text(
       float x, float y, unsigned dims,
       uint32_t color, enum text_alignment text_align,
       float scale_factor, bool shadows_enable, float shadow_offset,
+      bool draw_outside);
+
+/* Borrow a NUL-terminated string with its known byte count, excluding
+ * the terminator. A zero count requests automatic measurement. */
+void gfx_display_draw_text_len(
+      const font_data_t *font, const char *text, size_t len,
+      float x, float y, unsigned dims,
+      uint32_t color, enum text_alignment text_align,
+      float scale, bool shadows_enable, float shadow_offset,
       bool draw_outside);
 
 /* As gfx_display_draw_text, but drives glyph colour at full float precision
@@ -601,8 +607,8 @@ struct video_coords *gfx_display_effect_coords(gfx_display_t *p_disp);
 /* Borrowed until the next effect draw, on the drawing thread.
  * gfx_display_ribbon_data is GFX_DISPLAY_RIBBON_BYTES long: 50 vec4s. */
 #define GFX_DISPLAY_RIBBON_BYTES (50 * 4 * sizeof(float))
-/* The ribbon mesh ends with its dust: six strip vertices a speck */
-#define GFX_DISPLAY_RIBBON_STAR_VERTICES (48 * 6)
+/* 36 soft motes and 12 eight-point strips with four tapered rays. */
+#define GFX_DISPLAY_RIBBON_STAR_VERTICES (36 * 6 + 12 * 40)
 const float *gfx_display_ribbon_ubo(gfx_display_t *p_disp, float yflip);
 const float *gfx_display_ribbon_data(gfx_display_t *p_disp);
 void gfx_display_ribbon_vertex(const float *data, const float *p,
@@ -684,8 +690,11 @@ void gfx_display_draw_texture_slice(
 void gfx_display_rotate_z(gfx_display_t *p_disp,
       math_matrix_4x4 *matrix, float cosine, float sine, void *data);
 
+/* Cache lookups must use the same minimum as font creation. */
+#define GFX_DISPLAY_FONT_MIN_SIZE 2
+
 font_data_t *gfx_display_font_file(gfx_display_t *p_disp,
-      char* fontpath, float font_size, bool is_threaded);
+      const char *fontpath, float font_size, bool is_threaded);
 
 /* Returns the texture filter type used when uploading menu/UI
  * images (icons, thumbnails, wallpapers).  Mip-mapped filtering
@@ -697,6 +706,10 @@ enum texture_filter_type gfx_display_texture_filter(void);
 /* The latched variant, for texture loads issued off the main
  * thread; see gfx_display.c. */
 enum texture_filter_type gfx_display_texture_filter_latched(void);
+
+/* Full touch bounds of one key in the 11 by 4 keyboard. */
+void gfx_display_osk_key_rect(unsigned dims, unsigned index,
+      int *x, int *y, int *width, int *height);
 
 /* Returns the OSK key at a given position */
 int gfx_display_osk_ptr_at_pos(void *data, int x, int y,

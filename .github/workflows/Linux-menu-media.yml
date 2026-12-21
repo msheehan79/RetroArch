@@ -79,9 +79,9 @@ jobs:
         run: |
           ffmpeg -v error -y -f lavfi -i color=c=orange:s=64x64 -frames:v 1 -threads 1 "$RUNNER_TEMP/zip-first.jpg"
           ffmpeg -v error -y -f lavfi -i color=c=cyan:s=64x64 -frames:v 1 -threads 1 "$RUNNER_TEMP/zip-next.jpg"
-          python3 -c "import zipfile,os; from pathlib import Path; p=Path(os.environ['RUNNER_TEMP']); z=zipfile.ZipFile(p/'images.zip','w'); z.write(p/'zip-first.jpg','01-first.jpg',compress_type=zipfile.ZIP_DEFLATED); z.write(p/'zip-next.jpg','nested/02-next.jpg',compress_type=zipfile.ZIP_STORED); z.write(p/'zip-first.jpg','nested/03-last.jpg',compress_type=zipfile.ZIP_DEFLATED); z.writestr('notes.txt','not an image'); z.close()"
+          python3 -c "import zipfile,os; from pathlib import Path; p=Path(os.environ['RUNNER_TEMP']); z=zipfile.ZipFile(p/'images.zip','w'); z.write(p/'zip-first.jpg','01-first.jpg',compress_type=zipfile.ZIP_DEFLATED); z.write(p/'zip-next.jpg','nested/02-next.jpg',compress_type=zipfile.ZIP_STORED); z.write(p/'zip-first.jpg','nested/03-last.jpg',compress_type=zipfile.ZIP_DEFLATED); z.writestr('broken.jpg',b'invalid JPEG'); z.writestr('notes.txt','not an image'); z.close()"
           for driver in rgui materialui xmb ozone pix16; do
-            MEDIA_TEST_ARCHIVE_IMAGES=1 python3 samples/menu/rgui_media/run.py --c89 --driver "$driver" "$RUNNER_TEMP/images.zip"
+            MEDIA_TEST_DAMAGED_IMAGE=1 MEDIA_TEST_ARCHIVE_IMAGES=1 python3 samples/menu/rgui_media/run.py --c89 --driver "$driver" "$RUNNER_TEMP/images.zip"
           done
       - name: External ZIP member retains next and previous images
         run: MEDIA_TEST_EXTERNAL_ARCHIVE=1 python3 samples/menu/rgui_media/run.py --c89 --external --driver pix16 "$RUNNER_TEMP/images.zip#nested/02-next.jpg"
@@ -128,6 +128,8 @@ jobs:
             python3 samples/menu/rgui_media/run.py --c89 --continuous-error --driver "$driver" samples/menu/rgui_media/fixture.mp4
             python3 samples/menu/rgui_media/run.py --c89 --continuous --driver "$driver" samples/menu/rgui_media/folder.mkv
           done
+      - name: MaterialUI folder playback with search open
+        run: MEDIA_TEST_FOLDER_KEYBOARD=1 python3 samples/menu/rgui_media/run.py --c89 --continuous --driver materialui samples/menu/rgui_media/fixture.mp4
       - name: External movies and internal image activation across all menus
         run: |
           ffmpeg -v error -y -f lavfi -i color=c=orange:size=32x32 -frames:v 1 -threads 1 samples/menu/rgui_media/fixture.png
@@ -197,13 +199,34 @@ jobs:
         run: |
           set -eu
           for driver in ozone xmb materialui; do
-            xvfb-run -a python3 samples/menu/texture_media/shader_media_run.py --c89 --video-driver gl --driver "$driver"
-            xvfb-run -a python3 samples/menu/texture_media/shader_media_run.py --c89 --video-driver glcore --driver "$driver"
+            for load in '' --deferred; do
+              xvfb-run -a python3 samples/menu/texture_media/shader_media_run.py --c89 --video-driver gl --driver "$driver" $load
+              xvfb-run -a python3 samples/menu/texture_media/shader_media_run.py --c89 --video-driver glcore --driver "$driver" $load
+            done
+          done
+      - name: Picture shaders over the command port, toggle and hotkeys
+        run: |
+          set -eu
+          for driver in ozone xmb glui; do
+            xvfb-run -a python3 samples/menu/texture_media/picture_shaders_e2e.py ./retroarch --driver "$driver"
           done
       - name: Generate moving VP8 fixture
         run: |
           ffmpeg -v error -y -f lavfi -i "testsrc2=size=320x240:rate=30,hue=h=90*t" -t 3 -c:v libvpx -deadline realtime -cpu-used 8 -g 90 -auto-alt-ref 0 samples/menu/rgui_media/window-toggle.webm
           ffmpeg -v error -y -f lavfi -i "color=orange:size=320x240:rate=30" -t 3 -c:v libvpx -deadline realtime -cpu-used 8 -g 90 -auto-alt-ref 0 samples/menu/rgui_media/settings-preview.webm
+      - name: Movie shaders, toggle and hotkeys as for a picture
+        run: |
+          set -eu
+          movie=samples/menu/rgui_media/settings-preview.webm
+          for driver in ozone xmb materialui; do
+            for load in '' --deferred; do
+              xvfb-run -a python3 samples/menu/texture_media/shader_media_run.py --c89 --video-driver gl --driver "$driver" --movie "$movie" $load
+              xvfb-run -a python3 samples/menu/texture_media/shader_media_run.py --c89 --video-driver glcore --driver "$driver" --movie "$movie" $load
+            done
+          done
+          for driver in ozone xmb glui; do
+            xvfb-run -a python3 samples/menu/texture_media/picture_shaders_e2e.py ./retroarch --driver "$driver" --movie "$movie"
+          done
       - name: External media starts without browser frames and recovers from failure
         run: |
           set -eu
@@ -241,7 +264,7 @@ jobs:
 
       - name: Fullscreen window transitions retain movie pixels and seeking
         run: |
-          for driver in rgui materialui xmb ozone; do
+          for driver in rgui materialui xmb ozone pix16; do
             for threaded in '' --threaded; do
               xvfb-run -a python3 samples/menu/rgui_media/run.py --c89 --window-toggle --video-driver gl --driver "$driver" $threaded samples/menu/rgui_media/window-toggle.webm
             done
@@ -254,6 +277,8 @@ jobs:
               xvfb-run -a python3 samples/menu/rgui_media/run.py --c89 --continuous-error --video-driver gl --driver "$driver" $threaded samples/menu/rgui_media/window-toggle.webm
             done
           done
+      - name: MaterialUI OpenGL folder playback with search open
+        run: MEDIA_TEST_FOLDER_KEYBOARD=1 xvfb-run -a python3 samples/menu/rgui_media/run.py --c89 --continuous --video-driver gl --driver materialui samples/menu/rgui_media/window-toggle.webm
       - name: External movie settings retain the playing preview
         run: |
           for driver in materialui xmb ozone; do
@@ -334,7 +359,7 @@ jobs:
   audio-track-menus:
     runs-on: ubuntu-latest
     env:
-      APT_PKGS: libasound2-dev ffmpeg
+      APT_PKGS: libasound2-dev libv4l-dev ffmpeg
     timeout-minutes: 15
     strategy:
       matrix:
@@ -363,8 +388,8 @@ jobs:
           path: ~/.apt-cache
           key: ${{ steps.apt.outputs.key }}
 
-      - name: Configure audio-enabled frontend
-        run: ./configure --enable-alsa --disable-qt --disable-vulkan --disable-wayland --disable-x11 --disable-opengl --disable-opengl1 --disable-opengl_core --disable-ffmpeg --disable-cheevos --disable-webmplayer --${{ matrix.threads }}-threads
+      - name: Configure frontend with ALSA and the V4L2 video processor
+        run: ./configure --enable-alsa --enable-v4l2 --enable-videoprocessor --disable-qt --disable-vulkan --disable-wayland --disable-x11 --disable-opengl --disable-opengl1 --disable-opengl_core --disable-ffmpeg --disable-cheevos --disable-webmplayer --${{ matrix.threads }}-threads
       - name: Build shipping frontend
         run: make -j2
       - name: Audio-track selection and video reinit across all four menus

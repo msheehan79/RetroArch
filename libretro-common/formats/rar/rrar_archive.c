@@ -66,6 +66,15 @@
  * bytes that later matches still have to copy from as they were.
  */
 
+/*
+ * What it implements: RAR 1.5-4.x and RAR 5 container reads, stored
+ * members, RAR 2.9/3.6 and RAR 5 decompression and standard filters.
+ *
+ * What it does not implement: older compressed methods, general RAR VM
+ * programs, solid continuation, encryption, multi-volume/SFX archives
+ * or BLAKE2 verification.
+ */
+
 #include <stdlib.h>
 #include <string.h>
 
@@ -233,6 +242,12 @@ typedef struct rrar_unpack
    uint32_t            crc;       /* of what has been handed over */
 } rrar_unpack_t;
 
+/* Names never move once published into the entry array. */
+typedef struct rrar_names
+{
+   struct rrar_names *prev;
+} rrar_names_t;
+
 struct rrar_archive
 {
    const uint8_t *data;       /* the whole archive, or NULL when it is read */
@@ -241,12 +256,16 @@ struct rrar_archive
    void          *read_ud;
    uint8_t       *head;       /* the header being parsed, when it was read in */
    size_t         head_cap;
+   size_t         head_pos, head_len;
    rrar_entry_t  *entries;
-   char          *names;
+   rrar_names_t  *names;
    uint32_t       num_entries;
    uint32_t       cap_entries;
    size_t         names_len;
    size_t         names_cap;
+   /* Most ROM archives fit without a separate directory or name block. */
+   rrar_entry_t   first_entry;
+   char           first_names[128];
 };
 
 static INLINE uint32_t rd16(const uint8_t *p)
@@ -2161,25 +2180,30 @@ static size_t name_unicode(const uint8_t *name, size_t name_len, size_t ascii_le
 
 /* Takes the entry's name: as UTF-8, with '/' between its parts. */
 static int add_name(rrar_archive_t *a, const uint8_t *name, size_t name_len,
-      int unicode, size_t *at)
+      int unicode, rrar_entry_t *entry)
 {
    /* (a UTF-16 unit is at most three bytes of UTF-8) */
-   size_t need = name_len * 3 + 8;
+   size_t need = unicode ? name_len * 3 + 8 : name_len + 1;
    size_t n    = 0, i;
    char  *dst;
 
-   if (a->names_len + need > a->names_cap)
+   if (need > a->names_cap - a->names_len)
    {
-      size_t cap = a->names_cap ? a->names_cap * 2 : 1024;
-      char  *p;
-      while (cap < a->names_len + need)
-         cap *= 2;
-      if (!(p = (char *)realloc(a->names, cap)))
+      size_t cap = a->names ? a->names_cap * 2 : 1024;
+      rrar_names_t *block;
+      if (cap > 16384)
+         cap = 16384;
+      if (cap < need)
+         cap = need;
+      if (!(block = (rrar_names_t *)malloc(sizeof(*block) + cap)))
          return RRAR_ERROR_MEM;
-      a->names     = p;
+      block->prev  = a->names;
+      a->names     = block;
       a->names_cap = cap;
+      a->names_len = 0;
    }
-   dst = a->names + a->names_len;
+   dst = (a->names ? (char *)(a->names + 1) : a->first_names)
+         + a->names_len;
 
    if (unicode)
    {
@@ -2197,19 +2221,45 @@ static int add_name(rrar_archive_t *a, const uint8_t *name, size_t name_len,
    }
    else
    {
-      while (n < name_len && name[n])
-      {
-         dst[n] = (char)name[n];
-         n++;
-      }
+      const uint8_t *end = (const uint8_t *)memchr(name, 0, name_len);
+      n = end ? (size_t)(end - name) : name_len;
+      memcpy(dst, name, n);
    }
-   for (i = 0; i < n; i++)
-      if (dst[i] == '\\')
-         dst[i] = '/';
+   if (memchr(dst, '\\', n))
+      for (i = 0; i < n; i++)
+         if (dst[i] == '\\')
+            dst[i] = '/';
    dst[n] = '\0';
-   *at    = a->names_len;
+   entry->name     = dst;
+   entry->name_len = (uint32_t)(unicode ? strlen(dst) : n);
    a->names_len += n + 1;
    return RRAR_OK;
+}
+
+static rrar_entry_t *rrar_new_entry(rrar_archive_t *a)
+{
+   rrar_entry_t *e;
+   if (a->num_entries == a->cap_entries)
+   {
+      uint32_t cap = a->cap_entries == 1 ? 16 : a->cap_entries * 2;
+      if (cap <= a->cap_entries || (size_t)-1 / cap < sizeof(*e))
+         return NULL;
+      if (a->entries == &a->first_entry)
+      {
+         e = (rrar_entry_t *)malloc(cap * sizeof(*e));
+         if (e)
+            e[0] = a->first_entry;
+      }
+      else
+         e = (rrar_entry_t *)realloc(a->entries, cap * sizeof(*e));
+      if (!e)
+         return NULL;
+      a->entries = e;
+      a->cap_entries = cap;
+   }
+   e = &a->entries[a->num_entries++];
+   memset(e, 0, sizeof(*e));
+   return e;
 }
 
 /* @n of the archive's bytes at @off, copied to @dst: from memory, or read
@@ -2231,10 +2281,25 @@ static int rrar_fetch(const rrar_archive_t *a, uint64_t off, uint8_t *dst,
 static int rrar_head(rrar_archive_t *a, size_t pos, size_t n,
       const uint8_t **h)
 {
+   size_t have = 0;
    if (a->data)
    {
       *h = a->data + pos;
       return RRAR_OK;
+   }
+   if (pos >= a->head_pos && pos - a->head_pos < a->head_len)
+   {
+      size_t offset = pos - a->head_pos;
+      have = a->head_len - offset;
+      if (n <= have)
+      {
+         *h = a->head + offset;
+         return RRAR_OK;
+      }
+      /* A header may cross the read-ahead boundary, or its size
+       * field may have just told us to read more at the same offset. */
+      if (offset)
+         memmove(a->head, a->head + offset, have);
    }
    if (n > a->head_cap)
    {
@@ -2245,18 +2310,36 @@ static int rrar_head(rrar_archive_t *a, size_t pos, size_t n,
       a->head     = p;
       a->head_cap = cap;
    }
+   /* Most headers fit in 128 bytes. For densely packed members use
+    * the rest of the existing buffer too. Limit speculative reads
+    * across large payloads, even after an unusually large header. */
+   {
+      size_t want = a->head_len && pos > a->head_pos
+            && pos - a->head_pos <= a->head_len + 128 ? 4096 : 128;
+      if (want > a->len - pos)
+         want = a->len - pos;
+      if (want < n)
+         want = n;
+      if (rrar_fetch(a, pos + have, a->head + have, want - have) != RRAR_OK)
+      {
+         if (want == n || rrar_fetch(a, pos + have, a->head + have,
+                  n - have) != RRAR_OK)
+            return RRAR_ERROR_DATA;
+         want = n;
+      }
+      a->head_pos = pos;
+      a->head_len = want;
+   }
    *h = a->head;
-   return rrar_fetch(a, pos, a->head, n);
+   return RRAR_OK;
 }
 
 static int parse_headers(rrar_archive_t *a)
 {
    size_t         len = a->len;
    size_t         pos = RRAR_SIGNATURE_SIZE;
-   size_t        *name_at = NULL;
    int            solid = 0, seen_main = 0;
    int            r = RRAR_OK;
-   uint32_t       i;
 
    while (pos + 7 <= len)
    {
@@ -2338,29 +2421,16 @@ static int parse_headers(rrar_archive_t *a)
          }
          add = packed;
 
-         if (a->num_entries == a->cap_entries)
+         if (!(e = rrar_new_entry(a)))
          {
-            uint32_t      cap = a->cap_entries ? a->cap_entries * 2 : 16;
-            rrar_entry_t *p   = (rrar_entry_t *)realloc(a->entries, cap * sizeof(*p));
-            size_t       *q   = p ? (size_t *)realloc(name_at, cap * sizeof(*q)) : NULL;
-            if (p)
-               a->entries = p;
-            if (q)
-               name_at = q;
-            if (!p || !q)
-            {
-               r = RRAR_ERROR_MEM;
-               break;
-            }
-            a->cap_entries = cap;
+            r = RRAR_ERROR_MEM;
+            break;
          }
          if ((r = add_name(a, h + fixed, name_len,
-                     (flags & RAR_FILE_UNICODE) != 0, &name_at[a->num_entries])) != RRAR_OK)
+                     (flags & RAR_FILE_UNICODE) != 0, e)) != RRAR_OK)
             break;
 
          is_dir = (flags & RAR_FILE_DIRECTORY) == RAR_FILE_DIRECTORY;
-         e      = &a->entries[a->num_entries++];
-         memset(e, 0, sizeof(*e));
          e->size        = unpacked;
          e->packed_size = packed;
          e->data_offset = pos + size;
@@ -2399,9 +2469,6 @@ static int parse_headers(rrar_archive_t *a)
 
    if (r == RRAR_OK && !seen_main)
       r = RRAR_ERROR_DATA;
-   for (i = 0; r == RRAR_OK && i < a->num_entries; i++)
-      a->entries[i].name = a->names + name_at[i];
-   free(name_at);
    return r;
 }
 
@@ -2439,10 +2506,8 @@ static int parse_headers5(rrar_archive_t *a)
 {
    size_t         len = a->len;
    size_t         pos = 8;
-   size_t        *name_at = NULL;
    int            seen_main = 0, ended = 0;
    int            r = RRAR_OK;
-   uint32_t       i;
 
    while (!ended && pos + 4 < len)
    {
@@ -2558,31 +2623,17 @@ static int parse_headers5(rrar_archive_t *a)
                x += (size_t)rsize;
             }
 
-            if (a->num_entries == a->cap_entries)
+            if (!(e = rrar_new_entry(a)))
             {
-               uint32_t      cap = a->cap_entries ? a->cap_entries * 2 : 16;
-               rrar_entry_t *p   = (rrar_entry_t *)realloc(a->entries, cap * sizeof(*p));
-               size_t       *n   = p ? (size_t *)realloc(name_at, cap * sizeof(*n)) : NULL;
-               if (p)
-                  a->entries = p;
-               if (n)
-                  name_at = n;
-               if (!p || !n)
-               {
-                  r = RRAR_ERROR_MEM;
-                  break;
-               }
-               a->cap_entries = cap;
+               r = RRAR_ERROR_MEM;
+               break;
             }
-            /* (the name is UTF-8 as it is) */
-            if ((r = add_name(a, h + (q - pos), (size_t)name_len, 0, &name_at[a->num_entries])) != RRAR_OK)
+            if ((r = add_name(a, h + (q - pos), (size_t)name_len, 0, e)) != RRAR_OK)
                break;
 
             version = (unsigned)(info & 0x3f);
             method  = (unsigned)((info >> 7) & 7);
             is_dir  = (fflags & 1) != 0;
-            e       = &a->entries[a->num_entries++];
-            memset(e, 0, sizeof(*e));
             e->size        = unpacked;
             e->packed_size = data_size;
             e->data_offset = head_end;
@@ -2615,9 +2666,6 @@ static int parse_headers5(rrar_archive_t *a)
 
    if (r == RRAR_OK && !seen_main)
       r = RRAR_ERROR_DATA;
-   for (i = 0; r == RRAR_OK && i < a->num_entries; i++)
-      a->entries[i].name = a->names + name_at[i];
-   free(name_at);
    return r;
 }
 
@@ -2628,7 +2676,7 @@ static int rrar_open(rrar_archive_t **out, const uint8_t *data, size_t len,
       rrar_read_t read_cb, void *ud)
 {
    rrar_archive_t *a;
-   uint8_t         sig[8];
+   const uint8_t  *sig;
    int             r;
 
    if (!out)
@@ -2636,24 +2684,28 @@ static int rrar_open(rrar_archive_t **out, const uint8_t *data, size_t len,
    *out = NULL;
    if ((!data && !read_cb) || len < RRAR_SIGNATURE_SIZE)
       return RRAR_ERROR_PARAM;
-   memset(sig, 0, sizeof(sig));
-   if (data)
-      memcpy(sig, data, len < 8 ? len : 8);
-   else if (read_cb(ud, 0, sig, len < 8 ? len : 8) != (int64_t)(len < 8 ? len : 8))
-      return RRAR_ERROR_DATA;
-   if (memcmp(sig, "Rar!\x1a\x07", 6))
-      return RRAR_ERROR_DATA;
-   /* the seventh byte tells the two containers apart */
-   if (sig[6] > 1 || (sig[6] == 1 && (len < 8 || sig[7] != 0)))
-      return RRAR_ERROR_UNSUPPORTED;
-
    if (!(a = (rrar_archive_t *)calloc(1, sizeof(*a))))
       return RRAR_ERROR_MEM;
+   a->entries     = &a->first_entry;
+   a->cap_entries = 1;
+   a->names_cap   = sizeof(a->first_names);
    a->data    = data;
    a->len     = len;
    a->read_cb = read_cb;
    a->read_ud = ud;
-   r          = sig[6] ? parse_headers5(a) : parse_headers(a);
+
+   /* Share the first read with the header walk. Small archives can
+    * then supply the signature and the entire directory in one call. */
+   r = rrar_head(a, 0, len < 8 ? len : 8, &sig);
+   if (r == RRAR_OK)
+   {
+      if (memcmp(sig, "Rar!\x1a\x07", 6))
+         r = RRAR_ERROR_DATA;
+      else if (sig[6] > 1 || (sig[6] == 1 && (len < 8 || sig[7] != 0)))
+         r = RRAR_ERROR_UNSUPPORTED;
+      else
+         r = sig[6] ? parse_headers5(a) : parse_headers(a);
+   }
    /* (the buffer the headers were read into has done its work) */
    free(a->head);
    a->head     = NULL;
@@ -2690,8 +2742,14 @@ void rrar_archive_close(rrar_archive_t *a)
 {
    if (!a)
       return;
-   free(a->entries);
-   free(a->names);
+   if (a->entries != &a->first_entry)
+      free(a->entries);
+   while (a->names)
+   {
+      rrar_names_t *prev = a->names->prev;
+      free(a->names);
+      a->names = prev;
+   }
    free(a->head);
    free(a);
 }

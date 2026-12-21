@@ -24,6 +24,7 @@ static retro_atomic_int_t preview_fixture_closed;
 static retro_atomic_int_t preview_fixture_timeout;
 static struct retro_vfs_interface preview_fixture_vfs;
 static bool preview_fixture_duplicate_names;
+static bool preview_fixture_case_pair;
 static bool preview_fixture_nested;
 static bool preview_fixture_pause_open;
 static bool preview_fixture_fail_open;
@@ -94,15 +95,31 @@ static bool RETRO_CALLCONV preview_fixture_read(struct retro_vfs_dir_handle *dir
    if (pos >= (preview_fixture_dir.child ? 4 : PREVIEW_FIXTURE_COUNT)) return false;
    snprintf(preview_fixture_dir.name, sizeof(preview_fixture_dir.name),
          "%c_%04u.rom", pos < 256 ? 'z' : 'a', pos);
+   if (preview_fixture_nested && !preview_fixture_dir.child
+         && pos == PREVIEW_FIXTURE_COUNT / 2)
+      strcpy(preview_fixture_dir.name, "a_0000.PnG");
    if (preview_fixture_dir.child)
       snprintf(preview_fixture_dir.name, sizeof(preview_fixture_dir.name),
             "child_%04u.rom", pos);
    if (preview_fixture_changed && !preview_fixture_dir.child
          && pos == PREVIEW_FIXTURE_COUNT - 1)
       strcpy(preview_fixture_dir.name, "fresh.rom");
+   if (preview_fixture_case_pair && pos == 255)
+      strcpy(preview_fixture_dir.name, "Z_0017.rom");
+   if (preview_fixture_duplicate_names && pos == PREVIEW_FIXTURE_COUNT - 7)
+      strcpy(preview_fixture_dir.name, "LICENSE");
+   if (preview_fixture_duplicate_names && pos == PREVIEW_FIXTURE_COUNT - 6)
+      strcpy(preview_fixture_dir.name, "LICENSE.rom");
+   if (preview_fixture_duplicate_names && pos == PREVIEW_FIXTURE_COUNT - 5)
+      strcpy(preview_fixture_dir.name, "README");
+   /* Both stems hash to 0x7c7d87ce with FNV-1a. Neither needs a hint. */
+   if (preview_fixture_duplicate_names && pos == PREVIEW_FIXTURE_COUNT - 4)
+      strcpy(preview_fixture_dir.name, "a_v4s32c.rom");
+   if (preview_fixture_duplicate_names && pos == PREVIEW_FIXTURE_COUNT - 3)
+      strcpy(preview_fixture_dir.name, "a_long-ekpd93.rom");
    if (preview_fixture_duplicate_names && pos >= PREVIEW_FIXTURE_COUNT - 2)
       snprintf(preview_fixture_dir.name, sizeof(preview_fixture_dir.name),
-            "a_same.%s", pos == PREVIEW_FIXTURE_COUNT - 2 ? "rom" : "bin");
+            "a_001same.%s", pos == PREVIEW_FIXTURE_COUNT - 2 ? "rom" : "bin");
    preview_fixture_dir.pos++;
    return true;
 }
@@ -133,6 +150,7 @@ static bool preview_fixture_start(void)
    struct retro_vfs_interface_info info;
    memset(&preview_fixture_vfs, 0, sizeof(preview_fixture_vfs));
    preview_fixture_duplicate_names = false;
+   preview_fixture_case_pair = false;
    preview_fixture_nested = preview_fixture_pause_open = false;
    preview_fixture_fail_open = preview_fixture_changed = false;
    retro_atomic_store_release_int(&preview_fixture_blocked, 0);

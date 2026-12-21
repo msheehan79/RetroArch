@@ -32,6 +32,7 @@
 #include "../../../menu/menu_input.h"
 #include "../../../network/netplay/netplay.h"
 #include "../../../tasks/tasks_internal.h"
+#include "../../../frontend/clipboard.h"
 
 static settings_t        settings;
 static runloop_state_t   runloop_st;
@@ -99,18 +100,18 @@ size_t fill_pathname_join_delim(char *s, const char *dir,
 /* configuration.c's bind names, for the hotkeys the tests name */
 bool input_config_bind_map_get_valid(unsigned i)
 { return i < RARCH_BIND_LIST_END; }
+#define TEST_BIND(id, name) [id] = { .base = name, .base_size = sizeof(name) }
+const struct input_bind_map input_config_bind_map[RARCH_BIND_LIST_END_NULL] = {
+   TEST_BIND(RARCH_ENABLE_HOTKEY, "enable_hotkey"),
+   TEST_BIND(RARCH_FAST_FORWARD_KEY, "toggle_fast_forward"),
+   TEST_BIND(RARCH_MENU_TOGGLE, "menu_toggle"),
+   TEST_BIND(RETRO_DEVICE_ID_JOYPAD_L3, "l3"),
+   TEST_BIND(RETRO_DEVICE_ID_JOYPAD_R3, "r3")
+};
+#undef TEST_BIND
 const char *input_config_bind_map_get_base(unsigned i)
 {
-   switch (i)
-   {
-      case RARCH_ENABLE_HOTKEY:    return "enable_hotkey";
-      case RARCH_FAST_FORWARD_KEY: return "toggle_fast_forward";
-      case RARCH_MENU_TOGGLE:      return "menu_toggle";
-      case RETRO_DEVICE_ID_JOYPAD_L3: return "l3";
-      case RETRO_DEVICE_ID_JOYPAD_R3: return "r3";
-      default:                     break;
-   }
-   return NULL;
+   return i < RARCH_BIND_LIST_END ? input_config_bind_map[i].base : NULL;
 }
 bool video_driver_has_focus(void) { return true; }
 /* netplay on: the ports are the session's */
@@ -133,10 +134,18 @@ bool video_driver_translate_coord_viewport(struct video_viewport *vp,
 struct menu_state *menu_state_get_ptr(void) { return &t_menu_st; }
 /* names coming to be shared or parting: the menu is not linked */
 void menu_driver_pads_alike_changed(void) { }
+/* The keyboard's copy and paste shortcuts: no clipboard here */
+bool frontend_clipboard_set_text(const char *text) { (void)text; return false; }
+bool frontend_clipboard_read_text(frontend_clipboard_reader_t reader,
+      void *userdata) { (void)reader; (void)userdata; return false; }
+bool menu_picker_clipboard_shortcut(bool paste) { (void)paste; return false; }
+bool menu_path_clipboard_shortcut(bool paste) { (void)paste; return false; }
+bool menu_driver_paste_load_content(void) { return false; }
+bool menu_driver_copy_viewer_image(void) { return false; }
 /* input_keymaps.c is not linked: the keys the entries here name */
 const struct input_key_map input_config_key_map[] = {
    { "f", RETROK_f },
-   { NULL, RETROK_UNKNOWN } };
+   { "", RETROK_UNKNOWN } };
 bool menu_input_dialog_get_display_kb(void) { return false; }
 void menu_entry_get(menu_entry_t *entry, size_t stack_idx,
       size_t i, void *userdata, bool use_representation)
@@ -1161,6 +1170,17 @@ static void test_place_again_never_in_effect(void)
  * again as its reservation places it. */
 static void test_place_again_reserved(void)
 {
+   t_reset();
+   settings.uints.input_device_reservation_type[0] =
+      INPUT_DEVICE_RESERVATION_PREFERRED;
+   strlcpy(settings.arrays.input_reserved_devices[0], "Pad",
+         sizeof(settings.arrays.input_reserved_devices[0]));
+   t_dev(0, "Other", 0, 0);
+   t_dev(1, "Pad", 1, 1);
+   t_place_again(1);
+   CHECK(t_user_of(1) == 0,
+         "an unrelated pad without IDs blocked a name reservation");
+
    t_reset();
    settings.uints.input_device_reservation_type[1] =
       INPUT_DEVICE_RESERVATION_PREFERRED;
@@ -3973,6 +3993,19 @@ static void test_hotkey_enable_shared(void)
    CHECK(!BIT256_GET(bits, RARCH_FAST_FORWARD_KEY),
          "a hotkey on user 1's pad fires without Hotkey Enable");
 
+   BIT_SET(settings.uints.input_hotkey_direct, RARCH_FAST_FORWARD_KEY);
+   t_bind(RARCH_FAST_FORWARD_HOLD_KEY, T_FF);
+   t_collect(&bits);
+   CHECK(BIT256_GET(bits, RARCH_FAST_FORWARD_KEY)
+         && !BIT256_GET(bits, RARCH_FAST_FORWARD_HOLD_KEY),
+         "direct toggle must leave hold on the same button gated");
+   t_buttons[0] = 0;
+   t_buttons[1] = T_BIT(T_OWN_FF);
+   t_collect(&bits);
+   CHECK(BIT256_GET(bits, RARCH_FAST_FORWARD_KEY),
+         "direct hotkey on a sharing controller still needs Enable");
+   BIT_CLEAR(settings.uints.input_hotkey_direct, RARCH_FAST_FORWARD_KEY);
+
    t_buttons[0] = T_BIT(T_ENABLE);
    t_buttons[1] = T_BIT(T_OWN_FF);
    t_collect(&bits);
@@ -4874,6 +4907,14 @@ static void test_hotkey_keys_sharer(void)
          t_collect(&bits);
          CHECK(!BIT256_GET(bits, RARCH_FAST_FORWARD_KEY),
                "a key's hotkey fired with no Hotkey Enable held");
+         BIT_SET(settings.uints.input_hotkey_direct, RARCH_FAST_FORWARD_KEY);
+         t_collect(&bits);
+         CHECK(BIT256_GET(bits, RARCH_FAST_FORWARD_KEY),
+               "an exempt key still required Hotkey Enable");
+         BIT_CLEAR(settings.uints.input_hotkey_direct, RARCH_FAST_FORWARD_KEY);
+         t_collect(&bits);
+         CHECK(!BIT256_GET(bits, RARCH_FAST_FORWARD_KEY),
+               "clearing an exemption did not restore Hotkey Enable");
          if (s <= 1)
          {
             t_key_too = RETROK_TAB;
@@ -5180,10 +5221,17 @@ static void test_hotkey_axis_shared(void)
    t_axis_held[1] = AXIS_NONE;
 }
 
-/* a driver that hands the frontend its keys: none down */
+/* A driver that hands the frontend its keys. */
 static void t_keys_down(void *data, unsigned port, const uint16_t *keys,
       const uint8_t *bind, unsigned count, uint32_t *down)
-{ (void)data; (void)port; (void)keys; (void)bind; (void)count; (void)down; }
+{
+   unsigned i;
+   (void)data;
+   (void)bind;
+   for (i = 0; !port && i < count; i++)
+      if (t_key_held(keys[i]))
+         down[i >> 5] |= 1u << (i & 31);
+}
 static int16_t t_kd_state(void *data, const input_device_driver_t *joypad,
       rarch_joypad_info_t *joypad_info, const retro_keybind_set *binds,
       unsigned port, unsigned device, unsigned idx, unsigned id)
@@ -5193,6 +5241,92 @@ static int16_t t_kd_state(void *data, const input_device_driver_t *joypad,
    return 0;
 }
 static input_driver_t t_kd;
+
+/* A held button keeps the merged input down throughout. Each fresh
+ * press still tells the menu whose labels to show. */
+static void test_menu_legend_sources(void)
+{
+   input_driver_state_t *st = input_state_get_ptr();
+   input_bits_t bits;
+   t_reset();
+   t_kd.input_state = t_kd_state;
+   t_kd.keys_down = t_keys_down;
+   st->current_driver = &t_kd;
+   t_pad(0, t_auto, "Xbox");
+   t_pad(1, t_auto, "DualSense");
+   settings.bools.menu_unified_controls = true;
+   settings.bools.input_all_users_control_menu = true;
+   t_menu_st.flags |= MENU_ST_FLAG_ALIVE;
+   input_config_binds[0][RETRO_DEVICE_ID_JOYPAD_B].attr =
+         RETRO_KEYBIND_ATTR(RETROK_g, NO_BTN, true);
+   input_config_binds_changed();
+   input_driver_poll();
+   t_collect(&bits);
+
+   t_buttons[0] = T_B;
+   input_driver_poll();
+   t_collect(&bits);
+   CHECK(!t_menu_st.legend_keyboard && t_menu_st.legend_pad == 0,
+         "the first pad did not take the guide");
+   t_key = RETROK_g;
+   input_driver_poll();
+   t_collect(&bits);
+   CHECK(t_menu_st.legend_keyboard && BIT256_GET(bits, RETRO_DEVICE_ID_JOYPAD_B),
+         "a pad holding B hid the keyboard's press of B");
+   t_buttons[0] = 0;
+   input_driver_poll();
+   t_collect(&bits);
+   CHECK(t_menu_st.legend_keyboard, "releasing the pad took the guide");
+   t_buttons[0] = T_B;
+   input_driver_poll();
+   t_collect(&bits);
+   CHECK(!t_menu_st.legend_keyboard && BIT256_GET(bits, RETRO_DEVICE_ID_JOYPAD_B),
+         "a key holding B hid the pad's press of B");
+
+   t_key = 0;
+   t_buttons[1] = T_B;
+   input_driver_poll();
+   t_collect(&bits);
+   CHECK(t_menu_st.legend_pad == 1, "the second pad did not take the guide");
+   input_driver_poll();
+   t_collect(&bits);
+   CHECK(t_menu_st.legend_pad == 1, "the first pad reclaimed the guide while held");
+   t_buttons[1] = 0;
+   t_disconnect(1);
+   input_driver_poll();
+   t_collect(&bits);
+   CHECK(t_menu_st.legend_pad == 0, "the guide kept a disconnected pad");
+   t_buttons[0] = 0;
+   t_disconnect(0);
+   input_driver_poll();
+   t_collect(&bits);
+   CHECK(t_menu_st.legend_pad == MAX_USERS && !t_menu_st.legend_port,
+         "unplugging the last pad did not restore keyboard port zero");
+   t_pad(1, t_auto, "DualSense");
+   input_driver_poll();
+   t_collect(&bits);
+   CHECK(t_menu_st.legend_pad == 1 && t_menu_st.legend_port == 1,
+         "the only reconnected pad did not reclaim the guide");
+   t_menu_st.legend_pointer = true;
+   t_key = RETROK_g;
+   input_driver_poll();
+   t_collect(&bits);
+   CHECK(t_menu_st.legend_keyboard && !t_menu_st.legend_pointer
+         && !t_menu_st.legend_port && t_menu_st.legend_pad == 1,
+         "the only connected pad displaced user one's keyboard binds after touch");
+   t_key = 0;
+   input_driver_poll();
+   t_collect(&bits);
+   CHECK(!t_menu_st.legend_port, "key release changed the guide's port");
+   t_buttons[1] = T_B;
+   input_driver_poll();
+   t_collect(&bits);
+   CHECK(!t_menu_st.legend_keyboard && t_menu_st.legend_port == 1,
+         "a pad press did not restore its own binds");
+   settings.bools.menu_unified_controls = false;
+   st->current_driver = NULL;
+   t_reset();
+}
 
 /* With the keys the frontend's, only the hotkeys something may hold
  * are gone through: one that only user 2's profile binds is among
@@ -6752,6 +6886,7 @@ int main(void)
    test_hotkeys_sharer_not_set();
    test_hotkey_game_focus_shared();
    test_hotkey_axis_shared();
+   test_menu_legend_sources();
    test_hotkey_sharer_profile();
    test_bind_value_strings();
    test_hotkey_own_lookup();

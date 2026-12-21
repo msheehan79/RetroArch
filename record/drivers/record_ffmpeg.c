@@ -248,6 +248,8 @@ typedef struct ffmpeg
    retro_spsc_t audio_fifo;
    retro_spsc_t video_fifo;
    retro_spsc_t attr_fifo;
+   /* Used by the encoder, then by the drain after sthread_join(). */
+   void *video_scratch;
    bool fifos_init;
    /* Encoder-owned until the thread is joined. */
    bool encode_failed;
@@ -1490,6 +1492,7 @@ static void deinit_thread_buf(ffmpeg_t *handle)
    retro_spsc_free(&handle->audio_fifo);
    retro_spsc_free(&handle->attr_fifo);
    retro_spsc_free(&handle->video_fifo);
+   av_freep(&handle->video_scratch);
    handle->fifos_init = false;
 }
 
@@ -1894,51 +1897,49 @@ static void ffmpeg_fill_audio_gap(ffmpeg_t *handle)
    retro_eventcount_notify(&handle->data);
 }
 
-/* Packs the frame's rows into the video ring: one reservation and one
- * publish for every row the contiguous span holds, the rest through
- * the ring's own split copy. On the mirrored ring the span is the
- * whole frame, so a frame is one publish. */
+/* Pack whole rows in contiguous spans. Only a row straddling the
+ * physical end of a plain ring needs the split copy. */
 static void ffmpeg_video_fifo_write(ffmpeg_t *handle,
       const uint8_t *src, ptrdiff_t src_pitch,
       unsigned rows, size_t row_bytes)
 {
    void    *dst;
-   unsigned y;
    size_t   span;
-   unsigned direct;
-   bool packed = src_pitch >= 0 && (size_t)src_pitch == row_bytes;
+   size_t   direct;
 
    if (!rows || !row_bytes)
       return;
 
-   span   = retro_spsc_write_begin(&handle->video_fifo, &dst);
-   direct = (unsigned)(span / row_bytes);
-   if (direct > rows)
-      direct = rows;
-   if (direct)
+   /* The caller checked room for the whole frame. A packed source is
+    * one ring write even when it crosses the end of a plain ring. */
+   if (src_pitch >= 0 && (size_t)src_pitch == row_bytes)
    {
-      uint8_t *d = (uint8_t*)dst;
-      if (packed)
-      {
-         memcpy(d, src, (size_t)direct * row_bytes);
-         if (direct < rows)
-            src += (ptrdiff_t)direct * src_pitch;
-      }
-      else
-         for (y = 0; y < direct; y++, d += row_bytes)
-         {
-            memcpy(d, src, row_bytes);
-            if (y + 1 < rows)
-               src += src_pitch;
-         }
+      retro_spsc_write(&handle->video_fifo, src, (size_t)rows * row_bytes);
+      return;
    }
-   retro_spsc_write_end(&handle->video_fifo, (size_t)direct * row_bytes);
 
-   for (y = direct; y < rows; y++)
+   while (rows)
    {
-      retro_spsc_write(&handle->video_fifo, src, row_bytes);
-      if (y + 1 < rows)
-         src += src_pitch;
+      unsigned y;
+      uint8_t *d;
+      span   = retro_spsc_write_begin(&handle->video_fifo, &dst);
+      direct = span / row_bytes;
+      if (direct > rows)
+         direct = rows;
+      d      = (uint8_t*)dst;
+      for (y = 0; y < direct; y++, d += row_bytes)
+      {
+         memcpy(d, src, row_bytes);
+         if (--rows)
+            src += src_pitch;
+      }
+      retro_spsc_write_end(&handle->video_fifo, direct * row_bytes);
+      if (rows && span != direct * row_bytes)
+      {
+         retro_spsc_write(&handle->video_fifo, src, row_bytes);
+         if (--rows)
+            src += src_pitch;
+      }
    }
 }
 
@@ -2047,10 +2048,11 @@ static bool ffmpeg_push_video_impl(void *data,
    return true;
 }
 
+static const int16_t ffmpeg_silence[1024] = {0};
+
 /* Writes as much owed silence as fits, in whole frames. */
 static void ffmpeg_audio_write_silence(ffmpeg_t *handle)
 {
-   static const int16_t zeros[1024] = {0};
    size_t avail = retro_spsc_write_avail(&handle->audio_fifo);
    size_t todo  = handle->audio_silence_pending;
    size_t frame = handle->params.channels * sizeof(int16_t);
@@ -2061,8 +2063,11 @@ static void ffmpeg_audio_write_silence(ffmpeg_t *handle)
    handle->audio_silence_pending -= todo;
    while (todo)
    {
-      size_t chunk = todo < sizeof(zeros) ? todo : sizeof(zeros);
-      retro_spsc_write(&handle->audio_fifo, zeros, chunk);
+      void *dst;
+      size_t span = retro_spsc_write_begin(&handle->audio_fifo, &dst);
+      size_t chunk = MIN(todo, span);
+      memset(dst, 0, chunk);
+      retro_spsc_write_end(&handle->audio_fifo, chunk);
       todo -= chunk;
    }
 }
@@ -2071,7 +2076,8 @@ static bool ffmpeg_push_audio_impl(void *data,
       const struct record_audio_data *audio_data)
 {
    ffmpeg_t *handle = (ffmpeg_t*)data;
-   size_t need;
+   size_t frame_bytes, remaining;
+   const uint8_t *src;
 
    if (!handle || !audio_data)
       return false;
@@ -2079,20 +2085,21 @@ static bool ffmpeg_push_audio_impl(void *data,
    if (!handle->config.audio_enable)
       return true;
 
-   need = audio_data->frames * handle->params.channels * sizeof(int16_t);
+   frame_bytes = handle->params.channels * sizeof(int16_t);
+   remaining = audio_data->frames;
+   src = (const uint8_t*)audio_data->data;
    handle->audio_frames_in += audio_data->frames;
 
    if (handle->allow_frame_drop)
    {
+      size_t need = remaining * frame_bytes;
       if (!retro_atomic_load_acquire_int(&handle->alive))
          return false;
       /* A chunk that doesn't fit is owed as silence, not waited for. */
       if (handle->audio_silence_pending)
          ffmpeg_audio_write_silence(handle);
-      if (     !handle->audio_silence_pending
-            && retro_spsc_write_avail(&handle->audio_fifo) >= need)
-         retro_spsc_write(&handle->audio_fifo, audio_data->data, need);
-      else
+      if (handle->audio_silence_pending ||
+            retro_spsc_write_pair(&handle->audio_fifo, src, need, NULL, 0) != need)
       {
          handle->audio_silence_pending += need;
          handle->audio_bytes_dropped   += need;
@@ -2113,24 +2120,29 @@ static bool ffmpeg_push_audio_impl(void *data,
          ffmpeg_audio_write_silence(handle);
          retro_eventcount_notify(&handle->data);
       }
-      if (     !handle->audio_silence_pending
-            && retro_spsc_write_avail(&handle->audio_fifo) >= need)
-         break;
+      if (!handle->audio_silence_pending)
+      {
+         size_t written = retro_spsc_write_frames(&handle->audio_fifo, src,
+               remaining, frame_bytes);
+         if (written)
+         {
+            src += written * frame_bytes;
+            remaining -= written;
+            retro_eventcount_notify(&handle->data);
+         }
+         if (!remaining)
+            return true;
+      }
 
       key = retro_eventcount_prepare_wait(&handle->space);
       if (     !retro_atomic_load_acquire_int(&handle->alive)
-            || (  !handle->audio_silence_pending
-               && retro_spsc_write_avail(&handle->audio_fifo) >= need))
+            || retro_spsc_write_avail(&handle->audio_fifo) >= frame_bytes)
          retro_eventcount_cancel_wait(&handle->space);
       else
          retro_eventcount_commit_wait_timeout(&handle->space, key,
                FFMPEG_PUSH_WAIT_US);
    }
 
-   retro_spsc_write(&handle->audio_fifo, audio_data->data, need);
-   retro_eventcount_notify(&handle->data);
-
-   return true;
 }
 
 static bool ffmpeg_push_video(void *data,
@@ -2153,6 +2165,50 @@ static bool ffmpeg_push_audio(void *data,
    ret = ffmpeg_push_audio_impl(data, audio_data);
    performance_counter_stop_plus(perf, ffmpeg_perf_push_audio);
    return ret;
+}
+
+static enum record_audio_convert_result ffmpeg_push_audio_convert(void *data,
+      size_t frames, unsigned channels, record_audio_fill_t fill, const void *source)
+{
+   ffmpeg_t *handle = (ffmpeg_t*)data;
+   size_t bytes;
+   void *dst;
+   bool perf;
+   if (!handle->config.audio_enable)
+      return RECORD_CONVERT_HANDLED;
+   if (!channels || channels != handle->params.channels
+         || frames > SIZE_MAX / sizeof(int16_t) / channels
+         || !retro_atomic_load_acquire_int(&handle->alive))
+      return RECORD_CONVERT_FAILED;
+   bytes = frames * channels * sizeof(int16_t);
+   if (handle->audio_silence_pending)
+   {
+      if (!handle->allow_frame_drop)
+         return RECORD_CONVERT_FALLBACK;
+      ffmpeg_audio_write_silence(handle);
+   }
+   if (handle->audio_silence_pending ||
+         !retro_spsc_write_reserve(&handle->audio_fifo, &dst, bytes))
+   {
+      /* A chunk that fits across the wrap still goes through push_audio.
+       * A chunk that cannot fit is accounted without converting it. */
+      if (!handle->allow_frame_drop ||
+            (!handle->audio_silence_pending && retro_spsc_write_avail(&handle->audio_fifo) >= bytes))
+         return RECORD_CONVERT_FALLBACK;
+      handle->audio_frames_in += frames;
+      handle->audio_silence_pending += bytes;
+      handle->audio_bytes_dropped += bytes;
+      retro_eventcount_notify(&handle->data);
+      return RECORD_CONVERT_HANDLED;
+   }
+   perf = ffmpeg_perf_enabled();
+   performance_counter_start_plus(perf, ffmpeg_perf_push_audio);
+   fill((int16_t*)dst, source, 0, frames);
+   retro_spsc_write_end(&handle->audio_fifo, bytes);
+   handle->audio_frames_in += frames;
+   retro_eventcount_notify(&handle->data);
+   performance_counter_stop_plus(perf, ffmpeg_perf_push_audio);
+   return RECORD_CONVERT_HANDLED;
 }
 
 static bool encode_video(ffmpeg_t *handle, AVFrame *frame)
@@ -2186,12 +2242,7 @@ static bool encode_video(ffmpeg_t *handle, AVFrame *frame)
          return false;
       }
 
-      pkt->pts = av_rescale_q(pkt->pts,
-            handle->video.codec->time_base,
-            handle->muxer.vstream->time_base);
-
-      pkt->dts = av_rescale_q(pkt->dts,
-            handle->video.codec->time_base,
+      av_packet_rescale_ts(pkt, handle->video.codec->time_base,
             handle->muxer.vstream->time_base);
 
       pkt->stream_index = handle->muxer.vstream->index;
@@ -2281,11 +2332,10 @@ static void ffmpeg_rotate_frame(uint8_t *dst, const uint8_t *src,
    }
 }
 
-static bool ffmpeg_push_video_thread(ffmpeg_t *handle,
-      const struct record_video_data *vid, unsigned pts_skip)
+static void ffmpeg_prepare_video_frame(ffmpeg_t *handle,
+      const struct record_video_data *vid)
 {
    struct record_video_data rotated;
-   bool ok;
 
    if (handle->params.rotation && !vid->is_dupe && vid->data)
    {
@@ -2310,10 +2360,11 @@ static bool ffmpeg_push_video_thread(ffmpeg_t *handle,
    }
 
    if (!vid->is_dupe)
-   {
       ffmpeg_scale_input(handle, vid);
-   }
+}
 
+static bool ffmpeg_encode_prepared_frame(ffmpeg_t *handle, unsigned pts_skip)
+{
    /* Leave a gap for dropped frames so A/V stays aligned. */
    handle->video.frame_cnt      += pts_skip;
 
@@ -2335,8 +2386,7 @@ static bool ffmpeg_push_video_thread(ffmpeg_t *handle,
       }
    }
 
-   ok = encode_video(handle, handle->video.conv_frame);
-   if (!ok)
+   if (!encode_video(handle, handle->video.conv_frame))
       return false;
 
    handle->video.frame_cnt++;
@@ -2383,10 +2433,12 @@ static void planarize_s16(int16_t *out, const int16_t *in,
          out[ch * frames + i] = in[i * channels + ch];
 }
 
-static bool planarize_audio(ffmpeg_t *handle)
+static uint8_t *planarize_audio(ffmpeg_t *handle)
 {
-   if (!handle->audio.is_planar)
-      return true;
+   /* One channel or one sample per plane already has planar byte order. */
+   if (!handle->audio.is_planar || handle->params.channels == 1
+         || handle->audio.frames_in_buffer == 1)
+      return handle->audio.buffer;
 
    if (handle->audio.frames_in_buffer > handle->audio.planar_buf_frames)
    {
@@ -2403,7 +2455,7 @@ static bool planarize_audio(ffmpeg_t *handle)
             handle->audio.frames_in_buffer * handle->params.channels *
             handle->audio.sample_size);
       if (!new_buf)
-         return false;
+         return NULL;
       handle->audio.planar_buf = new_buf;
 
       handle->audio.planar_buf_frames = handle->audio.frames_in_buffer;
@@ -2417,7 +2469,7 @@ static bool planarize_audio(ffmpeg_t *handle)
       planarize_s16((int16_t*)handle->audio.planar_buf,
             (const int16_t*)handle->audio.buffer,
             handle->audio.frames_in_buffer, handle->params.channels);
-   return true;
+   return (uint8_t*)handle->audio.planar_buf;
 }
 
 static bool encode_audio(ffmpeg_t *handle, bool dry)
@@ -2434,10 +2486,11 @@ static bool encode_audio(ffmpeg_t *handle, bool dry)
 #else
       int nb_channels = handle->audio.codec->channels;
 #endif
+      uint8_t *samples = planarize_audio(handle);
       frame->nb_samples     = (int)handle->audio.frames_in_buffer;
       frame->pts            = handle->audio.frame_cnt;
 
-      if (!planarize_audio(handle))
+      if (!samples)
       {
          handle->encode_failed = true;
          return false;
@@ -2460,9 +2513,7 @@ static bool encode_audio(ffmpeg_t *handle, bool dry)
       if (avcodec_fill_audio_frame(frame,
             nb_channels,
             handle->audio.codec->sample_fmt,
-            handle->audio.is_planar
-            ? (uint8_t*)handle->audio.planar_buf :
-            handle->audio.buffer,
+            samples,
             samples_size, 1) < 0)
       {
          handle->encode_failed = true;
@@ -2496,12 +2547,7 @@ static bool encode_audio(ffmpeg_t *handle, bool dry)
          return false;
       }
 
-      pkt->pts = av_rescale_q(pkt->pts,
-            handle->audio.codec->time_base,
-            handle->muxer.astream->time_base);
-
-      pkt->dts = av_rescale_q(pkt->dts,
-            handle->audio.codec->time_base,
+      av_packet_rescale_ts(pkt, handle->audio.codec->time_base,
             handle->muxer.astream->time_base);
 
       pkt->stream_index = handle->muxer.astream->index;
@@ -2526,6 +2572,7 @@ static bool encode_audio(ffmpeg_t *handle, bool dry)
 static bool ffmpeg_audio_resample(ffmpeg_t *handle,
       struct record_audio_data *aud)
 {
+   bool pair_input = handle->audio.resampler && handle->params.channels != 2;
    /* Integer path: s16 encoder with an integer resampler.  Resample
     * s16 -> s16 with no float detour.  The output buffer is fixed_conv
     * (reused from the float path's final-stage buffer). */
@@ -2562,8 +2609,7 @@ static bool ffmpeg_audio_resample(ffmpeg_t *handle,
 
    {
       size_t needed_out = (size_t)(aud->frames * handle->audio.ratio) + 16;
-      size_t needed_fixed = MAX(needed_out, aud->frames);
-      if (aud->frames > handle->audio.float_conv_frames)
+      if (!pair_input && aud->frames > handle->audio.float_conv_frames)
       {
          float *buf = (float*)av_realloc(handle->audio.float_conv,
                aud->frames * handle->params.channels * sizeof(float));
@@ -2572,7 +2618,8 @@ static bool ffmpeg_audio_resample(ffmpeg_t *handle,
          handle->audio.float_conv = buf;
          handle->audio.float_conv_frames = aud->frames;
       }
-      if (needed_out > handle->audio.resample_out_frames)
+      if (handle->audio.resampler && handle->params.channels != 1
+            && needed_out > handle->audio.resample_out_frames)
       {
          float *buf = (float*)av_realloc(handle->audio.resample_out,
                needed_out * handle->params.channels * sizeof(float));
@@ -2581,18 +2628,18 @@ static bool ffmpeg_audio_resample(ffmpeg_t *handle,
          handle->audio.resample_out = buf;
          handle->audio.resample_out_frames = needed_out;
       }
-      if (needed_fixed > handle->audio.fixed_conv_frames)
+      if (!handle->audio.use_float && needed_out > handle->audio.fixed_conv_frames)
       {
          int16_t *buf = (int16_t*)av_realloc(handle->audio.fixed_conv,
-               needed_fixed * handle->params.channels * sizeof(int16_t));
+               needed_out * handle->params.channels * sizeof(int16_t));
          if (!buf)
             return false;
          handle->audio.fixed_conv = buf;
-         handle->audio.fixed_conv_frames = needed_fixed;
+         handle->audio.fixed_conv_frames = needed_out;
       }
    }
 
-   if (handle->audio.use_float || handle->audio.resampler)
+   if (!pair_input)
    {
       convert_s16_to_float(handle->audio.float_conv,
             (const int16_t*)aud->data, aud->frames
@@ -2616,7 +2663,7 @@ static bool ffmpeg_audio_resample(ffmpeg_t *handle,
       else
       {
          /* Each pair has its own instance; duplicate an unpaired channel. */
-         const float *in = (const float*)aud->data;
+         const int16_t *in = (const int16_t*)aud->data;
          unsigned npairs = (ch + 1) / 2, i, c0, c1;
          size_t f, out_frames = 0;
          size_t need_out = (size_t)(aud->frames * handle->audio.ratio) + 16;
@@ -2641,8 +2688,8 @@ static bool ffmpeg_audio_resample(ffmpeg_t *handle,
             c1 = (2 * i + 1 < ch) ? 2 * i + 1 : 2 * i;
             for (f = 0; f < aud->frames; f++)
             {
-               handle->audio.pair_in[2 * f]     = in[f * ch + c0];
-               handle->audio.pair_in[2 * f + 1] = in[f * ch + c1];
+               handle->audio.pair_in[2 * f]     = in[f * ch + c0] * (1.0f / 32768.0f);
+               handle->audio.pair_in[2 * f + 1] = in[f * ch + c1] * (1.0f / 32768.0f);
             }
             memset(&info, 0, sizeof(info));
             info.data_in      = handle->audio.pair_in;
@@ -2651,6 +2698,15 @@ static bool ffmpeg_audio_resample(ffmpeg_t *handle,
             info.ratio        = handle->audio.ratio;
             handle->audio.resampler->process(
                   i == 0 ? handle->audio.resampler_data : handle->audio.resampler_pair[i - 1], &info);
+            if (ch == 1)
+            {
+               /* Mono was duplicated into one pair. Compact its left lane
+                * forward; each write is behind the next unread frame. */
+               out_frames = MIN(info.output_frames, need_out);
+               for (f = 1; f < out_frames; f++)
+                  handle->audio.pair_out[f] = handle->audio.pair_out[2 * f];
+               break;
+            }
             if (info.output_frames > handle->audio.resample_out_frames)
                info.output_frames = handle->audio.resample_out_frames;
             for (f = 0; f < info.output_frames; f++)
@@ -2664,17 +2720,26 @@ static bool ffmpeg_audio_resample(ffmpeg_t *handle,
          info.output_frames = out_frames;
       }
 
-      aud->data         = handle->audio.resample_out;
+      aud->data         = ch == 1 ? handle->audio.pair_out : handle->audio.resample_out;
       aud->frames       = info.output_frames;
 
       if (!handle->audio.use_float)
       {
          convert_float_to_s16(handle->audio.fixed_conv,
-               handle->audio.resample_out,
+               (const float*)aud->data,
                aud->frames * handle->params.channels);
          aud->data = handle->audio.fixed_conv;
       }
    }
+   return true;
+}
+
+static bool ffmpeg_encode_buffered_audio(ffmpeg_t *handle)
+{
+   if (!encode_audio(handle, false))
+      return false;
+   handle->audio.frame_cnt += handle->audio.frames_in_buffer;
+   handle->audio.frames_in_buffer = 0;
    return true;
 }
 
@@ -2683,7 +2748,9 @@ static bool ffmpeg_push_audio_thread(ffmpeg_t *handle,
 {
    size_t written_frames = 0;
 
-   if (!ffmpeg_audio_resample(handle, aud))
+   bool direct_float = handle->audio.use_float && !handle->audio.resampler
+         && !handle->audio.resampler_int16 && handle->audio.buffer;
+   if (!direct_float && !ffmpeg_audio_resample(handle, aud))
    {
       handle->encode_failed = true;
       return false;
@@ -2702,7 +2769,11 @@ static bool ffmpeg_push_audio_thread(ffmpeg_t *handle,
       size_t written_bytes   = written_frames *
          handle->params.channels * handle->audio.sample_size;
 
-      if (handle->audio.buffer)
+      if (direct_float)
+         convert_s16_to_float((float*)(handle->audio.buffer + bytes_in_buffer),
+               (const int16_t*)aud->data + written_frames * handle->params.channels,
+               write_frames * handle->params.channels, 1.0f);
+      else if (handle->audio.buffer && aud->data != handle->audio.buffer)
          memcpy(handle->audio.buffer + bytes_in_buffer,
                (const uint8_t*)aud->data + written_bytes,
                write_size);
@@ -2715,23 +2786,72 @@ static bool ffmpeg_push_audio_thread(ffmpeg_t *handle,
             && require_block)
          break;
 
-      if (!encode_audio(handle, false))
+      if (!ffmpeg_encode_buffered_audio(handle))
          return false;
-
-      handle->audio.frame_cnt       += handle->audio.frames_in_buffer;
-      handle->audio.frames_in_buffer = 0;
    }
+   return true;
+}
+
+/* Read up to one unconverted block straight into the empty encoder frame.
+ * The FIFO space is released before resampling or encoding can block. */
+static bool ffmpeg_audio_fifo_take(ffmpeg_t *handle, void **scratch,
+      size_t frames, bool notify_space)
+{
+   struct record_audio_data aud = {0};
+   size_t bytes = frames * handle->params.channels * sizeof(int16_t);
+   void *dst;
+   /* Convert each readable span before releasing it. A wrap can split a
+    * multichannel frame, so the destination offset is measured in samples. */
+   if (handle->audio.use_float && !handle->audio.resampler
+         && !handle->audio.resampler_int16 && !handle->audio.frames_in_buffer
+         && handle->audio.buffer && frames)
+   {
+      const void *first, *second;
+      size_t first_bytes;
+      size_t got = retro_spsc_read_begin_pair(&handle->audio_fifo, &first,
+            &first_bytes, &second, bytes);
+      if (got == bytes && !(first_bytes % sizeof(int16_t))
+            && !((uintptr_t)first % sizeof(int16_t))
+            && !((uintptr_t)second % sizeof(int16_t)))
+      {
+         float *out = (float*)handle->audio.buffer;
+         size_t samples = first_bytes / sizeof(int16_t);
+         convert_s16_to_float(out, (const int16_t*)first, samples, 1.0f);
+         if (second)
+            convert_s16_to_float(out + samples, (const int16_t*)second,
+                  (bytes - first_bytes) / sizeof(int16_t), 1.0f);
+         retro_spsc_read_end(&handle->audio_fifo, bytes);
+         if (notify_space)
+            retro_eventcount_notify(&handle->space);
+         handle->audio.frames_in_buffer = frames;
+         return frames < (size_t)handle->audio.codec->frame_size
+               || ffmpeg_encode_buffered_audio(handle);
+      }
+      retro_spsc_read_end(&handle->audio_fifo, 0);
+   }
+   if (!handle->audio.use_float && !handle->audio.resampler
+         && !handle->audio.resampler_int16 && !handle->audio.frames_in_buffer
+         && handle->audio.buffer)
+      dst = handle->audio.buffer;
+   else
+   {
+      if (!*scratch && !(*scratch = av_malloc(bytes)))
+         return false;
+      dst = *scratch;
+   }
+   retro_spsc_read(&handle->audio_fifo, dst, bytes);
+   if (notify_space)
+      retro_eventcount_notify(&handle->space);
+   aud.frames = frames;
+   aud.data   = dst;
+   ffmpeg_push_audio_thread(handle, &aud, true);
    return true;
 }
 
 static void ffmpeg_flush_audio(ffmpeg_t *handle)
 {
-   if (     handle->audio.frames_in_buffer
-         && encode_audio(handle, false))
-   {
-      handle->audio.frame_cnt       += handle->audio.frames_in_buffer;
-      handle->audio.frames_in_buffer = 0;
-   }
+   if (handle->audio.frames_in_buffer)
+      ffmpeg_encode_buffered_audio(handle);
 
    encode_audio(handle, true);
 }
@@ -2741,37 +2861,43 @@ static void ffmpeg_flush_audio(ffmpeg_t *handle)
  * always can. Overallocated: FFmpeg reads a little past a frame. */
 static void *ffmpeg_video_scratch(ffmpeg_t *handle)
 {
-   if (handle->video_fifo.mirror)
-      return NULL;
-   return av_malloc(2 * VIDEO_SCALE_AREA(handle->params.fb_dims)
-         * handle->video.pix_size);
+   if (!handle->video_fifo.mirror && !handle->video_scratch)
+      handle->video_scratch = av_malloc((size_t)2 * VIDEO_SCALE_AREA(handle->params.fb_dims)
+            * handle->video.pix_size);
+   return handle->video_scratch;
 }
 
 /* Takes the frame behind the next attr off the video ring and hands it
  * to the encoder, in place when the ring holds it in one span (always
  * on the mirrored ring), else through scratch. */
-static void ffmpeg_video_fifo_take(ffmpeg_t *handle, void *scratch)
+static void ffmpeg_video_fifo_take(ffmpeg_t *handle, void *scratch, bool wake_producer)
 {
    struct ff_video_attr attr;
    const void *src;
    size_t bytes;
+   bool borrowed;
 
    retro_spsc_read(&handle->attr_fifo, &attr, sizeof(attr));
    bytes = (size_t)VIDEO_SCALE_H(attr.vid.dims) * attr.vid.pitch;
 
-   if (bytes && retro_spsc_read_begin(&handle->video_fifo, &src) >= bytes)
-   {
+   borrowed = bytes && retro_spsc_read_begin(&handle->video_fifo, &src) >= bytes;
+   if (borrowed)
       attr.vid.data = src;
-      if (!ffmpeg_push_video_thread(handle, &attr.vid, attr.pts_skip))
-         handle->encode_failed = true;
-      retro_spsc_read_end(&handle->video_fifo, bytes);
-      return;
+   else
+   {
+      if (bytes)
+         retro_spsc_read(&handle->video_fifo, scratch, bytes);
+      attr.vid.data = scratch;
    }
 
-   if (bytes)
-      retro_spsc_read(&handle->video_fifo, scratch, bytes);
-   attr.vid.data = scratch;
-   if (!ffmpeg_push_video_thread(handle, &attr.vid, attr.pts_skip))
+   ffmpeg_prepare_video_frame(handle, &attr.vid);
+   /* Conversion has finished reading the ring. Encoding and muxing
+    * consume conv_frame and can overlap the producer's next write. */
+   if (borrowed)
+      retro_spsc_read_end(&handle->video_fifo, bytes);
+   if (wake_producer)
+      retro_eventcount_notify(&handle->space);
+   if (!ffmpeg_encode_prepared_frame(handle, attr.pts_skip))
       handle->encode_failed = true;
 }
 
@@ -2784,10 +2910,19 @@ static void ffmpeg_flush_buffers(ffmpeg_t *handle)
       (handle->audio.codec->frame_size *
        handle->params.channels * sizeof(int16_t)) : 0;
 
-   if (audio_buf_size)
+   /* The worker has joined. No new PCM can arrive during this drain. */
+   bool drain_audio = audio_buf_size != 0;
+   size_t silence_bytes = MIN(audio_buf_size, handle->audio_silence_pending);
+   if (silence_bytes > sizeof(ffmpeg_silence))
+   {
       audio_buf = av_malloc(audio_buf_size);
-   if ((audio_buf_size && !audio_buf)
-         || (!handle->video_fifo.mirror && !video_buf))
+      if (!audio_buf)
+      {
+         drain_audio = false;
+         handle->encode_failed = true;
+      }
+   }
+   if (!handle->video_fifo.mirror && !video_buf)
       handle->encode_failed = true;
    /* Try pushing data in an interleaving pattern to
     * ease the work of the muxer a bit. */
@@ -2796,24 +2931,14 @@ static void ffmpeg_flush_buffers(ffmpeg_t *handle)
    {
       did_work = false;
 
-      /* Gate audio-fifo drain on audio_buf non-NULL: audio_buf
-       * is an OOM-prone av_malloc above, and fifo_read does
-       * memcpy-into-destination which NULL-derefs on a NULL
-       * audio_buf.  On OOM we skip audio flush - the fifo
-       * retains its data and is freed unread by the caller's
-       * subsequent ffmpeg_free teardown. */
-      if (handle->config.audio_enable && audio_buf)
+      if (drain_audio && retro_spsc_read_avail(&handle->audio_fifo) >= audio_buf_size)
       {
-         if (retro_spsc_read_avail(&handle->audio_fifo) >= audio_buf_size)
-         {
-            struct record_audio_data aud = {0};
-
-            retro_spsc_read(&handle->audio_fifo, audio_buf, audio_buf_size);
-            aud.frames = handle->audio.codec->frame_size;
-            aud.data   = audio_buf;
-            ffmpeg_push_audio_thread(handle, &aud, true);
-
+         if (ffmpeg_audio_fifo_take(handle, &audio_buf, handle->audio.codec->frame_size, false))
             did_work = true;
+         else
+         {
+            handle->encode_failed = true;
+            drain_audio = false;
          }
       }
 
@@ -2823,7 +2948,7 @@ static void ffmpeg_flush_buffers(ffmpeg_t *handle)
             && retro_spsc_read_avail(&handle->attr_fifo)
                >= sizeof(struct ff_video_attr))
       {
-         ffmpeg_video_fifo_take(handle, video_buf);
+         ffmpeg_video_fifo_take(handle, video_buf, false);
          did_work = true;
       }
    }while (did_work);
@@ -2831,42 +2956,44 @@ static void ffmpeg_flush_buffers(ffmpeg_t *handle)
    /* The real audio left in the queue was queued ahead of any silence
     * still owed: it goes first, held in the encoder's frame until the
     * silence completes it. */
-   if (handle->config.audio_enable && audio_buf)
+   if (drain_audio)
    {
       size_t avail = retro_spsc_read_avail(&handle->audio_fifo);
-      if (avail)
+      if (avail && !ffmpeg_audio_fifo_take(handle, &audio_buf,
+               avail / (sizeof(int16_t) * handle->params.channels), false))
       {
-         struct record_audio_data aud = {0};
-         retro_spsc_read(&handle->audio_fifo, audio_buf, avail);
-         aud.frames = avail / (sizeof(int16_t) * handle->params.channels);
-         aud.data   = audio_buf;
-         ffmpeg_push_audio_thread(handle, &aud, true);
+         handle->encode_failed = true;
+         drain_audio = false;
       }
    }
 
    /* Pay back silence still owed, so audio runs as long as video. */
-   if (handle->config.audio_enable && audio_buf)
+   if (drain_audio && silence_bytes)
    {
-      memset(audio_buf, 0, audio_buf_size);
+      const void *silence = ffmpeg_silence;
+      if (silence_bytes > sizeof(ffmpeg_silence))
+      {
+         memset(audio_buf, 0, silence_bytes);
+         silence = audio_buf;
+      }
       while (handle->audio_silence_pending)
       {
          struct record_audio_data aud = {0};
          size_t bytes = MIN(handle->audio_silence_pending, audio_buf_size);
          aud.frames = bytes / (sizeof(int16_t) * handle->params.channels);
-         aud.data   = audio_buf;
+         aud.data   = silence;
          ffmpeg_push_audio_thread(handle, &aud, true);
          handle->audio_silence_pending -= bytes;
       }
    }
 
    /* Flush out last audio: a short final frame, then the encoder. */
-   if (handle->config.audio_enable && audio_buf)
+   if (drain_audio)
       ffmpeg_flush_audio(handle);
 
    /* Flush out last video. */
    encode_video(handle, NULL);
 
-   av_free(video_buf);
    av_free(audio_buf);
 }
 
@@ -2903,16 +3030,14 @@ static void ffmpeg_thread(void *data)
    void *video_buf       = ffmpeg_video_scratch(ff);
    size_t audio_buf_size = ff->config.audio_enable ?
       (ff->audio.codec->frame_size * ff->params.channels * sizeof(int16_t)) : 0;
-   void *audio_buf       = audio_buf_size ? av_malloc(audio_buf_size) : NULL;
+   void *audio_buf       = NULL;
+   size_t queued_audio   = 0;
 
-   if ((audio_buf_size && !audio_buf)
-         || (!ff->video_fifo.mirror && !video_buf))
+   if (!ff->video_fifo.mirror && !video_buf)
    {
       ff->encode_failed = true;
       retro_atomic_store_release_int(&ff->alive, 0);
       retro_eventcount_notify(&ff->space);
-      av_free(video_buf);
-      av_free(audio_buf);
       return;
    }
 
@@ -2930,9 +3055,13 @@ static void ffmpeg_thread(void *data)
       if (retro_spsc_read_avail(&ff->attr_fifo) >= sizeof(struct ff_video_attr))
          avail_video = true;
 
-      if (ff->config.audio_enable)
-         if (retro_spsc_read_avail(&ff->audio_fifo) >= audio_buf_size)
-            avail_audio = true;
+      if (audio_buf_size)
+      {
+         /* Only this worker drains the FIFO until it joins. */
+         if (queued_audio < audio_buf_size)
+            queued_audio = retro_spsc_read_avail(&ff->audio_fifo);
+         avail_audio = queued_audio >= audio_buf_size;
+      }
 
       if (!avail_video && !avail_audio)
       {
@@ -2940,8 +3069,8 @@ static void ffmpeg_thread(void *data)
          if (     !retro_atomic_load_acquire_int(&ff->alive)
                || retro_spsc_read_avail(&ff->attr_fifo)
                   >= sizeof(struct ff_video_attr)
-               || (  ff->config.audio_enable
-                  && retro_spsc_read_avail(&ff->audio_fifo) >= audio_buf_size))
+               || (audio_buf_size &&
+                  (queued_audio = retro_spsc_read_avail(&ff->audio_fifo)) >= audio_buf_size))
             retro_eventcount_cancel_wait(&ff->data);
          else
             retro_eventcount_commit_wait(&ff->data, key);
@@ -2949,26 +3078,21 @@ static void ffmpeg_thread(void *data)
       }
 
       if (avail_video && (ff->video_fifo.mirror || video_buf))
+         ffmpeg_video_fifo_take(ff, video_buf, true);
+
+      if (avail_audio)
       {
-         ffmpeg_video_fifo_take(ff, video_buf);
-         retro_eventcount_notify(&ff->space);
-      }
-
-      if (avail_audio && audio_buf)
-      {
-         struct record_audio_data aud = {0};
-
-         retro_spsc_read(&ff->audio_fifo, audio_buf, audio_buf_size);
-         retro_eventcount_notify(&ff->space);
-
-         aud.frames = ff->audio.codec->frame_size;
-         aud.data   = audio_buf;
-
-         ffmpeg_push_audio_thread(ff, &aud, true);
+         if (ffmpeg_audio_fifo_take(ff, &audio_buf, ff->audio.codec->frame_size, true))
+            queued_audio -= audio_buf_size;
+         else
+         {
+            ff->encode_failed = true;
+            retro_atomic_store_release_int(&ff->alive, 0);
+            retro_eventcount_notify(&ff->space);
+         }
       }
    }
 
-   av_free(video_buf);
    av_free(audio_buf);
 }
 
@@ -2978,5 +3102,5 @@ const record_driver_t record_ffmpeg = {
    ffmpeg_push_video,
    ffmpeg_push_audio,
    ffmpeg_finalize,
-   "ffmpeg",
+   "ffmpeg", ffmpeg_push_audio_convert,
 };

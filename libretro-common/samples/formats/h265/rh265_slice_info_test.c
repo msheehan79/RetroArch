@@ -167,6 +167,8 @@ static rh265_video *make_decoder(bool wpp)
    s->bit_depth_luma = s->bit_depth_chroma = 8;
    s->chroma_format_idc                    = 1;
    s->pic_size_ctbs                        = 4;
+   s->ctb_w = s->ctb_h                      = 2;
+   s->log2_ctb                             = 5;
    s->log2_max_poc_lsb                     = 4;
    s->temporal_mvp_enabled = s->sao_enabled = 1;
    s->num_st_rps                            = 1;
@@ -187,6 +189,66 @@ static rh265_video *make_decoder(bool wpp)
    return v;
 }
 
+
+static void make_dependent(unsigned address, bool wpp)
+{
+   memset(rbsp, 0, sizeof(rbsp)); bits = 0;
+   put_bit(0); put_ue(0); put_bit(1); put_bits(address, 2);
+   if (wpp) { put_ue(1); put_ue(0); put_bit(0); }
+   put_ue(0); put_bit(1);
+   while (bits & 7) put_bit(0);
+   nal[0] = 2; nal[1] = 1;
+   memcpy(nal + 2, rbsp, bits / 8);
+   nal_size = 2 + bits / 8;
+}
+
+static void check_dependent(void)
+{
+   rh265_video *v;
+   unsigned wpp;
+   chroma_bias = -1;
+   for (wpp = 0; wpp < 2; wpp++)
+   {
+      v = make_decoder(wpp != 0);
+      v->pps[0].dependent_slice_segments_enabled = 1;
+      make_dependent(1, wpp != 0);
+      assert(rh265_video_get_slice(v, nal, nal_size, &basic) == -1);
+      make_slice(1, false, wpp != 0, true);
+      assert(!rh265_video_get_slice(v, nal, nal_size, &basic));
+      make_dependent(1, wpp != 0);
+      assert(!rh265_video_get_slice(v, nal, nal_size, &basic));
+      assert(basic.dependent_segment && !basic.first_slice_in_pic
+            && basic.slice_segment_address == 1 && basic.slice_type == 1);
+      assert(v->sh_tmp.slice_qp == 27 && v->sh_tmp.luma_w[0][0] == 5
+            && v->sh_tmp.luma_o[0][0] == -3 && v->sh_tmp.rps.num_negative == 1);
+      assert(v->sh_tmp.num_entry_points == (int)wpp);
+      if (wpp) assert(v->sh_tmp.entry_point[0] == 1);
+      make_dependent(2, wpp != 0);
+      assert(!rh265_video_get_slice(v, nal, nal_size, &basic));
+      assert(basic.dependent_segment && basic.slice_segment_address == 2);
+      nal[1] = 2;
+      assert(rh265_video_get_slice(v, nal, nal_size, &basic) == -1);
+      nal[1] = 1;
+      assert(rh265_video_get_slice(v, nal, nal_size, &basic) == -1);
+      make_slice(1, false, wpp != 0, true);
+      assert(!rh265_video_get_slice(v, nal, nal_size, &basic));
+      make_dependent(0, wpp != 0);
+      assert(rh265_video_get_slice(v, nal, nal_size, &basic) == -1);
+      make_slice(1, false, wpp != 0, true);
+      assert(!rh265_video_get_slice(v, nal, nal_size, &basic));
+      v->pps_ver[0]++;
+      make_dependent(1, wpp != 0);
+      assert(rh265_video_get_slice(v, nal, nal_size, &basic) == -1);
+      make_slice(1, false, wpp != 0, true);
+      assert(!rh265_video_get_slice(v, nal, nal_size, &basic));
+      make_dependent(1, wpp != 0);
+      assert(rh265_video_get_slice(v, nal, 2, &basic) == -1);
+      assert(!v->sh_previous_valid);
+      assert(rh265_video_get_slice(v, nal, nal_size, &basic) == -1);
+      rh265_video_close(v);
+   }
+}
+
 static void check_weights(rh265_video *v, unsigned type, bool clipping)
 {
    const rh265_shdr *s = &v->sh_tmp;
@@ -205,6 +267,87 @@ static void check_weights(rh265_video *v, unsigned type, bool clipping)
    }
 }
 
+#ifndef RH265_SLICE_WEIGHT_ONLY
+static void check_tile_layout(void)
+{
+   static const int expected[20] =
+         {0, 1, 4, 5, 6, 2, 3, 7, 8, 9, 10, 11, 14, 15, 16, 12, 13, 17, 18, 19};
+   rh265_video *v = make_decoder(true);
+   rh265_dec *d = (rh265_dec*)calloc(1, sizeof(*d));
+   rh265_sps *s = &v->sps[0];
+   rh265_pps *p = &v->pps[0];
+   int i;
+   assert(d);
+   d->sps = s;
+   d->pps = p;
+   p->tiles_enabled = p->tile_uniform = 1;
+   p->tile_cols = p->tile_rows = 2;
+   s->ctb_w = 5;
+   s->ctb_h = 4;
+   assert(!rh265_tile_layout(p, s, d->tile_col_bd, d->tile_row_bd));
+   for (i = 0; i < 20; i++)
+      assert(rh265_ctb_ts(d, i % 5, i / 5) == expected[i]);
+   d->tile_left = 2;
+   d->tile_right = 5;
+   d->tile_top = 0;
+   d->tile_bottom = 2;
+   assert(!rh265_ctb_avail(d, 1, 0));
+   assert(!rh265_ctb_avail(d, 2, 2));
+   assert(rh265_ctb_avail(d, 2, 0));
+   p->tile_uniform = 0;
+   p->tile_width[0] = 5;
+   p->tile_height[0] = 1;
+   assert(rh265_tile_layout(p, s, NULL, NULL) < 0);
+   p->tile_width[0] = 1;
+   p->tile_height[0] = 4;
+   assert(rh265_tile_layout(p, s, NULL, NULL) < 0);
+   p->tile_height[0] = 1;
+   assert(!rh265_tile_layout(p, s, NULL, NULL));
+   p->tile_cols = 6;
+   assert(rh265_tile_layout(p, s, NULL, NULL) < 0);
+   free(d);
+   rh265_video_close(v);
+}
+#endif
+
+static void check_sao_scale_depth(void)
+{
+   static rh265_slice_decode_t decoded;
+   rh265_video *v = make_decoder(false);
+   make_slice(2, false, false, false);
+   v->pps[0].sao_offset_scale[0] = 2;
+   assert(rh265_video_get_slice_decode(v, nal, nal_size, &decoded, NULL, 0) == -1);
+   v->sps[0].bit_depth_luma = v->sps[0].bit_depth_chroma = 12;
+   assert(!rh265_video_get_slice_decode(v, nal, nal_size, &decoded, NULL, 0));
+   v->pps[0].sao_offset_scale[1] = 3;
+   assert(rh265_video_get_slice_decode(v, nal, nal_size, &decoded, NULL, 0) == -1);
+   rh265_video_close(v);
+}
+
+static void check_crop_units(void)
+{
+   static const int horizontal[4] = {1, 2, 2, 1};
+   static const int vertical[4] = {1, 2, 1, 1};
+   static rh265_video_params_t params;
+   rh265_video *v = make_decoder(false);
+   rh265_sps *s = &v->sps[0];
+   int format;
+   s->crop_left = 1;
+   s->crop_right = 2;
+   s->crop_top = 3;
+   s->crop_bottom = 4;
+   for (format = 0; format <= 3; format++)
+   {
+      s->chroma_format_idc = format;
+      assert(!rh265_video_get_params(v, 0, &params));
+      assert(params.crop_left == horizontal[format]);
+      assert(params.crop_right == 2 * horizontal[format]);
+      assert(params.crop_top == 3 * vertical[format]);
+      assert(params.crop_bottom == 4 * vertical[format]);
+   }
+   rh265_video_close(v);
+}
+
 int main(int argc, char **argv)
 {
    rh265_video *v;
@@ -219,6 +362,7 @@ int main(int argc, char **argv)
    (void)wpp;
    (void)depth;
 #else
+   check_tile_layout();
    (void)argc;
    (void)argv;
    for (depth = 8; depth <= 10; depth += 2)
@@ -333,6 +477,9 @@ int main(int argc, char **argv)
    assert(!memcmp(&decoded, &empty, sizeof(decoded)));
    rh265_video_close(v);
 #endif
+   check_crop_units();
+   check_sao_scale_depth();
+   check_dependent();
    puts("PASS: HEVC weighted lists, clipped chroma offsets and borrowed "
         "long-slice metadata without pixels or DPB advancement");
    return 0;

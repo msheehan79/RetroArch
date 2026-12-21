@@ -76,10 +76,26 @@
  * --wrap=malloc,--wrap=calloc where the linker has it */
 #ifdef RJPEG_TEST_COUNT_ALLOCS
 static unsigned long allocs;
+static size_t largest_calloc;
 void *__real_malloc(size_t n);
 void *__real_calloc(size_t n, size_t m);
-void *__wrap_malloc(size_t n) { allocs++; return __real_malloc(n); }
-void *__wrap_calloc(size_t n, size_t m) { allocs++; return __real_calloc(n, m); }
+static bool fail_row_alloc;
+void *__wrap_malloc(size_t n)
+{
+   allocs++;
+   if (fail_row_alloc)
+   {
+      fail_row_alloc = false;
+      return NULL;
+   }
+   return __real_malloc(n);
+}
+void *__wrap_calloc(size_t n, size_t m)
+{
+   allocs++;
+   if (n * m > largest_calloc) largest_calloc = n * m;
+   return __real_calloc(n, m);
+}
 #endif
 
 static const unsigned char rjpeg_valid[] = {
@@ -560,6 +576,15 @@ static void test_frontier_sweep(void)
          if (!(pok && got == ref && pw == w && ph == h))
             bad++;
       }
+      if (fx[i].jpg == rows_prog)
+      {
+         unsigned pw = 0, ph = 0;
+         int pok = 0;
+         uint64_t got = decode_prefix(rows_prog, sizeof(rows_prog), 1, &pw, &ph, &pok);
+         check(rjpeg_header_ready(rows_prog, sizeof(rows_prog) - 1)
+               && pok && pw == w && ph == h && got == ref,
+               "progressive scans resume one byte at a time");
+      }
       sprintf(msg, "%s: every frontier reproduces the whole-buffer output",
             fx[i].name);
       check(ok && !bad, msg);
@@ -805,6 +830,13 @@ static uint8_t *rows_row(void *user, unsigned y)
       c->bad = 1;
       return NULL;
    }
+#ifdef RJPEG_TEST_COUNT_ALLOCS
+   if (c->mode == 3 && y == 1)
+   {
+      fail_row_alloc = true;
+      return NULL;
+   }
+#endif
    if (c->mode == 1 || (c->mode == 2 && (y & 1)))
       return NULL;
    return c->dst[y];
@@ -901,6 +933,28 @@ static void test_rows_match_image(void)
             check(ok && !c.bad && c.next == h && rw == w && rh == h
                   && !memcmp(c.img, want, (size_t)4 * w * h), msg);
 
+#ifdef RJPEG_TEST_COUNT_ALLOCS
+            if (!pass && !f && !rgba && !mode)
+            {
+               /* A caller-only decode left no fallback allocation. Fail
+                * the first missing row, then retry with mixed ownership. */
+               c.mode = 3;
+               c.next = 0;
+               ok = rjpeg_decode_rows(r, files[f].jpg, files[f].len,
+                     false, &rows, &rw, &rh);
+               check(!ok && !fail_row_alloc && c.next == 1 && !c.bad,
+                     "no completion callback for failed scratch allocation");
+               fail_row_alloc = false;
+               c.mode = 2;
+               c.next = 0;
+               n_before = allocs;
+               ok = rjpeg_decode_rows(r, files[f].jpg, files[f].len,
+                     false, &rows, &rw, &rh);
+               check(ok && !c.bad && c.next == h && allocs == n_before + 1
+                     && !memcmp(c.img, want, (size_t)4 * w * h),
+                     "retry allocates just one reusable fallback row");
+            }
+#endif
             /* Refused: nothing written, the decoder still good */
             if (pass == 0 && mode == 0)
             {
@@ -953,7 +1007,7 @@ static void test_rows_match_image(void)
  * prefix that grows, gives every row in order and no image; refused by
  * size(), it makes the image as it would have, and gives no row */
 static int set_rows_decode(const unsigned char *jpg, size_t len, bool rgba,
-      size_t chunk, const struct rjpeg_rows *rows, uint8_t **image,
+      size_t chunk, unsigned cap, const struct rjpeg_rows *rows, uint8_t **image,
       unsigned *w, unsigned *h)
 {
    rjpeg_t *r     = rjpeg_alloc();
@@ -977,6 +1031,7 @@ static int set_rows_decode(const unsigned char *jpg, size_t len, bool rgba,
          rjpeg_set_avail(r, avail);
       }
    }
+   rjpeg_set_thumbnail_cap(r, cap);
    rjpeg_set_rows(r, rows);
    if (rjpeg_start(r))
    {
@@ -996,6 +1051,41 @@ static int set_rows_decode(const unsigned char *jpg, size_t len, bool rgba,
    *image = (uint8_t*)data;
    rjpeg_free(r);
    return ret;
+}
+
+static void test_thumbnail(void)
+{
+   unsigned w = 0, h = 0, d;
+   int ok;
+   decode_whole(rows_prog, sizeof(rows_prog), 0, &w, &h, &ok);
+   check(ok, "progressive thumbnail reference");
+   for (d = 2; d <= 8; d *= 2)
+   {
+      unsigned cap = (w > h ? w : h) / d;
+      unsigned aw = 0, ah = 0, bw = 0, bh = 0;
+      uint8_t *a = NULL, *b = NULL;
+      int whole, prefix;
+#ifdef RJPEG_TEST_COUNT_ALLOCS
+      largest_calloc = 0;
+#endif
+      whole = set_rows_decode(rows_prog, sizeof(rows_prog), true,
+            0, cap, NULL, &a, &aw, &ah);
+#ifdef RJPEG_TEST_COUNT_ALLOCS
+      /* 37x29, 4:2:0: 20 visible luma blocks and six per chroma
+       * plane. At half scale each uses 16 values and 3 mask words.
+       * Include the aligned sample planes and line buffers. */
+      if (d == 2)
+         check(largest_calloc <= 2016, "compact half-scale progressive arena");
+#endif
+      prefix = set_rows_decode(rows_prog, sizeof(rows_prog), true,
+            1, cap, NULL, &b, &bw, &bh);
+      check(whole == IMAGE_PROCESS_END && prefix == IMAGE_PROCESS_END
+            && a && b && aw == (w+d-1)/d && ah == (h+d-1)/d
+            && aw == bw && ah == bh && !memcmp(a, b, (size_t)aw*ah*4),
+            "compact refinement agrees across one-byte refills");
+      free(a);
+      free(b);
+   }
 }
 
 static void test_set_rows(void)
@@ -1051,8 +1141,21 @@ static void test_set_rows(void)
                rows.done = rows_done;
                rows.user = &c;
 
+#ifdef RJPEG_TEST_COUNT_ALLOCS
+               if (!refuse && h > 1)
+               {
+                  c.mode = 3;
+                  ret = set_rows_decode(files[f].jpg, files[f].len, rgba != 0,
+                        chunks[k], 0, &rows, &got, &rw, &rh);
+                  check(ret == IMAGE_PROCESS_ERROR && !got && !fail_row_alloc
+                        && !c.bad && c.next == 1, "failed row is not replayed");
+                  fail_row_alloc = false;
+                  c.next = 0;
+                  c.mode = 2;
+               }
+#endif
                ret = set_rows_decode(files[f].jpg, files[f].len, rgba != 0,
-                     chunks[k], &rows, &got, &rw, &rh);
+                     chunks[k], 0, &rows, &got, &rw, &rh);
                sprintf(msg, "%s, %s, %s, set_rows%s", files[f].name,
                      rgba ? "RGBA" : "BGRA",
                      chunks[k] ? "prefix" : "whole",
@@ -1090,6 +1193,7 @@ int main(void)
    test_undefined_tables();
    test_unscanned_coefficients();
    test_rows_match_image();
+   test_thumbnail();
    test_set_rows();
 
    if (failures)

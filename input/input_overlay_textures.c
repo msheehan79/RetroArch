@@ -64,11 +64,6 @@ static void input_overlay_share_pixels(input_overlay_t *ol, size_t u)
       for (j = 0; j < o->load_images_size; j++)
          if (o->load_images[j].compressed == tc)
             o->load_images[j].pixels = pixels;
-      if (o->image.compressed == tc)
-         o->image.pixels = pixels;
-      for (j = 0; j < o->size; j++)
-         if (o->descs[j].image.compressed == tc)
-            o->descs[j].image.pixels = pixels;
    }
 }
 
@@ -105,11 +100,6 @@ static void input_overlay_forget_pixels(input_overlay_t *ol,
       for (j = 0; j < o->load_images_size; j++)
          if (o->load_images[j].pixels == pixels)
             o->load_images[j].pixels = NULL;
-      if (o->image.pixels == pixels)
-         o->image.pixels = NULL;
-      for (j = 0; j < o->size; j++)
-         if (o->descs[j].image.pixels == pixels)
-            o->descs[j].image.pixels = NULL;
    }
 }
 
@@ -123,12 +113,59 @@ static void input_overlay_forget_compressed(input_overlay_t *ol,
       for (j = 0; j < o->load_images_size; j++)
          if (o->load_images[j].compressed == tc)
             o->load_images[j].compressed = NULL;
-      if (o->image.compressed == tc)
-         o->image.compressed = NULL;
-      for (j = 0; j < o->size; j++)
-         if (o->descs[j].image.compressed == tc)
-            o->descs[j].image.compressed = NULL;
    }
+}
+
+/* Pixels a surface adopted and is done with, while a page is queued
+ * for the driver that may name them (a load() reads them when the
+ * page is handed on): kept here until none is, then freed. */
+static void  **overlay_retired;
+static size_t  overlay_retired_count;
+static size_t  overlay_retired_cap;
+
+static bool input_overlay_page_queued(void)
+{
+#ifdef HAVE_THREADS
+   return     video_driver_thread_wrapper_active()
+           && video_thread_overlay_answer() < 0;
+#else
+   return false;
+#endif
+}
+
+static void input_overlay_pixels_free(void *pixels)
+{
+   if (input_overlay_page_queued())
+   {
+      if (overlay_retired_count == overlay_retired_cap)
+      {
+         size_t cap = overlay_retired_cap ? overlay_retired_cap * 2 : 8;
+         void **list = (void**)realloc(overlay_retired,
+               cap * sizeof(*list));
+         if (list)
+         {
+            overlay_retired     = list;
+            overlay_retired_cap = cap;
+         }
+      }
+      if (overlay_retired_count < overlay_retired_cap)
+      {
+         overlay_retired[overlay_retired_count++] = pixels;
+         return;
+      }
+   }
+   free(pixels);
+}
+
+bool input_overlay_retired_free(void)
+{
+   size_t i;
+   if (input_overlay_page_queued())
+      return false;
+   for (i = 0; i < overlay_retired_count; i++)
+      free(overlay_retired[i]);
+   overlay_retired_count = 0;
+   return true;
 }
 
 static void input_overlay_compressed_free(void *payload)
@@ -156,6 +193,9 @@ void input_overlay_release_textures(input_overlay_t *ol)
    size_t i;
    if (!ol)
       return;
+   /* A page still queued is of textures that go here: nothing is
+    * left to hear about, and the pixels stay for the next upload. */
+   ol->flags &= ~INPUT_OVERLAY_PAGE_QUEUED;
    /* a playback finds its surface in the array freed below */
    input_overlay_anim_stop(ol);
    if (ol->surfaces)
@@ -176,7 +216,10 @@ void input_overlay_release_textures(input_overlay_t *ol)
       {
          bool atlas       = ol->anim_2frame
             && ol->anim_2frame[i] == INPUT_OVERLAY_2FRAME_ATLAS;
-         uint32_t *pixels = atlas ? ol->anim_2frame_pix[i]
+         /* a pair's press uploads borrow its frames, not the image */
+         bool pair        = ol->anim_2frame && ol->anim_2frame[i]
+            && ol->anim_2frame_pix[i];
+         uint32_t *pixels = pair ? ol->anim_2frame_pix[i]
             : ol->images[i] ? ol->images[i]->pixels : NULL;
          /* what a compressed upload still out reads */
          struct texture_compressed *tc = ol->surfaces[i]
@@ -189,10 +232,11 @@ void input_overlay_release_textures(input_overlay_t *ol)
                      input_overlay_compressed_free))
                input_overlay_forget_compressed(ol, tc);
          }
-         else if (gfx_surface_free_adopt((gfx_surface_t*)ol->surfaces[i],
-                  pixels))
+         else if (gfx_surface_free_adopt_payload(
+                  (gfx_surface_t*)ol->surfaces[i], pixels,
+                  input_overlay_pixels_free))
          {
-            if (atlas)
+            if (pair)
                ol->anim_2frame_pix[i] = NULL;
             else
             {
@@ -216,29 +260,20 @@ void input_overlay_release_textures(input_overlay_t *ol)
    ol->page_textures = NULL;
 }
 
-/* A frame dropped on the video thread. A two-frame image is marked as
- * showing neither, so the next poll submits the one its press state
- * wants; a looping one sends the frame still in its slot again. */
+/* A frame dropped on the video thread: a looping animation sends the
+ * frame still in its slot again. A two-frame image's surface has no
+ * slots, and such a surface is never left on a dropped frame. */
 static void input_overlay_surface_release(void *user, gfx_surface_t *s,
       unsigned slot)
 {
    input_overlay_t *ol = (input_overlay_t*)user;
    size_t i;
    (void)slot;
-   if (!s->dropped || !ol || !ol->surfaces)
+   if (!s->dropped || !ol || !ol->surfaces || !ol->anim_resend)
       return;
    for (i = 0; i < ol->num_images; i++)
-   {
-      if (ol->surfaces[i] != (void*)s)
-         continue;
-      if (ol->anim_2frame && ol->anim_2frame[i])
-      {
-         if (ol->anim_2frame_cur)
-            ol->anim_2frame_cur[i] = 0xff;
-      }
-      else if (ol->anim_resend)
+      if (ol->surfaces[i] == (void*)s)
          ol->anim_resend[i] = 1;
-   }
 }
 
 bool input_overlay_anim_submit(input_overlay_t *ol, size_t i)
@@ -278,13 +313,14 @@ static bool input_overlay_submit_textures(input_overlay_t *ol)
       gfx_surface_src_t src;
       gfx_surface_t *s;
       bool animated    = ol->anim_stream && ol->anim_stream[i];
+      /* a two-frame image's composed pair: the stream is gone */
+      bool pair        = ol->anim_2frame && ol->anim_2frame[i]
+         && ol->anim_2frame_pix[i];
       /* A two-frame image as one texture with both frames stacked, a
        * press then moving its rectangle: where the driver can move it,
        * and the stack is no taller than a console's textures go. */
       unsigned rows    = INPUT_OVERLAY_2FRAME_ROWS(ol->images[i]->height);
-      bool atlas       = animated
-         && ol->anim_2frame && ol->anim_2frame[i]
-         && ol->anim_2frame_pix[i]
+      bool atlas       = pair
          && ol->iface && ol->iface->tex_geom
          && rows <= 1024
          && VIDEO_SCALE_FITS(ol->images[i]->width, rows);
@@ -298,6 +334,36 @@ static bool input_overlay_submit_textures(input_overlay_t *ol)
          if (!s)
             return false;
          ol->anim_2frame[i]     = INPUT_OVERLAY_2FRAME_ATLAS;
+         ol->anim_2frame_cur[i] = 0;
+         src.pixels       = ol->anim_2frame_pix[i];
+         src.payload      = NULL;
+         src.payload_free = NULL;
+         src.pixfmt       = IMAGE_PIXFMT_8888;
+         src.rgba         = ol->images[i]->supports_rgba;
+         if (gfx_surface_submit_external(s, &src, NULL, NULL)
+               == GFX_SURFACE_SUBMIT_FAILED)
+            return false;
+         continue;
+      }
+      /* Otherwise a texture of one frame, uploaded from the pair where
+       * it lies at load and at every press: the pair outlives each
+       * upload, so nothing is copied into a slot. */
+      if (pair)
+      {
+         s = VIDEO_SCALE_FITS(ol->images[i]->width, ol->images[i]->height)
+            ? gfx_surface_new_static(VIDEO_SCALE_PACK(ol->images[i]->width,
+                  ol->images[i]->height), TEXTURE_FILTER_LINEAR)
+            : NULL;
+         GFX_INSTR_INC(GFX_INSTR_OVERLAY_UPLOAD);
+         GFX_INSTR_ADD(GFX_INSTR_OVERLAY_PIXEL_KIB,
+               (int)(((size_t)ol->images[i]->width * ol->images[i]->height
+                     * sizeof(uint32_t)) >> 10));
+         ol->surfaces[i]        = s;
+         if (!s)
+            return false;
+         /* The new texture shows the first (unpressed) frame, so one
+          * held down across a reupload gets its pressed frame back on
+          * the next poll. */
          ol->anim_2frame_cur[i] = 0;
          src.pixels       = ol->anim_2frame_pix[i];
          src.payload      = NULL;
@@ -375,11 +441,6 @@ static bool input_overlay_submit_textures(input_overlay_t *ol)
          }
          if (ol->anim_resend)
             ol->anim_resend[i] = 0;
-         /* The new texture shows the first (unpressed) frame, so a
-          * two-frame APNG held down across a reupload gets its
-          * pressed frame back on the next poll. */
-         if (ol->anim_2frame_cur)
-            ol->anim_2frame_cur[i] = 0;
          continue;
       }
       src.pixels       = ol->images[i]->pixels;
@@ -571,14 +632,9 @@ bool input_overlay_has_source(const input_overlay_t *ol)
  * driver that declines the textures is shown the pages through
  * load(), which reads them.
  *
- * The sizes stay (image_texture_free() clears them): they are how
- * anyone asks whether a page or a desc has an image
- * (OVERLAY_HAS_IMAGE), because images[i] is not a private struct but
- * the first overlay::image or overlay_desc::image that named the file,
- * and clearing its pixels here clears them there. Every other copy of
- * the pointer - the pages' load_images, and the image structs of the
- * descs and pages that share the file - is cleared with it, so nothing
- * is left that points at freed memory. */
+ * Preserve dimensions for geometry and page image checks. Each unique
+ * image lives in a page's load_images array. Clear all
+ * aliases on other pages after freeing the unique allocation. */
 static void input_overlay_drop_pixels(input_overlay_t *ol)
 {
    size_t i, j;
@@ -611,13 +667,6 @@ static void input_overlay_drop_pixels(input_overlay_t *ol)
          o->load_images[j].pixels     = NULL;
          o->load_images[j].compressed = NULL;
       }
-      o->image.pixels     = NULL;
-      o->image.compressed = NULL;
-      for (j = 0; j < o->size; j++)
-      {
-         o->descs[j].image.pixels     = NULL;
-         o->descs[j].image.compressed = NULL;
-      }
    }
 }
 
@@ -646,6 +695,33 @@ void input_overlay_atlas_frames(input_overlay_t *ol, size_t image)
    }
 }
 
+/* The driver was handed the active page's textures. Directly, it has
+ * them: the pixels go. Under threaded video the page is queued, and
+ * the pixels stay until input_overlay_promote_textures() hears it was
+ * taken - a refusal then still has them for load(). False when the
+ * driver refused it already. */
+static bool input_overlay_textures_given(input_overlay_t *ol)
+{
+#ifdef HAVE_THREADS
+   if (video_driver_thread_wrapper_active())
+   {
+      int answer = video_thread_overlay_answer();
+      if (!answer)
+         return false;
+      if (answer < 0)
+      {
+         ol->flags |= INPUT_OVERLAY_PAGE_QUEUED;
+         input_overlay_atlas_frames(ol, (size_t)-1);
+         return true;
+      }
+   }
+#endif
+   ol->flags &= ~INPUT_OVERLAY_PAGE_QUEUED;
+   input_overlay_drop_pixels(ol);
+   input_overlay_atlas_frames(ol, (size_t)-1);
+   return true;
+}
+
 enum input_overlay_page input_overlay_load_page(input_overlay_t *ol)
 {
    /* Whatever the driver ends up with, it is not what it held. */
@@ -654,12 +730,11 @@ enum input_overlay_page input_overlay_load_page(input_overlay_t *ol)
          && !(ol->flags & INPUT_OVERLAY_TEXTURES_DECLINED)
          && input_overlay_upload_textures(ol))
    {
-      if (ol->iface->load_textures(ol->iface_data,
-               ol->active->textures, ol->active->load_images_size))
+      if (     ol->iface->load_textures(ol->iface_data,
+                  ol->active->textures, ol->active->load_images_size)
+            && input_overlay_textures_given(ol))
       {
          GFX_INSTR_INC(GFX_INSTR_OVERLAY_PAGE);
-         input_overlay_drop_pixels(ol);
-         input_overlay_atlas_frames(ol, (size_t)-1);
          return INPUT_OVERLAY_PAGE_TEXTURES;
       }
       /* The wrapper's table answers for any driver; the one beneath
@@ -684,6 +759,26 @@ enum input_overlay_page input_overlay_load_page(input_overlay_t *ol)
 
 bool input_overlay_promote_textures(input_overlay_t *ol)
 {
+   /* A queued page, answered: taken, its pixels go; refused, it goes
+    * through load(), and the caller sets that page's state again. */
+   if (ol && (ol->flags & INPUT_OVERLAY_PAGE_QUEUED))
+   {
+#ifdef HAVE_THREADS
+      int answer = video_thread_overlay_answer();
+      if (answer < 0)
+         return false;
+      ol->flags &= ~INPUT_OVERLAY_PAGE_QUEUED;
+      if (answer)
+      {
+         input_overlay_drop_pixels(ol);
+         return false;
+      }
+      input_overlay_decline_textures(ol);
+      return input_overlay_load_page(ol) != INPUT_OVERLAY_PAGE_NONE;
+#else
+      ol->flags &= ~INPUT_OVERLAY_PAGE_QUEUED;
+#endif
+   }
    /* Nearly every poll: nothing is pending. */
    if (     !ol
          || !ol->surfaces
@@ -695,13 +790,10 @@ bool input_overlay_promote_textures(input_overlay_t *ol)
    if (!input_overlay_upload_textures(ol))
       return false;
    input_overlay_alpha_forget(ol);
-   if (ol->iface->load_textures(ol->iface_data,
-            ol->active->textures, ol->active->load_images_size))
-   {
-      input_overlay_drop_pixels(ol);
-      input_overlay_atlas_frames(ol, (size_t)-1);
+   if (     ol->iface->load_textures(ol->iface_data,
+               ol->active->textures, ol->active->load_images_size)
+         && input_overlay_textures_given(ol))
       return true;
-   }
    input_overlay_decline_textures(ol);
    return false;
 }

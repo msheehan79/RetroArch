@@ -168,6 +168,7 @@ bool android_get_vfs_authorized_locations(
 #include "gfx/gfx_display.h"
 #include "gfx/gfx_thumbnail.h"
 #include "gfx/video_filter.h"
+#include "gfx/video_screen_images.h"
 
 #include "input/input_osk.h"
 
@@ -478,7 +479,6 @@ static unsigned runloop_mmap_generation;
 struct runloop_deferred_msg
 {
    mpsc_stack_node_t link; /* first: the stack's, from push to drain */
-   char *msg;
    char *title;
    size_t len;
    unsigned prio;
@@ -494,7 +494,50 @@ struct runloop_deferred_msg
    bool core_status;
 };
 
+static void runloop_core_status_copy(runloop_core_status_msg_t *status,
+      const char *text)
+{
+   size_t len = strlcpy(status->str, text, sizeof(status->str));
+   status->len = (uint8_t)(len < sizeof(status->str)
+         ? len : sizeof(status->str) - 1);
+}
+
 #ifdef HAVE_THREADS
+/* Worker buffers may be gone by the next frame. Keep both strings
+ * with the node so draining or discarding it takes one free. */
+static void runloop_defer_msg(runloop_state_t *runloop_st,
+      const char *msg, size_t len, unsigned prio, unsigned duration,
+      bool flush, const char *title, enum message_queue_icon icon,
+      enum message_queue_category category, bool core_status)
+{
+   struct runloop_deferred_msg *node;
+   size_t msg_size   = strlen(msg) + 1;
+   size_t title_size = title ? strlen(title) + 1 : 0;
+
+   if (msg_size > SIZE_MAX - sizeof(*node) ||
+       title_size > SIZE_MAX - sizeof(*node) - msg_size)
+      return;
+
+   node = (struct runloop_deferred_msg*)
+         malloc(sizeof(*node) + msg_size + title_size);
+   if (!node)
+      return;
+
+   memcpy(node + 1, msg, msg_size);
+   node->title = title ? (char*)(node + 1) + msg_size : NULL;
+   if (title)
+      memcpy(node->title, title, title_size);
+
+   node->core_status = core_status;
+   node->len         = len;
+   node->prio        = prio;
+   node->duration    = duration;
+   node->icon        = icon;
+   node->category    = category;
+   node->flush       = flush;
+   mpsc_stack_push(&runloop_st->msg_queue_deferred, &node->link);
+}
+
 /* True when the caller is not the thread the message queue belongs
  * to; such a caller hands its message to the deferral stack and the
  * main thread replays it at the top of the next iterate. */
@@ -2476,6 +2519,13 @@ bool runloop_set_system_av_info(const struct retro_system_av_info *info)
 #endif
             && video_st->pix_fmt == video_st->max_geometry_format)
          max_size_fits = true;
+      /* A Vulkan core draws into images of its own; the driver sizes
+       * nothing after its maximum. */
+      else if (max_size_changed
+            && info->geometry.max_width && info->geometry.max_height
+            && retro_atomic_load_acquire_int(&video_st->hw_context_type)
+               == RETRO_HW_CONTEXT_VULKAN)
+         max_size_fits = true;
 
       /* Refresh rate switch for regular displays */
       if (fps_changed && video_display_server_has_resolution_list())
@@ -3067,22 +3117,10 @@ bool runloop_environment_inst(unsigned slot, unsigned cmd, void *data)
 #ifdef HAVE_THREADS
                   if (runloop_msg_queue_off_main(runloop_st))
                   {
-                     struct runloop_deferred_msg *node =
-                           (struct runloop_deferred_msg *)
-                           malloc(sizeof(*node));
-                     if (!node)
-                        break;
-                     node->core_status = true;
-                     node->msg      = msg->msg ? strdup(msg->msg) : NULL;
-                     node->title    = NULL;
-                     node->len      = 0;
-                     node->prio     = msg->priority;
-                     node->duration = msg->duration;
-                     node->icon     = MESSAGE_QUEUE_ICON_DEFAULT;
-                     node->category = MESSAGE_QUEUE_CATEGORY_INFO;
-                     node->flush    = false;
-                     mpsc_stack_push(&runloop_st->msg_queue_deferred,
-                           &node->link);
+                     runloop_defer_msg(runloop_st, msg->msg ? msg->msg : "",
+                           0, msg->priority, msg->duration, false, NULL,
+                           MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO,
+                           true);
                      break;
                   }
 #endif
@@ -3090,13 +3128,12 @@ bool runloop_environment_inst(unsigned slot, unsigned cmd, void *data)
                   /* If a message is already set, only overwrite
                    * it if the new message has the same or higher
                    * priority */
-                  if (   !runloop_st->core_status_msg.set
+                  if (   !runloop_st->core_status_msg.len
                       || (runloop_st->core_status_msg.priority <= msg->priority))
                   {
                      if (msg->msg && *msg->msg)
                      {
-                        strlcpy(runloop_st->core_status_msg.str, msg->msg,
-                              sizeof(runloop_st->core_status_msg.str));
+                        runloop_core_status_copy(&runloop_st->core_status_msg, msg->msg);
 
                         /* Stored so the guard above bites: a status
                          * holds its priority for its lifetime, and
@@ -3106,7 +3143,6 @@ bool runloop_environment_inst(unsigned slot, unsigned cmd, void *data)
                          * again. */
                         runloop_st->core_status_msg.priority = msg->priority;
                         runloop_st->core_status_msg.duration = (float)msg->duration;
-                        runloop_st->core_status_msg.set      = true;
                      }
                      else
                      {
@@ -3115,7 +3151,7 @@ bool runloop_environment_inst(unsigned slot, unsigned cmd, void *data)
                         runloop_st->core_status_msg.str[0] = '\0';
                         runloop_st->core_status_msg.priority = 0;
                         runloop_st->core_status_msg.duration = 0.0f;
-                        runloop_st->core_status_msg.set      = false;
+                        runloop_st->core_status_msg.len      = 0;
                      }
                   }
                   break;
@@ -5148,7 +5184,20 @@ bool runloop_environment_inst(unsigned slot, unsigned cmd, void *data)
          if (!data)
             return false;
          *(unsigned*)data = video_driver_views_status();
+         /* A session takes each console's views alone */
+         if (core_session_pending() >= 2)
+            *(unsigned*)data &= RETRO_VIDEO_VIEWS_STATUS_PRESENTS
+                  | RETRO_VIDEO_VIEWS_STATUS_STEREO
+                  | RETRO_VIDEO_VIEWS_STATUS_HMD;
          break;
+
+      case RETRO_ENVIRONMENT_GET_VIDEO_SCREEN_BUFFER:
+         /* A session's consoles would share one store */
+         if (!data || core_session_pending() >= 2)
+            return false;
+         return video_screen_images_lend(
+               (struct retro_video_screen_buffer*)data,
+               video_driver_views_status());
 
       case RETRO_ENVIRONMENT_GET_JIT_CAPABLE:
          {
@@ -6430,7 +6479,14 @@ void runloop_event_deinit_core(void)
    }
 
    video_driver_cached_frame_retire();
+#ifdef HAVE_CONFIGFILE
+   config_save_video_screen_prefs(video_st->screen_prefs.library_name,
+         &video_st->screen_prefs, &video_st->screen_shaders);
+#endif
+   memset(&video_st->screen_prefs, 0, sizeof(video_st->screen_prefs));
+   /* After the prefs: the rows it publishes have the global values */
    video_driver_clear_views();
+   video_screen_shaders_unload(&video_st->screen_shaders);
    /* The next content gets its own headset notice. */
    video_st->headset_notice_hz = 0;
 
@@ -7609,6 +7665,7 @@ bool runloop_event_init_core(
                      title_size - _len)) >= title_size)
             _len = title_size - 1;
       }
+      video_st->title_buf_len = (uint8_t)_len;
    }
 
    if (!sys_info->info.valid_extensions)
@@ -7634,6 +7691,24 @@ bool runloop_event_init_core(
    if (auto_overrides_enable)
       config_load_override(&runloop_st->system);
 #endif
+
+   /* The core's own screen choices, over its overrides */
+   memset(&video_st->screen_prefs, 0, sizeof(video_st->screen_prefs));
+   video_st->screen_prefs.core_loaded = (type != CORE_TYPE_DUMMY);
+   if (video_st->screen_prefs.core_loaded)
+   {
+      strlcpy(video_st->screen_prefs.library_name,
+            sys_info->info.library_name,
+            sizeof(video_st->screen_prefs.library_name));
+#ifdef HAVE_CONFIGFILE
+      if (config_load_video_screen_prefs(video_st->screen_prefs.library_name,
+               &video_st->screen_prefs, &video_st->screen_shaders))
+         video_screen_shaders_prepare(&video_st->screen_shaders,
+               video_st->screen_prefs.values, RETRO_VIDEO_SCREENS_MAX,
+               settings->paths.directory_video_shader);
+#endif
+   }
+   video_driver_views_refresh_hdr(video_st, settings);
 
    /* Cannot access these settings-related parameters
     * until *after* config overrides have been loaded */
@@ -7731,6 +7806,8 @@ bool runloop_event_init_core(
    if (!event_init_content(runloop_st, settings, input_st))
    {
       runloop_st->flags &= ~RUNLOOP_FLAG_CORE_RUNNING;
+      memset(&video_st->screen_prefs, 0, sizeof(video_st->screen_prefs));
+      video_screen_shaders_unload(&video_st->screen_shaders);
       return false;
    }
 
@@ -7741,6 +7818,8 @@ bool runloop_event_init_core(
    if (!runloop_event_load_core(runloop_st, poll_type_behavior))
    {
       runloop_reset_auto_state_load(runloop_st);
+      memset(&video_st->screen_prefs, 0, sizeof(video_st->screen_prefs));
+      video_screen_shaders_unload(&video_st->screen_shaders);
       return false;
    }
 
@@ -8418,20 +8497,8 @@ void runloop_msg_queue_push(
     * - the cadence the message queue shows things at anyway. */
    if (runloop_msg_queue_off_main(runloop_st))
    {
-      struct runloop_deferred_msg *node = (struct runloop_deferred_msg *)
-            malloc(sizeof(*node));
-      if (!node)
-         return;
-      node->core_status = false;
-      node->msg      = strdup(msg);
-      node->title    = title ? strdup(title) : NULL;
-      node->len      = len;
-      node->prio     = prio;
-      node->duration = duration;
-      node->icon     = icon;
-      node->category = category;
-      node->flush    = flush;
-      mpsc_stack_push(&runloop_st->msg_queue_deferred, &node->link);
+      runloop_defer_msg(runloop_st, msg, len, prio, duration,
+            flush, title, icon, category, false);
       return;
    }
 #endif
@@ -8459,33 +8526,19 @@ void runloop_msg_queue_push(
 #if defined(HAVE_GFX_WIDGETS)
    if (widgets_active)
    {
-      gfx_widgets_msg_queue_push(
-            NULL,
-            msg,
-            len,
-            roundf((float)duration / 60.0f * 1000.0f),
-            title,
-            icon,
-            category,
-            prio,
-            flush,
-#ifdef HAVE_MENU
-            (menu_state_get_ptr()->flags & MENU_ST_FLAG_ALIVE) ? true : false
-#else
-            false
-#endif
-            );
+      gfx_widgets_msg_queue_push(NULL, msg,
+            roundf((float)duration / 60.0f * 1000.0f), category);
       duration = duration * 60 / 1000;
    }
    else
 #endif
    {
       if (flush)
-         msg_queue_clear(&runloop_st->msg_queue);
-
-      msg_queue_push(&runloop_st->msg_queue, msg,
-            prio, duration,
-            title, icon, category);
+         msg_queue_replace(&runloop_st->msg_queue, msg,
+               prio, duration, title, icon, category);
+      else
+         msg_queue_push(&runloop_st->msg_queue, msg,
+               prio, duration, title, icon, category);
 
       runloop_st->msg_queue_size = msg_queue_size(
             &runloop_st->msg_queue);
@@ -8512,7 +8565,14 @@ static bool display_menu_libretro(
 
    if (     video_st->poke
          && video_st->poke->set_texture_enable)
-      video_st->poke->set_texture_enable(video_st->data, true, false);
+   {
+      bool fullscreen = false;
+#if defined(RARCH_MOBILE) && defined(HAVE_PIX16)
+      /* The threaded driver consumes this before Pix16's frame callback. */
+      fullscreen = menu_state_get_ptr()->driver_ctx == &menu_ctx_pix16;
+#endif
+      video_st->poke->set_texture_enable(video_st->data, true, fullscreen);
+   }
 
    if (libretro_running)
    {
@@ -8521,7 +8581,10 @@ static bool display_menu_libretro(
 
       video_driver_ff_frameskip_decide(current_time);
       calendar_time_set_held(runloop_calendar_held());
-      core_run();
+      /* Scanline Sync needs the time spent in the core behind the menu. */
+      runloop_st->core_run_time = RUNLOOP_NOW(runloop_st, CPU_FEATURES_MARK());
+      if (!core_run())
+         runloop_st->menu_core_skipped = true;
       runloop_load_deferred_auto_state();
       runloop_st->core_runtime_usec       +=
          runloop_core_runtime_tick(runloop_st, slowmotion_ratio, current_time);
@@ -8573,6 +8636,31 @@ static bool display_menu_libretro(
       old_pressed2                              = pressed2; \
       old_pressed3                              = pressed3; \
    }
+
+#if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
+/* One site for the game's frames and a fullscreen viewer's: a key
+ * held across the two is one press. */
+static VIDEO_NOINLINE void runloop_shader_hotkeys(const input_bits_t *bits)
+{
+   static bool old_next   = false;
+   static bool old_prev   = false;
+   static bool old_toggle = false;
+   bool next              = BIT256_GET_PTR(bits, RARCH_SHADER_NEXT);
+   bool prev              = BIT256_GET_PTR(bits, RARCH_SHADER_PREV);
+   bool toggle            = BIT256_GET_PTR(bits, RARCH_SHADER_TOGGLE);
+
+   if (next && !old_next)
+      command_event(CMD_EVENT_SHADER_NEXT, NULL);
+   else if (prev && !old_prev)
+      command_event(CMD_EVENT_SHADER_PREV, NULL);
+   else if (toggle && !old_toggle)
+      command_event(CMD_EVENT_SHADER_TOGGLE, NULL);
+
+   old_next               = next;
+   old_prev               = prev;
+   old_toggle             = toggle;
+}
+#endif
 
 static void runloop_pause_toggle(
       bool pause_pressed, bool old_pause_pressed,
@@ -9538,6 +9626,24 @@ static enum runloop_state_enum runloop_check_state(
 #endif
 
 #ifdef HAVE_MENU
+#ifdef HAVE_CONFIGFILE
+   /* A staged launch may close the menu before the request runs.
+    * Replacing the config can recreate the menu driver, so do it
+    * before taking menu pointers. */
+   if (     !(menu_st->flags & MENU_ST_FLAG_ALIVE)
+         && (menu_st->flags & MENU_ST_FLAG_PENDING_CONFIG_REPLACE)
+         && !runloop_st->content_switching
+         && !task_content_load_pending())
+   {
+      bool config_save_on_exit = settings->bools.config_save_on_exit;
+      menu_st->flags          &= ~MENU_ST_FLAG_PENDING_CONFIG_REPLACE;
+      config_replace(config_save_on_exit, menu_st->pending_config_path);
+      return RUNLOOP_STATE_POLLED_AND_CONTINUE;
+   }
+#endif
+
+   /* With the menu closed too: the desktop companion shows these rows */
+   menu_setting_video_screens_shown();
    if (menu_st->flags & MENU_ST_FLAG_ALIVE)
    {
       enum menu_action action;
@@ -9616,20 +9722,12 @@ static enum runloop_state_enum runloop_check_state(
                          | MENU_ST_FLAG_PREVENT_POPULATE;
 
 #ifdef HAVE_CONFIGFILE
-      /* If a configuration file load was requested on the previous
-       * frame, perform it now - before the menu is iterated and while
-       * no menu list/driver pointers are held on the stack.
-       * config_replace() triggers a full driver/menu reinit (and may
-       * free and recreate the menu driver), so it must never run from
-       * within menu iteration. Exit afterwards to start the next frame
-       * with a freshly (re)built menu. */
-      /* A content load in flight owns the session until it is through:
-       * a pending config replace or close starts another load (of the
-       * dummy core) and a pending core reload loads a library into a
-       * session the job is still building, so each waits, flag set,
-       * for the frame after the load. */
+      /* config_replace() may free and recreate the menu driver, so it
+       * never runs from within menu iteration. A content load in
+       * flight owns the session until it is through. */
       if (     (menu_st->flags & MENU_ST_FLAG_PENDING_CONFIG_REPLACE)
-            && !runloop_st->content_switching)
+            && !runloop_st->content_switching
+            && !task_content_load_pending())
       {
          bool config_save_on_exit = settings->bools.config_save_on_exit;
          menu_st->flags          &= ~MENU_ST_FLAG_PENDING_CONFIG_REPLACE;
@@ -9721,7 +9819,7 @@ static enum runloop_state_enum runloop_check_state(
             case MENU_STARTUP_PAGE_START_DIRECTORY:
                generic_action_ok_displaylist_push(
                      msg_hash_to_str(MENU_ENUM_LABEL_VALUE_FAVORITES),
-                     NULL,
+                     settings->paths.directory_menu_content,
                      MENU_ENUM_LABEL_FAVORITES_STR,
                      MENU_SETTING_ACTION_FAVORITES_DIR,
                      0, 0, ACTION_OK_DL_CONTENT_LIST);
@@ -9800,7 +9898,8 @@ static enum runloop_state_enum runloop_check_state(
             }
          }
 
-         if (!(menu_st->flags & MENU_ST_FLAG_PENDING_ENV_SHUTDOWN_FLUSH))
+         if (     (menu_st->flags & MENU_ST_FLAG_PENDING_CLOSE_CONTENT)
+               || !(menu_st->flags & MENU_ST_FLAG_PENDING_ENV_SHUTDOWN_FLUSH))
             command_event(CMD_EVENT_UNLOAD_CORE, NULL);
 
          menu_entries_flush_stack(flush_target, 0);
@@ -9823,7 +9922,7 @@ static enum runloop_state_enum runloop_check_state(
          /* Ozone requires thumbnail refreshing */
          if (menu_st->driver_ctx && menu_st->driver_ctx->refresh_thumbnail_image)
             menu_st->driver_ctx->refresh_thumbnail_image(
-                  menu_st->userdata, i);
+                  menu_st->userdata, i, MENU_THUMBNAIL_REFRESH_CONTENT);
 
          if (reset_navigation)
             menu_st->selection_ptr = 0;
@@ -9949,6 +10048,7 @@ static enum runloop_state_enum runloop_check_state(
 
          if (menu)
          {
+            bool cached_after_texture = false;
             if (BIT64_GET(menu->state, MENU_STATE_RENDER_FRAMEBUFFER))
                p_disp->flags |= GFX_DISP_FLAG_FB_DIRTY;
 
@@ -9973,12 +10073,36 @@ static enum runloop_state_enum runloop_check_state(
 
             if (      (menu_st->flags & MENU_ST_FLAG_ALIVE)
                   && !(runloop_st->flags & RUNLOOP_FLAG_IDLE))
+            {
+#if defined(HAVE_THREADS) && defined(HAVE_RGUI)
+               /* A running core can submit video inside core_run(). Give
+                * that submission the menu drawn for this iteration. RGUI
+                * clears the dirty flag on publication. Keep the normal
+                * post-core update for redraws and driver reinitialization. */
+               if (libretro_running && (p_disp->flags & GFX_DISP_FLAG_FB_DIRTY)
+                     && (menu = menu_st->driver_data) != NULL
+                     && menu->driver_ctx == &menu_ctx_rgui
+                     && VIDEO_DRIVER_IS_THREADED_INTERNAL(video_st)
+                     && !menu_driver_media_startup_token())
+                  menu->driver_ctx->set_texture(menu->userdata);
+#endif
                /* A frame the core is not due presents the last one it
                 * made, with the menu over it */
                if (display_menu_libretro(runloop_st, input_st,
                         settings->floats.slowmotion_ratio,
                         libretro_running && core_due, current_time))
-                  video_driver_cached_frame();
+               {
+                  /* A paused threaded RGUI frame consumes the menu texture
+                   * during submission. Publish this iteration's drawing first. */
+#if defined(HAVE_THREADS) && defined(HAVE_RGUI)
+                  cached_after_texture = !libretro_running
+                        && menu->driver_ctx == &menu_ctx_rgui
+                        && VIDEO_DRIVER_IS_THREADED_INTERNAL(video_st);
+#endif
+                  if (!cached_after_texture)
+                     video_driver_cached_frame();
+               }
+            }
 
             /* Core execution inside display_menu_libretro() can trigger
              * a driver reinit (e.g. RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO
@@ -9992,6 +10116,8 @@ static enum runloop_state_enum runloop_check_state(
 
                menu->state            = 0;
             }
+            if (cached_after_texture)
+               video_driver_cached_frame();
          }
 
          /* Feed the audio device one frame of silence while the core is
@@ -10277,7 +10403,14 @@ static enum runloop_state_enum runloop_check_state(
 #ifdef HAVE_MENU
    /* Stop checking the rest of the hotkeys if menu is alive */
    if (menu_st->flags & MENU_ST_FLAG_ALIVE)
+   {
+#if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
+      /* A fullscreen viewer's picture is drawn through the shader */
+      if (!display_kb && menu_driver_fullscreen_viewer())
+         runloop_shader_hotkeys(&current_bits);
+#endif
       return RUNLOOP_STATE_MENU;
+   }
 #endif
 
 #ifdef HAVE_NETWORKING
@@ -10652,7 +10785,7 @@ static enum runloop_state_enum runloop_check_state(
 
 #if defined(HAVE_GFX_WIDGETS) && defined(HAVE_SCREENSHOTS)
          slot_widget = dispwidget_get_ptr()->active
-            && settings->bools.savestate_thumbnail_enable;
+               && settings->bools.savestate_thumbnail_enable;
 #endif
          /* The slot widget's caption is the slot and its date; a
           * message names the setting first. Either is written in
@@ -10661,7 +10794,7 @@ static enum runloop_state_enum runloop_check_state(
          if (!slot_widget)
          {
             _len  = strlcpy(msg, msg_hash_to_str(MSG_STATE_SLOT), sizeof(msg));
-            _len += strlcpy(msg + _len, ": ", sizeof(msg) - _len);
+            _len += strlcpy(msg + _len, " ", sizeof(msg) - _len);
          }
          if (_len < sizeof(msg))
          {
@@ -10794,10 +10927,7 @@ static enum runloop_state_enum runloop_check_state(
 
 #if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
    /* Check shader hotkeys */
-   HOTKEY_CHECK3(
-         RARCH_SHADER_NEXT,   CMD_EVENT_SHADER_NEXT,
-         RARCH_SHADER_PREV,   CMD_EVENT_SHADER_PREV,
-         RARCH_SHADER_TOGGLE, CMD_EVENT_SHADER_TOGGLE);
+   runloop_shader_hotkeys(&current_bits);
 
    {
       /* Check shader hold hotkey */
@@ -11091,6 +11221,7 @@ int runloop_iterate(void)
 
    /* Tick deferred shader compilation (one pass per frame) */
    video_driver_shader_deferred_tick();
+   video_driver_screen_shaders_tick();
 
 #ifdef HAVE_OPENXR
    video_driver_headset_poll();
@@ -11216,8 +11347,21 @@ int runloop_iterate(void)
 
 #ifdef CORE_INSTANCE_HAVE_CONSOLES
    /* before core_run's autosave lock and the menu's own paths */
-   if (core_session_pending())
+   if (     core_session_pending()
+         && !runloop_st->content_closing
+         && (!runloop_st->content_switching || task_content_session_waiting()))
+   {
       core_session_close_failed();
+      if (task_content_session_waiting())
+      {
+         /* A paused menu still needs staged bring-up. Keep the switch
+          * guard through that poll so core_run cannot poll it again. */
+         if (core_session_up())
+            task_content_session_finished(true);
+         else
+            core_session_poll();
+      }
+   }
 #endif
 
    switch ((enum runloop_state_enum)runloop_check_state(
@@ -11298,11 +11442,9 @@ int runloop_iterate(void)
 #ifdef HAVE_CHEEVOS
          if (runloop_st->frame_work & RUNLOOP_WORK_CHEEVOS)
          {
-            if (runloop_is_libretro_running(runloop_st, menu_pause_libretro))
-            {
-               if (!runloop_st->menu_core_skipped)
-                  rcheevos_test();
-            }
+            if (   runloop_is_libretro_running(runloop_st, menu_pause_libretro)
+                && !runloop_st->menu_core_skipped)
+               rcheevos_test();
             else
                rcheevos_idle();
          }
@@ -11435,6 +11577,8 @@ int runloop_iterate(void)
           (runloop_st->core_options && runloop_st->core_options->updated))
          serialization_clear_history();
 
+      if (!want_runahead)
+         video_screen_images_show_main();
       if (want_runahead)
          frame_advanced = runahead_run(
                runloop_st,
@@ -11468,7 +11612,7 @@ int runloop_iterate(void)
       runloop_frame_work_set(RUNLOOP_WORK_PAUSE_LOADED, false);
       command_event(CMD_EVENT_PAUSE, NULL);
    }
-#else
+#elif !defined(HAVE_CHEEVOS)
    (void)frame_advanced;
 #endif
 
@@ -11479,7 +11623,12 @@ int runloop_iterate(void)
 
 #ifdef HAVE_CHEEVOS
    if (runloop_st->frame_work & RUNLOOP_WORK_CHEEVOS)
-      rcheevos_test();
+   {
+      if (frame_advanced)
+         rcheevos_test();
+      else
+         rcheevos_idle();
+   }
 #endif
 #ifdef HAVE_CHEATS
    if (runloop_st->frame_work & RUNLOOP_WORK_CHEATS)
@@ -11792,8 +11941,6 @@ void runloop_msg_queue_deinit(void)
          struct runloop_deferred_msg *node =
                (struct runloop_deferred_msg *)link;
          link = link->next;
-         free(node->msg);
-         free(node->title);
          free(node);
       }
    }
@@ -11820,39 +11967,36 @@ void runloop_msg_queue_drain_deferred(void)
    {
       struct runloop_deferred_msg *node =
             (struct runloop_deferred_msg *)link;
+      const char *msg = (const char*)(node + 1);
       link = link->next;
       if (node->core_status)
       {
          /* The STATUS slot's own rule, applied here on the main
           * thread: overwrite only at the same or higher priority. */
-         if (   !runloop_st->core_status_msg.set
+         if (   !runloop_st->core_status_msg.len
              || (runloop_st->core_status_msg.priority <= node->prio))
          {
-            if (node->msg && *node->msg)
+            if (*msg)
             {
                /* The same store the direct path makes, for the same
                 * reason: the guard bites on the held priority. */
-               strlcpy(runloop_st->core_status_msg.str, node->msg,
-                     sizeof(runloop_st->core_status_msg.str));
+               runloop_core_status_copy(&runloop_st->core_status_msg, msg);
                runloop_st->core_status_msg.priority = node->prio;
                runloop_st->core_status_msg.duration = (float)node->duration;
-               runloop_st->core_status_msg.set      = true;
             }
             else
             {
                runloop_st->core_status_msg.str[0]   = '\0';
                runloop_st->core_status_msg.priority = 0;
                runloop_st->core_status_msg.duration = 0.0f;
-               runloop_st->core_status_msg.set      = false;
+               runloop_st->core_status_msg.len      = 0;
             }
          }
       }
-      else if (node->msg)
-         runloop_msg_queue_push(node->msg, node->len, node->prio,
+      else
+         runloop_msg_queue_push(msg, node->len, node->prio,
                node->duration, node->flush, node->title,
                node->icon, node->category);
-      free(node->msg);
-      free(node->title);
       free(node);
    }
 #endif
@@ -11875,9 +12019,6 @@ void runloop_task_msg_queue_push(retro_task_t *task, const char *msg,
       unsigned prio, unsigned duration, bool flush)
 {
 #if defined(HAVE_GFX_WIDGETS)
-#ifdef HAVE_MENU
-   struct menu_state *menu_st     = menu_state_get_ptr();
-#endif
 #ifdef HAVE_ACCESSIBILITY
    access_state_t *access_st      = access_state_get_ptr();
    settings_t *settings           = config_get_ptr();
@@ -11904,22 +12045,8 @@ void runloop_task_msg_queue_push(retro_task_t *task, const char *msg,
                   (char*)msg, 0);
 #endif
       }
-      gfx_widgets_msg_queue_push(
-            task,
-            msg,
-            strlen(msg),
-            duration,
-            NULL,
-            (enum message_queue_icon)MESSAGE_QUEUE_CATEGORY_INFO,
-            (enum message_queue_category)MESSAGE_QUEUE_ICON_DEFAULT,
-            prio,
-            flush,
-#ifdef HAVE_MENU
-            (menu_st->flags & MENU_ST_FLAG_ALIVE) ? true : false
-#else
-            false
-#endif
-            );
+      gfx_widgets_msg_queue_push(task, msg, duration,
+            MESSAGE_QUEUE_CATEGORY_INFO);
    }
    else
 #endif
@@ -12307,6 +12434,12 @@ bool core_load_game(retro_ctx_load_content_info_t *load_info)
    calendar_time_capture();
 
    CORE_SESSION_CONSOLE_ENTER(runloop_st, 0);
+#ifdef HAVE_IMAGEVIEWER
+   if (!load_info && runloop_st->current_core_type == CORE_TYPE_IMAGEVIEWER &&
+         task_content_pending_image())
+      game_loaded = libretro_imageviewer_load_memory(task_content_pending_image());
+   else
+#endif
    if (load_info && load_info->special)
       game_loaded = runloop_st->current_core.retro_load_game_special(
             load_info->special->id, load_info->info, load_info->content->size);

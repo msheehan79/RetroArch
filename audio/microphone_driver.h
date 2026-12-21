@@ -494,18 +494,23 @@ typedef struct microphone_driver
     * @return Bytes available now, or 0 if none are coming from this call.
     */
    size_t (*wait_readable)(void *driver_context, void *mic_context, size_t len);
+
+   /* Optional pair for the sole capture reader. Lend exactly len bytes
+    * of naturally aligned, contiguous mono samples, or return NULL without
+    * consuming anything. The samples must stay valid through conversion
+    * or resampling until release_read consumes len bytes. No other read
+    * or wait occurs during a loan. */
+   const void *(*borrow_read)(void *mic_context, size_t len);
+   void (*release_read)(void *mic_context, size_t len);
 } microphone_driver_t;
 
 typedef struct microphone_driver_state
 {
    /**
-    * Backing storage for every int16 and every float staging buffer the
-    * mic pipeline uses. The named buffer pointers below are views into
-    * one of these two blocks and are never freed individually; see
-    * mic_driver_allocate_frames() for the layout. Allocated on first
-    * microphone open, freed by microphone_driver_deinit().
+    * Shared staging storage allocated when needed and freed at deinit.
+    * Integer and float views are mutually exclusive. Device input shares
+    * the resampler output region, as described in mic_driver_allocate_frames().
     */
-   int16_t *arena_int16;
    float   *arena_float;
 
    /**
@@ -518,17 +523,6 @@ typedef struct microphone_driver_state
     * The length of \c input_frames in bytes.
     */
    size_t input_frames_length;
-
-   /**
-    * The buffer that receives samples that have been
-    * converted to floating-point format, if necessary.
-    */
-   float *converted_input_frames;
-
-   /**
-    * The length of \c converted_input_frames in bytes.
-    */
-   size_t converted_input_frames_length;
 
    /**
     * The buffer that stores microphone samples
@@ -566,19 +560,6 @@ typedef struct microphone_driver_state
     * The length of \c resampled_frames in bytes.
     */
    size_t resampled_frames_length;
-
-
-   /**
-    * The buffer that stores microphone samples
-    * after they've been resampled
-    * and converted to mono.
-    */
-   float *resampled_mono_frames;
-
-   /**
-    * The length of \c resampled_mono_frames in bytes.
-    */
-   size_t resampled_mono_frames_length;
 
    /**
     * The current microphone driver.

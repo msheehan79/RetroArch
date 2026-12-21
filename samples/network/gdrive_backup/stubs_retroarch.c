@@ -10,6 +10,7 @@
 
 #include <boolean.h>
 #include <compat/strl.h>
+#include <net/net_http.h>
 
 #include "../../../configuration.h"
 #include "../../../tasks/tasks_internal.h"
@@ -58,11 +59,64 @@ settings_t *config_get_ptr(void)
 
 stub_request_t stub_pending;
 bool           stub_has_pending;
+stub_request_t stub_multi_requests[STUB_MULTI_MAX];
+unsigned       stub_multi_count;
+bool           stub_multi_mode;
+bool           stub_fail_next_push;
+
+void stub_multi_reset(void)
+{
+   memset(stub_multi_requests, 0, sizeof(stub_multi_requests));
+   stub_multi_count = 0;
+}
+
+void stub_multi_complete(unsigned index, int status, const char *body)
+{
+   stub_request_t req;
+   http_transfer_data_t response;
+   const char *response_body = body ? body : "";
+
+   if (index >= stub_multi_count || stub_multi_requests[index].completed)
+      abort();
+
+   req = stub_multi_requests[index];
+   stub_multi_requests[index].completed = true;
+   memset(&response, 0, sizeof(response));
+   response.status = status;
+   response.data   = (char*)response_body;
+   response.len    = strlen(response_body);
+   req.cb(NULL, &response, req.user_data, NULL);
+}
 
 static void *stub_record(const char *method, const char *url,
       const char *headers, size_t body_len,
       retro_task_callback_t cb, void *user_data)
 {
+   stub_request_t *request;
+
+   if (stub_fail_next_push)
+   {
+      stub_fail_next_push = false;
+      return NULL;
+   }
+
+   if (stub_multi_mode)
+   {
+      if (stub_multi_count >= STUB_MULTI_MAX)
+         return NULL;
+      request = &stub_multi_requests[stub_multi_count++];
+      memset(request, 0, sizeof(*request));
+      strlcpy(request->method, method ? method : "GET",
+            sizeof(request->method));
+      strlcpy(request->url, url ? url : "", sizeof(request->url));
+      strlcpy(request->headers, headers ? headers : "",
+            sizeof(request->headers));
+      request->body_len = body_len;
+      request->cb = cb;
+      request->user_data = user_data;
+      return request;
+   }
+
    stub_pending.body[0] = '\0';
    /* The driver starts one request at a time per file and waits for
     * its answer, so one slot is enough; a second start before the
@@ -75,6 +129,8 @@ static void *stub_record(const char *method, const char *url,
    strlcpy(stub_pending.headers, headers ? headers : "",
          sizeof(stub_pending.headers));
    stub_pending.body_len  = body_len;
+   stub_pending.streamed  = false;
+   stub_pending.rewound   = false;
    stub_pending.cb        = cb;
    stub_pending.user_data = user_data;
    stub_has_pending       = true;
@@ -108,6 +164,35 @@ void *task_push_http_transfer_with_content(const char *url,
    return stub_record(method, url, headers, content_len, cb, user_data);
 }
 
+/* Plays the socket: takes the body from the source a few bytes at a
+ * time, then restarts it as a replayed request would. */
+void *task_push_http_transfer_with_source(const char *url,
+      const char *method, net_http_source_t source,
+      net_http_source_rewind_t rewind, void *source_data, size_t len,
+      const char *content_type, bool mute, bool headers_accept_err,
+      const char *headers, retro_task_callback_t cb, void *user_data)
+{
+   stub_request_t *req;
+   size_t got = 0;
+   (void)content_type; (void)mute; (void)headers_accept_err;
+   req = (stub_request_t*)stub_record(method, url, headers, len,
+         cb, user_data);
+   if (!req)
+      return NULL;
+   while (got + 1 < sizeof(req->body))
+   {
+      size_t  ask = sizeof(req->body) - 1 - got;
+      int64_t n   = source(source_data, req->body + got, ask < 3 ? ask : 3);
+      if (n <= 0)
+         break;
+      got += (size_t)n;
+   }
+   req->body[got] = '\0';
+   req->streamed  = true;
+   req->rewound   = rewind && rewind(source_data);
+   return req;
+}
+
 void *task_push_http_post_transfer_with_headers(const char *url,
       const char *post_data, bool mute, const char *type,
       const char *headers, retro_task_callback_t cb, void *user_data)
@@ -116,8 +201,9 @@ void *task_push_http_post_transfer_with_headers(const char *url,
    (void)mute;
    ret = stub_record(type ? type : "POST", url, headers,
          post_data ? strlen(post_data) : 0, cb, user_data);
-   strlcpy(stub_pending.body, post_data ? post_data : "",
-         sizeof(stub_pending.body));
+   if (ret)
+      strlcpy(((stub_request_t*)ret)->body, post_data ? post_data : "",
+            sizeof(((stub_request_t*)ret)->body));
    return ret;
 }
 

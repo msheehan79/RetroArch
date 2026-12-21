@@ -26,6 +26,7 @@ on:
       - '!libretro-common/samples/**'
       - '!.github/workflows/*.yml'
       - 'libretro-common/samples/encodings/rbzip2/**'
+      - 'libretro-common/samples/gfx/font/**'
       - 'samples/frontend/android_second_surface/**'
       - 'samples/link/core/**'
       - 'samples/runloop/auto_state_load/**'
@@ -97,6 +98,7 @@ on:
       - '!libretro-common/samples/**'
       - '!.github/workflows/*.yml'
       - 'libretro-common/samples/encodings/rbzip2/**'
+      - 'libretro-common/samples/gfx/font/**'
       - 'samples/frontend/android_second_surface/**'
       - 'samples/link/core/**'
       - 'samples/runloop/auto_state_load/**'
@@ -220,6 +222,8 @@ jobs:
           # that is a failure here.
           SAN=none make -C samples/runloop/frontend_overhead check | tee frontend-overhead.log
           grep -qF '[pass] link exchange' frontend-overhead.log
+          grep -qF '[pass] session npwait:' frontend-overhead.log
+          grep -qF '[pass] session npwait guard' frontend-overhead.log
           rm -f frontend-overhead.log
           make -C samples/runloop/frontend_overhead clean
 
@@ -290,4 +294,6 @@ jobs:
           SAN=${{ matrix.san }} make -C samples/runloop/frontend_overhead check | tee frontend-overhead.log
           grep -qF '[pass] core instances' frontend-overhead.log
           grep -qF '[pass] link exchange' frontend-overhead.log
+          grep -qF '[pass] session npwait:' frontend-overhead.log
+          grep -qF '[pass] session npwait guard' frontend-overhead.log
           rm -f frontend-overhead.log

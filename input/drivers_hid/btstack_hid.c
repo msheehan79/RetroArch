@@ -38,6 +38,7 @@
 #include "../input_driver.h"
 #define BUILDING_BTDYNAMIC
 #include "../connect/joypad_connection.h"
+#include "usb_hid_state.h"
 #include "../../verbosity.h"
 
 /* Length of a Bluetooth device address. */
@@ -905,13 +906,13 @@ static void btpad_queue_hci_remote_name_request(
 
 static void btpad_queue_hci_pin_code_request_reply(
       struct btpad_queue_command *cmd,
-      bd_addr_t bd_addr, bd_addr_t pin)
+      bd_addr_t pin)
 {
    if (!cmd)
       return;
 
    cmd->command = hci_pin_code_request_reply_ptr;
-   memcpy(cmd->hci_pin_code_request_reply.bd_addr, bd_addr, sizeof(bd_addr_t));
+   bt_flip_addr_ptr(cmd->hci_pin_code_request_reply.bd_addr, pin);
    memcpy(cmd->hci_pin_code_request_reply.pin, pin, sizeof(bd_addr_t));
 
    btpad_increment_position(&insert_position);
@@ -1009,12 +1010,16 @@ static void btpad_packet_handler(uint8_t packet_type,
          {
             struct btstack_hid_adapter *connection = &g_connections[i];
 
-            if (!connection || connection->state != BTPAD_CONNECTED)
+            if (connection->state != BTPAD_CONNECTED)
                continue;
 
             if (     connection->channels[0] == channel
                   || connection->channels[1] == channel)
-               pad_connection_packet(&slots[connection->slot], connection->slot, packet, size);
+            {
+               pad_connection_packet(&slots[connection->slot],
+                     connection->slot, packet, size);
+               break;
+            }
          }
          break;
       case HCI_EVENT_PACKET:
@@ -1068,8 +1073,6 @@ static void btpad_packet_handler(uint8_t packet_type,
                {
                   struct btstack_hid_adapter* connection = NULL;
 
-                  bt_flip_addr_ptr(event_addr, &packet[3]);
-
                   connection = btpad_find_empty_connection();
 
                   if (!connection)
@@ -1078,7 +1081,7 @@ static void btpad_packet_handler(uint8_t packet_type,
                   RARCH_LOG("[BTpad] Inquiry found device\n");
                   memset(connection, 0, sizeof(struct btstack_hid_adapter));
 
-                  memcpy(connection->address, event_addr, sizeof(bd_addr_t));
+                  bt_flip_addr_ptr(connection->address, &packet[3]);
                   connection->has_address = true;
                   connection->state       = BTPAD_CONNECTING;
 
@@ -1196,17 +1199,21 @@ static void btpad_packet_handler(uint8_t packet_type,
 
                   RARCH_LOG("[BTpad] Got %.200s.\n", (char*)&packet[9]);
 
-                  connection->slot  = pad_connection_pad_init(&slots[connection->slot],
+                  if (connection->state != BTPAD_CONNECTING)
+                     break;
+                  connection->slot = pad_connection_pad_init(slots,
                         (char*)packet + 9, 0, 0, connection, &btstack_hid);
-                  connection->state = BTPAD_CONNECTED;
+                  if (connection->slot < 0)
+                     btpad_close_connection(connection);
+                  else
+                     connection->state = BTPAD_CONNECTED;
                }
                break;
 
             case HCI_EVENT_PIN_CODE_REQUEST:
                RARCH_LOG("[BTpad] Sending Wiimote PIN.\n");
 
-               bt_flip_addr_ptr(event_addr, &packet[2]);
-               btpad_queue_hci_pin_code_request_reply(cmd, event_addr, &packet[2]);
+               btpad_queue_hci_pin_code_request_reply(cmd, &packet[2]);
                break;
 
             case HCI_EVENT_DISCONNECTION_COMPLETE:
@@ -1221,7 +1228,9 @@ static void btpad_packet_handler(uint8_t packet_type,
                      {
                         connection->handle = 0;
 
-                        pad_connection_pad_deinit(&slots[connection->slot], connection->slot);
+                        if (connection->state == BTPAD_CONNECTED)
+                           pad_connection_pad_deinit(&slots[connection->slot],
+                                 connection->slot);
                         btpad_close_connection(connection);
                      }
                   }
@@ -1407,23 +1416,10 @@ static int16_t btstack_hid_joypad_button(void *data,
 static int16_t btstack_hid_joypad_axis(void *data,
       unsigned port, uint32_t joyaxis)
 {
-   int16_t val;
    (void)data;
-   if (port >= MAX_USERS)
+   if (!slots || port >= MAX_USERS)
       return 0;
-   /* the sticks, then what a handler has past them: a DualShock 3's
-    * pressures */
-   if (AXIS_NEG_GET(joyaxis) < 16)
-   {
-      val = pad_connection_get_axis(&slots[port], port, AXIS_NEG_GET(joyaxis));
-      return (val < 0) ? val : 0;
-   }
-   if (AXIS_POS_GET(joyaxis) < 16)
-   {
-      val = pad_connection_get_axis(&slots[port], port, AXIS_POS_GET(joyaxis));
-      return (val > 0) ? val : 0;
-   }
-   return 0;
+   return usb_hid_bound_axis(&slots[port], port, joyaxis);
 }
 
 
@@ -1434,29 +1430,10 @@ static int16_t btstack_hid_joypad_state(
       const uint32_t *joyaxes,
       unsigned port)
 {
-   unsigned i;
-   int16_t ret                          = 0;
-   uint16_t port_idx                     = joypad_info->joy_idx;
-   joypad_connection_t              *pad = &slots[port_idx];
-
-   if (!pad)
+   unsigned idx = joypad_info->joy_idx;
+   if (!data || !slots || idx >= MAX_USERS)
       return 0;
-
-   for (i = 0; i < RARCH_FIRST_CUSTOM_BIND; i++)
-   {
-      const uint64_t joykey  = joykeys[i];
-      const uint32_t joyaxis = joyaxes[i];
-      if (
-               (uint16_t)joykey != NO_BTN
-            && btstack_hid_joypad_button(data, port_idx, (uint16_t)joykey))
-         ret |= ( 1 << i);
-      else if (joyaxis != AXIS_NONE &&
-            ((float)abs(btstack_hid_joypad_axis(data, port_idx, joyaxis))
-             / 0x8000) > joypad_info->axis_threshold)
-         ret |= (1 << i);
-   }
-
-   return ret;
+   return usb_hid_bound_state(&slots[idx], joypad_info, joykeys, joyaxes);
 }
 
 static bool btstack_hid_joypad_rumble(void *data, unsigned pad,

@@ -75,6 +75,7 @@ enum step_kind
    S_PARTIAL_DROP,      /* 206 from the requested offset, cut at .cut */
    S_PARTIAL_WRONG,     /* 206 claiming to start 7 bytes later */
    S_FULL_NEW,          /* 200, the whole resource, changed (seed 2) */
+   S_CHUNKED,           /* 200, fixed .cut bytes per chunk, or mixed if zero */
    S_NOT_FOUND,         /* 404 */
    S_HOLD               /* 200, body up to .cut, then waits for g_release */
 };
@@ -207,6 +208,30 @@ static void serve_one(int cs)
                BODY_LEN - 1, BODY_LEN);
          send_all(cs, head, strlen(head));
          send_body(cs, claim, st->kind == S_PARTIAL_DROP ? st->cut : BODY_LEN, 1);
+         break;
+      }
+      case S_CHUNKED:
+      {
+         static const char header[] = "HTTP/1.1 200 OK\r\n"
+            "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+         static const size_t sizes[] = { 1, 16383, 16384, 32769, 131073 };
+         size_t off = 0;
+         unsigned i = 0;
+         send_all(cs, header, sizeof(header) - 1);
+         while (off < BODY_LEN)
+         {
+            char line[32];
+            size_t n = st->cut ? st->cut
+               : sizes[i++ % (sizeof(sizes) / sizeof(sizes[0]))];
+            if (n > BODY_LEN - off)
+               n = BODY_LEN - off;
+            snprintf(line, sizeof(line), "%lx\r\n", (unsigned long)n);
+            send_all(cs, line, strlen(line));
+            send_body(cs, off, off + n, 2);
+            send_all(cs, "\r\n", 2);
+            off += n;
+         }
+         send_all(cs, "0\r\n\r\n", 5);
          break;
       }
       case S_FULL_NEW:
@@ -459,6 +484,19 @@ static int64_t RETRO_CALLCONV short_write(struct retro_vfs_file_handle *stream,
    return retro_vfs_file_write_impl(f, s, len);
 }
 
+/* A positive short write can be completed by the copy loop.
+ * Fail the next write to exercise partial destination cleanup. */
+static int64_t RETRO_CALLCONV fail_copy_write(struct retro_vfs_file_handle *stream,
+      const void *s, uint64_t len)
+{
+   libretro_vfs_implementation_file *f =
+      (libretro_vfs_implementation_file*)stream;
+   const char *path = retro_vfs_file_get_path_impl(f);
+   if (path && !strcmp(path, g_path) && retro_vfs_file_tell_impl(f) > 0)
+      return -1;
+   return short_write(stream, s, len);
+}
+
 /* Bytes written to any file */
 static long g_written;
 static int64_t RETRO_CALLCONV count_write(struct retro_vfs_file_handle *stream,
@@ -506,6 +544,8 @@ int main(void)
       { S_FULL_DROP, 100000 }, { S_PARTIAL_DROP, 200000 },
       { S_PARTIAL_DROP, 300000 }, { S_PARTIAL_DROP, 400000 },
       { S_PARTIAL, 0 } };
+   static const struct step s_mixed[]     = { { S_CHUNKED, 0 } };
+   static const struct step s_chunked[]   = { { S_CHUNKED, 16384 } };
    static const struct step s_full[]      = { { S_FULL_NEW, 0 } };
    static const struct step s_not_found[] = { { S_NOT_FOUND, 0 } };
    static const struct step s_hold[]      = { { S_HOLD, 200000 } };
@@ -527,6 +567,17 @@ int main(void)
       return 1;
    }
    task_queue_init(true, NULL);
+
+   run("chunked body across multiple span batches", s_chunked, 1);
+   len = file_matches(2, &ok);
+   CHECK(!g_obs.had_error && len == (long)BODY_LEN && ok,
+         "chunked: err=%d len=%ld ok=%d", g_obs.had_error, len, ok);
+
+   run("mixed chunk sizes across receive windows", s_mixed, 1);
+   len = file_matches(2, &ok);
+   CHECK(!g_obs.had_error && len == (long)BODY_LEN && ok,
+         "mixed: err=%d len=%ld ok=%d", g_obs.had_error, len, ok);
+   remove(g_path);
 
    run("dropped at 300000, resumed with a 206", s_resume, 2);
    len = file_matches(1, &ok);
@@ -734,10 +785,19 @@ int main(void)
          path_is_valid(g_temp) ? "left behind" : "removed");
    remove(g_path);
 
+   /* The rename fallback can drain positive short writes. */
+   set_vfs(&vfs);
+   run("rename refused, copy makes short writes", s_full, 1);
+   set_vfs(NULL);
+   len = file_matches(2, &ok);
+   CHECK(!g_obs.had_error && len == (long)BODY_LEN && ok && !path_is_valid(g_temp),
+         "short writes: err=%d len=%ld ok=%d", g_obs.had_error, len, ok);
+   remove(g_path);
+
    /* The copy fails part way */
    memset(&vfs, 0, sizeof(vfs));
    vfs.rename = refuse_rename;
-   vfs.write  = short_write;
+   vfs.write  = fail_copy_write;
    set_vfs(&vfs);
    run("no existing file, rename refused, copy fails", s_full, 1);
    set_vfs(NULL);
@@ -751,7 +811,7 @@ int main(void)
     * part-written file left looking like a good one */
    memset(&vfs, 0, sizeof(vfs));
    vfs.rename = refuse_rename;
-   vfs.write  = short_write;
+   vfs.write  = fail_copy_write;
    set_vfs(&vfs);
    seed_target();
    run("existing file, rename refused, copy fails", s_full, 1);

@@ -82,6 +82,7 @@ retro_time_t cpu_features_get_time_usec(void)
 /* ---- a recording display driver ------------------------------------ */
 
 static float    rec_xy[4096], rec_uv[4096], rec_col[8192];
+static const float *rec_batch_xy;
 static unsigned rec_vertices, rec_draws, rec_pipeline_calls;
 static void    *rec_pipeline_effect;
 static unsigned rec_pos, rec_dims, rec_vd;
@@ -96,6 +97,18 @@ static void rec_draw(gfx_display_ctx_draw_t *d, void *data, unsigned vd)
    rec_vd       = vd;
    rec_texture  = d->texture;
    rec_vertices = d->coords ? d->coords->vertices : 0;
+   if (rec_vertices == 8000)
+   {
+      if (!rec_batch_xy)
+         rec_batch_xy = d->coords->vertex;
+      else
+      {
+         CHECK(rec_batch_xy == d->coords->vertex,
+               "fallback batches reuse the same conversion storage");
+         CHECK(d->coords->vertex[0] == 0.75f,
+               "second batch starts with the next triangle");
+      }
+   }
    if (d->coords && d->coords->vertex && rec_vertices <= 2048)
       memcpy(rec_xy, d->coords->vertex, rec_vertices * 2 * sizeof(float));
    if (d->coords && d->coords->tex_coord && rec_vertices <= 2048)
@@ -118,6 +131,12 @@ static bool rec_media_shader(void *data, uintptr_t texture, unsigned source,
 static const float *rec_effect_vertex;
 static unsigned     rec_effect_vertices;
 static float        rec_effect_time;
+static unsigned rec_dust_draws;
+static const float *rec_dust_source;
+static float rec_dust_x;
+static unsigned rec_distinct_dust;
+static float rec_sheet_phase;
+static bool rec_dust_phase_matches;
 static void rec_pipeline(gfx_display_ctx_draw_t *d, gfx_display_t *p,
       void *data, unsigned vd)
 {
@@ -128,10 +147,24 @@ static void rec_pipeline(gfx_display_ctx_draw_t *d, gfx_display_t *p,
    rec_effect_vertex   = ec ? ec->vertex : NULL;
    rec_effect_vertices = ec ? ec->vertices : 0;
    rec_effect_time     = p->effect_time;
+   if (ec && ec->vertices == GFX_DISPLAY_RIBBON_STAR_VERTICES)
+   {
+      const float *light = gfx_display_ribbon_data(p);
+      rec_dust_draws++;
+      rec_dust_source = ec->vertex;
+      if (light && fabsf(light[0] - rec_sheet_phase) > 0.0001f)
+         rec_dust_phase_matches = false;
+      if (light && light[4] != rec_dust_x)
+         rec_distinct_dust++;
+      if (light)
+         rec_dust_x = light[4];
+   }
+   else if (p->ribbon)
+      rec_sheet_phase = gfx_display_ribbon_data(p)[0];
 }
 
 static unsigned rec_bloom_calls, rec_bloom_deferred, rec_bloom_composites;
-static unsigned rec_bloom_draws_at_composite;
+static unsigned rec_bloom_draws_at_composite, rec_bloom_vertices;
 static bool rec_bloom_check_time = true;
 static unsigned rec_bloom_begin(void *data, unsigned vd, bool defer)
 {
@@ -146,6 +179,7 @@ static unsigned rec_bloom_begin(void *data, unsigned vd, bool defer)
 static void rec_bloom_end(void *data, unsigned vd, bool defer)
 {
    (void)data; (void)vd;
+   rec_bloom_vertices = rec_effect_vertices;
    if (!defer && rec_bloom_check_time)
       CHECK(TEST_NEAR(rec_effect_time, 0.6f),
             "bloom capture uses the frame's animation time");
@@ -223,7 +257,7 @@ static void ribbon_motion(void)
 {
    menu_ribbon_t *a = (menu_ribbon_t*)calloc(1, sizeof(*a));
    menu_ribbon_t *b = (menu_ribbon_t*)calloc(1, sizeof(*b));
-   unsigned i;
+   unsigned i, above = 0;
    float time, lo = 100.0f, hi = 0.0f;
    CHECK(a && b, "ribbon state allocation");
    if (!a || !b)
@@ -242,6 +276,10 @@ static void ribbon_motion(void)
    for (i = 0; i < MENU_RIBBON_PARTICLES; i++)
    {
       float light = a->data[1 + i][3];
+      if (a->data[1 + i][1] > 0.0f)
+         above++;
+      CHECK(a->data[1 + i][2] >= 0.5f && a->data[1 + i][2] <= 12.0f,
+            "sparkle fill cost is bounded");
       if (light < lo)
          lo = light;
       if (light > hi)
@@ -249,9 +287,11 @@ static void ribbon_motion(void)
       CHECK(a->particles[i].age >= 0.0f
             && a->particles[i].age < a->particles[i].life,
             "particles renew their own lifetimes");
-      CHECK(fabsf(a->particles[i].y) < 0.9f,
+      CHECK(fabsf(a->data[1 + i][1]) < 0.9f,
             "dust remains near the ribbon");
    }
+   CHECK(above > 0 && above < MENU_RIBBON_PARTICLES / 2,
+         "sparse lights float above the denser ribbon band");
    CHECK(hi - lo > 0.2f, "particle brightness is not synchronized");
    {
       /* Above 60 Hz every frame moves on by the time it covers */
@@ -280,6 +320,158 @@ static void ribbon_motion(void)
    CHECK(a->data[49][2] == 0.4f, "menu fading reaches both sheet and dust");
    free(a);
    free(b);
+}
+
+static void ribbon_sparkle_layers(void)
+{
+   menu_ribbon_t *r = (menu_ribbon_t*)calloc(1, sizeof(*r));
+   unsigned frame, i, samples = 0, visible = 0, fine = 0, soft = 0;
+   float peak = 0.0f;
+   CHECK(r != NULL, "allocate sparkle layer fixture");
+   if (!r)
+      return;
+   for (frame = 0; frame <= 1800; frame++)
+   {
+      menu_ribbon_update(r, frame / 60.0, 1280, 720, 1.0f);
+      if (frame < 120 || frame % 60)
+         continue;
+      samples++;
+      for (i = 0; i < MENU_RIBBON_PARTICLES; i++)
+      {
+         const float *light = r->data[1 + i];
+         if (light[3] > 0.18f && fabsf(light[0]) < 1.0f)
+         {
+            visible++;
+            if (light[2] < 2.0f)
+               fine++;
+         }
+         if (light[2] > 2.6f && light[3] > 0.03f && light[3] < 0.5f
+               && fabsf(light[0]) < 1.0f)
+            soft++;
+         if (light[3] > peak)
+            peak = light[3];
+         CHECK(fabsf(light[0]) < 1.5f && fabsf(light[1]) < 0.9f,
+               "curved drift remains bounded");
+      }
+   }
+   CHECK(visible >= samples * 24,
+         "a sustained layer of motes remains visible between glints");
+   CHECK(fine >= samples * 18 && soft >= samples * 3,
+         "fine lights coexist with a few soft foreground lights");
+   CHECK(peak < 2.2f, "sparkle peaks do not overwhelm the menu");
+   menu_ribbon_update(r, 30.0, 7680, 4320, 1.0f);
+   for (i = 0; i < MENU_RIBBON_PARTICLES; i++)
+      CHECK(r->data[1 + i][2] <= 12.0f,
+            "foreground lights retain the pixel radius cap at 8K");
+   menu_ribbon_update(r, 30.0, 0, 0, 1.0f);
+   CHECK(r->data[49][0] == 1.0f && r->data[49][1] == 0.0f,
+         "zero-sized outputs do not divide by zero");
+   free(r);
+}
+
+static float ribbon_fold_light(float x, float z, float phase)
+{
+   float position[4], lighting[4], rim, slope, edge;
+   menu_ribbon_surface(x, z, phase, position, lighting);
+   rim = MAX(0.0f, 1.0f - fabsf(lighting[0]));
+   slope = MIN(1.0f, MAX(0.0f, (fabsf(lighting[1]) - 0.14f) / 0.20f));
+   slope *= slope * (3.0f - 2.0f * slope);
+   edge = MIN(1.0f, MAX(0.0f, (1.0f - fabsf(z)) / 0.35f));
+   edge *= edge * (3.0f - 2.0f * edge);
+   return (0.018f + 1.8f * rim * rim * rim * rim * rim * rim) * slope * edge;
+}
+
+static void ribbon_fold_placement(void)
+{
+   menu_ribbon_t *r = (menu_ribbon_t*)calloc(1, sizeof(*r));
+   unsigned frame, i, attached = 0;
+   float chosen = 0.0f, uniform = 0.0f, previous_age = 0.0f;
+   CHECK(r != NULL, "allocate fold placement fixture");
+   if (!r)
+      return;
+   for (frame = 0; frame <= 240; frame++)
+   {
+      double phase = 37.0 + frame / 60.0 + (frame >= 120 ? 12.0 : 0.0);
+      menu_ribbon_update_phase(r, frame / 60.0, 1920, 1080, 1.0f, phase);
+      CHECK(fabs(r->data[0][0] - phase * MENU_RIBBON_SPEED) < 0.0001,
+            "late-enabled cohorts follow the sheet's current phase");
+      if (frame == 120)
+         CHECK(r->particles[0].age - previous_age < 0.034f,
+               "a resumed sheet phase does not fast-forward particle ages");
+      previous_age = r->particles[0].age;
+      attached = 0;
+      for (i = 0; i < MENU_RIBBON_PARTICLES; i++)
+      {
+         const menu_ribbon_particle_t *p = &r->particles[i];
+         float position[4], lighting[4];
+         float z = p->z0 + p->vz * p->age;
+         float x = r->data[1 + i][0] * (1.0f + 0.10f * z) / 1.12f;
+         float distance;
+         menu_ribbon_surface(x, z, (float)(phase * MENU_RIBBON_SPEED), position, lighting);
+         distance = fabsf(r->data[1 + i][1] - position[1] / position[3]);
+         if (p->depth >= 0.12f)
+         {
+            attached++;
+            CHECK(distance <= 0.019f, "attached lights remain within the current fold band");
+         }
+         else
+            CHECK(distance > 0.20f, "a few foreground lights remain detached");
+      }
+      CHECK(attached >= 36, "most lights gather around folds rather than open space");
+   }
+   for (i = 0; i < 2000; i++)
+   {
+      menu_ribbon_particle_t p;
+      float z;
+      menu_ribbon_spawn(r, &p, 0.0, 37.0);
+      z = menu_ribbon_random(r) * 1.8f - 0.9f;
+      chosen += ribbon_fold_light(p.x0, p.z0, (float)(37.0 * MENU_RIBBON_SPEED));
+      uniform += ribbon_fold_light(p.x0, z, (float)(37.0 * MENU_RIBBON_SPEED));
+   }
+   CHECK(chosen > uniform * 1.3f, "births prefer illuminated creases over uniform sheet sampling");
+   free(r);
+}
+
+static void ribbon_twinkle_variation(void)
+{
+   menu_ribbon_t *r = (menu_ribbon_t*)calloc(1, sizeof(*r));
+   unsigned frame, peaks = 0;
+   float last = 0.0f, before = 0.0f, last_time = 0.0f;
+   float min_gap = 100.0f, max_gap = 0.0f, min_peak = 100.0f, max_peak = 0.0f;
+   CHECK(r != NULL, "allocate twinkle fixture");
+   if (!r)
+      return;
+   menu_ribbon_update(r, 0.0, 1920, 1080, 1.0f);
+   r->particles[0].born = 0.0;
+   r->particles[0].life = 1000.0f;
+   r->particles[0].depth = 0.5f;
+   r->particles[0].phase = 0.0f;
+   for (frame = 1; frame <= 6000; frame++)
+   {
+      float current, time = frame / 100.0f;
+      menu_ribbon_update(r, time, 1920, 1080, 1.0f);
+      current = r->data[1][2];
+      /* Ignore flat, near-zero pulse tails rounded to the base radius. */
+      if (last > 2.0f && last > before && last >= current)
+      {
+         if (peaks)
+         {
+            float gap = time - last_time;
+            min_gap = MIN(min_gap, gap);
+            max_gap = MAX(max_gap, gap);
+         }
+         min_peak = MIN(min_peak, last);
+         max_peak = MAX(max_peak, last);
+         last_time = time;
+         peaks++;
+      }
+      before = last;
+      last = current;
+   }
+   CHECK(peaks >= 5 && max_gap - min_gap > 0.1f,
+         "consecutive twinkles have varied spacing");
+   CHECK(max_peak - min_peak > 0.1f, "consecutive twinkles have varied strength");
+   free(r);
 }
 
 /* The glow's passes as the GPU runs them: bilinear, clamped reads */
@@ -427,12 +619,17 @@ static unsigned mesh_stream_write(void *user, gfx_display_mesh_vertex_t *vertice
 static unsigned mesh_stream_many(void *user, gfx_display_mesh_vertex_t *vertices)
 {
    unsigned i;
-   (void)user;
-   for (i = 0; i < 9600; i++)
+   unsigned count = *(unsigned*)user;
+   for (i = 0; i < count; i++)
       vtx(&vertices[i], i % 3 == 1 ? 1.0f : -1.0f, i % 3 == 2 ? 1.0f : -1.0f,
             0.0f, 0, 0, 255, 128, 64, 255);
-   return 9600;
+   if (count > 4800) vertices[4800].x = 0.5f;
+   return count;
 }
+static float stream_tint[16] = { 0.25f, 0.5f, 0.75f, 1.0f };
+static const float stream_transform[16] = {
+   2, 4, 6, 8,  -1, 3, 5, 1,  0, 0, 1, 0,  1, 2, 3, 4
+};
 static bool mesh_stream_native(void *data, unsigned dims, const gfx_display_mesh_t *mesh,
       const float *mvp, uintptr_t texture, const float *tint)
 {
@@ -441,7 +638,17 @@ static bool mesh_stream_native(void *data, unsigned dims, const gfx_display_mesh
    (void)data; (void)texture; (void)tint;
    CHECK(!mesh->id && mesh->vertex_count == 3 && dims && mvp,
          "native stream has a distinct synchronous descriptor");
-   if (mesh_stream_decline) return false;
+   if (mesh_stream_decline)
+   {
+      CHECK(tint[0] == 1 && tint[3] == 1 && mvp[0] == 0.5f
+            && mvp[10] == 0 && mvp[12] == 0.5f && mvp[15] == 1,
+            "native default transform and white tint");
+      return false;
+   }
+   CHECK(tint == stream_tint && mvp[0] == 5 && mvp[1] == 6
+         && mvp[2] == 0 && mvp[3] == 8 && mvp[4] == 0 && mvp[5] == 2
+         && mvp[10] == 0 && mvp[12] == 2.5f && mvp[15] == 4,
+         "native draw borrows tint and flattens transformed depth");
    mesh_stream_lends++;
    CHECK(gfx_display_mesh_stream_fill(stream, mesh->vertex_count, lent) && lent[1].x == 1.0f,
          "producer writes into the native lend");
@@ -456,11 +663,15 @@ static void mesh_streams(gfx_display_t *display)
    stream.write = mesh_stream_write;
    stream.user = &mesh_stream_writes;
    stream.vertex_count = 3;
+   draw.color = stream_tint;
+   draw.mvp = stream_transform;
    rec_ctx.mesh_draw = mesh_stream_native;
    old = rec_draws;
    gfx_display_mesh_stream_draw(display, NULL, VIDEO_SCALE_PACK(640, 480), &stream, &draw);
    CHECK(mesh_stream_lends == 1 && mesh_stream_writes == 1 && rec_draws == old,
          "a native lend avoids fallback materialization and conversion");
+   draw.color = NULL;
+   draw.mvp = NULL;
    mesh_stream_decline = true;
    gfx_display_mesh_stream_draw(display, NULL, VIDEO_SCALE_PACK(640, 480), &stream, &draw);
    CHECK(mesh_stream_writes == 2 && rec_draws == old + 1 && rec_vertices == 5,
@@ -494,12 +705,215 @@ static void mesh_streams(gfx_display_t *display)
             "missing destination declines before a large writer is invoked");
    }
    rec_ctx.mesh_draw = NULL;
+   rec_batch_xy = NULL;
    stream.vertex_count = 9600;
+   stream.user = &stream.vertex_count;
    stream.write = mesh_stream_many;
    old = rec_draws;
    gfx_display_mesh_stream_draw(display, NULL, VIDEO_SCALE_PACK(640, 480), &stream, &draw);
    CHECK(rec_draws == old + 2 && rec_vertices == 8000,
          "large fallback streams fit a bounded native vertex ring");
+   rec_batch_xy = NULL;
+   stream.vertex_count = 4803;
+   old = rec_draws;
+   gfx_display_mesh_stream_draw(display, NULL, VIDEO_SCALE_PACK(640, 480), &stream, &draw);
+   CHECK(rec_draws == old + 2 && rec_vertices == 5 && rec_xy[0] == 0.75f
+         && !memcmp(rec_xy, rec_xy + 2, 2 * sizeof(float))
+         && !memcmp(rec_xy + 6, rec_xy + 8, 2 * sizeof(float)),
+         "partial final batch keeps both repeated endpoints");
+}
+
+static void record_slice(gfx_display_ctx_draw_t *draw, void *data, unsigned dims)
+{
+   const struct video_coords *coords = draw->coords;
+   const float *colors = (const float*)data;
+   unsigned i;
+   bool compact = rec_ctx.handles_vertex_strip
+         && (!colors || !memcmp(colors, colors + 8, 8 * sizeof(float)));
+   (void)dims;
+   CHECK(coords->vertices == (rec_ctx.handles_vertex_strip ? (compact ? 28u : 52u) : 4u),
+         "slice vertex count matches driver");
+   if (!rec_ctx.handles_vertex_strip && colors)
+      CHECK(coords->color == colors, "single piece borrows corner colours");
+   for (i = 0; i < coords->vertices; i++)
+   {
+      unsigned piece = rec_ctx.handles_vertex_strip ? (i + 1) / 6 : rec_draws;
+      unsigned corner = i % 6;
+      unsigned x, y, c;
+      static const float uv[] = { 0, 0.25f, 0.75f, 1 };
+      static const float vx[] = { 8, 24, 152, 168 };
+      static const float vy[] = { 16, 32, 96, 112 };
+      if (corner == 4) corner = 3;
+      if (corner == 5) corner = 0;
+      x = piece % 3 + (corner & 1);
+      y = piece / 3 + 1 - (corner >> 1);
+      if (compact)
+      {
+         unsigned slot = (i + 1) % 10;
+         /* Each column repeats its first and last vertex at seams. */
+         unsigned index = slot == 0 ? 0 : (slot == 9 ? 7 : slot - 1);
+         corner = index & 1;
+         x = (i + 1) / 10 + corner;
+         y = 3 - index / 2;
+      }
+      CHECK(coords->tex_coord[2 * i] == uv[x]
+            && coords->tex_coord[2 * i + 1] == uv[y],
+            "slice UV grid includes repeated seam vertices");
+      CHECK(coords->vertex[2 * i] == (colors ? vx[x] : 8 + 32 * uv[x]) / 256.0f
+            && coords->vertex[2 * i + 1] == 1.0f -
+               (colors ? vy[y] : 24 + 32 * uv[y]) / 128.0f,
+            "slice geometry preserves corners and scales down to fit");
+      for (c = 0; c < 4; c++)
+         CHECK(coords->color[4 * i + c] ==
+               (colors ? colors[4 * corner + c] : 1.0f),
+               "slice colours follow the corner order");
+   }
+   rec_draws++;
+}
+
+static void test_slices(gfx_display_t *display)
+{
+   unsigned i;
+   unsigned dims = VIDEO_SCALE_PACK(256, 128);
+   float colors[16];
+   for (i = 0; i < 16; i++)
+      colors[i] = i / 16.0f;
+   rec_ctx.draw = record_slice;
+   for (i = 0; i < 9; i++)
+   {
+      float *tint = (i & 1) ? colors : NULL;
+      if (i == 4)
+      {
+         unsigned j;
+         for (j = 4; j < 8; j++)
+            colors[j] = colors[j & 3];
+         tint = colors;
+      }
+      if (i == 5)
+      {
+         unsigned j;
+         for (j = 4; j < 16; j++)
+            colors[j] = colors[j & 3];
+      }
+      if (i == 7)
+      {
+         unsigned j;
+         for (j = 0; j < 16; j++)
+            colors[j] = (j & 7) / 8.0f;
+      }
+      if (i == 8)
+      {
+         /* A difference in just the last alpha prevents sharing. */
+         colors[15] = 0.25f;
+         tint = colors;
+      }
+      reset();
+      rec_ctx.handles_vertex_strip = i >= 2;
+      gfx_display_draw_texture_slice(display, tint, dims, 8, 32,
+            VIDEO_SCALE_PACK(64, 64), tint ? VIDEO_SCALE_PACK(160, 96)
+            : VIDEO_SCALE_PACK(32, 32), dims, tint, 16, 1.0f, 7, NULL);
+      CHECK(rec_draws == (i >= 2 ? 1u : 9u), "slice draw count");
+   }
+   rec_ctx.draw = rec_draw;
+   reset();
+}
+
+static void *record_default_mvp(void *data)
+{
+   return data;
+}
+
+static void test_rotate_z(gfx_display_t *display)
+{
+   static const float angles[][2] = {
+      {1, 0}, {0, 1}, {0, -1}, {-1, 0}, {0.6f, -0.8f}
+   };
+   math_matrix_4x4 base, result, expected;
+   unsigned i, j;
+   for (i = 0; i < 16; i++)
+      base.data[i] = ((int)i - 7) * 0.125f;
+
+   result = base;
+   gfx_display_rotate_z(display, &result, 0, 1, &base);
+   CHECK(!memcmp(&result, &base, sizeof(base)), "missing MVP hook leaves output alone");
+   rec_ctx.get_default_mvp = record_default_mvp;
+   gfx_display_rotate_z(display, &result, 0, 1, NULL);
+   CHECK(!memcmp(&result, &base, sizeof(base)), "missing MVP leaves output alone");
+
+   for (i = 0; i < sizeof(angles) / sizeof(angles[0]); i++)
+   {
+      math_matrix_4x4 rot = {{0}};
+      float c = angles[i][0];
+      float s = angles[i][1];
+      MAT_ELEM_4X4(rot, 0, 0) = c;
+      MAT_ELEM_4X4(rot, 0, 1) = -s;
+      MAT_ELEM_4X4(rot, 1, 0) = s;
+      MAT_ELEM_4X4(rot, 1, 1) = c;
+      MAT_ELEM_4X4(rot, 2, 2) = 1;
+      MAT_ELEM_4X4(rot, 3, 3) = 1;
+      matrix_4x4_multiply(expected, rot, base);
+      memset(&result, 0, sizeof(result));
+      gfx_display_rotate_z(display, &result, c, s, &base);
+      for (j = 0; j < 16; j++)
+         CHECK(TEST_NEAR(result.data[j], expected.data[j]), "Z rotation matches full product");
+      result = base;
+      gfx_display_rotate_z(display, &result, c, s, &result);
+      for (j = 0; j < 16; j++)
+         CHECK(TEST_NEAR(result.data[j], expected.data[j]), "in-place Z rotation");
+   }
+   rec_ctx.get_default_mvp = NULL;
+}
+
+/* Keep the rectangle scan as a reference for the direct hit test. */
+static int osk_scan(unsigned dims, int x, int y)
+{
+   int i;
+   for (i = 0; i < 44; i++)
+   {
+      int left, top, w, h;
+      gfx_display_osk_key_rect(dims, i, &left, &top, &w, &h);
+      if (x > left && x < left + w && y > top && y < top + h)
+         return i;
+   }
+   return -1;
+}
+
+static void test_osk_hits(void)
+{
+   static const unsigned sizes[] = {
+      VIDEO_SCALE_PACK(0, 0), VIDEO_SCALE_PACK(320, 0),
+      VIDEO_SCALE_PACK(0, 240), VIDEO_SCALE_PACK(10, 100),
+      VIDEO_SCALE_PACK(193, 9), VIDEO_SCALE_PACK(375, 813),
+      VIDEO_SCALE_PACK(1920, 1080), VIDEO_SCALE_PACK(1366, 768),
+      VIDEO_SCALE_PACK(65535, 65535)
+   };
+   unsigned i;
+   int x, y;
+   for (i = 40; i < 50; i++)
+   {
+      unsigned dims = VIDEO_SCALE_PACK(71, i);
+      for (y = -1; y <= (int)i; y++)
+         for (x = -1; x <= 71; x++)
+            CHECK(gfx_display_osk_ptr_at_pos(NULL, x, y, dims)
+                  == osk_scan(dims, x, y), "keyboard hit matches rectangle scan");
+   }
+   for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++)
+   {
+      unsigned key;
+      for (key = 0; key < 44; key++)
+      {
+         int left, top, w, h;
+         gfx_display_osk_key_rect(sizes[i], key, &left, &top, &w, &h);
+         for (y = -1; y <= 1; y++)
+            for (x = -1; x <= 1; x++)
+            {
+               int px = left + w + x;
+               int py = top + h + y;
+               CHECK(gfx_display_osk_ptr_at_pos(NULL, px, py, sizes[i])
+                     == osk_scan(sizes[i], px, py), "keyboard edges and gaps");
+            }
+      }
+   }
 }
 
 int main(void)
@@ -513,6 +927,9 @@ int main(void)
    const unsigned vd = VIDEO_SCALE_PACK(640, 480);
 
    ribbon_motion();
+   ribbon_sparkle_layers();
+   ribbon_fold_placement();
+   ribbon_twinkle_variation();
    bloom_plans();
    blur_plans();
 
@@ -527,6 +944,9 @@ int main(void)
    rec_ctx.handles_vertex_strip   = true;
    p_disp->dispctx                = &rec_ctx;
 
+   test_osk_hits();
+   test_rotate_z(p_disp);
+   test_slices(p_disp);
    mesh_streams(p_disp);
 
    /* create */
@@ -604,7 +1024,8 @@ int main(void)
    {
       /* x and y scaled by 1, w = -z: a point (1, 1, -2) lands at 0.5 in ndc */
       static const float proj[16] = { 1,0,0,0,  0,1,0,0,  0,0,1,-1,  0,0,0,0 };
-      gfx_display_mesh_vertex_t t[3];
+      static const uint16_t mixed[] = { 0,1,2, 1,2,3, 2,0,1 };
+      gfx_display_mesh_vertex_t t[4];
       gfx_display_mesh_t *tri;
       vtx(&t[0], 0, 0, -2, 0, 0, 255, 255, 255, 255);
       vtx(&t[1], 1, 0, -2, 0, 0, 255, 255, 255, 255);
@@ -621,6 +1042,17 @@ int main(void)
       tri = make(t, 3, NULL, 0, GFX_MESH_TRIANGLES, 0);
       gfx_display_mesh_draw(p_disp, NULL, vd, tri, &md);
       CHECK(rec_draws == 0, "a triangle reaching behind the eye is not drawn");
+      gfx_display_mesh_free(tri);
+      /* The middle triangle fails only on its final vertex. */
+      reset();
+      t[3] = t[0];
+      t[0].z = -2;
+      tri = make(t, 4, mixed, 9, GFX_MESH_TRIANGLES, 0);
+      gfx_display_mesh_draw(p_disp, NULL, vd, tri, &md);
+      CHECK(rec_draws == 1 && rec_vertices == 10
+            && TEST_NEAR(rec_xy[10], 0.75f) && TEST_NEAR(rec_xy[11], 0.75f)
+            && TEST_NEAR(rec_xy[18], 0.75f) && TEST_NEAR(rec_xy[19], 0.5f),
+            "a rejected partial triangle leaves both adjacent strips intact");
       gfx_display_mesh_free(tri);
       md.mvp = NULL;
    }
@@ -815,6 +1247,47 @@ int main(void)
          }
          rec_ctx.bloom_composite = NULL;
       }
+      {
+         gfx_display_mesh_t *stars = make(NULL,
+               4 + GFX_DISPLAY_RIBBON_STAR_VERTICES, NULL, 0,
+               GFX_MESH_TRIANGLE_STRIP, GFX_MESH_FLAG_POSITIONS);
+         CHECK(stars != NULL, "allocate ribbon and sparkle test mesh");
+         if (stars)
+         {
+            md.bloom = true;
+            md.time = test_time;
+            rec_dust_draws = rec_distinct_dust = 0;
+            rec_dust_phase_matches = true;
+            gfx_display_mesh_draw(p_disp, NULL, vd, stars, &md);
+            CHECK(rec_bloom_vertices == 4,
+                  "inline bloom captures the sheet without sparkle boxes");
+            CHECK(rec_effect_vertices == GFX_DISPLAY_RIBBON_STAR_VERTICES
+                  && rec_dust_draws == 7 && rec_distinct_dust == 7,
+                  "seven distinct fine-light cohorts follow the main ribbon");
+            CHECK(rec_dust_phase_matches, "every fine-light draw shares the sheet phase");
+            CHECK(rec_dust_source == stars->positions + 8,
+                  "fine lights borrow the existing strip without copying geometry");
+            CHECK(gfx_display_ribbon_data(p_disp)[49 * 4 + 2] == md.color[3],
+                  "fine-light draws restore the main ribbon uniforms");
+            rec_ctx.bloom_composite = rec_bloom_composite;
+            gfx_display_mesh_draw(p_disp, NULL, vd, stars, &md);
+            gfx_display_bloom_prepass(NULL, test_time);
+            CHECK(rec_bloom_vertices == 4,
+                  "deferred bloom also captures the sheet alone");
+            md.vertex_count = 2;
+            rec_dust_draws = 0;
+            gfx_display_mesh_draw(p_disp, NULL, vd, stars, &md);
+            CHECK(rec_dust_draws == 0, "sheet-only spans suppress all fine lights");
+            gfx_display_bloom_prepass(NULL, test_time);
+            CHECK(rec_bloom_vertices == 2,
+                  "bloom respects a shorter caller-supplied span");
+            md.vertex_count = 0;
+            rec_ctx.bloom_composite = NULL;
+            p_disp->bloom_wanted = p_disp->bloom_ready = false;
+            p_disp->bloom_mesh = NULL;
+            gfx_display_mesh_free(stars);
+         }
+      }
       md.bloom = false;
       rec_ctx.bloom_begin = NULL;
       rec_ctx.bloom_end   = NULL;
@@ -899,6 +1372,56 @@ int main(void)
       p_disp->dispctx              = NULL;
    }
 
+   /* The first quad can have a different reference size from the
+    * one that turns it into a strip. */
+   p_disp->dispctx = &rec_ctx;
+   reset();
+   gfx_display_draw_quad(p_disp, NULL, vd, -8, 20,
+         VIDEO_SCALE_PACK(40, 60), VIDEO_SCALE_PACK(320, 240), white, NULL);
+   gfx_display_draw_quad(p_disp, NULL, vd, 64, 24,
+         VIDEO_SCALE_PACK(32, 24), vd, white, NULL);
+   gfx_display_flush_batch(p_disp);
+   CHECK(rec_draws == 1 && rec_vertices == 10
+         && TEST_NEAR(rec_xy[0], -8.0f / 320) && TEST_NEAR(rec_xy[1], 160.0f / 240)
+         && TEST_NEAR(rec_xy[8], 32.0f / 320) && TEST_NEAR(rec_xy[9], 220.0f / 240)
+         && TEST_NEAR(rec_xy[10], 64.0f / 640) && TEST_NEAR(rec_xy[11], 432.0f / 480),
+         "each side of the strip seam retains its own reference dimensions");
+
+   /* A complete strip followed by a single quad. Reuse and overwrite
+    * the caller's colours to exercise the lifetime of queued data. */
+   {
+      unsigned q, j;
+      float colors[16];
+      p_disp->dispctx = &rec_ctx;
+      reset();
+      for (q = 0; q < 33; q++)
+      {
+         for (j = 0; j < 16; j++)
+            colors[j] = (float)(16 * q + j);
+         gfx_display_draw_quad(p_disp, NULL, vd, q, 20,
+               VIDEO_SCALE_PACK(30, 40), vd, colors, NULL);
+      }
+      CHECK(rec_draws == 1 && rec_vertices == 190,
+            "full strip flushes before the next quad");
+      for (j = 0; j < 190; j++)
+      {
+         unsigned quad = (j + 1) / 6;
+         unsigned corner = j % 6;
+         if (corner == 4) corner = 3;
+         if (corner == 5) corner = 0;
+         CHECK(rec_uv[2 * j] == (float)(corner & 1)
+               && rec_uv[2 * j + 1] == (float)(1 - (corner >> 1))
+               && TEST_NEAR(rec_xy[2 * j], (quad + (corner & 1) * 30) / 640.0f)
+               && TEST_NEAR(rec_xy[2 * j + 1], (420 + (corner >> 1) * 40) / 480.0f)
+               && rec_col[4 * j] == (float)(16 * quad + 4 * corner)
+               && rec_col[4 * j + 3] == (float)(16 * quad + 4 * corner + 3),
+               "strip positions, UVs and colours agree at corners and seams");
+      }
+      gfx_display_flush_batch(p_disp);
+      CHECK(rec_draws == 2 && rec_vertices == 4 && rec_col[0] == 512.0f,
+            "overflow quad keeps its own colours");
+   }
+
    /* blur */
    {
       const unsigned layout = VIDEO_SCALE_PACK(320, 240);
@@ -915,6 +1438,9 @@ int main(void)
       gfx_display_draw_quad(p_disp, NULL, vd, 10, 20,
             VIDEO_SCALE_PACK(30, 40), vd, white, NULL);
       CHECK(rec_draws == 0, "a quad is gathered, not drawn");
+      gfx_display_draw_texture_slice(p_disp, NULL, vd, 0, 0, 0, vd, vd,
+            white, 16, 1.0f, 7, NULL);
+      CHECK(rec_draws == 0, "invalid slice leaves queued quads intact");
       CHECK(gfx_display_draw_blur(p_disp, NULL, vd, 4, 6,
                VIDEO_SCALE_PACK(100, 50), 2.0f, -1.0f),
             "a driver that blurs says so");

@@ -188,6 +188,23 @@ Adding or modifying a menu option commonly requires changes in several parts of 
 
 Do not assume that a menu option can be implemented by modifying only the file where it is displayed.
 
+### Setting descriptors and display lists
+
+For a `MENU_ENUM_LABEL_*` row paired with `PARSE_ONLY_*` in
+`menu/menu_displaylist.c`, keep the corresponding setting identifier
+visible in `menu/menu_setting.c` or `settings/settings_def_*.h`.
+`tools/displaylist_setting_check.py` reads source text before macro
+expansion. Pass the full label (for example,
+`MENU_ENUM_LABEL_CHEAT_SEARCH_LT`) to a descriptor macro instead of
+assembling it from a prefix and `LT` with `##`. A complete settings
+key such as `CHEAT_SEARCH_LT` also works in a settings definition.
+
+After changing these rows or macros, run
+`python3 tools/displaylist_setting_check.py` from the repository root.
+When adding or changing the check, run it on the current merged tree
+as well as running `--selftest`. The self-test uses synthetic rows
+and cannot catch a mismatch with existing descriptors.
+
 ### Before adding a menu option:
 
 - Find an existing menu option with similar behavior.
@@ -293,6 +310,10 @@ If a change touches code already covered by the GitHub CI workflow regression te
 - Do not present a change while any of those tests fail.
 - A workflow construct `ci_local.py` cannot read fails `tools/ci_local.py selftest`, which CI runs; extend the script in the same change.
 - A job's Ubuntu packages go in its `APT_PKGS` and are installed once, through `.github/workflows/scripts/apt-install.sh` and its cache steps; `tools/ci_apt_check.py` fails any other `apt-get` in a runner job.
+
+### Flaky or slow tests
+
+- A test that fails now and then, or takes long enough to hold up the work, is fixed, not rerun: stop retrying it and make it deterministic and fast (a virtual or injected clock in place of real sleeps, a handshake in place of a timed wait, smaller fixtures), in its own commit with the reason in the message.
 
 ### Adding or changing a regression test
 

@@ -772,14 +772,35 @@ static void omapfb_blend_glyph_argb8888(omapfb_data_t *pdata,
 }
 
 static void omapfb_blit_frame(omapfb_data_t *pdata, const void *src,
-      unsigned height, unsigned src_pitch)
+      unsigned width, unsigned height, unsigned src_pitch)
 {
    unsigned i;
-   void          *dst = pdata->cur_page->buf;
-   unsigned dst_pitch = pdata->current_state->si.xres * pdata->bpp;
+   uint8_t *dst = (uint8_t*)pdata->cur_page->buf;
+   unsigned page_width = pdata->current_state->si.xres;
+   unsigned page_height = pdata->current_state->si.yres;
+   unsigned dst_pitch = page_width * pdata->bpp;
+   unsigned row_bytes = (width < page_width ? width : page_width) * pdata->bpp;
 
+   if (!dst_pitch)
+      return;
+   if ((uint64_t)page_height * dst_pitch > pdata->fb_framesize)
+      page_height = pdata->fb_framesize / dst_pitch;
+   if (height > page_height)
+      height = page_height;
+   if (row_bytes > src_pitch)
+      row_bytes = src_pitch;
+   if (height == page_height && row_bytes == dst_pitch && src_pitch == dst_pitch)
+   {
+      memcpy(dst, src, (size_t)height * dst_pitch);
+      return;
+   }
+   /* Very small frames keep the previous display mode. Clear the
+    * uncovered part of the page and read only this frame's pixels. */
+   if (height < page_height || row_bytes < dst_pitch)
+      memset(dst, 0, (size_t)page_height * dst_pitch);
    for (i = 0; i < height; i++)
-      memcpy(dst + dst_pitch * i, src + src_pitch * i, dst_pitch);
+      memcpy(dst + (size_t)dst_pitch * i,
+            (const uint8_t*)src + (size_t)src_pitch * i, row_bytes);
 }
 
 typedef struct omap_video
@@ -811,7 +832,8 @@ typedef struct omap_video
    /* Both eyes side by side, for anaglyph and interlaced */
    uint32_t *views_canvas;
    size_t views_canvas_size;
-   /* For get_flags: the last frame with a map was drawn whole */
+   /* For get_flags: a map is drawn whole: the last frame's, or with
+    * none what one would get */
    retro_atomic_int_t views_fallback;
    bool views_seen;
    bool views_on;
@@ -974,6 +996,9 @@ static void omap_render_msg(omap_video_t *vid, const char *msg)
    }
 }
 
+static bool omap_views_whole(const omap_video_t *vid, unsigned stereo,
+      unsigned dims);
+
 /* FIXME/TODO: Filters not supported. */
 static void *omap_init(const video_info_t *video)
 {
@@ -1016,6 +1041,10 @@ static void *omap_init(const video_info_t *video)
    vid->menu.scaler.out_fmt = (vid->bytes_per_pixel == 4)
       ? SCALER_FMT_ARGB8888 : SCALER_FMT_RGB565;
 
+   /* Read before the first frame */
+   retro_atomic_store_release_int(&vid->views_fallback,
+         omap_views_whole(vid, config_get_ptr()->uints.video_stereo_mode,
+            vid->omap->nat_dims) ? 1 : 0);
    return vid;
 
 fail_omapfb:
@@ -1040,6 +1069,18 @@ static bool omap_views_grow(uint32_t **buf, size_t *have, size_t size)
    return true;
 }
 
+/* Without a map, whether one would be drawn whole: interlaced composes
+ * at the screen's size @dims, which the plane's memory may not hold */
+static bool omap_views_whole(const omap_video_t *vid, unsigned stereo,
+      unsigned dims)
+{
+   const omapfb_data_t *omap = vid->omap;
+   return stereo == VIDEO_STEREO_MODE_INTERLACED
+      && (   VIDEO_SCALE_W(dims) <= 4 || VIDEO_SCALE_H(dims) <= 4
+          || (double)VIDEO_SCALE_AREA(dims) * omap->bpp
+             * omap->num_pages > omap->current_state->mi.size);
+}
+
 /* Whether a core's views draw, and the scale and size they are composed
  * at: the scale that draws no view larger than it is, lowered as far as
  * the plane's memory needs, laid out on the screen so the plane fills
@@ -1049,6 +1090,7 @@ static bool omap_views_dims(omap_video_t *vid, const void *frame,
       float *scale, unsigned *cdims)
 {
    omapfb_data_t *omap = vid->omap;
+   bool whole          = false;
    bool views          = info && frame && info->views.num_views
       && video_views_fit_frame(&info->views, dims);
 
@@ -1076,8 +1118,11 @@ static bool omap_views_dims(omap_video_t *vid, const void *frame,
                (size_t)2 * VIDEO_SCALE_AREA(*cdims) * sizeof(uint32_t)))
          views    = false;
    }
+   else if (info && !info->views.num_views)
+      whole = omap_views_whole(vid, info->views_settings.stereo_mode,
+            info->dims);
    retro_atomic_store_release_int(&vid->views_fallback,
-         (info && info->views.num_views && !views) ? 1 : 0);
+         (info && (info->views.num_views ? !views : whole)) ? 1 : 0);
    return views;
 }
 
@@ -1153,14 +1198,14 @@ static bool omap_frame(void *data, const void *frame,
    if (views)
       omap_views_draw(vid, frame, pitch, video_info, views_scale);
    else
-      omapfb_blit_frame(vid->omap, frame, VIDEO_SCALE_H(vid->dims), pitch);
+      omapfb_blit_frame(vid->omap, frame, width, height, pitch);
 
 #ifdef HAVE_MENU
    menu_driver_frame(menu_is_alive, video_info);
 
    if (vid->menu.active)
       omapfb_blit_frame(vid->omap, vid->menu.frame,
-            vid->menu.scaler.out_height,
+            vid->menu.scaler.out_width, vid->menu.scaler.out_height,
             vid->menu.scaler.out_stride);
 #endif
 
@@ -1325,6 +1370,7 @@ video_driver_t video_omap = {
    NULL, /* shader_load_begin */
    NULL, /* shader_load_step */
 #ifdef HAVE_GFX_WIDGETS
-   NULL  /* gfx_widgets_enabled */
+   NULL, /* gfx_widgets_enabled */
 #endif
+   .unpadded_tail_alignment = 4
 };

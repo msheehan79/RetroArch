@@ -78,7 +78,11 @@ ULONG STDMETHODCALLTYPE IMM_Release(IMMNotificationClient *This)
    LONG ref = (LONG)(retro_atomic_fetch_sub_int(
             &((MyNotificationClient*)This)->refCount, 1) - 1);
    if (ref == 0)
+   {
+      if (((MyNotificationClient*)This)->changed)
+         CloseHandle(((MyNotificationClient*)This)->changed);
       free(This);
+   }
    return (ULONG)ref;
 }
 
@@ -86,12 +90,7 @@ ULONG STDMETHODCALLTYPE IMM_Release(IMMNotificationClient *This)
 HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(IMMNotificationClient *This,
       EDataFlow flow, ERole role, LPCWSTR pwstrDefaultDeviceId)
 {
-   BOOL result = PostThreadMessage(IMMNotificationThreadId,
-         WM_AUDIO_DEFAULT_CHANGED, 0, 0);
-
-   if (!result)
-      RARCH_ERR("[MMDevice] PostThreadMessage failed: %lu, threadId: %lu\n",
-            GetLastError(), IMMNotificationThreadId);
+   SetEvent(((MyNotificationClient*)This)->changed);
 
    return S_OK;
 }
@@ -111,8 +110,6 @@ HRESULT STDMETHODCALLTYPE OnDeviceRemoved(IMMNotificationClient *This,
 HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(IMMNotificationClient *This,
       LPCWSTR pwstrDeviceId, DWORD dwNewState)
 {
-   BOOL result;
-
    /* This fires for every audio endpoint in the system, not just the
     * one in use.  Anything that exposes audio - a headset, a webcam,
     * an HDMI sink waking up, or a gamepad with a headphone jack and a
@@ -124,12 +121,7 @@ HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(IMMNotificationClient *This,
    if (!mmdevice_active_match(&mmdevice_active, pwstrDeviceId))
       return S_OK;
 
-   result = PostThreadMessage(IMMNotificationThreadId,
-         WM_AUDIO_DEVICE_STATE_CHANGED, 0, 0);
-
-   if (!result)
-      RARCH_ERR("[MMDevice] PostThreadMessage failed: %lu, threadId: %lu\n",
-            GetLastError(), IMMNotificationThreadId);
+   SetEvent(((MyNotificationClient*)This)->changed);
 
    return S_OK;
 }
@@ -152,28 +144,19 @@ IMMNotificationClientVtbl notificationVtbl = {
    OnPropertyValueChanged
 };
 
-#ifdef HAVE_THREADS
-void mmdevice_thread(void *data)
-#else
-DWORD CALLBACK mmdevice_thread(PVOID data)
-#endif
+static void mmdevice_watch(retro_atomic_int_t *reinit_request, HANDLE stop)
 {
 #if !defined(_XBOX) && !defined(__WINRT__)
    HRESULT hr;
    IMMDeviceEnumerator *enumerator = NULL;
    MyNotificationClient *client    = NULL;
-   /* The one thing this watcher raises, handed in at spawn on the
-    * main thread: this thread reads no singleton. */
-   retro_atomic_int_t *reinit_request =
-         (retro_atomic_int_t *)data;
+   HANDLE events[2];
+   DWORD count = 0;
+   MSG msg;
 
    hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
    if (FAILED(hr))
-#ifdef HAVE_THREADS
       return;
-#else
-      return 0;
-#endif
 
 #ifdef __cplusplus
    hr = CoCreateInstance(CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
@@ -194,8 +177,16 @@ DWORD CALLBACK mmdevice_thread(PVOID data)
 
    client->lpVtbl   = &notificationVtbl;
    retro_atomic_int_init(&client->refCount, 1);
+   /* Registration can deliver a callback before it returns. Keep that
+    * signal on the client until its own watch loop consumes it. */
+   client->changed = CreateEvent(NULL, TRUE, FALSE, NULL);
+   if (!client->changed)
+      goto cleanup;
+   if (stop)
+      events[count++] = stop;
+   events[count++] = client->changed;
 
-   _IMMDeviceEnumerator_RegisterEndpointNotificationCallback(enumerator,
+   hr = _IMMDeviceEnumerator_RegisterEndpointNotificationCallback(enumerator,
          (IMMNotificationClient*)client);
    if (FAILED(hr))
    {
@@ -203,45 +194,70 @@ DWORD CALLBACK mmdevice_thread(PVOID data)
       goto cleanup;
    }
 
-   IMMNotificationThreadId = GetCurrentThreadId();
-
-   while (IMMNotificationThreadId)
+   if (!stop)
    {
-      DWORD result = MsgWaitForMultipleObjects(0, NULL, FALSE, 5000, QS_ALLPOSTMESSAGE);
-      if (result == WAIT_OBJECT_0)
+      /* Legacy drivers post WM_QUIT to stop the watcher. */
+      PeekMessage(&msg, NULL, 0, 0, PM_NOREMOVE);
+      IMMNotificationThreadId = GetCurrentThreadId();
+   }
+
+   while (stop || IMMNotificationThreadId)
+   {
+      DWORD result = MsgWaitForMultipleObjects(count, events,
+            FALSE, stop ? INFINITE : 5000, QS_ALLPOSTMESSAGE);
+      if ((stop && result == WAIT_OBJECT_0) || result == WAIT_FAILED)
+         break;
+      if (result == WAIT_OBJECT_0 + count - 1)
       {
-         MSG msg;
+         retro_atomic_store_release_int(reinit_request, 1);
+         break;
+      }
+      if (result == WAIT_OBJECT_0 + count)
+      {
          while (PeekMessage(&msg, NULL, 0, 0, PM_REMOVE))
-         {
-            switch (msg.message)
-            {
-               case WM_AUDIO_DEVICE_STATE_CHANGED:
-               case WM_AUDIO_DEFAULT_CHANGED:
-                  retro_atomic_store_release_int(reinit_request, 1);
-                  goto done;
-               case WM_QUIT:
-                  goto done;
-            }
-         }
+            if (msg.message == WM_QUIT)
+               goto done;
       }
    }
 
 done:
    _IMMDeviceEnumerator_UnregisterEndpointNotificationCallback(enumerator,
          (IMMNotificationClient*)client);
+   if (!stop)
+      IMMNotificationThreadId = 0;
 
 cleanup:
-   free(client);
-   client = NULL;
+   if (client)
+      IMM_Release((IMMNotificationClient*)client);
 
    RELEASE(enumerator);
 
-   IMMNotificationThreadId = 0;
    CoUninitialize();
-   ExitThread(0);
+#endif
+}
+
+#ifdef HAVE_THREADS
+void mmdevice_thread(void *data)
+#else
+DWORD CALLBACK mmdevice_thread(PVOID data)
+#endif
+{
+   mmdevice_watch((retro_atomic_int_t*)data, NULL);
 #ifndef HAVE_THREADS
    return 0;
 #endif
+}
+
+#ifdef HAVE_THREADS
+void mmdevice_watch_thread(void *data)
+#else
+DWORD CALLBACK mmdevice_watch_thread(PVOID data)
+#endif
+{
+   mmdevice_watch_t *watch = (mmdevice_watch_t*)data;
+   mmdevice_watch(watch->reinit_request, watch->stop);
+#ifndef HAVE_THREADS
+   return 0;
 #endif
 }
 
@@ -418,60 +434,6 @@ char *mmdevice_name(void *data)
    return result;
 }
 
-void *mmdevice_handle(int id, unsigned data_flow)
-{
-   HRESULT hr;
-   IMMDeviceEnumerator *enumerator = NULL;
-   IMMDevice *device               = NULL;
-   IMMDeviceCollection *collection = NULL;
-
-#ifdef __cplusplus
-   hr = CoCreateInstance(CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
-         IID_IMMDeviceEnumerator, (void **)&enumerator);
-#else
-   hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
-         &IID_IMMDeviceEnumerator, (void **)&enumerator);
-#endif
-   if (FAILED(hr))
-      return NULL;
-
-   hr = _IMMDeviceEnumerator_EnumAudioEndpoints(enumerator,
-         (EDataFlow)data_flow, DEVICE_STATE_ACTIVE, &collection);
-   if (FAILED(hr))
-   {
-      RARCH_ERR("[MMDevice] Failed to enumerate audio endpoints: %s.\n", mmdevice_hresult_name(hr));
-      goto error;
-   }
-
-   hr = _IMMDeviceCollection_Item(collection, id, &device);
-   if (FAILED(hr))
-   {
-      RARCH_ERR("[MMDevice] Failed to get IMMDevice #%d: %s.\n", id, mmdevice_hresult_name(hr));
-      goto error;
-   }
-
-   return device;
-
-error:
-   RELEASE(collection);
-   RELEASE(enumerator);
-   return NULL;
-}
-
-size_t mmdevice_get_samplerate(int id)
-{
-   size_t _len       = 0;
-   bool com          = mmdevice_com_init();
-   IMMDevice *device = (IMMDevice*)mmdevice_handle(id, 0 /* eRender */);
-   if (device)
-   {
-      _len = mmdevice_samplerate(device);
-      RELEASE(device);
-   }
-   mmdevice_com_uninit(com);
-   return _len;
-}
-
 void *mmdevice_init_device(const char *id, unsigned data_flow)
 {
    HRESULT hr;
@@ -603,7 +565,7 @@ error:
    return NULL;
 }
 
-void *mmdevice_list_new(const void *u, unsigned data_flow)
+void *mmdevice_list_new_with_rate(unsigned data_flow, const char *name, int index)
 {
    HRESULT hr;
    UINT i;
@@ -661,11 +623,19 @@ void *mmdevice_list_new(const void *u, unsigned data_flow)
       if (!(dev_name_str = mmdevice_name(device)))
          goto error;
 
+      attr.i = 0;
+      if (name && string_is_equal(name, dev_name_str))
+      {
+         attr.i = (int)mmdevice_samplerate(device);
+         name = NULL;
+      }
+      else if (name && index >= 0 && i == (unsigned)index)
+         attr.i = (int)mmdevice_samplerate(device);
       br = string_list_append(sl, dev_name_str, attr);
       if (!br)
          goto error;
-      if (dev_id_str)
-         sl->elems[sl->size-1].userdata = dev_id_str;
+      sl->elems[sl->size-1].userdata = dev_id_str;
+      dev_id_str = NULL;
 
       if (dev_id_wstr)
          CoTaskMemFree(dev_id_wstr);
@@ -705,4 +675,9 @@ error:
 
    mmdevice_com_uninit(com);
    return NULL;
+}
+
+void *mmdevice_list_new(const void *u, unsigned data_flow)
+{
+   return mmdevice_list_new_with_rate(data_flow, NULL, -1);
 }

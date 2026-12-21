@@ -27,7 +27,11 @@
 #include "../msg_hash.h"
 #include "../setting_list.h"
 
-#define MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(list, label, parse_type, add_empty_entry) menu_displaylist_parse_settings_enum(list, parse_type, add_empty_entry, menu_setting_find_enum(label), label, true, settings->bools.menu_show_advanced_settings)
+#define MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(list, label, parse_type, add_empty_entry) \
+   menu_displaylist_parse_settings_enum(list, \
+         (enum menu_displaylist_parse_type)(parse_type), add_empty_entry, \
+         menu_setting_find_enum((enum msg_hash_enums)(label)), \
+         (enum msg_hash_enums)(label), true, settings->bools.menu_show_advanced_settings)
 
 #define MENU_DISPLAYLIST_PARSE_SETTINGS(list, label, parse_type, add_empty_entry, entry_type) menu_displaylist_parse_settings_enum(list, parse_type, add_empty_entry, menu_setting_find(label), entry_type, false, settings->bools.menu_show_advanced_settings)
 
@@ -185,6 +189,8 @@ enum menu_displaylist_ctl_state
    DISPLAYLIST_INPUT_PORT_CONTROLLERS_LIST,
    DISPLAYLIST_ACCOUNTS_LIST,
    DISPLAYLIST_SUBSYSTEM_SETTINGS_LIST,
+   DISPLAYLIST_SESSION_SETUP,
+   DISPLAYLIST_SESSION_CORE_LIST,
    DISPLAYLIST_MIXER_STREAM_SETTINGS_LIST,
    DISPLAYLIST_DRIVER_SETTINGS_LIST,
    DISPLAYLIST_VIDEO_FULLSCREEN_MODE_SETTINGS_LIST,
@@ -199,6 +205,7 @@ enum menu_displaylist_ctl_state
    DISPLAYLIST_VIDEO_HEADSET_SETTINGS_LIST,
    DISPLAYLIST_VIDEO_SCREEN_SETTINGS_LIST,
    DISPLAYLIST_VIDEO_HDR_DISPLAY_SETTINGS_LIST,
+   DISPLAYLIST_VIDEO_SCREEN_SHADER_LIST,
    DISPLAYLIST_VIDEO_DLSS_NR_SETTINGS_LIST,
    DISPLAYLIST_CRT_SWITCHRES_SETTINGS_LIST,
    DISPLAYLIST_VIDEO_SETTINGS_LIST,
@@ -350,6 +357,7 @@ enum filebrowser_enums
    FILEBROWSER_MANUAL_SCAN_DIR,
    FILEBROWSER_SELECT_FILE,
    FILEBROWSER_SELECT_FILE_SUBSYSTEM,
+   FILEBROWSER_SELECT_FILE_SESSION,
    FILEBROWSER_SELECT_OVERLAY,
    FILEBROWSER_SELECT_IMAGE,
    FILEBROWSER_SELECT_VIDEO_FONT,
@@ -377,8 +385,6 @@ enum menu_dl_flags
 typedef struct menu_displaylist_info
 {
    char *path;
-   char *path_b;
-   char *path_c;
    char *exts;
    char *label;
    file_list_t *list;
@@ -392,6 +398,13 @@ typedef struct menu_displaylist_info
    unsigned type_default;
    enum msg_hash_enums enum_idx;
 } menu_displaylist_info_t;
+
+#if defined(HAVE_XMB) || defined(HAVE_OZONE)
+void menu_displaylist_horizontal_playlists(file_list_t *list,
+      settings_t *settings, void (*prepare)(void *), void *data);
+void menu_displaylist_set_playlist_name(file_list_t *list,
+      size_t index, bool truncate, bool utf8);
+#endif
 
 bool menu_displaylist_process(menu_displaylist_info_t *info);
 
@@ -445,12 +458,17 @@ enum filebrowser_enums filebrowser_get_type(void);
  * each frame's step runs to its time budget, at most ROW_FRAME_MAX
  * rows (the bound where the clock is coarse). */
 #define MENU_FILEBROWSER_ROW_BATCH 512
-#define MENU_FILEBROWSER_ROW_FRAME_MAX 2048
+#define MENU_FILEBROWSER_ROW_FRAME_MAX 8192
+#define MENU_STAGED_ROW_FRAME_MAX 2048
 #define MENU_FILEBROWSER_CACHE_WINDOW 256
 #define MENU_FILEBROWSER_CACHE_FOLDERS 4
 void menu_displaylist_filebrowser_poll(void);
 /* The same for a large playlist or database query in the live menu. */
 void menu_displaylist_staged_poll(void);
+size_t menu_displaylist_playlist_view_sort(file_list_t *list,
+      size_t selection, bool by_title);
+bool menu_displaylist_playlist_view_title_order(void);
+void menu_displaylist_playlist_view_set_title_order(bool enable);
 bool menu_displaylist_staged_pending(void);
 void menu_displaylist_staged_deinit(void);
 bool menu_displaylist_filebrowser_busy(void);
@@ -468,9 +486,8 @@ bool menu_displaylist_build_smb_root(char *s, size_t len);
 #ifdef HAVE_NFSCLIENT
 bool menu_displaylist_build_nfs_root(char *s, size_t len);
 /* Writes 'path' for a title with the configured export after the server,
- * returning false when 'path' is not under the configured server or no
- * export is set. */
-bool menu_displaylist_nfs_title_path(char *s, size_t len, const char *path);
+ * returning bytes written or zero when the caller should use 'path'. */
+size_t menu_displaylist_nfs_title_path(char *s, size_t len, const char *path);
 #endif
 #if defined(HAVE_NFSCLIENT) || defined(HAVE_SMBCLIENT)
 /* True when 'path' is the configured NFS or SMB root without the subdir;
@@ -481,6 +498,27 @@ bool menu_displaylist_is_network_root(const char *path);
 void filebrowser_clear_type(void);
 
 void filebrowser_set_type(enum filebrowser_enums type);
+
+void menu_session_setup_clear_roms(void);
+void menu_session_setup_set_core(const char *core_path, const char *core_name);
+void menu_session_setup_clear_core(void);
+void menu_session_setup_deinit(void);
+uintptr_t menu_session_setup_get_revision(void);
+const char *menu_session_setup_get_core_path(void);
+const char *menu_session_setup_get_core_name(void);
+bool menu_session_setup_core_check_pending(void);
+const char *menu_session_setup_supported_exts(void);
+void menu_session_setup_set_active_slot(unsigned slot);
+unsigned menu_session_setup_get_active_slot(void);
+bool menu_session_setup_set_rom(unsigned slot, const char *path);
+const char *menu_session_setup_get_rom(unsigned slot);
+void menu_session_setup_clear_rom(unsigned slot);
+unsigned menu_session_setup_count(void);
+unsigned menu_session_setup_pack_roms(const char **out_roms, unsigned max_roms);
+const char *menu_session_setup_browse_dir(unsigned slot, char *dir_buf, size_t len);
+void menu_session_setup_seed_from_running_core(void);
+bool menu_session_setup_seed_from_playlist(const char *content_path, const char *core_path);
+const char *menu_session_setup_rom_basename(const char *rom_path);
 
 int menu_displaylist_parse_settings_enum(
       file_list_t *info_list,

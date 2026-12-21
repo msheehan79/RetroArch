@@ -15,6 +15,8 @@
 #ifndef __INPUT_POINTER_FRAME_H
 #define __INPUT_POINTER_FRAME_H
 
+#include <compat/intrinsics.h>
+
 /* What the frontend keeps of the mice and touches an input driver
  * publishes at its poll, and how it answers for the mouse, the pointer
  * and the lightgun's aim from them. input_driver.c is its one user; it
@@ -66,58 +68,43 @@ static struct
 /* The includer's: the window the menu is up in, 0 for the main one;
  * -1 while it is not up */
 static int input_pointer_menu_window(void);
-
-/* @count windows' bits that press nothing: while the menu is up, those
- * of the screens' own windows it is not in */
-static uint32_t input_pointer_windows_muted(
-      const input_video_window_t *windows, unsigned count, uint32_t in)
-{
-   unsigned i;
-   uint32_t muted = 0;
-   int menu       = in ? input_pointer_menu_window() : -1;
-   if (menu < 0)
-      return 0;
-   for (i = 0; i < count; i++)
-      if (     (in & ((uint32_t)1 << i))
-            && windows[i].window != (unsigned)menu)
-         muted |= (uint32_t)1 << i;
-   return muted;
-}
 #endif
 
 #ifdef HAVE_VIDEO_WINDOWS
-/* @count windows kept, and a bit for each in a screen's own; NULL is
- * the main window's. @windows may be @kept, lent to the driver and
- * written there. */
+/* Keep the window assignments and classify them in one pass. A closed
+ * or recreated window still owns its slots, but cannot press anything.
+ * Drivers may already have written into the lent array @kept. */
 static uint32_t input_pointer_windows_set(input_video_window_t *kept,
-      const input_video_window_t *windows, unsigned count)
+      const input_video_window_t *windows, unsigned count, uint32_t *muted)
 {
    unsigned i;
    uint32_t in_window = 0;
+#if defined(HAVE_MENU) && !defined(VIDEO_WINDOWS_PLACED)
+   int menu = -1;
+#endif
+   *muted = 0;
    if (!windows)
       return 0;
    if (windows != kept)
       memcpy(kept, windows, count * sizeof(*windows));
    for (i = 0; i < count; i++)
-      if (windows[i].window)
-         in_window |= (uint32_t)1 << i;
+   {
+      uint32_t bit = (uint32_t)1 << i;
+      unsigned window = kept[i].window;
+      if (!window)
+         continue;
+#if defined(HAVE_MENU) && !defined(VIDEO_WINDOWS_PLACED)
+      /* Ask once, only when a screen has its own window. */
+      if (!in_window)
+         menu = input_pointer_menu_window();
+      if (menu >= 0 && window != (unsigned)menu)
+         *muted |= bit;
+#endif
+      if (!video_driver_window_live(window, kept[i].generation))
+         *muted |= bit;
+      in_window |= bit;
+   }
    return in_window;
-}
-
-/* Of @in, the bits of @count windows closed or made again since: a
- * generation never comes back, so what a driver still holds pressed in
- * one stays let go */
-static uint32_t input_pointer_windows_gone(
-      const input_video_window_t *windows, unsigned count, uint32_t in)
-{
-   unsigned i;
-   uint32_t gone = 0;
-   for (i = 0; i < count; i++)
-      if (     (in & ((uint32_t)1 << i))
-            && !video_driver_window_live(windows[i].window,
-               windows[i].generation))
-         gone |= (uint32_t)1 << i;
-   return gone;
 }
 #endif
 
@@ -130,18 +117,11 @@ static void input_pointer_frames_set(const input_pointer_frame_t *frames,
    if (frames != input_pointers.frame)
       memcpy(input_pointers.frame, frames, count * sizeof(*frames));
 #ifdef HAVE_VIDEO_WINDOWS
-   input_pointers.in_window     = (uint16_t)input_pointer_windows_set(
-         input_pointers.window, windows, count);
-   /* Nothing presses in a window gone, nor, while the menu is up, in a
-    * screen's own window it is not in */
    {
       unsigned i;
-      uint32_t muted = input_pointer_windows_gone(input_pointers.window,
-            count, input_pointers.in_window);
-#if defined(HAVE_MENU) && !defined(VIDEO_WINDOWS_PLACED)
-      muted |= input_pointer_windows_muted(input_pointers.window,
-            count, input_pointers.in_window);
-#endif
+      uint32_t muted;
+      input_pointers.in_window = (uint16_t)input_pointer_windows_set(
+            input_pointers.window, windows, count, &muted);
       for (i = 0; muted; i++, muted >>= 1)
          if (muted & 1)
             input_pointers.frame[i].buttons = 0;
@@ -172,14 +152,12 @@ static void input_pointer_touches_set(const uint32_t *pos,
    if (pos != input_pointers.touch_pos)
       memcpy(input_pointers.touch_pos, pos, count * sizeof(*pos));
 #ifdef HAVE_VIDEO_WINDOWS
-   input_pointers.touch_in_window = input_pointer_windows_set(
-         input_pointers.touch_window, windows, count);
-   down &= ~input_pointer_windows_gone(input_pointers.touch_window, count,
-         input_pointers.touch_in_window);
-#if defined(HAVE_MENU) && !defined(VIDEO_WINDOWS_PLACED)
-   down &= ~input_pointer_windows_muted(input_pointers.touch_window, count,
-         input_pointers.touch_in_window);
-#endif
+   {
+      uint32_t muted;
+      input_pointers.touch_in_window = input_pointer_windows_set(
+            input_pointers.touch_window, windows, count, &muted);
+      down &= ~muted;
+   }
 #else
    (void)windows;
 #endif
@@ -372,16 +350,26 @@ static bool input_touch_in_list(unsigned t, bool second)
 /* The slot of index @idx of a list, present or not; -1 for none. */
 static int input_touch_slot(unsigned idx, bool second)
 {
-   unsigned t;
-   for (t = 0; t < input_pointers.touch_count; t++)
+   if (idx >= input_pointers.touch_count)
+      return -1;
+#ifdef HAVE_VIDEO_WINDOWS
+   /* Only a split main list or an overlay needs window filtering. */
+   if (input_pointers.touch_in_window
+         && (second || (input_pointers.flags & INPUT_POINTERS_WINDOWS_SECOND)))
    {
-      if (!input_touch_in_list(t, second))
-         continue;
-      if (!idx)
-         return (int)t;
-      idx--;
+      unsigned t;
+      for (t = 0; t < input_pointers.touch_count; t++)
+      {
+         if (!input_touch_in_list(t, second))
+            continue;
+         if (!idx)
+            return (int)t;
+         idx--;
+      }
+      return -1;
    }
-   return -1;
+#endif
+   return second ? -1 : (int)idx;
 }
 
 /* Whether touch @t is inside what it is read against: the viewport or
@@ -415,16 +403,17 @@ static uint32_t input_pointer_screen_place(unsigned i)
 static void input_pointer_place_windows(unsigned i, bool touches)
 {
    uint32_t pos, screen_pos;
-   unsigned t;
+   uint32_t pending;
    if (     i < input_pointers.count
          && (input_pointers.in_window & (1 << i))
          && input_pointers.frame[i].buttons)
       input_pointer_place(i, true, &pos, &screen_pos);
-   if (touches)
-      for (t = 0; t < input_pointers.touch_count; t++)
-         if (     input_pointers.touch_in_window & input_pointers.touch_down
-               & ((uint32_t)1 << t))
-            input_touch_place(t, true, &pos, &screen_pos);
+   if (!touches)
+      return;
+   pending = input_pointers.touch_in_window & input_pointers.touch_down
+           & ~input_pointers.have_touch;
+   for (; pending; pending &= pending - 1)
+      input_touch_place((unsigned)compat_ctz(pending), true, &pos, &screen_pos);
 }
 #endif
 
@@ -478,14 +467,15 @@ static bool input_pointer_touch(unsigned i, unsigned idx, bool second,
 static unsigned input_pointer_count(unsigned i, bool second)
 {
    unsigned n = 0;
-   unsigned t;
+   uint32_t down;
    int first;
 #ifdef HAVE_VIDEO_WINDOWS
    input_pointer_place_windows(i, true);
 #endif
-   for (t = 0; t < input_pointers.touch_count; t++)
-      if (     input_touch_in_list(t, second)
-            && (input_pointers.touch_down & ((uint32_t)1 << t)))
+   /* Placement may have released a touch whose window disappeared. */
+   down = input_pointers.touch_down;
+   for (; down; down &= down - 1)
+      if (input_touch_in_list((unsigned)compat_ctz(down), second))
          n++;
    if (n || second || (input_pointers.flags & INPUT_POINTERS_TOUCH_SLOTS))
       return n;
@@ -910,6 +900,7 @@ static void input_pointer_frames_clear(void)
 {
    input_pointers.count       = 0;
    input_pointers.touch_count = 0;
+   input_pointers.touch_down  = 0;
    /* and the viewport is asked for afresh, by whoever wants it first */
    input_pointers.vp_asked    = false;
 }

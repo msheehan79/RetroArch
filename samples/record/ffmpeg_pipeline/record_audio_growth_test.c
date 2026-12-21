@@ -18,6 +18,14 @@ static void pair_copy(void *data, struct resampler_data *info)
    memcpy(info->data_out, info->data_in, info->input_frames * 2 * sizeof(float));
    info->output_frames = info->input_frames;
 }
+static void pair_half_rate(void *data, struct resampler_data *info)
+{
+   size_t f;
+   (void)data;
+   info->output_frames = info->input_frames / 2;
+   for (f = 0; f < info->output_frames; f++)
+      memcpy(info->data_out + f * 2, info->data_in + f * 4, 2 * sizeof(float));
+}
 static void release_buffers(ffmpeg_t *ff)
 {
    av_free(ff->audio.float_conv);
@@ -74,9 +82,11 @@ static int conversion_growth(unsigned stage, unsigned channels, bool integer)
    {
       const float *output = (const float*)aud.data;
       if (aud.frames != 8 || (wider && pair_calls != (channels + 1) / 2)
-            || !ff->audio.float_conv || ff->audio.float_conv_frames < 8
-            || !ff->audio.resample_out || ff->audio.resample_out_frames < 24
-            || !ff->audio.fixed_conv || ff->audio.fixed_conv_frames < 24)
+            || (wider && ff->audio.float_conv)
+            || (!wider && (!ff->audio.float_conv || ff->audio.float_conv_frames < 8))
+            || (channels == 1 && (ff->audio.resample_out || aud.data != ff->audio.pair_out))
+            || (channels > 2 && (!ff->audio.resample_out || ff->audio.resample_out_frames < 24))
+            || (!wider && ff->audio.resample_out) || ff->audio.fixed_conv)
          failed = 1;
       else for (i = 0; i < 8 * channels; i++)
          if (output[i] != input[i] / 32768.0f) failed = 1;
@@ -85,6 +95,65 @@ static int conversion_growth(unsigned stage, unsigned channels, bool integer)
    if (failed) fprintf(stderr, "audio growth stage %u wider=%d integer=%d failed\n", stage, wider, integer);
    return failed;
 }
+static int fixed_downsample_capacity(void)
+{
+   ffmpeg_t *ff = (ffmpeg_t*)calloc(1, sizeof(*ff));
+   struct record_audio_data aud = {0};
+   retro_resampler_t resampler = {0};
+   int16_t input[128];
+   unsigned i;
+   int failed;
+   if (!ff) return 1;
+   for (i = 0; i < 128; i++) input[i] = (int16_t)(i - 64);
+   ff->params.channels = 2;
+   ff->audio.ratio = 0.5;
+   resampler.process = pair_half_rate;
+   ff->audio.resampler = &resampler;
+   aud.data = input;
+   aud.frames = 64;
+   failed = !ffmpeg_audio_resample(ff, &aud) || aud.frames != 32
+         || ff->audio.fixed_conv_frames != ff->audio.resample_out_frames
+         || ff->audio.fixed_conv_frames >= 64;
+   if (!failed)
+      for (i = 0; i < 64; i++)
+         if (((const int16_t*)aud.data)[i] != input[4 * (i / 2) + i % 2])
+            failed = 1;
+   release_buffers(ff);
+   return failed;
+}
+
+static int direct_float_tail(void)
+{
+   const int16_t input[] = { -32768, 32767, 1, -1 };
+   struct record_audio_data aud = {0};
+   ffmpeg_t *ff = (ffmpeg_t*)calloc(1, sizeof(*ff));
+   unsigned i;
+   int failed = 1;
+   if (!ff) return 1;
+   ff->audio.codec = avcodec_alloc_context3(NULL);
+   ff->audio.buffer = (uint8_t*)av_malloc(8 * sizeof(float));
+   if (ff->audio.codec && ff->audio.buffer)
+   {
+      ff->params.channels = 2;
+      ff->audio.use_float = true;
+      ff->audio.sample_size = sizeof(float);
+      ff->audio.codec->frame_size = 4;
+      aud.data = input;
+      aud.frames = 1;
+      failed = !ffmpeg_push_audio_thread(ff, &aud, true) || ff->audio.float_conv
+            || ff->audio.frames_in_buffer != 1;
+      aud.data = input + 2;
+      if (!ffmpeg_push_audio_thread(ff, &aud, true) || ff->audio.float_conv
+            || ff->audio.frames_in_buffer != 2)
+         failed = 1;
+      for (i = 0; i < 4; i++)
+         if (((float*)ff->audio.buffer)[i] != input[i] / 32768.0f)
+            failed = 1;
+   }
+   release_buffers(ff);
+   return failed;
+}
+
 static int planar_growth(unsigned channels, bool floating)
 {
    ffmpeg_t *ff = (ffmpeg_t*)calloc(1, sizeof(*ff));
@@ -112,6 +181,18 @@ static int planar_growth(unsigned channels, bool floating)
       else
          ((int16_t*)ff->audio.buffer)[i] = (int16_t)i;
    fail_at = 1; realloc_calls = 0;
+   ff->audio.frames_in_buffer = 1;
+   if (planarize_audio(ff) != ff->audio.buffer || realloc_calls || ff->audio.planar_buf)
+      failed = 1;
+   ff->audio.frames_in_buffer = 8;
+   if (channels == 1)
+   {
+      if (planarize_audio(ff) != ff->audio.buffer || realloc_calls || ff->audio.planar_buf)
+         failed = 1;
+      fail_at = 0;
+      release_buffers(ff);
+      return failed;
+   }
    if (encode_audio(ff, false) || !ff->encode_failed || ff->audio.planar_buf
          || ff->audio.planar_buf_frames) failed = 1;
    fail_at = 0;
@@ -132,7 +213,109 @@ static int planar_growth(unsigned channels, bool floating)
    if (failed) fprintf(stderr, "planar growth/order channels=%u float=%d failed\n", channels, floating);
    return failed;
 }
-static int silence_tail(unsigned whole_frames)
+static unsigned fill_calls;
+static void fill_three_channels(int16_t *dst, const void *source,
+      size_t first, size_t frames)
+{
+   fill_calls++;
+   memcpy(dst, (const int16_t*)source + first * 3, frames * 3 * sizeof(*dst));
+}
+
+static int converted_fifo_push(void)
+{
+   ffmpeg_t ff = {0};
+   int16_t input[30], output[30];
+   struct record_audio_data block;
+   int i, failed;
+   ff.params.channels = 3;
+   ff.config.audio_enable = true;
+   ff.allow_frame_drop = true;
+   retro_atomic_store_release_int(&ff.alive, 1);
+   if (!retro_spsc_init(&ff.audio_fifo, 64)) return 1;
+   if (!retro_eventcount_init(&ff.data))
+   {
+      retro_spsc_free(&ff.audio_fifo);
+      return 1;
+   }
+   for (i = 0; i < 30; i++) input[i] = (int16_t)(37 * i - 500);
+   failed = ffmpeg_push_audio_convert(&ff, 10, 3, fill_three_channels, input)
+         != RECORD_CONVERT_HANDLED;
+   /* Only four bytes remain. Drop the whole block without calling fill. */
+   if (ffmpeg_push_audio_convert(&ff, 2, 3, fill_three_channels, input) != RECORD_CONVERT_HANDLED
+         || fill_calls != 1 || ff.audio_frames_in != 12
+         || ff.audio_silence_pending != 12 || ff.audio_bytes_dropped != 12)
+      failed = 1;
+   if (retro_spsc_read(&ff.audio_fifo, output, sizeof(output)) != sizeof(output)
+         || memcmp(input, output, sizeof(output))) failed = 1;
+   /* The owed silence wraps inside a frame. It must precede the next PCM. */
+   if (ffmpeg_push_audio_convert(&ff, 2, 3, fill_three_channels, input) != RECORD_CONVERT_HANDLED
+         || fill_calls != 2 || ff.audio_frames_in != 14
+         || ff.audio_silence_pending || retro_spsc_read(&ff.audio_fifo, output, 24) != 24
+         || memcmp(output + 6, input, 12)) failed = 1;
+   for (i = 0; i < 6; i++) if (output[i]) failed = 1;
+   /* There are 64 bytes free, but only 44 before the physical wrap. */
+   block.frames = 8;
+   block.data = input;
+   if (ffmpeg_push_audio_convert(&ff, 8, 3, fill_three_channels, input) != RECORD_CONVERT_FALLBACK
+         || fill_calls != 2 || !ffmpeg_push_audio_impl(&ff, &block)
+         || ff.audio_frames_in != 22 || ff.audio_bytes_dropped != 12
+         || retro_spsc_read(&ff.audio_fifo, output, 48) != 48 || memcmp(input, output, 48))
+      failed = 1;
+   retro_eventcount_free(&ff.data);
+   retro_spsc_free(&ff.audio_fifo);
+   return failed;
+}
+
+static int wrapped_float_tail(void)
+{
+   ffmpeg_t ff = {0};
+   AVCodecContext codec = {0};
+   uint8_t padding[60] = {0};
+   const int16_t input[] = {-32768, 32767, 45, -1, 0, 900};
+   float output[6] = {0};
+   void *scratch = NULL;
+   unsigned i;
+   int failed;
+   codec.frame_size = 4;
+   ff.params.channels = 3;
+   ff.audio.codec = &codec;
+   ff.audio.buffer = (uint8_t*)output;
+   ff.audio.use_float = true;
+   if (!retro_spsc_init(&ff.audio_fifo, 64)) return 1;
+   retro_spsc_write(&ff.audio_fifo, padding, sizeof(padding));
+   retro_spsc_read(&ff.audio_fifo, padding, sizeof(padding));
+   retro_spsc_write(&ff.audio_fifo, input, sizeof(input));
+   failed = !ffmpeg_audio_fifo_take(&ff, &scratch, 2, false)
+         || scratch || ff.audio.frames_in_buffer != 2 || retro_spsc_read_avail(&ff.audio_fifo);
+   for (i = 0; i < 6; i++)
+      if (output[i] != input[i] / 32768.0f) failed = 1;
+   av_free(scratch);
+   retro_spsc_free(&ff.audio_fifo);
+   return failed;
+}
+
+static int wrapped_silence(void)
+{
+   ffmpeg_t ff = {0};
+   uint8_t bytes[60];
+   unsigned i;
+   int failed;
+   ff.params.channels = 3;
+   ff.audio_silence_pending = 60;
+   if (!retro_spsc_init(&ff.audio_fifo, 64)) return 1;
+   memset(bytes, 0x55, sizeof(bytes));
+   retro_spsc_write(&ff.audio_fifo, bytes, 60);
+   retro_spsc_read(&ff.audio_fifo, bytes, 54);
+   ffmpeg_audio_write_silence(&ff);
+   failed = ff.audio_silence_pending != 6 ||
+         retro_spsc_read(&ff.audio_fifo, bytes, 60) != 60;
+   for (i = 0; i < 60; i++)
+      if (bytes[i] != (i < 6 ? 0x55 : 0)) failed = 1;
+   retro_spsc_free(&ff.audio_fifo);
+   return failed;
+}
+
+static int silence_tail(unsigned whole_frames, bool oversized)
 {
    const char *path = "silence_tail.mkv";
    struct record_params params = {0};
@@ -144,8 +327,8 @@ static int silence_tail(unsigned whole_frames)
    AVFrame *frame = NULL;
    ffmpeg_t *ff;
    uint32_t pixels[16 * 16] = {0};
-   int16_t pcm[100 * 2];
-   unsigned expected, got = 0, i;
+   int16_t *pcm;
+   unsigned real_frames, expected, got = 0, i;
    int stream = -1, failed = 1;
    bool finalized;
 
@@ -164,9 +347,17 @@ static int silence_tail(unsigned whole_frames)
    remove(path);
    ff = (ffmpeg_t*)ffmpeg_new(&params);
    if (!ff) return 1;
-   for (i = 0; i < 200; i++) pcm[i] = (int16_t)(100 + i);
+   real_frames = oversized ? (unsigned)(ff->audio_fifo.capacity / (2 * sizeof(*pcm))) + 100 : 100;
+   pcm = (int16_t*)malloc(real_frames * 2 * sizeof(*pcm));
+   if (!pcm)
+   {
+      ffmpeg_finalize(ff);
+      ffmpeg_free(ff);
+      goto done;
+   }
+   for (i = 0; i < real_frames * 2; i++) pcm[i] = (int16_t)(100 + i);
    aud.data = pcm;
-   aud.frames = 100;
+   aud.frames = real_frames;
    vid.data = pixels;
    vid.dims = VIDEO_SCALE_PACK(16, 16);
    vid.pitch = 16 * sizeof(uint32_t);
@@ -176,9 +367,9 @@ static int silence_tail(unsigned whole_frames)
       ffmpeg_free(ff);
       goto done;
    }
-   expected = 100 + whole_frames * ff->audio.codec->frame_size + 123;
+   expected = real_frames + whole_frames * ff->audio.codec->frame_size + 123;
    /* Producer-owned debt follows the queued real samples. */
-   ff->audio_silence_pending = (expected - 100) * 2 * sizeof(int16_t);
+   ff->audio_silence_pending = (expected - real_frames) * 2 * sizeof(int16_t);
    finalized = ffmpeg_finalize(ff);
    ffmpeg_free(ff);
    if (!finalized) goto done;
@@ -212,7 +403,7 @@ static int silence_tail(unsigned whole_frames)
             if (got >= expected) goto done;
             for (ch = 0; ch < 2; ch++)
                if (((int16_t*)frame->data[0])[i * 2 + ch]
-                     != (got < 100 ? pcm[got * 2 + ch] : 0)) goto done;
+                     != (got < real_frames ? pcm[got * 2 + ch] : 0)) goto done;
             got++;
          }
          av_frame_unref(frame);
@@ -221,6 +412,7 @@ static int silence_tail(unsigned whole_frames)
    }
    failed = got != expected;
 done:
+   free(pcm);
    avcodec_free_context(&dec);
    avformat_close_input(&fmt);
    av_packet_free(&pkt);
@@ -234,13 +426,19 @@ int record_audio_growth_test_run(void)
 {
    unsigned stage;
    int failed = 0;
-   failed |= silence_tail(0);
-   failed |= silence_tail(1);
-   for (stage = 1; stage <= 3; stage++) failed |= conversion_growth(stage, 2, false);
-   for (stage = 4; stage <= 5; stage++) failed |= conversion_growth(stage, 4, false);
-   for (stage = 4; stage <= 5; stage++)
+   failed |= silence_tail(0, false);
+   failed |= wrapped_silence();
+   failed |= wrapped_float_tail();
+   failed |= converted_fifo_push();
+   failed |= silence_tail(1, false);
+   failed |= silence_tail(0, true);
+   failed |= direct_float_tail();
+   failed |= fixed_downsample_capacity();
+   failed |= conversion_growth(1, 2, false);
+   for (stage = 1; stage <= 3; stage++)
    {
-      failed |= conversion_growth(stage, 1, false);
+      failed |= conversion_growth(stage, 4, false);
+      if (stage <= 2) failed |= conversion_growth(stage, 1, false);
       failed |= conversion_growth(stage, 3, false);
       failed |= conversion_growth(stage, 6, false);
    }

@@ -2,7 +2,7 @@
  * 32768), bit for bit: every s16 value at several gains, then every
  * length up to 100 at odd offsets so each vector body, the AVX-512
  * masked tail and the scalar remainder run, with a guard word after
- * each buffer. Every tier the CPU has (SSE2, AVX2, AVX-512) is pinned
+ * each buffer. Every tier the CPU has (SSE2, AVX, AVX2, AVX-512) is pinned
  * in turn; all must give the same float for the same sample.
  *
  * Input and output are also placed at every offset within 16 bytes and
@@ -17,7 +17,7 @@
 
 #include <audio/conversion/s16_to_float.h>
 
-#ifdef S16_TO_FLOAT_TEST_HOOKS
+#if defined(S16_TO_FLOAT_TEST_HOOKS) && defined(__SSE2__)
 extern int s16_to_float_tier_cap;
 #endif
 
@@ -55,7 +55,7 @@ static void check(const int16_t *in, size_t n, size_t out_off, float gain,
 int main(void)
 {
    static const float gains[] = { 1.0f, 0.5f, 0.0f, 1.37f, 3.98107f,
-      0.000123f };
+      0.000123f, -0.0f, -1.0f };
    int16_t *in = (int16_t*)malloc(65536 * sizeof(int16_t));
    size_t   i, n, o, g;
    int      tier;
@@ -65,9 +65,9 @@ int main(void)
 
    convert_s16_to_float_init_simd();
 
-   for (tier = 0; tier <= 2; tier++)
+   for (tier = 0; tier <= 3; tier++)
    {
-#ifdef S16_TO_FLOAT_TEST_HOOKS
+#if defined(S16_TO_FLOAT_TEST_HOOKS) && defined(__SSE2__)
       s16_to_float_tier_cap = tier;
 #else
       if (tier)

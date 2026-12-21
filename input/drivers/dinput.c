@@ -127,7 +127,7 @@ enum dinput_input_flags
 
 struct dinput_input
 {
-   char *joypad_drv_name;
+   const char *joypad_drv_name;
    LPDIRECTINPUTDEVICE8 keyboard;
 #ifdef HAVE_VIDEO_WINDOWS
    /* read in the background, while a screen's own window is in front */
@@ -162,39 +162,67 @@ void dinput_destroy_context(void)
    g_dinput_ctx = NULL;
 }
 
+static bool dinput_create_context(LPDIRECTINPUT8 *ctx)
+{
+   HRESULT result = DirectInput8Create(GetModuleHandle(NULL),
+            DIRECTINPUT_VERSION,
+#ifdef __cplusplus
+            IID_IDirectInput8,
+#else
+            &IID_IDirectInput8,
+#endif
+            (void**)ctx, NULL);
+   return SUCCEEDED(result);
+}
+
+#if defined(HAVE_THREADS) && !defined(_XBOX)
+/* The first DirectInput8Create performs process-wide initialization.
+ * Keep this temporary context local to the worker. The input driver
+ * still creates its own context and acquires devices on its usual thread. */
+void dinput_warmup(void *unused)
+{
+   LPDIRECTINPUT8 ctx = NULL;
+   (void)unused;
+   if (dinput_create_context(&ctx))
+      IDirectInput8_Release(ctx);
+}
+#endif
+
 bool dinput_init_context(void)
 {
-   if (!g_dinput_ctx)
+   return g_dinput_ctx || dinput_create_context(&g_dinput_ctx);
+}
+
+static struct dinput_input *dinput_alloc(const char *joypad_driver)
+{
+   struct dinput_input *di;
+   size_t len = joypad_driver ? strlen(joypad_driver) : 0;
+
+   /* Hotplug needs the original name even if the setting changes.
+    * Keep it just past the driver state for the same lifetime. */
+   if (len > (size_t)-1 - sizeof(*di) - 1)
+      return NULL;
+   if (!(di = (struct dinput_input*)calloc(1, sizeof(*di) + (len ? len + 1 : 0))))
+      return NULL;
+
+   if (len)
    {
-      /* Who said we shouldn't have same call signature in a COM API? <_< */
-#ifdef __cplusplus
-      if (!(SUCCEEDED(DirectInput8Create(
-                     GetModuleHandle(NULL), DIRECTINPUT_VERSION,
-                     IID_IDirectInput8,
-                     (void**)&g_dinput_ctx, NULL))))
-#else
-         if (!(SUCCEEDED(DirectInput8Create(
-                        GetModuleHandle(NULL), DIRECTINPUT_VERSION,
-                        &IID_IDirectInput8,
-                        (void**)&g_dinput_ctx, NULL))))
-#endif
-            return false;
+      memcpy(di + 1, joypad_driver, len + 1);
+      di->joypad_drv_name = (const char*)(di + 1);
    }
-   return true;
+
+   return di;
 }
 
 static void *dinput_init(const char *joypad_driver)
 {
-   struct dinput_input *di = NULL;
+   struct dinput_input *di;
 
    if (!dinput_init_context())
       return NULL;
 
-   if (!(di = (struct dinput_input*)calloc(1, sizeof(*di))))
+   if (!(di = dinput_alloc(joypad_driver)))
       return NULL;
-
-   if (joypad_driver && *joypad_driver)
-      di->joypad_drv_name = strdup(joypad_driver);
 
 #ifdef __cplusplus
    if (FAILED(IDirectInput8_CreateDevice(g_dinput_ctx,
@@ -954,10 +982,6 @@ static void dinput_free(void *data)
 
    if (di->mouse)
       IDirectInputDevice8_Release(di->mouse);
-
-   if (di->joypad_drv_name)
-      free(di->joypad_drv_name);
-   di->joypad_drv_name = NULL;
 
    free(di);
 

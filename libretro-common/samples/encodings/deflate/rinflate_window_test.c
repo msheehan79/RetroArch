@@ -156,7 +156,7 @@ static bool compress_raw(const uint8_t *in, size_t in_len,
  * (size_t)-1 on a decoder error or a stream that does not end. */
 static size_t decode(const uint8_t *comp, size_t comp_len,
       uint8_t *dst, size_t dst_len, size_t win, size_t in_slice,
-      bool rebind_each_call, const uint8_t *dict, size_t dict_len)
+      bool rebind_each_call, bool borrow, const uint8_t *dict, size_t dict_len)
 {
    size_t total  = 0;
    size_t filled = 0;
@@ -175,6 +175,8 @@ static size_t decode(const uint8_t *comp, size_t comp_len,
    if (dict)
       rinflate_set_dictionary(z, dict, dict_len);
    rinflate_set_out(z, wbuf, win);
+   if (borrow && !rinflate_use_output_ring(z, (uint32_t)win))
+      goto fail;
 
    while (!ended && in_pos < comp_len)
    {
@@ -198,7 +200,8 @@ static size_t decode(const uint8_t *comp, size_t comp_len,
             filled = 0;
             /* Overwritten before the next call, so a decoder reading
              * history back out of the old window sees garbage */
-            memset(wbuf, 0xA5, win);
+            if (!borrow)
+               memset(wbuf, 0xA5, win);
             rinflate_set_out(z, wbuf, win);
          }
 
@@ -240,7 +243,7 @@ static void lane(const char *name, const uint8_t *comp, size_t comp_len,
 
    memset(dst, 0, orig_len);
    got  = decode(comp, comp_len, dst, orig_len, win, in_slice,
-         rebind_each_call, NULL, 0);
+         rebind_each_call, false, NULL, 0);
    same = (got == orig_len) && !memcmp(dst, orig, orig_len);
    printf("[%-6s] window %7lu, input slices %6lu: %s\n", name,
          (unsigned long)win, (unsigned long)in_slice,
@@ -346,6 +349,91 @@ static void small_out_lanes(const uint8_t *orig, uint8_t *dst)
    free(part);
 }
 
+/* Exercise the scalar tail and the packed loop with the same codes.
+ * The dynamic blocks encode 'A', length 3, then one of two distances.
+ * The low distance repeats 'A'. The high one is reserved. */
+static void reserved_codes(void)
+{
+   static const uint8_t blocks[][32] = {
+      { 0x1b, 0x03 }, /* fixed 286 */
+      { 0x1b, 0x07 }, /* fixed 287 */
+      { 0x0d, 0xde, 0x81, 0, 0, 0, 0, 0x80, 0x20, 0xb6, 0xfc, 0xa5,
+        0x3e, 0x92, 0x3c }, /* dynamic distance 30 */
+      { 0x0d, 0xdf, 0x81, 0, 0, 0, 0, 0x80, 0x20, 0xb6, 0xfc, 0xa5,
+        0x3e, 0x93, 0x3c }  /* dynamic distance 31 */
+   };
+   uint8_t dst[512], src[32];
+   unsigned i, lane;
+   void *z = rinflate_new(-15);
+   CHECK(z != NULL, "create inflater for reserved codes");
+   if (!z)
+      return;
+   for (lane = 0; lane < 2; lane++)
+      for (i = 0; i < sizeof(blocks) / sizeof(blocks[0]); i++)
+      {
+         size_t rd, wr, cap = lane ? sizeof(dst) : 8;
+         memcpy(src, blocks[i], sizeof(src));
+         rinflate_reset(z, -15);
+         rinflate_set_in(z, src, sizeof(src));
+         rinflate_set_out(z, dst, cap);
+         CHECK(rinflate_process(z, &rd, &wr) == RDEFLATE_PROCESS_ERROR,
+               "reserved code accepted");
+         if (i < 2)
+            continue;
+         src[14] &= 0xef; /* select distance 1 instead */
+         rinflate_reset(z, -15);
+         rinflate_set_in(z, src, sizeof(src));
+         rinflate_set_out(z, dst, cap);
+         CHECK(rinflate_process(z, &rd, &wr) == RDEFLATE_PROCESS_END
+               && wr == 4 && !memcmp(dst, "AAAA", 4), "valid distance");
+      }
+   rinflate_free(z);
+}
+
+static void check_inflater_tail(void)
+{
+   void *tail = NULL;
+   void *z;
+   CHECK(!rinflate_alloc_with_tail((size_t)-1, &tail),
+         "overflowing inflater allocation accepted");
+   z = rinflate_alloc_with_tail(sizeof(void*), &tail);
+   CHECK(z && tail, "inflater adapter allocation");
+   if (z && tail)
+   {
+      *(void**)tail = z;
+      rinflate_reset(z, -15);
+      rinflate_reset(z, 31);
+      CHECK(*(void**)tail == z, "reset overwrote adapter");
+   }
+   rinflate_free(z);
+   /* Abandoning a stream before either buffer arrives is valid. */
+   z = rinflate_alloc_with_tail(1, &tail);
+   rinflate_free(z);
+}
+
+static void check_ring_limits(uint8_t *dst)
+{
+   size_t rd = 0, wr = 0;
+   void *z = rinflate_new(-15);
+   CHECK(z != NULL, "ring allocation");
+   if (!z)
+      return;
+   rinflate_set_out(z, dst, 65535);
+   CHECK(!rinflate_use_output_ring(z, 65535), "short ring accepted");
+   rinflate_set_out(z, dst, 65536);
+   CHECK(rinflate_use_output_ring(z, 65536), "valid ring rejected");
+   rinflate_set_out(z, dst, 65536);
+   CHECK(rinflate_process(z, &rd, &wr) == RDEFLATE_PROCESS_ERROR,
+         "early wrap accepted");
+   rinflate_reset(z, -15);
+   rinflate_set_out(z, dst, 65536);
+   CHECK(rinflate_use_output_ring(z, 65536), "ring reset failed");
+   rinflate_extend_out(z, 65537);
+   CHECK(rinflate_process(z, &rd, &wr) == RDEFLATE_PROCESS_ERROR,
+         "oversized ring extension accepted");
+   rinflate_free(z);
+}
+
 int main(void)
 {
    static const size_t windows[] = { 32768, 65536, 100003, 262144 };
@@ -362,6 +450,8 @@ int main(void)
       return 1;
    }
 
+   check_inflater_tail();
+   check_ring_limits(dst);
    build_data(orig, DATA_SIZE);
    if (!compress_raw(orig, DATA_SIZE, &comp, &comp_len))
    {
@@ -381,6 +471,16 @@ int main(void)
          lane("window", comp, comp_len, orig, DATA_SIZE, dst,
                windows[i], slices[j], false);
 
+   for (i = 1; i < sizeof(windows) / sizeof(windows[0]); i++)
+   {
+      size_t got = decode(comp, comp_len, dst, DATA_SIZE, windows[i],
+            4096, false, true, NULL, 0);
+      CHECK(got == DATA_SIZE && !memcmp(dst, orig, DATA_SIZE),
+            "borrowed output ring differs");
+   }
+
+   /* Suspend within dynamic headers while the two alphabets share storage. */
+   lane("byte", comp, comp_len, orig, DATA_SIZE, dst, DATA_SIZE, 1, false);
    lane("slice", comp, comp_len, orig, DATA_SIZE, dst, 1000, 4096, true);
 
    /* dict: a primed ring ahead of the stream must not shift where the
@@ -388,7 +488,7 @@ int main(void)
    {
       size_t got;
       memset(dst, 0, DATA_SIZE);
-      got = decode(comp, comp_len, dst, DATA_SIZE, 65536, 4096, false,
+      got = decode(comp, comp_len, dst, DATA_SIZE, 65536, 4096, false, false,
             orig, 4096);
       printf("[dict  ] window   65536, input slices   4096: %s\n",
             (got == DATA_SIZE && !memcmp(dst, orig, DATA_SIZE))
@@ -397,7 +497,36 @@ int main(void)
             "decoded bytes differ after a dictionary");
    }
 
+   /* A reset must both disable boundary reports and forget whether the
+    * first boundary of the previous stream was already reported. */
+   {
+      void *z = rinflate_new(-15);
+      size_t rd, wr;
+      CHECK(z != NULL, "create inflater for reset");
+      if (z)
+      {
+         for (i = 0; i < 3; i++)
+         {
+            int st;
+            if (i)
+               rinflate_reset(z, -15);
+            if (i != 1)
+               rinflate_set_stop_at_block(z, 1);
+            rinflate_set_in(z, comp, comp_len);
+            rinflate_set_out(z, dst, DATA_SIZE);
+            st = rinflate_process(z, &rd, &wr);
+            if (i == 1)
+               CHECK(st == RDEFLATE_PROCESS_END && wr == DATA_SIZE
+                     && !memcmp(dst, orig, DATA_SIZE), "reset clears stop mode");
+            else
+               CHECK(st == RDEFLATE_PROCESS_BLOCK && !wr,
+                     "first boundary reported after reset");
+         }
+         rinflate_free(z);
+      }
+   }
    small_out_lanes(orig, dst);
+   reserved_codes();
 
    free(comp);
    free(orig);

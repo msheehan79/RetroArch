@@ -154,6 +154,13 @@ static char *command_reply_alloc(command_t *cmd, size_t len, bool *lent)
 static bool command_queue_ended;
 #endif
 
+static void command_post_state_saved(void)
+{
+#if defined(HAVE_GFX_WIDGETS) && defined(HAVE_SCREENSHOTS)
+   gfx_widget_state_slot_show(dispwidget_get_ptr(), NULL, NULL);
+#endif
+}
+
 static void command_post_state_loaded(void)
 {
 #ifdef HAVE_COMMAND
@@ -181,11 +188,20 @@ static void command_post_state_loaded(void)
         video_st->frame_time_count = 0;
    }
 #if defined(HAVE_GFX_WIDGETS) && defined(HAVE_SCREENSHOTS)
-   {
-      gfx_widget_state_slot_show(dispwidget_get_ptr(), NULL, NULL);
-   }
+   gfx_widget_state_slot_show(dispwidget_get_ptr(), NULL, NULL);
 #endif
 }
+
+#if defined(HAVE_COMMAND) || defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
+/* The length of @path without the blanks that end its line */
+static size_t command_path_unblanked(const char *path)
+{
+   size_t len = strlen(path);
+   while (len && (path[len - 1] == ' ' || path[len - 1] == '\t'))
+      len--;
+   return len;
+}
+#endif
 
 #if defined(HAVE_COMMAND)
 
@@ -1175,10 +1191,10 @@ static bool command_ai_service_start(struct command_reply *r)
 }
 #endif
 
-/* Answers @cmd once the content load in progress, or with @next the
- * one the command leads to, is through. */
+/* Answers @cmd once its load or unload is through. With @next, the
+ * menu has yet to start the unload. */
 static bool command_content_reply(command_t *cmd, const char *name,
-      bool next, bool want_core, bool pause)
+      bool next, bool unload, bool pause)
 {
    struct command_reply *r;
    /* a line client is answered too where it asked for a pause, which
@@ -1187,9 +1203,10 @@ static bool command_content_reply(command_t *cmd, const char *name,
          || (!next && !task_content_load_pending())
          || !(r = command_reply_new(name)))
       return true;
-   r->want_core = want_core;
+   r->want_core = !unload;
    r->pause     = pause;
-   task_notify_set(&content_state_get_ptr()->load_notify,
+   task_notify_set(unload ? &content_state_get_ptr()->unload_notify
+                        : &content_state_get_ptr()->load_notify,
          command_reply_done, r);
    command_deferred_take(&r->deferred, cmd);
    return true;
@@ -6088,6 +6105,9 @@ bool command_load_core(command_t *cmd, const char* arg)
 #else
    strlcpy(path, arg, sizeof(path));
 #endif
+   /* unless a file is named with them */
+   if (!path_is_valid(path))
+      path[command_path_unblanked(path)] = '\0';
 #ifdef HAVE_CORE_LOAD_CHECK
    if (task_content_warning_waits(path))
    {
@@ -6131,7 +6151,7 @@ bool command_start_core(command_t *cmd, const char* arg)
 
    if (!task_push_start_current_core(&content_info))
       return false;
-   return command_content_reply(cmd, "START_CORE", false, true, false);
+   return command_content_reply(cmd, "START_CORE", false, false, false);
 }
 
 /* LOAD_CONTENT <core path>|<content path>
@@ -6186,17 +6206,34 @@ bool command_load_content(command_t *cmd, const char* arg)
    /* "|on" or "|off" after the content path: whether to pause once it
     * has loaded. Anything else after a "|" is the path's own. */
    content_path    = sep + 1;
-   if (     (last = strrchr(content_path, '|'))
-         && (string_is_equal(last + 1, "on")
-            || string_is_equal(last + 1, "off")))
+   if ((last = strrchr(content_path, '|')))
    {
-      _len  = (size_t)(last - content_path);
-      pause = string_is_equal(last + 1, "on");
-      if (!(trimmed = (char*)malloc(_len + 1)))
-         return false;
-      memcpy(trimmed, content_path, _len);
+      size_t word  = command_path_unblanked(last + 1);
+      bool on      = word == 2 && !memcmp(last + 1, "on", 2);
+      if (on || (word == 3 && !memcmp(last + 1, "off", 3)))
+      {
+         _len  = (size_t)(last - content_path);
+         pause = on;
+         if (!(trimmed = (char*)malloc(_len + 1)))
+            return false;
+         memcpy(trimmed, content_path, _len);
+         trimmed[_len] = '\0';
+         content_path  = trimmed;
+      }
+   }
+   /* Blanks ending the line are not the content's name, unless a file
+    * is named so. */
+   _len = command_path_unblanked(content_path);
+   if (content_path[_len] && !playlist_content_path_is_valid(content_path))
+   {
+      if (!trimmed)
+      {
+         if (!(trimmed = (char*)malloc(_len + 1)))
+            return false;
+         memcpy(trimmed, content_path, _len);
+         content_path = trimmed;
+      }
       trimmed[_len] = '\0';
-      content_path  = trimmed;
    }
 #if TARGET_OS_IPHONE
    fill_pathname_expand_special(expanded, content_path, sizeof(expanded));
@@ -6275,7 +6312,7 @@ bool command_load_content(command_t *cmd, const char* arg)
             content_path, core_path);
       goto end;
    }
-   ret = command_content_reply(cmd, "LOAD_CONTENT", false, true, pause);
+   ret = command_content_reply(cmd, "LOAD_CONTENT", false, false, pause);
 end:
    free(trimmed);
    return ret;
@@ -6312,11 +6349,11 @@ bool command_close_content(command_t *cmd, const char* arg)
    /* the menu unloads the core on a later frame */
    if (!command_event(CMD_EVENT_CLOSE_CONTENT, NULL))
       return false;
-   return command_content_reply(cmd, "CLOSE_CONTENT", true, false, false);
+   return command_content_reply(cmd, "CLOSE_CONTENT", true, true, false);
 #else
    if (!command_event(CMD_EVENT_UNLOAD_CORE, NULL))
       return false;
-   return command_content_reply(cmd, "CLOSE_CONTENT", false, false, false);
+   return command_content_reply(cmd, "CLOSE_CONTENT", false, true, false);
 #endif
 }
 
@@ -6332,7 +6369,7 @@ bool command_unload_core(command_t *cmd, const char* arg)
    if (!command_event(CMD_EVENT_UNLOAD_CORE, NULL))
       return false;
 
-   command_content_reply(cmd, "UNLOAD_CORE", false, false, false);
+   command_content_reply(cmd, "UNLOAD_CORE", false, true, false);
    path_clear(RARCH_PATH_CORE_LAST);
 
 #ifdef HAVE_MENU
@@ -6824,36 +6861,44 @@ bool command_write_memory(command_t *cmd, const char *arg)
 }
 #endif
 
+static void command_event_queue_volume(float volume)
+{
+   char msg[128];
+   int len = snprintf(msg, sizeof(msg), "%s: %.1f dB",
+         msg_hash_to_str(MSG_AUDIO_VOLUME), volume);
+
+   if (len < 0)
+      return;
+   if ((size_t)len >= sizeof(msg))
+      len = sizeof(msg) - 1;
+
+   runloop_msg_queue_push(msg, len, 1, 180, true, NULL,
+         MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
+   RARCH_LOG("[Audio] %s.\n", msg);
+}
+
 void command_event_set_volume(
       settings_t *settings,
       float gain,
       bool widgets_active,
       bool audio_driver_mute_enable)
 {
-   size_t _len;
-   char msg[128];
    float new_volume = settings->floats.audio_volume + gain;
    new_volume       = MAX(new_volume, -80.0f);
    new_volume       = MIN(new_volume, 12.0f);
    configuration_set_float(settings, settings->floats.audio_volume, new_volume);
-   _len             = strlcpy(msg, msg_hash_to_str(MSG_AUDIO_VOLUME),
-         sizeof(msg));
-   _len            += strlcpy_lit(msg + _len, ": ", sizeof(msg) - _len);
-   _len            += snprintf(msg + _len, sizeof(msg) - _len, "%.1f",
-         new_volume);
-   _len            += strlcpy_lit(msg + _len, " dB", sizeof(msg) - _len);
 
-#if defined(HAVE_GFX_WIDGETS)
+#ifdef HAVE_GFX_WIDGETS
    if (widgets_active)
+   {
       gfx_widget_volume_update_and_show(new_volume,
             audio_driver_mute_enable);
+      RARCH_LOG("[Audio] %s: %.1f dB.\n",
+            msg_hash_to_str(MSG_AUDIO_VOLUME), new_volume);
+   }
    else
 #endif
-      runloop_msg_queue_push(msg, _len, 1, 180, true, NULL,
-            MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
-
-   RARCH_LOG("[Audio] %s.\n", msg);
-
+      command_event_queue_volume(new_volume);
    audio_set_float(AUDIO_ACTION_VOLUME_GAIN, new_volume);
 }
 
@@ -6868,23 +6913,11 @@ void command_event_set_mixer_volume(
       settings_t *settings,
       float gain)
 {
-   size_t _len;
-   char msg[128];
    float new_volume = settings->floats.audio_mixer_volume + gain;
    new_volume       = MAX(new_volume, -80.0f);
    new_volume       = MIN(new_volume, 12.0f);
    configuration_set_float(settings, settings->floats.audio_mixer_volume, new_volume);
-   _len             = strlcpy(msg, msg_hash_to_str(MSG_AUDIO_VOLUME),
-         sizeof(msg));
-   _len            += strlcpy_lit(msg + _len, ": ", sizeof(msg) - _len);
-   _len            += snprintf(msg + _len, sizeof(msg) - _len, "%.1f",
-         new_volume);
-   _len            += strlcpy_lit(msg + _len, " dB", sizeof(msg) - _len);
-   runloop_msg_queue_push(msg, _len, 1, 180, true, NULL,
-         MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
-
-   RARCH_LOG("[Audio] %s.\n", msg);
-
+   command_event_queue_volume(new_volume);
    audio_set_float(AUDIO_ACTION_VOLUME_GAIN, new_volume);
 }
 
@@ -7775,7 +7808,7 @@ void command_event_replay_prune(const char *path, unsigned max_keep,
 #if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
 bool command_set_shader(command_t *cmd, const char *arg)
 {
-   enum  rarch_shader_type type = video_shader_parse_type(arg);
+   enum  rarch_shader_type type = RARCH_SHADER_NONE;
    settings_t  *settings        = config_get_ptr();
    bool apply_new_shader        = arg && *arg;
    char abs_arg[PATH_MAX_LENGTH];
@@ -7785,16 +7818,10 @@ bool command_set_shader(command_t *cmd, const char *arg)
 
    if (apply_new_shader)
    {
+      size_t len;
       gfx_ctx_flags_t flags;
       flags.flags     = 0;
       video_context_driver_get_flags(&flags);
-
-      if (!BIT32_GET(flags.flags, video_shader_type_to_flag(type)))
-      {
-         command_reply_error(cmd, "SET_SHADER",
-               "the video driver cannot run this kind of shader");
-         return false;
-      }
 
       /* rebase on shader directory */
       if (!path_is_absolute(arg))
@@ -7802,6 +7829,24 @@ bool command_set_shader(command_t *cmd, const char *arg)
          const char *ref_path = settings->paths.directory_video_shader;
          fill_pathname_join_special(abs_arg, ref_path, arg, sizeof(abs_arg));
          arg = abs_arg;
+      }
+      /* Blanks ending the line are not the preset's name, unless a
+       * file is named so. */
+      len = command_path_unblanked(arg);
+      if (arg[len] && len < sizeof(abs_arg) && !path_is_valid(arg))
+      {
+         if (arg != abs_arg)
+            memcpy(abs_arg, arg, len);
+         abs_arg[len] = '\0';
+         arg          = abs_arg;
+      }
+      type = video_shader_parse_type(arg);
+
+      if (!BIT32_GET(flags.flags, video_shader_type_to_flag(type)))
+      {
+         command_reply_error(cmd, "SET_SHADER",
+               "the video driver cannot run this kind of shader");
+         return false;
       }
       /* drivers fall back to the stock shader for a preset they
        * cannot read, and call that success */
@@ -8185,6 +8230,9 @@ bool command_event_main_state(unsigned cmd)
                /* false for a save turned away, so the caller can take
                 * back the slot it advanced for it */
                ret      = queued;
+
+               if (ret)
+                  command_post_state_saved();
             }
             break;
          case CMD_EVENT_LOAD_STATE:

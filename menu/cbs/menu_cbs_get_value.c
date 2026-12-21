@@ -23,7 +23,9 @@
 
 #include "../menu_driver.h"
 #include "../../gfx/gfx_animation.h"
+#include "../../gfx/video_driver.h"
 #include "../menu_cbs.h"
+#include "../menu_displaylist.h"
 #if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
 #include "../menu_shader.h"
 #endif
@@ -81,6 +83,14 @@
 
 extern struct key_desc key_descriptors[RARCH_MAX_KEYS];
 
+/* Value-only requests pass zero capacity. Avoid scanning the path. */
+static VIDEO_NOINLINE void menu_value_copy_path(char *dst, size_t len,
+      const char *path)
+{
+   if (len && path && *path)
+      strlcpy(dst, path, len);
+}
+
 #ifdef HAVE_AUDIOMIXER
 static size_t menu_action_setting_audio_mixer_stream_name(
       file_list_t* list,
@@ -92,8 +102,7 @@ static size_t menu_action_setting_audio_mixer_stream_name(
 {
    unsigned offset      = (type - MENU_SETTINGS_AUDIO_MIXER_STREAM_BEGIN);
    *w                   = 19;
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    if (offset >= AUDIO_MIXER_MAX_SYSTEM_STREAMS)
       return 0;
    return strlcpy(s, audio_driver_mixer_get_stream_name(offset), len);
@@ -107,16 +116,12 @@ static size_t menu_action_setting_audio_mixer_stream_volume(
       const char *path,
       char *s2, size_t len2)
 {
-   size_t _len;
    unsigned offset = (type - MENU_SETTINGS_AUDIO_MIXER_STREAM_ACTIONS_VOLUME_BEGIN);
    *w              = 19;
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    if (offset >= AUDIO_MIXER_MAX_SYSTEM_STREAMS)
       return 0;
-   _len  = snprintf(s, len, "%.2f", audio_driver_mixer_get_stream_volume(offset));
-   _len += strlcpy_lit(s + _len, " dB", len - _len);
-   return _len;
+   return snprintf(s, len, "%.2f dB", audio_driver_mixer_get_stream_volume(offset));
 }
 #endif
 
@@ -130,8 +135,7 @@ static size_t menu_action_setting_disp_set_label_cheevos_entry(
    char *s2, size_t len2)
 {
    *w = 19;
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    return rcheevos_menu_get_state(type - MENU_SETTINGS_CHEEVOS_START, s, len);
 }
 #endif
@@ -147,8 +151,7 @@ static size_t menu_action_setting_disp_set_label_remap_file_info(
    runloop_state_t *runloop_st = runloop_state_get_ptr();
    const char *remap_path      = runloop_st->name.remapfile;
    *w = 19;
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    if (remap_path && *remap_path)
       return strlcpy(s, path_basename_nocompression(remap_path), len);
    return strlcpy(s, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NOT_AVAILABLE), len);
@@ -164,8 +167,7 @@ static size_t menu_action_setting_disp_set_label_override_file_info(
 {
    const char *override_path   = path_get(RARCH_PATH_CONFIG_OVERRIDE);
    *w = 19;
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    if (override_path && *override_path)
       return strlcpy(s, path_basename_nocompression(override_path), len);
    return strlcpy(s, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NOT_AVAILABLE), len);
@@ -182,8 +184,7 @@ static size_t menu_action_setting_disp_set_label_shader_preset_file_info(
 #if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
    const char *current_path = video_shader_get_current_shader_preset();
    *w = 19;
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    if (current_path && *current_path)
       return strlcpy(s, path_basename_nocompression(current_path), len);
 #endif
@@ -199,8 +200,7 @@ static size_t menu_action_setting_disp_set_label_configurations(
       char *s2, size_t len2)
 {
    *w = 19;
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    if (!path_is_empty(RARCH_PATH_CONFIG))
       return fill_pathname_base(s, path_get(RARCH_PATH_CONFIG),
             len);
@@ -221,8 +221,7 @@ static size_t menu_action_setting_disp_set_label_shader_filter_pass(
       ? &shader->pass[type - MENU_SETTINGS_SHADER_PASS_FILTER_0] : NULL;
    *s = '\0';
    *w = 19;
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    if (shader_pass)
    {
       switch (shader_pass->filter)
@@ -252,8 +251,7 @@ static size_t menu_action_setting_disp_set_label_shader_num_passes(
    struct video_shader *shader = menu_shader_get();
    unsigned pass_count         = shader ? shader->passes : 0;
    *w = 19;
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    return snprintf(s, len, "%u", pass_count);
 }
 
@@ -269,8 +267,7 @@ static size_t menu_action_setting_disp_set_label_shader_pass(
    struct video_shader_pass *shader_pass = shader
       ? &shader->pass[type - MENU_SETTINGS_SHADER_PASS_0] : NULL;
    *w = 19;
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    if (shader_pass && *shader_pass->source.path)
       return fill_pathname_base(s, shader_pass->source.path, len);
    return strlcpy(s, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NOT_AVAILABLE), len);
@@ -304,8 +301,7 @@ static size_t menu_action_setting_disp_set_label_shader_parameter_internal(
    video_shader_ctx_t shader_info;
    const struct video_shader_parameter *param = NULL;
    *w = 19;
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    video_shader_driver_get_current_shader(&shader_info);
    if (shader_info.data && (param = &shader_info.data->parameters[type - offset]))
       return snprintf(s, len, "%.2f [%.2f %.2f]",
@@ -355,8 +351,7 @@ static size_t menu_action_setting_disp_set_label_shader_scale_pass(
    struct video_shader_pass *shader_pass = shader ? &shader->pass[type - MENU_SETTINGS_SHADER_PASS_SCALE_0] : NULL;
    *s = '\0';
    *w = 19;
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    if (!shader_pass)
       return 0;
    if (!(scale_value = shader_pass->fbo.scale_x))
@@ -378,8 +373,7 @@ static size_t menu_action_setting_disp_set_label_shader_simulated_res_pass(
       ? &shader->pass[type - MENU_SETTINGS_SHADER_PASS_SIMULATED_RES_0] : NULL;
    *s = '\0';
    *w = 19;
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    if (!shader_pass)
       return 0;
    return strlcpy(s, msg_hash_to_str(shader_pass->use_simulated_res
@@ -399,8 +393,7 @@ static size_t menu_action_setting_disp_set_label_netplay_mitm_server(
    menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)list->list[i].actiondata;
    *w = 19;
    *s = '\0';
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    if (cbs && cbs->setting)
    {
       const char *netplay_mitm_server = cbs->setting->value.target.string;
@@ -418,6 +411,19 @@ static size_t menu_action_setting_disp_set_label_netplay_mitm_server(
 }
 #endif
 
+/* An empty alternate label is intentional. Only NULL uses the path. */
+static VIDEO_NOINLINE void menu_value_copy_alt(const file_list_t *list,
+      unsigned i, char *dst, size_t len)
+{
+   if (len)
+   {
+      const struct item_file *item = &list->list[i];
+      const char *text = item->alt ? item->alt : item->path;
+      if (text)
+         strlcpy(dst, text, len);
+   }
+}
+
 static size_t menu_action_setting_disp_set_label_menu_file_core(
       file_list_t* list,
       unsigned *w, unsigned type, unsigned i,
@@ -426,12 +432,8 @@ static size_t menu_action_setting_disp_set_label_menu_file_core(
       const char *path,
       char *s2, size_t len2)
 {
-   const char *alt = list->list[i].alt
-      ? list->list[i].alt
-      : list->list[i].path;
    *w = 0;
-   if (alt)
-      strlcpy(s2, alt, len2);
+   menu_value_copy_alt(list, i, s2, len2);
    return 0;
 }
 
@@ -446,13 +448,10 @@ static size_t menu_action_setting_disp_set_label_core_updater_entry(
 {
    core_updater_list_t *core_list         = core_updater_list_get_cached();
    const core_updater_list_entry_t *entry = NULL;
-   const char *alt                        = list->list[i].alt
-      ? list->list[i].alt : list->list[i].path;
    *s                                     = '\0';
    *w                                     = 0;
 
-   if (alt)
-      strlcpy(s2, alt, len2);
+   menu_value_copy_alt(list, i, s2, len2);
 
    /* Search for specified core */
    if (   core_list
@@ -490,12 +489,8 @@ static size_t menu_action_setting_disp_set_label_core_manager_entry(
       char *s2, size_t len2)
 {
    core_info_t *core_info = NULL;
-   const char *alt        = list->list[i].alt
-         ? list->list[i].alt
-         : list->list[i].path;
 
-   if (alt)
-      strlcpy(s2, alt, len2);
+   menu_value_copy_alt(list, i, s2, len2);
 
    /* Check whether core is locked
     * > Note: We search core_info here instead of
@@ -529,8 +524,7 @@ static size_t menu_action_setting_disp_set_label_core_manager_steam_entry(
    if (!MIST_IS_ERROR(steam_get_core_dlcs(&core_dlc_list, true)))
    {
       steam_core_dlc_t *core_dlc = NULL;
-      if (path && *path)
-         strlcpy(s2, path, len2);
+      menu_value_copy_path(s2, len2, path);
 
       if ((core_dlc = steam_get_core_dlc_by_name(core_dlc_list, path)))
       {
@@ -564,14 +558,9 @@ static size_t menu_action_setting_disp_set_label_contentless_core(
       const char *path,
       char *s2, size_t len2)
 {
-   const char *alt = list->list[i].alt
-      ? list->list[i].alt
-      : list->list[i].path;
-
    *s = '\0';
    *w = 0;
-   if (alt)
-      strlcpy(s2, alt, len2);
+   menu_value_copy_alt(list, i, s2, len2);
    return 0;
 }
 
@@ -584,12 +573,8 @@ static size_t menu_action_setting_disp_cpu_gov_mode(
       const char *path,
       char *s2, size_t len2)
 {
-   const char *alt        = list->list[i].alt
-         ? list->list[i].alt
-         : list->list[i].path;
    enum cpu_scaling_mode mode = get_cpu_scaling_mode(NULL);
-   if (alt)
-      strlcpy(s2, alt, len2);
+   menu_value_copy_alt(list, i, s2, len2);
    return strlcpy(s, msg_hash_to_str(
       MENU_ENUM_LABEL_VALUE_CPU_PERF_MODE_MANAGED_PERF + (int)mode), len);
 }
@@ -603,14 +588,10 @@ static size_t menu_action_setting_disp_cpu_gov_choose(
       char *s2, size_t len2)
 {
    cpu_scaling_opts_t opts;
-   const char *alt            = list->list[i].alt
-         ? list->list[i].alt
-         : list->list[i].path;
    int fnum                   = atoi(list->list[i].label);
    enum cpu_scaling_mode mode = get_cpu_scaling_mode(&opts);
 
-   if (alt)
-      strlcpy(s2, alt, len2);
+   menu_value_copy_alt(list, i, s2, len2);
 
    if (!fnum)
       return strlcpy(s, opts.main_policy, len);
@@ -625,22 +606,21 @@ static size_t menu_action_setting_disp_set_label_cpu_policy(
       const char *path,
       char *s2, size_t len2)
 {
-   unsigned policyid              = atoi(path);
-   cpu_scaling_driver_t **drivers = get_cpu_scaling_drivers(false);
-   cpu_scaling_driver_t *d        = drivers[policyid];
-   size_t _len                    = snprintf(s2, len2, "%s %d",
-         msg_hash_to_str(MENU_ENUM_LABEL_VALUE_CPU_POLICY_ENTRY),
-         policyid);
+   if (len)
+      *s = '\0';
+   *w = 0;
 
-   *s   = '\0';
-   *w   = 0;
-
-   if (d->affected_cpus)
+   if (len2)
    {
-      _len += strlcpy_lit(s2 + _len, " [CPU(s) ",      len2 - _len);
-      _len += strlcpy(s2 + _len, d->affected_cpus, len2 - _len);
-      s2[  _len] = ']' ;
-      s2[++_len] = '\0';
+      unsigned policyid = atoi(path);
+      cpu_scaling_driver_t **drivers = get_cpu_scaling_drivers(false);
+      const char *cpus = drivers[policyid]->affected_cpus;
+      const char *label_text = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_CPU_POLICY_ENTRY);
+
+      if (cpus)
+         snprintf(s2, len2, "%s %u [CPU(s) %s]", label_text, policyid, cpus);
+      else
+         snprintf(s2, len2, "%s %u", label_text, policyid);
    }
    return 0;
 }
@@ -740,7 +720,7 @@ static size_t menu_action_setting_disp_reboot(
 {
    *s = '\0';
    *w = 19;
-   if (path)
+   if (len2 && path)
       strlcpy(s2, path, len2);
 #ifdef HAVE_LAKKA_SWITCH
    if (r2p_is_supported())
@@ -768,7 +748,7 @@ static size_t menu_action_setting_disp_reboot_payload(
       char *s2, size_t len2)
 {
    *w = 19;
-   if (path)
+   if (len2 && path)
       strlcpy(s2, path, len2);
    return strlcpy(s, r2p_get_destination_name(), len);
 }
@@ -784,12 +764,8 @@ static size_t menu_action_setting_disp_set_label_core_lock(
 {
    size_t _len;
    core_info_t *core_info = NULL;
-   const char *alt        = list->list[i].alt
-         ? list->list[i].alt
-         : list->list[i].path;
 
-   if (alt)
-      strlcpy(s2, alt, len2);
+   menu_value_copy_alt(list, i, s2, len2);
 
    /* Check whether core is locked
     * > Note: We search core_info here instead of
@@ -814,10 +790,7 @@ static size_t menu_action_setting_disp_set_label_core_set_standalone_exempt(
 {
    size_t _len;
    core_info_t *core_info = NULL;
-   const char *alt        = list->list[i].alt
-         ? list->list[i].alt : list->list[i].path;
-   if (alt)
-      strlcpy(s2, alt, len2);
+   menu_value_copy_alt(list, i, s2, len2);
    /* Check whether core is excluded from the
     * contentless cores menu
     * > Note: We search core_info here instead of
@@ -845,7 +818,7 @@ static size_t menu_action_setting_disp_set_label_core_signature_check(
 {
    size_t _len = strlcpy(s, msg_hash_to_str(core_trust_runtime_checks_on()
             ? MENU_ENUM_LABEL_VALUE_ON : MENU_ENUM_LABEL_VALUE_OFF), len);
-   if (path)
+   if (len2 && path)
       strlcpy(s2, path, len2);
    *w = (unsigned)_len;
    return _len;
@@ -861,12 +834,8 @@ static size_t menu_action_setting_disp_set_label_core_trust(
 {
    size_t _len;
    enum msg_hash_enums value = MENU_ENUM_LABEL_VALUE_CORE_TRUST_UNCHECKED;
-   const char *alt           = list->list[i].alt
-         ? list->list[i].alt
-         : list->list[i].path;
 
-   if (alt)
-      strlcpy(s2, alt, len2);
+   menu_value_copy_alt(list, i, s2, len2);
 
    switch (list->list[i].entry_idx)
    {
@@ -903,8 +872,7 @@ static size_t menu_action_setting_disp_set_label_input_desc(
    if (!settings)
       return 0;
 
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
 
    if ((remap_idx   = settings->uints.input_remap_ids[user_idx][btn_idx]) !=
          RARCH_UNMAPPED)
@@ -942,8 +910,7 @@ static size_t menu_action_setting_disp_set_label_input_plays_as(
    unsigned row = type - MENU_SETTINGS_INPUT_PLAYS_AS_BEGIN;
 
    *w = 19;
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    player = (row < MAX_INPUT_DEVICES)
       ? input_config_plays_as_player(row)
       : input_config_plays_as_entry_player(row - MAX_INPUT_DEVICES);
@@ -976,8 +943,7 @@ static size_t menu_action_setting_disp_set_label_input_plays_as_marked(
             type - MENU_SETTINGS_INPUT_PLAYS_AS_BEGIN))
    {
       *w = 19;
-      if (path && *path)
-         strlcpy(s2, path, len2);
+      menu_value_copy_path(s2, len2, path);
       return strlcpy(s,
             msg_hash_to_str(MENU_ENUM_LABEL_VALUE_INPUT_PAD_PRESSED), len);
    }
@@ -1027,8 +993,7 @@ static size_t menu_action_setting_disp_set_label_input_desc_kbd(
 
    *w = 19;
 
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    return _len;
 }
 
@@ -1053,8 +1018,7 @@ static size_t menu_action_setting_disp_set_label_cheat(
 
    *w = 19;
 
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    return _len;
 }
 
@@ -1076,8 +1040,7 @@ static size_t menu_action_setting_disp_set_label_cheat_match(
          &address, &address_mask, &prev_val, &curr_val);
    _len = snprintf(s, len, "Prev: %u Curr: %u", prev_val, curr_val);
    *w = 19;
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    return _len;
 }
 #endif
@@ -1109,8 +1072,7 @@ static size_t general_disp_set_label_perf_counters(
    gfx_animation_t *p_anim     = anim_get_ptr();
    *s = '\0';
    *w = 19;
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    _len = menu_action_setting_disp_set_label_perf_counters_common(
          counters, offset, s, len);
    GFX_ANIMATION_CLEAR_ACTIVE(p_anim);
@@ -1155,8 +1117,7 @@ static size_t menu_action_setting_disp_set_label_menu_more(
 {
    size_t _len = strlcpy(s, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_MORE), len);
    *w = 19;
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    return _len;
 }
 
@@ -1180,8 +1141,7 @@ static size_t menu_action_setting_disp_set_label_netplay_request_devices(
    if (!_len)
       _len = strlcpy(s, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NONE), len);
    *w = 19;
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    return _len;
 }
 
@@ -1204,11 +1164,16 @@ static size_t menu_action_setting_disp_set_label_network_remote_users(
    if (!_len)
       _len = strlcpy(s, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NONE), len);
    *w = 19;
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    return _len;
 }
 #endif
+
+static size_t menu_playlist_value(unsigned *width, char *value, size_t len)
+{
+   *width = 10;
+   return value ? strlcpy(value, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_MORE), len) : 0;
+}
 
 static size_t menu_action_setting_disp_set_label_db_entry(
       file_list_t* list,
@@ -1218,11 +1183,20 @@ static size_t menu_action_setting_disp_set_label_db_entry(
       const char *path,
       char *s2, size_t len2)
 {
-   size_t _len = strlcpy(s, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_MORE), len);
-   *w = 10;
-   if (path && *path)
-      strlcpy(s2, path, len2);
-   return _len;
+   size_t size = menu_playlist_value(w, s, len);
+   menu_value_copy_path(s2, len2, path);
+   return size;
+}
+
+/* Only the standard playlist callback displays the path verbatim
+ * alongside the More marker. Leave overrides to the normal resolver. */
+bool menu_cbs_plain_playlist_value(const menu_file_list_cbs_t *cbs,
+      unsigned *width, char *value, size_t len)
+{
+   if (cbs->setting || cbs->action_get_value != menu_action_setting_disp_set_label_db_entry)
+      return false;
+   menu_playlist_value(width, len ? value : NULL, len);
+   return true;
 }
 
 static size_t menu_action_setting_disp_set_label_entry_url(
@@ -1241,8 +1215,8 @@ static size_t menu_action_setting_disp_set_label_entry_url(
 
    if (representation_label && *representation_label)
       strlcpy(s2, representation_label, len2);
-   else if (path && *path)
-      strlcpy(s2, path, len2);
+   else
+      menu_value_copy_path(s2, len2, path);
    return 0;
 }
 
@@ -1255,23 +1229,18 @@ static size_t menu_action_setting_disp_set_label_core_content_entry(
       const char *path,
       char *s2, size_t len2)
 {
-   const char *alt = list->list[i].alt
-      ? list->list[i].alt : list->list[i].path;
    /* Content downloader will store a "[#]" in the entry
     * label when the file already exists in the download directory. */
    const char *entry_label = list->list[i].label;
-   *s = '\0';
-   *w = 0;
+   size_t size = 0;
 
-   if (alt)
-      strlcpy(s2, alt, len2);
-
+   menu_value_copy_alt(list, i, s2, len2);
    if (entry_label && *entry_label)
-   {
-      *w = (unsigned)strlen(entry_label);
-      return strlcpy(s, entry_label, len);
-   }
-   return 0;
+      size = strlcpy(s, entry_label, len);
+   else if (len)
+      *s = '\0';
+   *w = (unsigned)size;
+   return size;
 }
 #endif
 
@@ -1285,8 +1254,7 @@ static size_t menu_action_setting_disp_set_label_entry(
 {
    *s = '\0';
    *w = 8;
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    return 0;
 }
 
@@ -1300,8 +1268,7 @@ static size_t menu_action_setting_disp_set_label_bluetooth_is_connected(
       char *s2, size_t len2)
 {
    *w = 19;
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    if (driver_bluetooth_device_is_connected(i))
       return strlcpy(s, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_BT_CONNECTED), len);
    return 0;
@@ -1318,8 +1285,7 @@ static size_t menu_action_setting_disp_set_label_wifi_is_online(
       char *s2, size_t len2)
 {
    *w = 19;
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    if (driver_wifi_ssid_is_online(i))
       return strlcpy(s, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_ONLINE), len);
    return 0;
@@ -1346,9 +1312,10 @@ static size_t menu_action_setting_disp_set_label_menu_disk_index(
       return 0;
 
    *w = 19;
-   *s = '\0';
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
+
+   if (!len)
+      return 0;
 
    images  = disk_control_get_num_images(&sys_info->disk_control);
    current = disk_control_get_image_index(&sys_info->disk_control);
@@ -1359,9 +1326,25 @@ static size_t menu_action_setting_disp_set_label_menu_disk_index(
    /* The core writes the label straight into the row value
     * after the "n: " prefix, which is cut back to "n" if the
     * disc has no label */
-   n = snprintf(s, len, "%u: ", current + 1);
-   if (n <= 2 || (size_t)n >= len)
-      return strlen(s);
+   if (current < 9 && len > 3)
+   {
+      s[0] = (char)('1' + current);
+      s[1] = ':';
+      s[2] = ' ';
+      s[3] = '\0';
+      n = 3;
+   }
+   else
+   {
+      n = snprintf(s, len, "%u: ", current + 1);
+      if (n < 0)
+      {
+         *s = '\0';
+         return 0;
+      }
+      if ((size_t)n >= len)
+         return len - 1;
+   }
    disk_control_get_image_label(&sys_info->disk_control, current,
          s + n, len - (size_t)n);
    s[len - 1] = '\0';
@@ -1387,8 +1370,7 @@ static size_t menu_action_setting_disp_set_label_menu_video_resolution(
    *w = 19;
    *s = '\0';
 
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
 
    if (video_driver_get_video_output_size(&dims, desc, sizeof(desc)))
    {
@@ -1411,88 +1393,60 @@ static size_t menu_action_setting_disp_set_label_menu_video_resolution(
    return _len;
 }
 
-#define MENU_ACTION_SETTING_GENERIC_DISP_SET_LABEL_2(w, s, len, path, label, label_size, s2, len2, out_len) \
-   strlcpy(s, label, len); \
-   *w = label_size; \
-   out_len = (label_size < len) ? label_size : (len ? len - 1 : 0); \
-   if (path && *path) \
-      strlcpy(s2, path, len2)
-
-static size_t menu_action_setting_disp_set_label_menu_file_plain(
-      file_list_t* list,
-      unsigned *w, unsigned type, unsigned i,
-      const char *label,
-      char *s, size_t len,
-      const char *path,
-      char *s2, size_t len2)
+/* The value and display path can be requested independently. */
+static VIDEO_NOINLINE size_t menu_file_type_label(unsigned *w,
+      char *s, size_t len, const char *path, char *s2, size_t len2,
+      const char *text, size_t size)
 {
-   size_t _len = 0;
-   MENU_ACTION_SETTING_GENERIC_DISP_SET_LABEL_2(w, s, len,
-         path, "(FILE)", STRLEN_CONST("(FILE)"), s2, len2, _len);
-   return _len;
+   size_t written = 0;
+   *w = (unsigned)size;
+   if (len)
+   {
+      written = size < len ? size : len - 1;
+      memcpy(s, text, written);
+      s[written] = '\0';
+   }
+   if (len2)
+      menu_value_copy_path(s2, len2, path);
+   return written;
 }
 
-static size_t menu_action_setting_disp_set_label_menu_file_imageviewer(
-      file_list_t* list,
-      unsigned *w, unsigned type, unsigned i,
-      const char *label,
-      char *s, size_t len,
-      const char *path,
-      char *s2, size_t len2)
+/* Browser badges are fixed ASCII strings. Their byte counts are also
+ * the number of columns used by a fixed-width renderer. */
+static const char *menu_file_badge(unsigned type, unsigned *width)
 {
-   size_t _len = 0;
-   MENU_ACTION_SETTING_GENERIC_DISP_SET_LABEL_2(w, s, len,
-         path, "(IMAGE)", STRLEN_CONST("(IMAGE)"), s2, len2, _len);
-   return _len;
+#define FILE_BADGE(text) do { *width = STRLEN_CONST(text); return text; } while (0)
+   switch (type)
+   {
+      case FILE_TYPE_PLAIN:        FILE_BADGE("(FILE)");
+      case FILE_TYPE_IMAGE:
+      case FILE_TYPE_IMAGEVIEWER:  FILE_BADGE("(IMAGE)");
+      case FILE_TYPE_MOVIE:        FILE_BADGE("(MOVIE)");
+      case FILE_TYPE_MUSIC:        FILE_BADGE("(MUSIC)");
+      case FILE_TYPE_DIRECTORY:    FILE_BADGE("(DIR)");
+      case FILE_TYPE_CARCHIVE:     FILE_BADGE("(COMP)");
+      case FILE_TYPE_IN_CARCHIVE:  FILE_BADGE("(CFILE)");
+   }
+#undef FILE_BADGE
+   return NULL;
 }
 
-static size_t menu_action_setting_disp_set_label_movie(
-      file_list_t* list,
-      unsigned *w, unsigned type, unsigned i,
-      const char *label,
-      char *s, size_t len,
-      const char *path,
-      char *s2, size_t len2)
+static size_t menu_action_file_badge(file_list_t *list,
+      unsigned *w, unsigned type, unsigned i, const char *label,
+      char *s, size_t len, const char *path, char *s2, size_t len2)
 {
-   size_t _len = 0;
-   MENU_ACTION_SETTING_GENERIC_DISP_SET_LABEL_2(w, s, len,
-         path, "(MOVIE)", STRLEN_CONST("(MOVIE)"), s2, len2, _len);
-   return _len;
-}
-
-static size_t menu_action_setting_disp_set_label_music(
-      file_list_t* list,
-      unsigned *w, unsigned type, unsigned i,
-      const char *label,
-      char *s, size_t len,
-      const char *path,
-      char *s2, size_t len2)
-{
-   size_t _len = 0;
-   MENU_ACTION_SETTING_GENERIC_DISP_SET_LABEL_2(w, s, len,
-         path, "(MUSIC)", STRLEN_CONST("(MUSIC)"), s2, len2, _len);
-   return _len;
-}
-
-static size_t menu_action_setting_disp_set_label_menu_file_directory(
-      file_list_t* list,
-      unsigned *w, unsigned type, unsigned i,
-      const char *label,
-      char *s, size_t len,
-      const char *path,
-      char *s2, size_t len2)
-{
-   size_t _len = 0;
+   unsigned width = 0;
+   const char *text = menu_file_badge(type, &width);
 #if TARGET_OS_IPHONE
    char tmp[256];
-   fill_pathname_abbreviate_special(tmp, path, sizeof(tmp));
-   MENU_ACTION_SETTING_GENERIC_DISP_SET_LABEL_2(w, s, len,
-         tmp, "(DIR)", STRLEN_CONST("(DIR)"), s2, len2, _len);
-#else
-   MENU_ACTION_SETTING_GENERIC_DISP_SET_LABEL_2(w, s, len,
-         path, "(DIR)", STRLEN_CONST("(DIR)"), s2, len2, _len);
+   if (type == FILE_TYPE_DIRECTORY && len2)
+   {
+      fill_pathname_abbreviate_special(tmp, path, sizeof(tmp));
+      path = tmp;
+   }
 #endif
-   return _len;
+   return menu_file_type_label(w, s, len, path, s2, len2,
+         text ? text : "", width);
 }
 
 static size_t menu_action_setting_disp_set_label_generic(
@@ -1505,23 +1459,26 @@ static size_t menu_action_setting_disp_set_label_generic(
 {
    *s = '\0';
    *w = 0;
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    return 0;
 }
 
-static size_t menu_action_setting_disp_set_label_menu_file_carchive(
-      file_list_t* list,
-      unsigned *w, unsigned type, unsigned i,
-      const char *label,
-      char *s, size_t len,
-      const char *path,
-      char *s2, size_t len2)
+const char *menu_cbs_get_file_badge(const struct item_file *item, unsigned *width)
 {
-   size_t _len = 0;
-   MENU_ACTION_SETTING_GENERIC_DISP_SET_LABEL_2(w, s, len,
-         path, "(COMP)", STRLEN_CONST("(COMP)"), s2, len2, _len);
-   return _len;
+   const menu_file_list_cbs_t *cbs = (const menu_file_list_cbs_t*)item->actiondata;
+   if (!cbs || cbs->file_unit || cbs->setting)
+      return NULL;
+   if (cbs->action_get_value == menu_action_file_badge)
+      return menu_file_badge(item->type, width);
+   /* The browser already lends the parent path. Its standard value
+    * callback only supplies an empty string and zero columns. */
+   if (item->type == FILE_TYPE_PARENT_DIRECTORY
+         && cbs->action_get_value == menu_action_setting_disp_set_label_generic)
+   {
+      *width = 0;
+      return "";
+   }
+   return NULL;
 }
 
 static size_t menu_action_setting_disp_set_label_menu_file_shader(
@@ -1532,10 +1489,8 @@ static size_t menu_action_setting_disp_set_label_menu_file_shader(
       const char *path,
       char *s2, size_t len2)
 {
-   size_t _len = 0;
-   MENU_ACTION_SETTING_GENERIC_DISP_SET_LABEL_2(w, s, len,
-         path, "(SHADER)", STRLEN_CONST("(SHADER)"), s2, len2, _len);
-   return _len;
+   return menu_file_type_label(w, s, len, path, s2, len2,
+         "(SHADER)", STRLEN_CONST("(SHADER)"));
 }
 
 static size_t menu_action_setting_disp_set_label_menu_file_shader_preset(
@@ -1546,24 +1501,8 @@ static size_t menu_action_setting_disp_set_label_menu_file_shader_preset(
       const char *path,
       char *s2, size_t len2)
 {
-   size_t _len = 0;
-   MENU_ACTION_SETTING_GENERIC_DISP_SET_LABEL_2(w, s, len,
-         path, "(PRESET)", STRLEN_CONST("(PRESET)"), s2, len2, _len);
-   return _len;
-}
-
-static size_t menu_action_setting_disp_set_label_menu_file_in_carchive(
-      file_list_t* list,
-      unsigned *w, unsigned type, unsigned i,
-      const char *label,
-      char *s, size_t len,
-      const char *path,
-      char *s2, size_t len2)
-{
-   size_t _len = 0;
-   MENU_ACTION_SETTING_GENERIC_DISP_SET_LABEL_2(w, s, len,
-         path, "(CFILE)", STRLEN_CONST("(CFILE)"), s2, len2, _len);
-   return _len;
+   return menu_file_type_label(w, s, len, path, s2, len2,
+         "(PRESET)", STRLEN_CONST("(PRESET)"));
 }
 
 static size_t menu_action_setting_disp_set_label_menu_file_overlay(
@@ -1574,10 +1513,8 @@ static size_t menu_action_setting_disp_set_label_menu_file_overlay(
       const char *path,
       char *s2, size_t len2)
 {
-   size_t _len = 0;
-   MENU_ACTION_SETTING_GENERIC_DISP_SET_LABEL_2(w, s, len,
-         path, "(OVERLAY)", STRLEN_CONST("(OVERLAY)"), s2, len2, _len);
-   return _len;
+   return menu_file_type_label(w, s, len, path, s2, len2,
+         "(OVERLAY)", STRLEN_CONST("(OVERLAY)"));
 }
 
 static size_t menu_action_setting_disp_set_label_menu_file_config(
@@ -1588,10 +1525,8 @@ static size_t menu_action_setting_disp_set_label_menu_file_config(
       const char *path,
       char *s2, size_t len2)
 {
-   size_t _len = 0;
-   MENU_ACTION_SETTING_GENERIC_DISP_SET_LABEL_2(w, s, len,
-         path, "(CONFIG)", STRLEN_CONST("(CONFIG)"), s2, len2, _len);
-   return _len;
+   return menu_file_type_label(w, s, len, path, s2, len2,
+         "(CONFIG)", STRLEN_CONST("(CONFIG)"));
 }
 
 static size_t menu_action_setting_disp_set_label_menu_file_font(
@@ -1602,10 +1537,8 @@ static size_t menu_action_setting_disp_set_label_menu_file_font(
       const char *path,
       char *s2, size_t len2)
 {
-   size_t _len = 0;
-   MENU_ACTION_SETTING_GENERIC_DISP_SET_LABEL_2(w, s, len,
-         path, "(FONT)", STRLEN_CONST("(FONT)"), s2, len2, _len);
-   return _len;
+   return menu_file_type_label(w, s, len, path, s2, len2,
+         "(FONT)", STRLEN_CONST("(FONT)"));
 }
 
 static size_t menu_action_setting_disp_set_label_menu_file_filter(
@@ -1616,10 +1549,8 @@ static size_t menu_action_setting_disp_set_label_menu_file_filter(
       const char *path,
       char *s2, size_t len2)
 {
-   size_t _len = 0;
-   MENU_ACTION_SETTING_GENERIC_DISP_SET_LABEL_2(w, s, len,
-         path, "(FILTER)", STRLEN_CONST("(FILTER)"), s2, len2, _len);
-   return _len;
+   return menu_file_type_label(w, s, len, path, s2, len2,
+         "(FILTER)", STRLEN_CONST("(FILTER)"));
 }
 
 static size_t menu_action_setting_disp_set_label_menu_file_rdb(
@@ -1630,10 +1561,8 @@ static size_t menu_action_setting_disp_set_label_menu_file_rdb(
       const char *path,
       char *s2, size_t len2)
 {
-   size_t _len = 0;
-   MENU_ACTION_SETTING_GENERIC_DISP_SET_LABEL_2(w, s, len,
-         path, "(RDB)", STRLEN_CONST("(RDB)"), s2, len2, _len);
-   return _len;
+   return menu_file_type_label(w, s, len, path, s2, len2,
+         "(RDB)", STRLEN_CONST("(RDB)"));
 }
 
 static size_t menu_action_setting_disp_set_label_menu_file_cheat(
@@ -1644,10 +1573,8 @@ static size_t menu_action_setting_disp_set_label_menu_file_cheat(
       const char *path,
       char *s2, size_t len2)
 {
-   size_t _len = 0;
-   MENU_ACTION_SETTING_GENERIC_DISP_SET_LABEL_2(w, s, len,
-         path, "(CHEAT)", STRLEN_CONST("(CHEAT)"), s2, len2, _len);
-   return _len;
+   return menu_file_type_label(w, s, len, path, s2, len2,
+         "(CHEAT)", STRLEN_CONST("(CHEAT)"));
 }
 
 static size_t menu_action_setting_disp_set_label_core_option_override_info(
@@ -1679,8 +1606,7 @@ static size_t menu_action_setting_disp_set_label_core_option_override_info(
       _len = strlcpy(s, options_file, len);
    else
       _len = strlcpy(s, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NOT_AVAILABLE), len);
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    return _len;
 }
 
@@ -1697,8 +1623,7 @@ static size_t menu_action_setting_disp_set_label_playlist_associations(file_list
    *s = '\0';
    *w = 19;
 
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    if (!playlist)
       return 0;
 
@@ -1726,8 +1651,7 @@ static size_t menu_action_setting_disp_set_label_playlist_label_display_mode(
 
       *w = 19;
 
-      if (path && *path)
-         strlcpy(s2, path, len2);
+      menu_value_copy_path(s2, len2, path);
 
       switch (label_display_mode)
       {
@@ -1787,8 +1711,7 @@ static size_t menu_action_setting_disp_set_label_playlist_right_thumbnail_mode(
 
    *w = 19;
 
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
 
    if (playlist)
       return strlcpy(
@@ -1811,8 +1734,7 @@ static size_t menu_action_setting_disp_set_label_playlist_left_thumbnail_mode(
 
    *w = 19;
 
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
 
    if (playlist)
       return strlcpy(
@@ -1838,8 +1760,7 @@ static size_t menu_action_setting_disp_set_label_playlist_sort_mode(
       enum playlist_sort_mode sort_mode = playlist_get_sort_mode(playlist);
       *w        = 19;
 
-      if (path && *path)
-         strlcpy(s2, path, len2);
+      menu_value_copy_path(s2, len2, path);
 
       switch (sort_mode)
       {
@@ -1912,8 +1833,7 @@ static size_t menu_action_setting_disp_set_label_core_option(
       if (coreopt_label && *coreopt_label)
          _len = strlcpy(s, coreopt_label, len);
    }
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    return _len;
 }
 
@@ -1936,8 +1856,7 @@ static size_t menu_action_setting_disp_set_label_achievement_information(
    else
       *s                     = '\0';
 
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    return _len;
 }
 
@@ -1951,8 +1870,7 @@ static size_t menu_action_setting_disp_set_label_manual_content_scan_dir(
 {
    const char *content_dir = NULL;
    *w = 19;
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    if (manual_content_scan_get_menu_content_dir(&content_dir))
       return strlcpy(s, content_dir, len);
    *s = '\0';
@@ -1971,8 +1889,7 @@ static size_t menu_action_setting_disp_set_label_scan_method(
 
    *w = 19;
 
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    if (manual_content_scan_get_menu_scan_method(&tmp))
       return strlcpy(s, tmp, len);
    *s = '\0';
@@ -1991,8 +1908,7 @@ static size_t menu_action_setting_disp_set_label_scan_use_db(
 
    *w = 19;
 
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
 
    if (manual_content_scan_get_menu_scan_use_db(&tmp))
       return strlcpy(s, tmp, len);
@@ -2012,8 +1928,7 @@ static size_t menu_action_setting_disp_set_label_scan_db_select(
 
    *w = 19;
 
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    if (manual_content_scan_get_menu_scan_db_select(&tmp))
       return strlcpy(s, tmp, len);
    *s = '\0';
@@ -2030,8 +1945,7 @@ static size_t menu_action_setting_disp_set_label_manual_content_scan_system_name
 {
    const char *system_name = NULL;
    *w = 19;
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    if (manual_content_scan_get_menu_system_name(&system_name))
       return strlcpy(s, system_name, len);
    *s = '\0';
@@ -2048,8 +1962,7 @@ static size_t menu_action_setting_disp_set_label_manual_content_scan_core_name(f
    const char *core_name = NULL;
 
    *w = 19;
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    if (manual_content_scan_get_menu_core_name(&core_name))
       return strlcpy(s, core_name, len);
    *s = '\0';
@@ -2066,8 +1979,7 @@ static size_t menu_action_setting_disp_set_label_no_items(
 {
    *s = '\0';
    *w = 19;
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    return 0;
 }
 
@@ -2089,8 +2001,7 @@ static size_t menu_action_setting_disp_set_label(file_list_t* list,
       _len = setting->actions->repr(setting, s, len);
    else
       *s                     = '\0';
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    return _len;
 }
 
@@ -2111,8 +2022,7 @@ static size_t menu_action_setting_disp_set_label_input_device_index(
                cbs->setting->index_offset]))
    {
       *w = 19;
-      if (path && *path)
-         strlcpy(s2, path, len2);
+      menu_value_copy_path(s2, len2, path);
       return strlcpy(s,
             msg_hash_to_str(MENU_ENUM_LABEL_VALUE_INPUT_PAD_PRESSED), len);
    }
@@ -2138,7 +2048,44 @@ static size_t menu_action_setting_disp_set_label_input_pad_item(
    return 0;
 }
 
-#if defined(HAVE_VIDEO_WINDOWS) && !defined(VIDEO_WINDOWS_PLACED)
+static size_t menu_action_setting_disp_set_label_session_core(
+      file_list_t* list,
+      unsigned *w, unsigned type, unsigned i,
+      const char *label,
+      char *s, size_t len,
+      const char *path,
+      char *s2, size_t len2)
+{
+   const char *core_name = menu_session_setup_get_core_name();
+   *w = 19;
+   menu_value_copy_path(s2, len2, path);
+   if (core_name && *core_name)
+      return strlcpy(s, core_name, len);
+   return strlcpy(s,
+         msg_hash_to_str(MENU_ENUM_LABEL_VALUE_SESSION_NOT_SELECTED), len);
+}
+
+static size_t menu_action_setting_disp_set_label_session_rom(
+      file_list_t* list,
+      unsigned *w, unsigned type, unsigned i,
+      const char *label,
+      char *s, size_t len,
+      const char *path,
+      char *s2, size_t len2)
+{
+   unsigned slot   = (type >= MENU_SETTINGS_SESSION_SLOT_BASE
+         && type <= MENU_SETTINGS_SESSION_SLOT_LAST)
+      ? (type - MENU_SETTINGS_SESSION_SLOT_BASE) : 0;
+   const char *rom = menu_session_setup_get_rom(slot);
+   *w = 19;
+   menu_value_copy_path(s2, len2, path);
+   if (rom && *rom)
+      return strlcpy(s, menu_session_setup_rom_basename(rom), len);
+   return strlcpy(s,
+         msg_hash_to_str(MENU_ENUM_LABEL_VALUE_SESSION_EMPTY), len);
+}
+
+/* A screen's Display, as published: a list can draw on another thread */
 static size_t menu_action_setting_disp_set_label_video_screen_settings(
       file_list_t* list,
       unsigned *w, unsigned type, unsigned i,
@@ -2150,21 +2097,15 @@ static size_t menu_action_setting_disp_set_label_video_screen_settings(
    size_t _len               = 0;
    menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)
       list->list[i].actiondata;
-   rarch_setting_t *display  = NULL;
    *w                        = 19;
    if (cbs->setting)
-      display = menu_setting_find_enum((enum msg_hash_enums)
-            (MENU_ENUM_LABEL_VIDEO_SCREEN_DISPLAY
-             + cbs->setting->index_offset));
-   if (display && display->actions->repr)
-      _len = display->actions->repr(display, s, len);
+      _len = menu_setting_video_screen_display_repr(
+            cbs->setting->index_offset, s, len);
    else
       *s = '\0';
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    return _len;
 }
-#endif
 
 #ifdef HAVE_VIDEO_WINDOWS
 /* A Video > HDR display row: the HDR output its display got, the main
@@ -2186,8 +2127,7 @@ static size_t menu_action_setting_disp_set_label_video_hdr_display(
    size_t row       = list->list[i].entry_idx;
    unsigned ordinal = (unsigned)(row & (MENU_HDR_DISPLAY_ROW_OWN - 1));
    *w               = 19;
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    if (row & MENU_HDR_DISPLAY_ROW_OWN)
    {
       word = video_driver_hdr_main_outcome();
@@ -2268,6 +2208,22 @@ static size_t menu_action_setting_disp_set_label_video_hdr_mode(
          value, outcome);
 }
 
+/* A screen's Corner to Integer Scale row, as published */
+static size_t menu_action_setting_disp_set_label_video_screen_row(
+      file_list_t* list,
+      unsigned *w, unsigned type, unsigned i,
+      const char *label,
+      char *s, size_t len,
+      const char *path,
+      char *s2, size_t len2)
+{
+   menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)
+      list->list[i].actiondata;
+   *w                        = 19;
+   menu_value_copy_path(s2, len2, path);
+   return menu_setting_video_screen_row_repr(cbs->setting, s, len);
+}
+
 static size_t menu_action_setting_disp_set_label_setting_bool(file_list_t* list,
       unsigned *w, unsigned type, unsigned i,
       const char *label,
@@ -2291,8 +2247,7 @@ static size_t menu_action_setting_disp_set_label_setting_bool(file_list_t* list,
    }
    else
       *s = '\0';
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    return _len;
 }
 
@@ -2310,8 +2265,7 @@ static size_t menu_action_setting_disp_set_label_setting_string(file_list_t* lis
    *w                        = 19;
    if (setting && setting->value.target.string)
       _len = strlcpy(s, setting->value.target.string, len);
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    return _len;
 }
 
@@ -2330,8 +2284,7 @@ static size_t menu_action_setting_disp_set_label_setting_path(file_list_t* list,
    *w                        = 19;
    if (basename && *basename)
       _len = strlcpy(s, basename, len);
-   if (path && *path)
-      strlcpy(s2, path, len2);
+   menu_value_copy_path(s2, len2, path);
    return _len;
 }
 
@@ -2562,6 +2515,14 @@ static int menu_cbs_init_bind_get_string_representation_compare_label(
             BIND_ACTION_GET_VALUE(cbs,
                   menu_action_setting_disp_set_label_manual_content_scan_core_name);
             break;
+         case MENU_ENUM_LABEL_SESSION_CORE:
+            BIND_ACTION_GET_VALUE(cbs,
+                  menu_action_setting_disp_set_label_session_core);
+            break;
+         case MENU_ENUM_LABEL_SESSION_ADD_ROM:
+            BIND_ACTION_GET_VALUE(cbs,
+                  menu_action_setting_disp_set_label_session_rom);
+            break;
 #ifdef HAVE_NETWORKING
          case MENU_ENUM_LABEL_CORE_UPDATER_ENTRY:
             BIND_ACTION_GET_VALUE(cbs,
@@ -2694,54 +2655,52 @@ static int menu_cbs_init_bind_get_string_representation_compare_type(
          MENU_SETTINGS_INPUT_PLAYS_AS_END,
          menu_action_setting_disp_set_label_input_plays_as
       },
+      {
+         MENU_SETTINGS_SESSION_SLOT_BASE,
+         MENU_SETTINGS_SESSION_SLOT_LAST,
+         menu_action_setting_disp_set_label_session_rom
+      },
    };
 
-   for (i = 0; i < ARRAY_SIZE(info_list); i++)
+   /* Skip the range table for ordinary file and setting types. */
+   if (type >= MENU_SETTINGS_AUDIO_MIXER_STREAM_BEGIN)
    {
-      if (type >= info_list[i].min && type <= info_list[i].max)
+      for (i = 0; i < ARRAY_SIZE(info_list); i++)
       {
-         BIND_ACTION_GET_VALUE(cbs, info_list[i].cb);
-         return 0;
+         if (type >= info_list[i].min && type <= info_list[i].max)
+         {
+            BIND_ACTION_GET_VALUE(cbs, info_list[i].cb);
+            return 0;
+         }
       }
    }
 
    switch (type)
    {
+      case MENU_SETTINGS_SESSION_CORE:
+         BIND_ACTION_GET_VALUE(cbs,
+               menu_action_setting_disp_set_label_session_core);
+         break;
       case FILE_TYPE_CORE:
       case FILE_TYPE_DIRECT_LOAD:
          BIND_ACTION_GET_VALUE(cbs,
                menu_action_setting_disp_set_label_menu_file_core);
          break;
       case FILE_TYPE_PLAIN:
-         BIND_ACTION_GET_VALUE(cbs,
-               menu_action_setting_disp_set_label_menu_file_plain);
-         break;
       case FILE_TYPE_MOVIE:
-         BIND_ACTION_GET_VALUE(cbs,
-               menu_action_setting_disp_set_label_movie);
-         break;
       case FILE_TYPE_MUSIC:
-         BIND_ACTION_GET_VALUE(cbs,
-               menu_action_setting_disp_set_label_music);
-         break;
       case FILE_TYPE_IMAGE:
       case FILE_TYPE_IMAGEVIEWER:
-         BIND_ACTION_GET_VALUE(cbs,
-               menu_action_setting_disp_set_label_menu_file_imageviewer);
-         break;
       case FILE_TYPE_DIRECTORY:
-         BIND_ACTION_GET_VALUE(cbs,
-               menu_action_setting_disp_set_label_menu_file_directory);
+      case FILE_TYPE_CARCHIVE:
+      case FILE_TYPE_IN_CARCHIVE:
+         BIND_ACTION_GET_VALUE(cbs, menu_action_file_badge);
          break;
       case FILE_TYPE_PARENT_DIRECTORY:
       case FILE_TYPE_USE_DIRECTORY:
       case FILE_TYPE_VULKAN_DRIVER_SYSTEM:
          BIND_ACTION_GET_VALUE(cbs,
                menu_action_setting_disp_set_label_generic);
-         break;
-      case FILE_TYPE_CARCHIVE:
-         BIND_ACTION_GET_VALUE(cbs,
-               menu_action_setting_disp_set_label_menu_file_carchive);
          break;
       case FILE_TYPE_OVERLAY:
       case FILE_TYPE_OSK_OVERLAY:
@@ -2764,10 +2723,6 @@ static int menu_cbs_init_bind_get_string_representation_compare_type(
       case FILE_TYPE_CONFIG:
          BIND_ACTION_GET_VALUE(cbs,
                menu_action_setting_disp_set_label_menu_file_config);
-         break;
-      case FILE_TYPE_IN_CARCHIVE:
-         BIND_ACTION_GET_VALUE(cbs,
-               menu_action_setting_disp_set_label_menu_file_in_carchive);
          break;
       case FILE_TYPE_VIDEOFILTER:
       case FILE_TYPE_AUDIOFILTER:
@@ -2900,7 +2855,7 @@ static bool menu_cbs_init_bind_get_value_pad_find(menu_file_list_cbs_t *cbs,
 
 int menu_cbs_init_bind_get_string_representation(menu_file_list_cbs_t *cbs,
       const char *path,
-      const char *label, size_t lbl_len,
+      const char *label,
       unsigned type, size_t idx)
 {
    if (!cbs)
@@ -2958,15 +2913,27 @@ int menu_cbs_init_bind_get_string_representation(menu_file_list_cbs_t *cbs,
       }
    }
 
+   if (     cbs->setting
+         && cbs->enum_idx >= MENU_ENUM_LABEL_VIDEO_SCREEN_CORNER
+         && cbs->enum_idx <= MENU_ENUM_LABEL_VIDEO_SCREEN_INTEGER_LAST)
+   {
+      BIND_ACTION_GET_VALUE(cbs,
+            menu_action_setting_disp_set_label_video_screen_row);
+      return 0;
+   }
+
+   if (     (cbs->enum_idx >= MENU_ENUM_LABEL_VIDEO_SCREEN_DISPLAY
+            && cbs->enum_idx <= MENU_ENUM_LABEL_VIDEO_SCREEN_DISPLAY_LAST)
 #if defined(HAVE_VIDEO_WINDOWS) && !defined(VIDEO_WINDOWS_PLACED)
-   if (     cbs->enum_idx >= MENU_ENUM_LABEL_VIDEO_SCREEN_SETTINGS
-         && cbs->enum_idx <= MENU_ENUM_LABEL_VIDEO_SCREEN_SETTINGS_LAST)
+         || (cbs->enum_idx >= MENU_ENUM_LABEL_VIDEO_SCREEN_SETTINGS
+            && cbs->enum_idx <= MENU_ENUM_LABEL_VIDEO_SCREEN_SETTINGS_LAST)
+#endif
+      )
    {
       BIND_ACTION_GET_VALUE(cbs,
             menu_action_setting_disp_set_label_video_screen_settings);
       return 0;
    }
-#endif
 #ifdef HAVE_VIDEO_WINDOWS
    if (     cbs->enum_idx >= MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_SETTINGS
          && cbs->enum_idx <= MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_SETTINGS_LAST)

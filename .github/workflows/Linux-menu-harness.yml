@@ -32,6 +32,10 @@ on:
       - 'samples/menu/mouse_click/**'
       - 'samples/menu/menu_icon_ownership/**'
       - 'samples/menu/ozone_sublabel_scroll/**'
+      - 'samples/menu/materialui_settings/**'
+      - 'samples/menu/ozone_navigation/**'
+      - 'samples/menu/xmb_usability/**'
+      - 'samples/menu/rgui_media/build.py'
       - 'samples/menu/ozone_omarchy_theme/**'
       - 'gfx/gfx_display.c'
       - 'runloop.c'
@@ -88,6 +92,10 @@ on:
       - 'samples/menu/mouse_click/**'
       - 'samples/menu/menu_icon_ownership/**'
       - 'samples/menu/ozone_sublabel_scroll/**'
+      - 'samples/menu/materialui_settings/**'
+      - 'samples/menu/ozone_navigation/**'
+      - 'samples/menu/xmb_usability/**'
+      - 'samples/menu/rgui_media/build.py'
       - 'samples/menu/ozone_omarchy_theme/**'
       - 'gfx/gfx_display.c'
       - 'runloop.c'
@@ -399,6 +407,25 @@ jobs:
           ./samples/menu/ozone_sublabel_scroll/ozone_sublabel_scroll_test
           make -C samples/menu/ozone_sublabel_scroll clean
 
+      - name: Test MaterialUI Settings swipes
+        run: sh samples/menu/materialui_settings/run.sh
+
+      - name: Build and run ozone_navigation_test
+        shell: bash
+        run: |
+          set -eu
+          samples/menu/ozone_navigation/build.sh
+          ./samples/menu/ozone_navigation/ozone_navigation_test
+          make -C samples/menu/ozone_navigation clean
+
+      - name: Build and run xmb_usability_test
+        shell: bash
+        run: |
+          set -eu
+          samples/menu/xmb_usability/build.sh
+          ./samples/menu/xmb_usability/xmb_usability_test
+          make -C samples/menu/xmb_usability clean
+
       - name: Build and run ozone_omarchy_theme_test
         shell: bash
         run: |
@@ -523,8 +550,8 @@ jobs:
           # deferred font free unbound the video thread's GL context on
           # X11 and left every frame after it black. This build has no
           # allocator sanitizer, so it is also the one job where the
-          # frame-path heap lane runs: it counts heap calls over three
-          # hundred frames, threaded and not, and the frame path makes
+          # frame-path heap lane runs: it counts heap calls over sixty
+          # frames, threaded and not, and the frame path makes
           # none.
           samples/gfx/threaded_video/build.sh
           ./samples/gfx/threaded_video/threaded_video_test 3
@@ -543,10 +570,14 @@ jobs:
           # a save state from the frame loop.
           samples/tasks/content_load/build.sh
           ./samples/tasks/content_load/content_load_test
-          for lane in suspend suspend-aggregate playlist close-core close-main; do
+          for lane in suspend suspend-aggregate playlist close-core close-main \
+            session-budget session-close-invalid session-close-valid \
+            session-config session-core-file; do
             HARNESS_STATE_REVIEW=$lane ./samples/tasks/content_load/content_load_test
           done
-          for lane in close-core close-main; do
+          for lane in close-core close-main session-load session-quit \
+            session-close-invalid session-close-valid session-config session-menu \
+            session-core-file content-reply; do
             HARNESS_STATE_REVIEW=$lane HARNESS_REVIEW_THREADED=1 ./samples/tasks/content_load/content_load_test
           done
           make -C samples/tasks/content_load clean

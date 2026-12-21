@@ -355,16 +355,30 @@ static void lane_multiple_files(void)
          deposit_count);
    if (deposit_count == 2)
    {
+      CHECK(!strcmp(deposits[0].path, p1) && !strcmp(deposits[1].path, p2),
+            "deposited paths differ");
       CHECK(deposits[0].size == 6u * 1024u * 1024u
             && deposits[1].size == 5u * 1024u * 1024u,
             "deposited sizes are wrong (%u, %u)",
             (unsigned)deposits[0].size, (unsigned)deposits[1].size);
       CHECK(deposit_matches(0, 6u * 1024u * 1024u),
             "first file's bytes differ");
+      CHECK(deposit_matches(1, 5u * 1024u * 1024u),
+            "second file's bytes differ");
    }
    CHECK(progress_last == 100,
          "final progress across two files was %d, wanted 100",
          (int)progress_last);
+
+   /* Two ticks finish the first file. Cancel during the second. */
+   release_deposits();
+   run_prefetch(paths, 2, 3);
+   CHECK(done_called && !done_all_ok, "second transfer was not cancelled");
+   CHECK(progress_last == 100 * (6 + 4) / (6 + 5),
+         "partial second file reported %d percent, expected 90",
+         (int)progress_last);
+   CHECK(deposit_count == 1 && deposit_matches(0, 6u * 1024u * 1024u),
+         "cancellation lost the completed file or deposited a partial file");
 
    if (failures == had)
       fprintf(stderr, "[pass] multiple-files lane\n");
@@ -423,6 +437,19 @@ static void lane_cancel_midstream(void)
    release_deposits();
 }
 
+static void borrowed_deposit(void *ud, const char *path, uint8_t *data,
+      size_t size)
+{
+   CHECK(path == ud, "borrowed path was copied");
+   on_deposit(ud, path, data, size);
+}
+
+static void borrowed_done(void *ud, bool all_ok)
+{
+   free(ud);
+   on_done(NULL, all_ok);
+}
+
 /* The lanes above drive the unthreaded queue, which is the
  * configuration the pacing matters for - but it runs the handler on
  * the calling thread, so a TSan run over them proves nothing about
@@ -434,20 +461,21 @@ static void lane_threaded_queue(void)
 {
    unsigned had = failures;
    char path[512];
-   const char *paths[1];
+   char *snapshot;
    unsigned ticks = 0;
 
    snprintf(path, sizeof(path), "%s/big.bin", fixture_dir);
    CHECK(write_fixture(path, BIG_FILE_SIZE), "fixture write failed");
-   paths[0] = path;
+   snapshot = strdup(path);
 
    task_queue_set_threaded();
    task_queue_init(true, NULL);
    reset_observations();
 
-   if (!task_push_content_prefetch(paths, 1, on_deposit, on_done,
-         NULL))
+   if (!task_push_content_prefetch_borrowed(snapshot, borrowed_deposit,
+         borrowed_done, NULL, snapshot))
    {
+      free(snapshot);
       CHECK(false, "threaded prefetch push failed");
       task_queue_deinit();
       return;
@@ -536,6 +564,9 @@ static void lane_progress_callback(void)
       return;
    }
 
+   /* The queue owns a snapshot before the first handler invocation. */
+   path[0] = '\0';
+   paths[0] = NULL;
    while (queue_busy() && ticks < 100000)
    {
       task_queue_check();
@@ -711,6 +742,14 @@ int main(void)
    {
       fprintf(stderr, "fixture mkdir failed\n");
       return 1;
+   }
+
+   {
+      const char *invalid[] = { "first.bin", NULL };
+      CHECK(!task_push_content_prefetch(invalid, (size_t)-1, on_deposit,
+            on_done, NULL), "oversized item count accepted");
+      CHECK(!task_push_content_prefetch(invalid, 2, on_deposit,
+            on_done, NULL), "null path accepted");
    }
 
    lane_contents_and_budget();

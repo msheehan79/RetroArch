@@ -19,6 +19,7 @@
 #include <stdint.h>
 
 #include <compat/strl.h>
+#include <compat/posix_string.h>
 #include <retro_endianness.h>
 #include <file/file_path.h>
 #include <lists/string_list.h>
@@ -27,6 +28,7 @@
 #include <streams/interface_stream.h>
 
 #include "libretro-db/libretrodb.h"
+#include "libretro-db/rmsgpack.h"
 
 #include "core_info.h"
 #include "database_info.h"
@@ -583,6 +585,134 @@ static int database_cursor_iterate(libretrodb_cursor_t *cur,
  *
  * Returns 0 when the record was a map and was extracted, 1 otherwise.
  * Does not free @item; the caller owns it. */
+/* One field of a record, @str (@str_len octets) its key, into
+ * @db_info if @fields asks for it */
+static void database_info_fill_field(database_info_t *db_info,
+      unsigned fields, const char *str, size_t str_len,
+      const struct rmsgpack_dom_value *val)
+{
+   switch (str_len)
+   {
+      case 3:
+         if ((fields & DB_EXTRACT_CRC) && memcmp(str, "crc", 3) == 0)
+         {
+            if (val->type == RDT_BINARY)
+            {
+               switch (val->val.binary.len)
+               {
+                  case 1:  db_info->crc32 = *(uint8_t*)val->val.binary.buff; break;
+                  case 2:  db_info->crc32 = swap_if_little16(*(uint16_t*)val->val.binary.buff); break;
+                  case 4:  db_info->crc32 = swap_if_little32(*(uint32_t*)val->val.binary.buff); break;
+                  default: db_info->crc32 = 0; break;
+               }
+            }
+         }
+         else if ((fields & DB_EXTRACT_MD5) && memcmp(str, "md5", 3) == 0)
+         {
+            if (val->type == RDT_BINARY)
+               db_info->md5 = bin_to_hex_alloc(
+                     (uint8_t*)val->val.binary.buff, val->val.binary.len);
+         }
+         break;
+
+      case 4:
+         if ((fields & DB_EXTRACT_NAME) && memcmp(str, "name", 4) == 0)
+         {
+            /* Gate on the stored type: string.buff, binary.buff and
+             * map.items share an offset in the union, so a
+             * mistyped field otherwise strdup()s the wrong kind of
+             * data straight into the playlist label.  Matches the
+             * md5/sha1 handling above. */
+            if (val->type == RDT_STRING)
+            {
+               const char *vs = val->val.string.buff;
+               if (vs && *vs)
+                  db_info->name = strdup(vs);
+            }
+         }
+         else if ((fields & DB_EXTRACT_SIZE) && memcmp(str, "size", 4) == 0)
+         {
+            if (val->type == RDT_UINT)
+               db_info->size = val->val.uint_;
+            else if (val->type == RDT_INT && val->val.int_ >= 0)
+               db_info->size = (uint64_t)val->val.int_;
+         }
+         else if ((fields & DB_EXTRACT_SHA1) && memcmp(str, "sha1", 4) == 0)
+         {
+            if (val->type == RDT_BINARY)
+               db_info->sha1 = bin_to_hex_alloc(
+                     (uint8_t*)val->val.binary.buff, val->val.binary.len);
+         }
+         break;
+
+      case 6:
+         if ((fields & DB_EXTRACT_SERIAL) && memcmp(str, "serial", 6) == 0)
+         {
+            /* Stored as binary in every shipped database; see the
+             * note on val_string in database_info_fill_from_dom's
+             * sibling above. */
+            if (val->type == RDT_STRING || val->type == RDT_BINARY)
+            {
+               const char *vs = val->val.string.buff;
+               if (vs && *vs)
+                  db_info->serial = strdup(vs);
+            }
+         }
+         else if (   (fields & DB_EXTRACT_REGION)
+                  && memcmp(str, "region", 6) == 0)
+         {
+            if (val->type == RDT_STRING || val->type == RDT_BINARY)
+            {
+               const char *vs = val->val.string.buff;
+               if (vs && *vs)
+                  db_info->region = strdup(vs);
+            }
+         }
+         break;
+
+      case 8:
+         if (   (fields & DB_EXTRACT_ROM_NAME)
+             && memcmp(str, "rom_name", 8) == 0)
+         {
+            if (val->type == RDT_STRING)
+            {
+               const char *vs = val->val.string.buff;
+               if (vs && *vs)
+                  db_info->rom_name = strdup(vs);
+            }
+         }
+         break;
+
+      default:
+         break;
+   }
+}
+
+/* Whether database_info_fill_field() takes the field named @str under
+ * @fields, so a record walk need read only those values */
+static int database_info_field_wanted(unsigned fields, const char *str,
+      size_t str_len)
+{
+   switch (str_len)
+   {
+      case 3:
+         return    ((fields & DB_EXTRACT_CRC) && !memcmp(str, "crc", 3))
+                || ((fields & DB_EXTRACT_MD5) && !memcmp(str, "md5", 3));
+      case 4:
+         return    ((fields & DB_EXTRACT_NAME) && !memcmp(str, "name", 4))
+                || ((fields & DB_EXTRACT_SIZE) && !memcmp(str, "size", 4))
+                || ((fields & DB_EXTRACT_SHA1) && !memcmp(str, "sha1", 4));
+      case 6:
+         return    ((fields & DB_EXTRACT_SERIAL) && !memcmp(str, "serial", 6))
+                || ((fields & DB_EXTRACT_REGION) && !memcmp(str, "region", 6));
+      case 8:
+         return (fields & DB_EXTRACT_ROM_NAME) && !memcmp(str, "rom_name", 8);
+      default:
+         break;
+   }
+   return 0;
+}
+
 static int database_info_fill_from_dom(struct rmsgpack_dom_value *item,
       database_info_t *db_info, unsigned fields)
 {
@@ -599,111 +729,11 @@ static int database_info_fill_from_dom(struct rmsgpack_dom_value *item,
    {
       struct rmsgpack_dom_value *key = &item->val.map.items[i].key;
       struct rmsgpack_dom_value *val = &item->val.map.items[i].value;
-      const char *str;
-      size_t      str_len;
 
-      if (!key || !val || key->type != RDT_STRING)
+      if (!key || !val || key->type != RDT_STRING || !key->val.string.buff)
          continue;
-
-      if (!(str = key->val.string.buff))
-         continue;
-      str_len = key->val.string.len;
-
-      switch (str_len)
-      {
-         case 3:
-            if ((fields & DB_EXTRACT_CRC) && memcmp(str, "crc", 3) == 0)
-            {
-               if (val->type == RDT_BINARY)
-               {
-                  switch (val->val.binary.len)
-                  {
-                     case 1:  db_info->crc32 = *(uint8_t*)val->val.binary.buff; break;
-                     case 2:  db_info->crc32 = swap_if_little16(*(uint16_t*)val->val.binary.buff); break;
-                     case 4:  db_info->crc32 = swap_if_little32(*(uint32_t*)val->val.binary.buff); break;
-                     default: db_info->crc32 = 0; break;
-                  }
-               }
-            }
-            else if ((fields & DB_EXTRACT_MD5) && memcmp(str, "md5", 3) == 0)
-            {
-               if (val->type == RDT_BINARY)
-                  db_info->md5 = bin_to_hex_alloc(
-                        (uint8_t*)val->val.binary.buff, val->val.binary.len);
-            }
-            break;
-
-         case 4:
-            if ((fields & DB_EXTRACT_NAME) && memcmp(str, "name", 4) == 0)
-            {
-               /* Gate on the stored type: string.buff, binary.buff and
-                * map.items share an offset in the union, so a
-                * mistyped field otherwise strdup()s the wrong kind of
-                * data straight into the playlist label.  Matches the
-                * md5/sha1 handling above. */
-               if (val->type == RDT_STRING)
-               {
-                  const char *vs = val->val.string.buff;
-                  if (vs && *vs)
-                     db_info->name = strdup(vs);
-               }
-            }
-            else if ((fields & DB_EXTRACT_SIZE) && memcmp(str, "size", 4) == 0)
-            {
-               if (val->type == RDT_UINT)
-                  db_info->size = val->val.uint_;
-               else if (val->type == RDT_INT && val->val.int_ >= 0)
-                  db_info->size = (uint64_t)val->val.int_;
-            }
-            else if ((fields & DB_EXTRACT_SHA1) && memcmp(str, "sha1", 4) == 0)
-            {
-               if (val->type == RDT_BINARY)
-                  db_info->sha1 = bin_to_hex_alloc(
-                        (uint8_t*)val->val.binary.buff, val->val.binary.len);
-            }
-            break;
-
-         case 6:
-            if ((fields & DB_EXTRACT_SERIAL) && memcmp(str, "serial", 6) == 0)
-            {
-               /* Stored as binary in every shipped database; see the
-                * note on val_string in database_info_fill_from_dom's
-                * sibling above. */
-               if (val->type == RDT_STRING || val->type == RDT_BINARY)
-               {
-                  const char *vs = val->val.string.buff;
-                  if (vs && *vs)
-                     db_info->serial = strdup(vs);
-               }
-            }
-            else if (   (fields & DB_EXTRACT_REGION)
-                     && memcmp(str, "region", 6) == 0)
-            {
-               if (val->type == RDT_STRING || val->type == RDT_BINARY)
-               {
-                  const char *vs = val->val.string.buff;
-                  if (vs && *vs)
-                     db_info->region = strdup(vs);
-               }
-            }
-            break;
-
-         case 8:
-            if (   (fields & DB_EXTRACT_ROM_NAME)
-                && memcmp(str, "rom_name", 8) == 0)
-            {
-               if (val->type == RDT_STRING)
-               {
-                  const char *vs = val->val.string.buff;
-                  if (vs && *vs)
-                     db_info->rom_name = strdup(vs);
-               }
-            }
-            break;
-
-         default:
-            break;
-      }
+      database_info_fill_field(db_info, fields, key->val.string.buff,
+            key->val.string.len, val);
    }
 
    return 0;
@@ -959,6 +989,58 @@ static int db_index_read_at(intfstream_t *fd, uint64_t offset,
    return (rmsgpack_dom_read(fd, out) < 0) ? -1 : 0;
 }
 
+static void database_info_fields_free(database_info_t *info);
+
+/* The fields @fields asks for, of the record at @offset, read in
+ * place: only their values are parsed, every other one is stepped
+ * over. What database_info_fill_from_dom() would fill from the record
+ * read whole. 0 when filled, 1 when the record is not a map, -1 on a
+ * read error (@db_info left empty). */
+typedef struct db_index_fill
+{
+   database_info_t *db_info;
+   unsigned fields;
+} db_index_fill_t;
+
+static int db_index_fill_want(void *ud, const char *key, size_t key_len)
+{
+   return database_info_field_wanted(((db_index_fill_t*)ud)->fields,
+         key, key_len);
+}
+
+static int db_index_fill_take(void *ud, const char *key, size_t key_len,
+      rmsgpack_reader_t *rd)
+{
+   db_index_fill_t *f = (db_index_fill_t*)ud;
+   struct rmsgpack_dom_value val;
+   if (rmsgpack_dom_read_from(rd, &val) < 0)
+      return -1;
+   database_info_fill_field(f->db_info, f->fields, key, key_len, &val);
+   rmsgpack_dom_value_free(&val);
+   return 0;
+}
+
+static int db_index_fill_at(intfstream_t *fd, uint64_t offset,
+      database_info_t *db_info, unsigned fields)
+{
+   db_index_fill_t f;
+   int rv;
+   if (intfstream_seek(fd, (int64_t)offset,
+            RETRO_VFS_SEEK_POSITION_START) < 0)
+      return -1;
+   f.db_info                 = db_info;
+   f.fields                  = fields;
+   db_info->analog_supported = -1;
+   db_info->rumble_supported = -1;
+   db_info->coop_supported   = -1;
+   if ((rv = rmsgpack_read_map_select(fd, ~(uint64_t)0,
+               db_index_fill_want, db_index_fill_take, &f)) == 0)
+      return 0;
+   database_info_fields_free(db_info);
+   memset(db_info, 0, sizeof(*db_info));
+   return rv == 2 ? 1 : -1;
+}
+
 static void db_index_stream_close(intfstream_t *fd)
 {
    if (!fd)
@@ -1092,7 +1174,7 @@ static database_info_crc_index_t *db_crc_index_finish(
 
 /* The archive types a rom_name can end in.  A kind is the place here
  * plus one; 0 is none. */
-static const char *const db_arc_exts[] = { "zip", "7z", "apk", "rar", "zst" };
+static const char *const db_arc_exts[] = { "zip", "7z", "apk", "rar", "zst", "pkg" };
 
 static unsigned db_arc_kind(const char *ext)
 {
@@ -1131,9 +1213,13 @@ static void db_arc_collect(struct db_arc_build *b, const char *name,
    const char *dot;
    unsigned    kind;
 
-   if (   !name_len
-       || !(dot = strrchr(name, '.'))
-       || !(kind = db_arc_kind(dot + 1)))
+   /* An unnamed CRC record could be a package. */
+   if (!name_len || !(dot = strrchr(name, '.')))
+   {
+      b->unsized |= (uint8_t)(1u << db_arc_kind("pkg"));
+      return;
+   }
+   if (!(kind = db_arc_kind(dot + 1)))
       return;
    /* A size the key cannot hold counts as none: read whole. */
    if (!size || (*size >> 61))
@@ -1246,7 +1332,7 @@ static size_t db_crc_gather(const database_info_crc_index_t *idx,
    return have;
 }
 
-database_info_list_t *database_info_list_new_crc(
+bool database_info_list_lookup_crc(database_info_list_t *list,
       database_info_crc_index_t *idx, const char *rdb_path,
       uint32_t crc, uint32_t archive_crc, unsigned fields)
 {
@@ -1257,13 +1343,16 @@ database_info_list_t *database_info_list_new_crc(
     * assuming a bounded run was always enough is what silently
     * shortened those results before. */
    struct db_crc_entry   hits[32];
-   database_info_list_t *list  = NULL;
    database_info_t      *items = NULL;
    size_t                found = 0;
    size_t                i, kept = 0;
 
+   if (!list)
+      return false;
+   list->list  = NULL;
+   list->count = 0;
    if (!idx)
-      return NULL;
+      return false;
 
    /* The caller keys its index cache by database position, and that
     * position moves when a matched database is promoted.  Refuse an
@@ -1271,7 +1360,7 @@ database_info_list_t *database_info_list_new_crc(
     * with another system's records: the query path then runs, which
     * is slow but right. */
    if (rdb_path && idx->rdb_path && strcmp(rdb_path, idx->rdb_path))
-      return NULL;
+      return false;
 
    found = db_crc_gather(idx, crc, hits, found,
          sizeof(hits) / sizeof(hits[0]));
@@ -1282,46 +1371,47 @@ database_info_list_t *database_info_list_new_crc(
    /* Too many records share this crc to answer from the index; let
     * the query path, which has no such bound, handle it. */
    if (found == (size_t)-1)
-      return NULL;
-
-   if (!(list = (database_info_list_t*)calloc(1, sizeof(*list))))
-      return NULL;
+      return false;
 
    if (found == 0)
-      return list;                  /* empty result, as a miss returns */
+      return true;                  /* empty result, as a miss returns */
 
    /* File order, so the scanner sees what the query path showed it. */
    if (found > 1)
       qsort(hits, found, sizeof(hits[0]), db_crc_by_offset);
 
    if (!(items = (database_info_t*)calloc(found, sizeof(*items))))
-   {
-      free(list);
-      return NULL;
-   }
+      return false;
 
    if (!idx->fd && !(idx->fd = db_index_stream_open(idx->rdb_path)))
    {
       free(items);
-      free(list);
-      return NULL;
+      return false;
    }
 
    for (i = 0; i < found; i++)
-   {
-      struct rmsgpack_dom_value item;
-      if (db_index_read_at(idx->fd, hits[i].offset, &item) != 0)
-         continue;
-      if (database_info_fill_from_dom(&item, &items[kept], fields) == 0)
+      if (db_index_fill_at(idx->fd, hits[i].offset, &items[kept],
+               fields) == 0)
          kept++;
-      rmsgpack_dom_value_free(&item);
-   }
 
    list->list  = items;
    list->count = kept;
-   return list;
+   return true;
 }
 
+database_info_list_t *database_info_list_new_crc(
+      database_info_crc_index_t *idx, const char *rdb_path,
+      uint32_t crc, uint32_t archive_crc, unsigned fields)
+{
+   database_info_list_t *list = (database_info_list_t*)malloc(sizeof(*list));
+   if (list && !database_info_list_lookup_crc(list, idx, rdb_path,
+            crc, archive_crc, fields))
+   {
+      free(list);
+      return NULL;
+   }
+   return list;
+}
 
 /* ------------------------------------------------------------------
  * Serial index
@@ -1959,6 +2049,8 @@ struct database_info_list_read
    libretrodb_t *db;
    libretrodb_cursor_t *cur;
    database_info_t *items;
+   database_info_name_t *names;
+   struct rmsgpack_string_pool *pool;
    size_t count;
    size_t capacity;
    unsigned fields;
@@ -1966,6 +2058,7 @@ struct database_info_list_read
     * Each record's map is scanned for the "name" key alone, about a
     * tenth of the work of the full extraction. */
    bool names_only;
+   bool names_unordered;
    bool failed;
 };
 
@@ -1974,8 +2067,11 @@ void database_info_list_read_abort(database_info_list_read_t *r)
    size_t i;
    if (!r)
       return;
-   for (i = 0; i < r->count; i++)
-      database_info_fields_free(&r->items[i]);
+   if (r->items)
+      for (i = 0; i < r->count; i++)
+         database_info_fields_free(&r->items[i]);
+   rmsgpack_string_pool_free(r->pool);
+   free(r->names);
    free(r->items);
    if (r->db)
    {
@@ -1988,8 +2084,26 @@ void database_info_list_read_abort(database_info_list_read_t *r)
    free(r);
 }
 
-database_info_list_read_t *database_info_list_read_begin(
-      const char *rdb_path, const char *query, unsigned fields)
+static bool database_info_read_reserve(database_info_list_read_t *r,
+      size_t capacity, bool compact)
+{
+   size_t size = compact ? sizeof(*r->names) : sizeof(*r->items);
+   void *grown;
+   if (capacity > (size_t)-1 / size)
+      return false;
+   grown = realloc(compact ? (void*)r->names : (void*)r->items, capacity * size);
+   if (!grown)
+      return false;
+   if (compact)
+      r->names = (database_info_name_t*)grown;
+   else
+      r->items = (database_info_t*)grown;
+   r->capacity = capacity;
+   return true;
+}
+
+static database_info_list_read_t *database_info_read_begin(
+      const char *rdb_path, const char *query, unsigned fields, bool compact)
 {
    database_info_list_read_t *r = (database_info_list_read_t*)calloc(1,
          sizeof(*r));
@@ -1999,12 +2113,10 @@ database_info_list_read_t *database_info_list_read_begin(
    r->names_only = !query;
    /* Initial capacity: no realloc churn for a small database, less
     * for a large one */
-   r->capacity   = r->names_only ? 256 : 64;
    if (     !(r->db    = libretrodb_new())
          || !(r->cur   = libretrodb_cursor_new())
          || database_cursor_open(r->db, r->cur, rdb_path, query) != 0
-         || !(r->items = (database_info_t*)calloc(r->capacity,
-               sizeof(*r->items))))
+         || !database_info_read_reserve(r, r->names_only ? 256 : 64, compact))
    {
       database_info_list_read_abort(r);
       return NULL;
@@ -2012,20 +2124,23 @@ database_info_list_read_t *database_info_list_read_begin(
    return r;
 }
 
+database_info_list_read_t *database_info_list_read_begin(
+      const char *rdb_path, const char *query, unsigned fields)
+{
+   return database_info_read_begin(rdb_path, query, fields, false);
+}
+
+database_info_list_read_t *database_info_names_read_begin(const char *path)
+{
+   return database_info_read_begin(path, NULL, 0, true);
+}
+
 /* Room for one more record, growing geometrically */
 static bool database_info_list_read_room(database_info_list_read_t *r)
 {
-   database_info_t *grown;
-   if (r->count < r->capacity)
-      return true;
-   if (!(grown = (database_info_t*)realloc(r->items,
-         r->capacity * 2 * sizeof(*grown))))
-      return false;
-   /* Zeroed, so freeing unset fields is safe */
-   memset(grown + r->capacity, 0, r->capacity * sizeof(*grown));
-   r->items     = grown;
-   r->capacity *= 2;
-   return true;
+   return r->count < r->capacity ||
+         (r->capacity <= (size_t)-1 / 2 &&
+          database_info_read_reserve(r, r->capacity * 2, r->names != NULL));
 }
 
 int database_info_list_read_step(database_info_list_read_t *r,
@@ -2044,40 +2159,29 @@ int database_info_list_read_step(database_info_list_read_t *r,
 
       if (r->names_only)
       {
-         unsigned i;
+         /* The name alone: the record's other values are stepped over */
          char *found_name = NULL;
-         struct rmsgpack_dom_value item;
-
-         if (libretrodb_cursor_read_item(r->cur, &item) != 0)
+         if (libretrodb_cursor_read_string_field_pool(r->cur, "name",
+                  sizeof("name") - 1, &found_name, r->names ? &r->pool : NULL) != 0)
             return 1;
-         if (item.type == RDT_MAP)
-         {
-            /* Scan the DOM for the "name" field only */
-            for (i = 0; i < item.val.map.len; i++)
-            {
-               struct rmsgpack_dom_value *k = &item.val.map.items[i].key;
-               struct rmsgpack_dom_value *v = &item.val.map.items[i].value;
-
-               if (  k->type == RDT_STRING
-                  && k->val.string.len == 4
-                  && memcmp(k->val.string.buff, "name", 4) == 0
-                  && v->type == RDT_STRING
-                  && v->val.string.buff
-                  && *v->val.string.buff)
-               {
-                  found_name = strdup(v->val.string.buff);
-                  break;
-               }
-            }
-         }
-         rmsgpack_dom_value_free(&item);
          if (!found_name)
             continue;
          /* Out of memory: the names so far, as the read always gave */
          if (!database_info_list_read_room(r))
          {
-            free(found_name);
+            if (!r->names)
+               free(found_name);
             return 1;
+         }
+         if (r->names)
+         {
+            if (!r->names_unordered && r->count &&
+                  strcasecmp(r->names[r->count - 1].name, found_name) > 0)
+               r->names_unordered = true;
+            r->names[r->count].name  = found_name;
+            r->names[r->count].index = r->count;
+            r->count++;
+            continue;
          }
          memset(&r->items[r->count], 0, sizeof(r->items[r->count]));
          r->items[r->count++].name = found_name;
@@ -2116,7 +2220,7 @@ database_info_list_t *database_info_list_read_end(
    database_info_list_t *list;
    if (!r)
       return NULL;
-   if (     r->failed
+   if (     r->failed || r->names
          || !(list = (database_info_list_t*)malloc(sizeof(*list))))
    {
       database_info_list_read_abort(r);
@@ -2128,6 +2232,33 @@ database_info_list_t *database_info_list_read_end(
    r->count    = 0;
    database_info_list_read_abort(r);
    return list;
+}
+
+database_info_names_t *database_info_names_read_end(database_info_list_read_t *r)
+{
+   database_info_names_t *names = NULL;
+   if (r && r->names && !r->failed &&
+         (names = (database_info_names_t*)malloc(sizeof(*names))))
+   {
+      names->pool = r->pool;
+      r->pool = NULL;
+      names->needs_sort = r->names_unordered;
+      names->list  = r->names;
+      names->count = r->count;
+      r->names = NULL;
+      r->count = 0;
+   }
+   database_info_list_read_abort(r);
+   return names;
+}
+
+void database_info_names_free(database_info_names_t *names)
+{
+   if (!names)
+      return;
+   rmsgpack_string_pool_free(names->pool);
+   free(names->list);
+   free(names);
 }
 
 database_info_list_t *database_info_list_new_filtered(
@@ -2235,6 +2366,71 @@ static void database_info_fields_free(database_info_t *info)
    info->bbfc_rating          = NULL;
    info->sha1                 = NULL;
    info->md5                  = NULL;
+}
+
+/* Moves between budget checks */
+#define DATABASE_INFO_REORDER_BATCH 64
+#define DATABASE_INFO_ORDER(order, stride, j) \
+   (*(size_t*)((char*)(order) + (j) * (stride)))
+
+bool database_info_list_reorder_step(database_info_list_t *list,
+      database_info_reorder_t *r, size_t *order, size_t stride,
+      bool (*budget_cb)(void *userdata), void *userdata)
+{
+   size_t i, moves = 0;
+   if (!list || !r || !order)
+      return true;
+   for (i = r->start; i < list->count; i++)
+   {
+      size_t j = r->in_cycle ? r->at : i;
+      size_t k = DATABASE_INFO_ORDER(order, stride, j);
+      if (k == (size_t)-1)
+         continue;
+      if (!r->in_cycle)
+      {
+         /* A fixed point consumes its index without moving a record. */
+         if (k == i)
+         {
+            DATABASE_INFO_ORDER(order, stride, i) = (size_t)-1;
+            continue;
+         }
+         r->held     = list->list[i];
+         r->in_cycle = true;
+      }
+      while (k != i)
+      {
+         if (     budget_cb
+               && !(++moves % DATABASE_INFO_REORDER_BATCH)
+               && !budget_cb(userdata))
+         {
+            r->at    = j;
+            r->start = i;
+            return false;
+         }
+         /* Position j's record is the held one or a copy of the one
+          * moved on from it: overwritten, nothing lost */
+         list->list[j]                        = list->list[k];
+         DATABASE_INFO_ORDER(order, stride, j) = (size_t)-1;
+         j                                    = k;
+         k                                    = DATABASE_INFO_ORDER(order, stride, j);
+      }
+      list->list[j]                        = r->held;
+      DATABASE_INFO_ORDER(order, stride, j) = (size_t)-1;
+      r->in_cycle                          = false;
+   }
+   r->start = list->count;
+   return true;
+}
+
+void database_info_list_reorder_abort(database_info_list_t *list,
+      database_info_reorder_t *r)
+{
+   /* Where the cycle has got to is a copy of the record moved on from
+    * there: the held one goes over it */
+   if (list && r && r->in_cycle)
+      list->list[r->at] = r->held;
+   if (r)
+      r->in_cycle = false;
 }
 
 void database_info_list_free(database_info_list_t *database_info_list)

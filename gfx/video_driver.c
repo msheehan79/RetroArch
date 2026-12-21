@@ -16,6 +16,7 @@
 
 #include <memory/mem_stats.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <limits.h>
 #include <math.h>
@@ -45,6 +46,7 @@
 #include "video_driver.h"
 #include "common/video_mode_select.h"
 #include "video_hdr_metadata.h"
+#include "video_screen_images.h"
 #include "gfx_media_display.h"
 #if defined(HAVE_X11) && defined(HAVE_XRANDR)
 #include "common/x11_common.h"
@@ -121,6 +123,14 @@ static struct
    bool pending;                /* a reinit asked for and not yet made */
 } video_hdr_poll;
 
+#ifdef HAVE_SLANG
+/* The main load's start, put off while a screen preset's load had work
+ * on another thread: the let go of what was listed before its begin,
+ * and its stepper */
+static bool video_driver_shader_release_held;
+static bool video_driver_shader_stepper_held;
+#endif
+
 /* Float <-> bits, for the overlay viewport's atomic fields. */
 static INLINE int video_float_bits(float f)
 {
@@ -178,6 +188,7 @@ struct video_vp_param_snap
     * these, so a reader added outside the #if has to fail the build
     * rather than pick up whatever the stack held. */
    float    bias_portrait_x, bias_portrait_y;
+   unsigned fold;        /* VIDEO_SCALE_PACK(top, bottom) */
 #endif
    unsigned rotation, core_req_rotation;
    unsigned aspect_ratio_idx, si_scaling, si_axis;
@@ -698,8 +709,8 @@ static void *video_null_init(const video_info_t *video)
  * not - which is how every real driver learns the value too. */
 static unsigned video_null_bfi;
 
-static bool video_null_frame(void *a, const void *b, unsigned dims,
-uint64_t e, unsigned f, const char *g, video_frame_info_t *h)
+bool video_null_frame(void *a, const void *b, unsigned dims,
+      uint64_t e, unsigned f, const char *g, video_frame_info_t *h)
 {
    if (h)
       video_null_bfi = h->black_frame_insertion;
@@ -777,7 +788,27 @@ video_driver_t video_null = {
    NULL, /* wrap_type_to_enum */
    NULL, /* shader_load_begin */
    NULL, /* shader_load_step */
+#ifdef HAVE_GFX_WIDGETS
+   NULL, /* gfx_widgets_enabled */
+#endif
+   NULL, /* invalidate_hw_render_cache */
+   NULL, /* read_viewport_hdr */
+   NULL, /* font_backend */
+#ifdef HAVE_OPENXR
+   NULL, /* set_vr_content_info */
+#endif
+   NULL, /* read_viewport_bgrx */
+   false, /* max_geometry_in_place */
+   false, /* views_images */
+   0, /* screen_presets */
+   1  /* unpadded_tail_alignment: frame() consumes metadata only */
 };
+
+/* GL Core needs a shader even for the stock pass. Keep the driver
+ * list and hardware context selection in sync in shaderless builds. */
+#if defined(HAVE_OPENGL_CORE) && (defined(HAVE_GLSL) || defined(HAVE_SLANG))
+#define HAVE_GLCORE_DRIVER
+#endif
 
 const video_driver_t *video_drivers[] = {
 #ifdef HAVE_GCM
@@ -789,7 +820,7 @@ const video_driver_t *video_drivers[] = {
 #ifdef HAVE_VULKAN
    &video_vulkan,
 #endif
-#if defined(HAVE_OPENGL_CORE)
+#if defined(HAVE_GLCORE_DRIVER)
    &video_gl3,
 #endif
 #ifdef HAVE_OPENGL
@@ -1022,10 +1053,22 @@ static retro_atomic_ptr_t  frame_cache_data;
  * from one load, in VIDEO_SCALE_PACK's layout. */
 static retro_atomic_int_t  frame_cache_dims;
 static retro_atomic_size_t frame_cache_pitch;
+static retro_atomic_int_t  frame_cache_undrawn;
 #else
 static const void *frame_cache_data    = NULL;
 static unsigned    frame_cache_dims    = 0;
 static size_t      frame_cache_pitch   = 0;
+static unsigned    frame_cache_undrawn;
+#endif
+
+#define FRAME_CACHE_MAPPED 1u
+#define FRAME_CACHE_REPLAY_MASK (~FRAME_CACHE_MAPPED)
+#define VIDEO_REPLAY_WORKER_REPEAT 2u
+#define VIDEO_REPLAY_WORKER_UPLOAD 3u
+
+#ifdef HAVE_THREADS
+/* The producer's callback can run after the cached tuple is retired. */
+static unsigned frame_cache_repeat_ticket;
 #endif
 
 /* Defined with the rest of the cached-frame machinery further down;
@@ -1033,11 +1076,21 @@ static size_t      frame_cache_pitch   = 0;
  * the tuple.  snapshot() is for any thread and retries against the
  * stamp; peek() is the producer reading fields only it writes. */
 static bool frame_cache_snapshot(const void **data,
-      unsigned *dims, size_t *pitch);
+      unsigned *dims, size_t *pitch, unsigned *state);
 static void frame_cache_peek(const void **data,
       unsigned *dims, size_t *pitch);
 static void frame_cache_store(const void *data,
-      unsigned dims, size_t pitch);
+      unsigned dims, size_t pitch, unsigned state);
+
+/* The producer owns this field; other threads take it with the tuple. */
+static INLINE unsigned frame_cache_state(void)
+{
+#ifdef FRAME_CACHE_HAZARDS
+   return (unsigned)retro_atomic_load_relaxed_int(&frame_cache_undrawn);
+#else
+   return frame_cache_undrawn;
+#endif
+}
 
 struct retro_hw_render_callback *video_driver_get_hw_context(void)
 {
@@ -1308,6 +1361,11 @@ const video_window_display_t *video_driver_borrow_window_displays(
    return video_driver_take_window_displays(&video_driver_st, count);
 }
 
+unsigned video_driver_window_displays_taken(void)
+{
+   return video_hdr_poll.displays;
+}
+
 /* windows_failed and windows_closed: the screens in the low byte, the
  * retry or restore count of the frames they went in above it */
 #define VIDEO_WINDOWS_FAILED_TAG(count) ((int)(((count) & 0x7fffffu) << 8))
@@ -1413,46 +1471,128 @@ static bool video_window_layout_key_same(const video_window_layout_key_t *a,
            && a->stereo_mode   == b->stereo_mode
            && a->screen_layout == b->screen_layout
            && a->rotation      == b->rotation
+           && a->core_rotation == b->core_rotation
            && a->stretch       == b->stretch
            && a->swap_eyes     == b->swap_eyes
            && a->scale_integer == b->scale_integer;
 }
 
-video_views_layout_t *video_driver_window_layout_lent(
-      const video_windows_frame_t *frame, unsigned window,
-      unsigned screens, unsigned dims)
+static void video_driver_views_layout(
+      const video_views_layout_settings_t *settings,
+      const video_views_map_t *map, unsigned dims, unsigned stereo_mode,
+      bool custom_vp, unsigned exclude, video_views_layout_t *out);
+
+/* With the same core generation, a redraw can restrict caps or move a
+ * retained layer's rect. Absent layers still count in stack.bounds. */
+static bool video_window_core_restriction_same(const video_views_map_t *a,
+      const video_views_map_t *b)
 {
+   unsigned i;
+   if (     a->stack.caps   != b->stack.caps
+         || a->stack.bounds != b->stack.bounds
+         || a->stack.count  != b->stack.count
+         || a->left_out     != b->left_out
+         || a->blank        != b->blank
+         || a->layer        != b->layer
+         || a->upright      != b->upright)
+      return false;
+   for (i = 0; i < a->stack.count; i++)
+   {
+      unsigned s = a->stack.order[i];
+      const video_views_layer_t *la, *lb;
+      if (s != b->stack.order[i] || s >= RETRO_VIDEO_VIEWS_MAX)
+         return false;
+      la = &a->stack.layers[s];
+      lb = &b->stack.layers[s];
+      if (     la->root    != lb->root
+            || la->blend   != lb->blend
+            || la->opacity != lb->opacity
+            || la->x       != lb->x
+            || la->y       != lb->y
+            || la->width   != lb->width
+            || la->height  != lb->height)
+         return false;
+   }
+   return true;
+}
+
+video_views_layout_t *video_driver_window_layout_lent_caps(
+      const video_windows_frame_t *frame,
+      const video_views_layout_settings_t *settings, unsigned window,
+      unsigned screens, unsigned dims, unsigned caps)
+{
+   bool core_changed;
+   bool restricted;
+   unsigned effective_caps;
    video_window_layout_key_t key;
    video_window_layout_t *slot;
    if (!window || window >= RETRO_VIDEO_VIEWS_MAX)
       return NULL;
    slot              = &video_driver_st.window_layouts[window - 1].slot[
       video_driver_st.window_layouts[window - 1].next];
-   key.single_aspect = frame->single_aspect;
+   key.single_aspect = settings->single_aspect;
    key.core_gen      = frame->core_gen;
    key.screens       = screens;
    key.dims          = dims;
-   key.stereo_mode   = frame->stereo_mode;
-   key.screen_layout = frame->screen_layout;
-   key.rotation      = frame->rotation;
-   key.stretch       = frame->stretch;
-   key.swap_eyes     = frame->swap_eyes;
-   key.scale_integer = frame->scale_integer;
-   if (!slot->key_valid || !video_window_layout_key_same(&slot->key, &key))
+   key.stereo_mode   = settings->stereo_mode;
+   key.screen_layout = settings->screen_layout;
+   key.rotation      = settings->rotation;
+   key.core_rotation = settings->core_rotation;
+   key.stretch       = settings->stretch;
+   key.swap_eyes     = settings->swap_eyes;
+   key.scale_integer = settings->scale_integer;
+   effective_caps    = frame->core.stack.caps & caps;
+   restricted        = effective_caps != frame->core.stack.caps;
+   if (restricted)
    {
-      video_driver_window_layout_screens(frame, screens, dims,
+      slot->core_map = frame->core;
+      video_views_stack_restrict(&slot->core_map, effective_caps,
+            settings->core_rotation != 0);
+      video_driver_views_layout(settings, &slot->core_map, dims,
+            settings->stereo_mode, false, ~screens, &slot->layout);
+      slot->core_gen   = frame->core_gen;
+      slot->core_valid = false;
+      slot->key_valid  = false;
+      slot->core_lent  = &frame->core;
+      return &slot->layout;
+   }
+   core_changed = !slot->core_valid || slot->core_gen != frame->core_gen
+      || !video_window_core_restriction_same(&slot->core_map, &frame->core);
+   if (core_changed || !slot->key_valid
+         || !video_window_layout_key_same(&slot->key, &key))
+   {
+      video_driver_window_layout_screens(frame, settings, screens, dims,
             &slot->layout);
       slot->key       = key;
       slot->key_valid = true;
    }
-   if (!slot->core_valid || slot->core_gen != frame->core_gen)
+   if (core_changed)
    {
       slot->core_map   = frame->core;
       slot->core_gen   = frame->core_gen;
       slot->core_valid = true;
    }
+   else
+   {
+      slot->core_map.no_input   = frame->core.no_input;
+      slot->core_map.image_argb = frame->core.image_argb;
+      slot->core_map.nearest    = frame->core.nearest;
+      memcpy(slot->core_map.image_tex, frame->core.image_tex,
+            sizeof(slot->core_map.image_tex));
+      memcpy(slot->core_map.image_gen, frame->core.image_gen,
+            sizeof(slot->core_map.image_gen));
+   }
    slot->core_lent = &frame->core;
    return &slot->layout;
+}
+
+video_views_layout_t *video_driver_window_layout_lent(
+      const video_windows_frame_t *frame,
+      const video_views_layout_settings_t *settings, unsigned window,
+      unsigned screens, unsigned dims)
+{
+   return video_driver_window_layout_lent_caps(frame, settings, window,
+         screens, dims, frame->core.stack.caps);
 }
 
 video_views_layout_t *video_driver_window_layout_blank(unsigned window,
@@ -1465,6 +1605,20 @@ video_views_layout_t *video_driver_window_layout_blank(unsigned window,
       layout->canvas_dims = dims;
    }
    return layout;
+}
+
+const video_window_layout_t *video_driver_published_window_layout(
+      unsigned window)
+{
+   video_window_layouts_t *box;
+   const video_window_layout_t *slot;
+   if (!window || window >= RETRO_VIDEO_VIEWS_MAX)
+      return NULL;
+   box = &video_driver_st.window_layouts[window - 1];
+   if (!box->last)
+      return NULL;
+   slot = &box->slot[box->last - 1];
+   return slot->generation ? slot : NULL;
 }
 
 /* The publisher's bounds and focus with the last layout, so input keeps
@@ -1653,7 +1807,6 @@ bool video_driver_window_fullscreen_toggle(void)
 {
    unsigned w;
    video_driver_state_t *video_st = &video_driver_st;
-   settings_t *settings           = config_get_ptr();
    /* A Presentation has no windowed mode. In the background (a pad
     * hotkey) none of ours has the focus, whatever was last published:
     * the unfocused sleep draws no frame to publish a loss. */
@@ -1662,9 +1815,10 @@ bool video_driver_window_fullscreen_toggle(void)
    for (w = 1; w < RETRO_VIDEO_VIEWS_MAX; w++)
    {
       unsigned s;
-      bool *fullscreen;
+      video_screen_values_t now;
       const video_window_layout_t *slot;
-      unsigned screens = video_st->windows.window_screens[w];
+      unsigned screens = video_st->windows.window_screens[w]
+         & ~video_st->windows.core.over;
       if (     !screens
             || !(video_st->windows_wanted & (1u << w))
             || !(slot = video_driver_window_drawn(w))
@@ -1674,8 +1828,10 @@ bool video_driver_window_fullscreen_toggle(void)
       for (s = 0; s < RETRO_VIDEO_VIEWS_MAX; s++)
          if (screens & (1u << s))
             break;
-      fullscreen = &settings->bools.video_screen_window_fullscreen[s];
-      configuration_set_bool(settings, *fullscreen, !*fullscreen);
+      video_driver_screen_get(s, &now);
+      now.window_fullscreen = !now.window_fullscreen;
+      video_driver_screen_set(s,
+            VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_WINDOW_FULLSCREEN), &now);
       video_driver_edit_window(s);
       /* As for the main window: the key may still be down when the
        * focus comes back */
@@ -1959,24 +2115,32 @@ static void shader_stepper_stop(shader_load_deferred_t *d)
    d->stepper = NULL;
 }
 
-/* Starts the task for @preset_path's passes; NULL when the work stays
- * with the chain's thread (no task thread, or nothing to read). */
-static struct shader_precompile *shader_precompile_start(
-      const char *preset_path)
+/* The stepper let go once its task is through, never waited for: true
+ * when @d has none left */
+static bool shader_stepper_through(shader_load_deferred_t *d)
 {
-   struct video_shader *shader;
+   struct shader_stepper *st = (struct shader_stepper*)d->stepper;
+   if (st && shader_stepper_running(st))
+      return false;
+   shader_stepper_unref(st);
+   d->stepper = NULL;
+   return true;
+}
+
+/* Starts the tasks for @shader's passes, reading only their paths;
+ * NULL when the work stays with the chain's thread (no task thread, or
+ * nothing to read). */
+static struct shader_precompile *shader_precompile_start_from(
+      const struct video_shader *shader)
+{
    struct shader_precompile *p = NULL;
    retro_task_t *task;
    unsigned i, tasks, pushed;
 
-   if (!task_queue_is_threaded())
-      return NULL;
-   if (!(shader = (struct video_shader*)calloc(1, sizeof(*shader))))
-      return NULL;
-   if (     !video_shader_load_preset_into_shader(preset_path, shader)
+   if (     !task_queue_is_threaded()
          || !shader->passes
          || !(p = (struct shader_precompile*)calloc(1, sizeof(*p))))
-      goto end;
+      return NULL;
    /* the load's compiles reuse arenas until the last reference goes */
    slang_arena_pool_hold();
    p->pass = (struct shader_precompile_pass*)calloc(shader->passes,
@@ -2028,16 +2192,27 @@ static struct shader_precompile *shader_precompile_start(
       shader_precompile_unref(p);
       p = NULL;
    }
-   goto end;
+   return p;
 
 fail:
-   if (p)
-   {
-      retro_atomic_int_init(&p->refs, 1);
-      shader_precompile_unref(p);
-      p = NULL;
-   }
-end:
+   retro_atomic_int_init(&p->refs, 1);
+   shader_precompile_unref(p);
+   return NULL;
+}
+
+/* Starts the tasks for @preset_path's passes, parsed here */
+static struct shader_precompile *shader_precompile_start(
+      const char *preset_path)
+{
+   struct video_shader *shader;
+   struct shader_precompile *p = NULL;
+
+   if (!task_queue_is_threaded())
+      return NULL;
+   if (!(shader = (struct video_shader*)calloc(1, sizeof(*shader))))
+      return NULL;
+   if (video_shader_load_preset_into_shader(preset_path, shader))
+      p = shader_precompile_start_from(shader);
    free(shader);
    return p;
 }
@@ -2111,6 +2286,71 @@ static bool shader_builds_running(void *data)
    return retro_atomic_load_acquire_int(&d->builds) != 0;
 }
 
+/* Whether @d has work on another thread: its stepper, or a step posted
+ * to the video thread; with @yield, its stepper is asked to end after
+ * the pass it is on */
+static bool shader_load_away(shader_load_deferred_t *d, bool yield)
+{
+#ifdef HAVE_SLANG
+   struct shader_stepper *st = (struct shader_stepper*)d->stepper;
+   if (st && shader_stepper_running(st))
+   {
+      if (yield)
+         retro_atomic_store_release_int(&st->stop, 1);
+      return true;
+   }
+#else
+   (void)yield;
+#endif
+   return retro_atomic_load_acquire_int(&d->busy) != 0;
+}
+
+/* Whether a load but @self has work on another thread. The blob table,
+ * the offers it lists and the driver's steps are one load's at a time,
+ * so @self's take and steps (a screen load's begin too) are put off to
+ * a later tick while that holds; the main load's begin is not, nor its
+ * cancel's step for a load that has not stepped since its begin. With
+ * @yield, the screen presets' steppers are asked to end after their
+ * pass. */
+static bool video_driver_shader_loads_away(video_driver_state_t *video_st,
+      const shader_load_deferred_t *self, bool yield)
+{
+   video_screen_shaders_t *store = &video_st->screen_shaders;
+   video_screen_shaders_retired_t *retired;
+   unsigned i;
+   bool away = false;
+   if (     self != &video_st->shader_deferred
+         && shader_load_away(&video_st->shader_deferred, false))
+      away = true;
+   for (i = 0; i < VIDEO_SCREEN_SHADERS_SLOTS; i++)
+      if (     store->slot[i].load
+            && store->slot[i].load != self
+            && shader_load_away(store->slot[i].load, yield))
+         away = true;
+   for (retired = store->retired; retired; retired = retired->next)
+      if (     retired->load
+            && retired->load != self
+            && shader_load_away(retired->load, yield))
+         away = true;
+   return away;
+}
+
+void video_driver_shader_deferred_release(shader_load_deferred_t *d)
+{
+#ifdef HAVE_SLANG
+   bool away = video_driver_shader_loads_away(&video_driver_st, d, true);
+   if (video_driver_thread_wrapper_active())
+   {
+      d->offers_away = away;
+      return;
+   }
+   video_driver_shader_release_held = away;
+   if (away)
+      return;
+#endif
+   video_driver_shader_deferred_take(d, true);
+}
+
 void video_driver_shader_deferred_cancel(const char *why)
 {
    video_driver_state_t *video_st  = &video_driver_st;
@@ -2129,8 +2369,12 @@ void video_driver_shader_deferred_cancel(const char *why)
       task_queue_wait(shader_builds_running, d);
    if (vid && vid->shader_load_step && video_st->data)
    {
-      if (video_st->threaded)
+      bool wrapped = video_driver_thread_wrapper_active();
+      if (wrapped)
+      {
+         video_driver_shader_deferred_release(d);
          retro_atomic_store_release_int(&d->cancel, 1);
+      }
       else
       {
          d->current_pass = d->total_passes;
@@ -2138,11 +2382,12 @@ void video_driver_shader_deferred_cancel(const char *why)
       }
       vid->shader_load_step(video_st->data, d);
       retro_atomic_store_relaxed_int(&d->cancel, 0);
-      if (!video_st->threaded)
-         video_driver_shader_deferred_take(d, true);
+      if (!wrapped)
+         video_driver_shader_deferred_release(d);
    }
 #ifdef HAVE_SLANG
    shader_precompile_stop(d);
+   video_driver_shader_stepper_held = false;
 #endif
    d->state       = SHADER_LOAD_IDLE;
    d->driver_data = NULL;
@@ -2154,8 +2399,21 @@ void video_driver_shader_deferred_start(shader_load_deferred_t *d)
 #ifdef HAVE_SLANG
    /* the compile tasks first: the stepper reads what they publish */
    d->precompile = shader_precompile_start(d->preset_path);
+   /* the release before a begin is the video thread's behind the
+    * wrapper: one held for an earlier load that never began is dropped */
+   if (video_driver_thread_wrapper_active())
+      video_driver_shader_release_held = false;
+   /* while a screen preset's load has work on another thread, the
+    * tick starts the stepper once that is through */
+   video_driver_shader_stepper_held = false;
    if (d->step_any_thread)
-      d->stepper = shader_stepper_start(d);
+   {
+      if (     video_driver_shader_release_held
+            || video_driver_shader_loads_away(&video_driver_st, d, true))
+         video_driver_shader_stepper_held = true;
+      else
+         d->stepper = shader_stepper_start(d);
+   }
 #else
    (void)d;
 #endif
@@ -2196,12 +2454,31 @@ void video_driver_shader_deferred_tick(void)
          return;
       shader_stepper_stop(d);
    }
+   /* begun while a screen preset's load had work on another thread */
+   else if (   video_driver_shader_release_held
+            || video_driver_shader_stepper_held)
+   {
+      if (video_driver_shader_loads_away(video_st, d, true))
+         return;
+      if (video_driver_shader_release_held)
+         slang_blob_offers_release();
+      video_driver_shader_release_held = false;
+      if (video_driver_shader_stepper_held)
+      {
+         video_driver_shader_stepper_held = false;
+         if ((d->stepper = shader_stepper_start(d)))
+            return;
+      }
+   }
    /* the worker has the next pass: the step would only compile it
     * itself, so it waits a frame */
    if (d->state == SHADER_LOAD_COMPILING && shader_precompile_pending(d))
       return;
 #endif
-   if (!video_st->threaded)
+   /* nor while a screen preset's load has work on another thread */
+   if (video_driver_shader_loads_away(video_st, d, true))
+      return;
+   if (!video_driver_thread_wrapper_active())
       video_driver_shader_deferred_take(d, false);
 
    if (d->state == SHADER_LOAD_COMPILING
@@ -2223,7 +2500,7 @@ void video_driver_shader_deferred_tick(void)
 
    {
       /* no more work: the step left d->state DONE or FAILED */
-      if (!video_st->threaded)
+      if (!video_driver_thread_wrapper_active())
          video_driver_shader_deferred_take(d, true);
 #ifdef HAVE_SLANG
       shader_precompile_stop(d);
@@ -2233,6 +2510,7 @@ void video_driver_shader_deferred_tick(void)
       {
          settings_t *settings = config_get_ptr();
 
+         video_screen_shaders_main_changed(&video_st->screen_shaders);
          if (d->preset_path[0] != '\0')
          {
             configuration_set_bool(settings,
@@ -2254,13 +2532,14 @@ void video_driver_shader_deferred_tick(void)
                      menu_shader_manager_set_preset_from_live(
                            shader, live.data);
                   else
+                  {
                      video_shader_load_preset_into_shader(
                            d->preset_path, shader);
+                     menu_shader_manager_refresh();
+                  }
                   shader->flags &= ~SHDR_FLAG_MODIFIED;
                }
 #endif
-               menu_state_get_ptr()->flags |=
-                  MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
             }
 #endif
          }
@@ -2312,6 +2591,270 @@ void video_driver_shader_deferred_tick(void)
       /* Reset to idle regardless */
       d->state = SHADER_LOAD_IDLE;
       d->driver_data = NULL;
+   }
+}
+
+/* One frame of screen load @d, as the tick above runs the main one:
+ * true once it has ended */
+static bool video_driver_screen_load_step(video_driver_state_t *video_st,
+      shader_load_deferred_t *d)
+{
+   if (retro_atomic_load_acquire_int(&d->busy))
+      return false;
+#ifdef HAVE_SLANG
+   if (!shader_stepper_through(d))
+      return false;
+#endif
+   if (video_driver_shader_loads_away(video_st, d, false))
+      return false;
+#ifdef HAVE_SLANG
+   /* The main load has the blob table's turn from its begin to its end;
+    * a load left out is asked again next frame */
+   if (     d->step_any_thread
+         && d->state == SHADER_LOAD_COMPILING
+         && d->current_pass < d->total_passes
+         && task_queue_is_threaded())
+   {
+      if (     retro_atomic_load_acquire_int(&video_st->shader_deferred.busy)
+            || video_st->shader_deferred.state == SHADER_LOAD_COMPILING)
+         return false;
+      if ((d->stepper = shader_stepper_start(d)))
+         return false;
+   }
+   if (d->state == SHADER_LOAD_COMPILING && shader_precompile_pending(d))
+      return false;
+#endif
+   if (!video_driver_thread_wrapper_active())
+      video_driver_shader_deferred_take(d, false);
+   if (     d->state == SHADER_LOAD_COMPILING
+         && video_st->current_video->shader_load_step(video_st->data, d))
+      return false;
+   if (!video_driver_thread_wrapper_active())
+      video_driver_shader_deferred_take(d, true);
+#ifdef HAVE_SLANG
+   shader_precompile_stop(d);
+#endif
+   return true;
+}
+
+/* Screen load @d dropped: told to end, and freed once nothing of it
+ * runs (its stepper, a posted step, the driver's tasks) and a step has
+ * let go of what it built. True once freed. */
+static bool video_driver_screen_load_drop(video_driver_state_t *video_st,
+      shader_load_deferred_t *d)
+{
+   retro_atomic_store_release_int(&d->cancel, 1);
+   shader_load_away(d, true);
+#ifdef HAVE_SLANG
+   if (!shader_stepper_through(d))
+      return false;
+#endif
+   if (     retro_atomic_load_acquire_int(&d->busy)
+         || retro_atomic_load_acquire_int(&d->builds)
+         || video_driver_shader_loads_away(video_st, d, false))
+      return false;
+   if (d->state == SHADER_LOAD_COMPILING)
+   {
+      if (!video_driver_thread_wrapper_active())
+      {
+         d->current_pass = d->total_passes;
+         d->state        = SHADER_LOAD_FAILED;
+      }
+      if (video_st->current_video->shader_load_step(video_st->data, d))
+         return false;
+   }
+   if (!video_driver_thread_wrapper_active())
+      video_driver_shader_deferred_take(d, true);
+#ifdef HAVE_SLANG
+   shader_precompile_stop(d);
+#endif
+   free(d);
+   return true;
+}
+
+/* The driver goes: screen load *@load ends inside the waits the main
+ * load's cancel makes. Every load's stepper and builds first (@step
+ * false), so no cancel step meets another load's step. */
+static void video_driver_screen_load_end(video_driver_state_t *video_st,
+      shader_load_deferred_t **load, bool step)
+{
+   shader_load_deferred_t *d = *load;
+   video_driver_t *vid       = video_st->current_video;
+   if (!d)
+      return;
+   if (!step)
+   {
+#ifdef HAVE_SLANG
+      shader_stepper_stop(d);
+#endif
+      if (retro_atomic_load_acquire_int(&d->builds))
+         task_queue_wait(shader_builds_running, d);
+      return;
+   }
+   if (vid && vid->shader_load_step && video_st->data)
+   {
+      if (video_driver_thread_wrapper_active())
+      {
+         /* after any begin or step still queued */
+         retro_atomic_store_release_int(&d->cancel,
+               SHADER_LOAD_CANCEL_WAIT);
+         vid->shader_load_step(video_st->data, d);
+      }
+      else
+      {
+         if (d->state == SHADER_LOAD_COMPILING)
+         {
+            d->current_pass = d->total_passes;
+            d->state        = SHADER_LOAD_FAILED;
+            vid->shader_load_step(video_st->data, d);
+         }
+         video_driver_shader_deferred_take(d, true);
+      }
+   }
+#ifdef HAVE_SLANG
+   shader_precompile_stop(d);
+#endif
+   free(d);
+   *load = NULL;
+}
+
+static void video_driver_screen_loads_end(video_driver_state_t *video_st)
+{
+   video_screen_shaders_t *store = &video_st->screen_shaders;
+   video_screen_shaders_retired_t *retired;
+   unsigned i, step;
+   for (step = 0; step < 2; step++)
+   {
+      for (i = 0; i < VIDEO_SCREEN_SHADERS_SLOTS; i++)
+         video_driver_screen_load_end(video_st, &store->slot[i].load,
+               step != 0);
+      for (retired = store->retired; retired; retired = retired->next)
+         video_driver_screen_load_end(video_st, &retired->load, step != 0);
+   }
+}
+
+/* Slot @i's load from its lent preset; NULL when the driver did not
+ * begin it. Behind the wrapper the begin is posted and the video
+ * thread's answer is the load's state on a later tick; one there was
+ * no room to post is asked again next tick, and one there is nowhere
+ * to post to is failed. */
+static shader_load_deferred_t *video_driver_screen_load_begin(
+      video_driver_state_t *video_st, unsigned i)
+{
+   video_screen_shaders_slot_t *slot = &video_st->screen_shaders.slot[i];
+   shader_load_deferred_t *d         = (shader_load_deferred_t*)
+      calloc(1, sizeof(*d));
+   if (!d)
+      return NULL;
+   strlcpy(d->preset_path, slot->path, sizeof(d->preset_path));
+   d->type        = slot->type;
+   d->lent        = slot->preset;
+   d->screen_slot = i;
+   d->screen_gen  = slot->gen;
+   retro_atomic_int_init(&d->busy, 0);
+   retro_atomic_int_init(&d->cancel, 0);
+   retro_atomic_int_init(&d->builds, 0);
+   if (!video_st->current_video->shader_load_begin(video_st->data, d))
+   {
+      if (     !video_driver_thread_wrapper_active()
+            || d->state == SHADER_LOAD_FAILED)
+         retro_atomic_store_release_int(
+               &video_st->screen_shaders.report.failed[i], slot->gen);
+      free(d);
+      return NULL;
+   }
+   if (!video_driver_thread_wrapper_active())
+      d->state = SHADER_LOAD_COMPILING;
+#ifdef HAVE_SLANG
+   d->precompile = shader_precompile_start_from(d->lent);
+#endif
+   return d;
+}
+
+/* Whether the driver answered slot @i's generation @gen */
+static bool video_driver_screen_answered(video_screen_shaders_t *store,
+      unsigned i, int gen)
+{
+   return retro_atomic_load_acquire_int(&store->report.built[i])   >= gen
+       || retro_atomic_load_acquire_int(&store->report.failed[i])  >= gen
+       || retro_atomic_load_acquire_int(&store->report.refused[i]) >= gen;
+}
+
+/* Whether slot @i's own screens want a load of its generation: not
+ * answered yet, or the driver wants another chain from it */
+static bool video_driver_screen_load_wanted(video_driver_state_t *video_st,
+      unsigned i)
+{
+   video_screen_shaders_t *store     = &video_st->screen_shaders;
+   video_screen_shaders_slot_t *slot = &store->slot[i];
+   const video_views_map_t *map      = &video_st->views_core;
+   if (     !slot->preset
+         || slot->failed
+         || slot->refused
+         || !map->own_preset[i]
+         || map->own_gen[i] != slot->gen
+         || !(slot->screens & map->own & ~(map->layer & ~map->stack.bounds)))
+      return false;
+   return retro_atomic_load_acquire_int(&store->report.wanted[i]) > 0
+      || !video_driver_screen_answered(store, i, slot->gen);
+}
+
+void video_driver_screen_shaders_tick(void)
+{
+   video_driver_state_t *video_st  = &video_driver_st;
+   video_screen_shaders_t *store   = &video_st->screen_shaders;
+   const video_driver_t *vid       = video_st->current_video;
+   video_screen_shaders_retired_t *retired;
+   unsigned i;
+
+   const settings_t *settings = config_get_ptr();
+   if (settings && video_st->screen_prefs.in_use
+         && strcmp(store->directory, settings->paths.directory_video_shader))
+      video_screen_shaders_prepare(store, video_st->screen_prefs.values,
+            RETRO_VIDEO_SCREENS_MAX, settings->paths.directory_video_shader);
+   video_driver_views_refresh_hdr(video_st, settings);
+   if (!vid || !video_st->data)
+      return;
+#ifdef HAVE_THREADS
+   /* the driver behind the wrapper: its begin, not the wrapper's */
+   if (video_st->thread_wrapper_active)
+      vid = ((const thread_video_t*)video_st->data)->driver;
+#endif
+   if (!vid || !vid->shader_load_begin || !vid->shader_load_step)
+      return;
+
+   for (retired = store->retired; retired; retired = retired->next)
+      if (retired->load && video_driver_screen_load_drop(video_st,
+               retired->load))
+         retired->load = NULL;
+
+   for (i = 0; i < VIDEO_SCREEN_SHADERS_SLOTS; i++)
+   {
+      video_screen_shaders_slot_t *slot = &store->slot[i];
+      shader_load_deferred_t *d         = slot->load;
+      if (d)
+      {
+         /* a new generation of the slot's file: this one is dropped */
+         if (d->screen_gen != slot->gen)
+         {
+            if (video_driver_screen_load_drop(video_st, d))
+               slot->load = NULL;
+            continue;
+         }
+         if (!video_driver_screen_load_step(video_st, d))
+            continue;
+         /* one that failed without the driver's answer is not begun
+          * again for its generation */
+         if (     d->state != SHADER_LOAD_DONE
+               && !video_driver_screen_answered(store, i, d->screen_gen))
+            retro_atomic_store_release_int(&store->report.failed[i],
+                  d->screen_gen);
+         free(d);
+         slot->load = NULL;
+      }
+      else if (   video_driver_screen_load_wanted(video_st, i)
+               && !video_driver_shader_loads_away(video_st, NULL, false))
+         slot->load = video_driver_screen_load_begin(video_st, i);
    }
 }
 
@@ -2448,7 +2991,7 @@ video_driver_t *hw_render_context_driver(
    switch (type)
    {
       case RETRO_HW_CONTEXT_OPENGL_CORE:
-#ifdef HAVE_OPENGL_CORE
+#ifdef HAVE_GLCORE_DRIVER
          return &video_gl3;
 #else
          break;
@@ -2508,7 +3051,7 @@ video_driver_t *hw_render_context_driver(
 const char *hw_render_context_name(
       enum retro_hw_context_type type, int major, int minor)
 {
-#ifdef HAVE_OPENGL_CORE
+#ifdef HAVE_GLCORE_DRIVER
    if (type == RETRO_HW_CONTEXT_OPENGL_CORE)
       return "glcore";
 #endif
@@ -2519,7 +3062,7 @@ const char *hw_render_context_name(
       case RETRO_HW_CONTEXT_OPENGLES3:
       case RETRO_HW_CONTEXT_OPENGLES_VERSION:
       case RETRO_HW_CONTEXT_OPENGL:
-#ifndef HAVE_OPENGL_CORE
+#ifndef HAVE_GLCORE_DRIVER
       case RETRO_HW_CONTEXT_OPENGL_CORE:
 #endif
          return "gl";
@@ -2564,7 +3107,7 @@ static enum retro_hw_context_type hw_render_context_type(const char *s)
     * string_is_equal() says what is meant and carries no length of
     * its own - the driver set is decided at build time, and on a
     * build with none of them a cached length has no reader. */
-#ifdef HAVE_OPENGL_CORE
+#ifdef HAVE_GLCORE_DRIVER
    if (string_is_equal(s, "glcore"))
       return RETRO_HW_CONTEXT_OPENGL_CORE;
 #endif
@@ -3309,14 +3852,14 @@ bool video_driver_translate_coord_viewport(
     * moved offscreen. */
 
    if (mouse_x > 0 && mouse_x < norm_full_vp_width)
-      scaled_screen_x = ((mouse_x * 0xffff)
-            / (norm_full_vp_width - 1)) - 0x8000;
+      scaled_screen_x = (int)(((unsigned)mouse_x * 0xffffu)
+            / (unsigned)(norm_full_vp_width - 1)) - 0x8000;
    else if (mouse_x == 0)
       scaled_screen_x = -0x7fff;
 
    if (mouse_y > 0 && mouse_y < norm_full_vp_height)
-      scaled_screen_y = ((mouse_y * 0xffff)
-            / (norm_full_vp_height - 1)) - 0x8000;
+      scaled_screen_y = (int)(((unsigned)mouse_y * 0xffffu)
+            / (unsigned)(norm_full_vp_height - 1)) - 0x8000;
    else if (mouse_y == 0)
       scaled_screen_y = -0x7fff;
 
@@ -3330,13 +3873,24 @@ bool video_driver_translate_coord_viewport(
          *res_screen_pos = VIDEO_POS_PACK(scaled_screen_x, scaled_screen_y);
          return true;
       }
-      if (     layout
-            && video_views_map_point(layout,
-               &video_st->views_core, video_st->views_frame_dims,
-               mouse_x, mouse_y, report_oob, res_pos))
+      if (layout)
       {
-         *res_screen_pos = VIDEO_POS_PACK(scaled_screen_x, scaled_screen_y);
-         return true;
+         int x = mouse_x, y = mouse_y;
+         unsigned drawn = layout->offscreen
+            ? layout->areas[0].dims : layout->canvas_dims;
+         unsigned requested = video_st->views_layout_key.dims;
+         /* A large window can show a stack from a smaller canvas.
+          * Full side-by-side still uses both halves for input. */
+         if (VIDEO_SCALE_W(drawn) < VIDEO_SCALE_W(requested))
+            x = (int)floor((double)x * VIDEO_SCALE_W(drawn) / norm_full_vp_width);
+         if (VIDEO_SCALE_H(drawn) < VIDEO_SCALE_H(requested))
+            y = (int)floor((double)y * VIDEO_SCALE_H(drawn) / norm_full_vp_height);
+         if (video_views_map_point(layout, &video_st->views_core,
+                  video_st->views_frame_dims, x, y, report_oob, res_pos))
+         {
+            *res_screen_pos = VIDEO_POS_PACK(scaled_screen_x, scaled_screen_y);
+            return true;
+         }
       }
    }
 
@@ -3344,8 +3898,8 @@ bool video_driver_translate_coord_viewport(
    mouse_y           -= VIDEO_POS_Y(vp->pos);
 
    if (mouse_x > 0 && mouse_x < norm_vp_width)
-      scaled_x        = ((mouse_x * 0xffff)
-            / (norm_vp_width - 1)) - 0x8000;
+      scaled_x        = (int)(((unsigned)mouse_x * 0xffffu)
+            / (unsigned)(norm_vp_width - 1)) - 0x8000;
    else if (mouse_x == 0)
       scaled_x        = -0x7fff;
    else if (!report_oob)
@@ -3357,8 +3911,8 @@ bool video_driver_translate_coord_viewport(
    }
 
    if (mouse_y > 0 && mouse_y < norm_vp_height)
-      scaled_y        = ((mouse_y * 0xffff)
-            / (norm_vp_height - 1)) - 0x8000;
+      scaled_y        = (int)(((unsigned)mouse_y * 0xffffu)
+            / (unsigned)(norm_vp_height - 1)) - 0x8000;
    else if (mouse_y == 0)
       scaled_y        = -0x7fff;
    else if (!report_oob)
@@ -3367,6 +3921,26 @@ bool video_driver_translate_coord_viewport(
          scaled_y = -0x7fff;
       else
          scaled_y =  0x7fff;
+   }
+
+   /* Views fallback draws the packed frame whole in the viewport. A
+    * confined point is tested where it was clamped to. */
+   if (video_driver_st.views_fallback)
+   {
+      int px = mouse_x < 0 ? 0 : MIN(mouse_x, norm_vp_width  - 1);
+      int py = mouse_y < 0 ? 0 : MIN(mouse_y, norm_vp_height - 1);
+      if (     (!report_oob || (px == mouse_x && py == mouse_y))
+            && video_views_point_no_input(&video_driver_st.views_core,
+               (int)((unsigned)px
+                  * VIDEO_SCALE_W(video_driver_st.views_frame_dims)
+                  / (unsigned)norm_vp_width),
+               (int)((unsigned)py
+                  * VIDEO_SCALE_H(video_driver_st.views_frame_dims)
+                  / (unsigned)norm_vp_height)))
+      {
+         scaled_x = -0x8000;
+         scaled_y = -0x8000;
+      }
    }
 
    *res_pos           = VIDEO_POS_PACK(scaled_x, scaled_y);
@@ -4767,6 +5341,7 @@ void video_driver_hw_request_take(struct video_hw_request *req)
    retro_atomic_store_release_int(&video_st->hw_context_type,
          RETRO_HW_CONTEXT_NONE);
    video_st->hw_render_context_negotiation = NULL;
+   video_st->hw_request_taken              = (int)req->cb.context_type;
 }
 
 void video_driver_hw_request_restore(const struct video_hw_request *req)
@@ -4774,6 +5349,7 @@ void video_driver_hw_request_restore(const struct video_hw_request *req)
    video_driver_state_t *video_st = &video_driver_st;
    memcpy(&video_st->hw_render, &req->cb, sizeof(video_st->hw_render));
    video_st->hw_render_context_negotiation = req->negotiation;
+   video_st->hw_request_taken              = RETRO_HW_CONTEXT_NONE;
    retro_atomic_store_release_int(&video_st->hw_context_type,
          (int)req->cb.context_type);
 }
@@ -4821,6 +5397,8 @@ static uintptr_t video_driver_windows_logo_texture(bool want)
 
 #ifdef HAVE_THREADS
 static void video_driver_movie_blocks_free(void);
+static void video_driver_views_core_publish(video_driver_state_t *video_st,
+      const video_views_layout_settings_t *settings);
 #endif
 
 void video_driver_free_internal(void)
@@ -4860,11 +5438,22 @@ void video_driver_free_internal(void)
 
    /* Cancel any in-progress deferred shader load before
     * freeing the driver — the deferred state holds pointers
-    * into driver-owned GPU resources. */
+    * into driver-owned GPU resources. The screen presets' loads end
+    * first, beside no stepper or build of the main load. */
    {
       shader_load_deferred_t *d = &video_st->shader_deferred;
-      if (     retro_atomic_load_acquire_int(&d->busy)
-            || d->state == SHADER_LOAD_COMPILING)
+      bool live                 = retro_atomic_load_acquire_int(&d->busy)
+            || d->state == SHADER_LOAD_COMPILING;
+      if (live)
+      {
+#ifdef HAVE_SLANG
+         shader_stepper_stop(d);
+#endif
+         if (retro_atomic_load_acquire_int(&d->builds))
+            task_queue_wait(shader_builds_running, d);
+      }
+      video_driver_screen_loads_end(video_st);
+      if (live)
          video_driver_shader_deferred_cancel("The video driver went away.");
    }
 
@@ -4898,6 +5487,7 @@ void video_driver_free_internal(void)
 #endif
    if (video_st->data && vid && vid->free)
       vid->free(video_st->data);
+   video_driver_views_publish_caps(0);
 #ifdef HAVE_THREADS
    video_driver_movie_blocks_free();
 #endif
@@ -4923,7 +5513,40 @@ void video_driver_free_internal(void)
     * viewport_info(video_st->data, ...), and every GL, Vulkan and D3D
     * implementation dereferences that argument on entry. */
    video_st->data               = NULL;
+#ifdef HAVE_OVERLAY
+   /* The wrapper handed on every queued page before it went: what
+    * waited for them goes now */
+   input_overlay_reap();
+#endif
    video_st->views_driver_count = 0;
+   /* Image screens' textures went with it */
+   memset(video_st->views_core.image_tex, 0,
+         sizeof(video_st->views_core.image_tex));
+   memset(video_st->views_frame.image_tex, 0,
+         sizeof(video_st->views_frame.image_tex));
+   memset(video_st->views_core.image_gen, 0,
+         sizeof(video_st->views_core.image_gen));
+   memset(video_st->views_frame.image_gen, 0,
+         sizeof(video_st->views_frame.image_gen));
+   video_st->views_core.image_argb  = 0;
+   video_st->views_frame.image_argb = 0;
+   /* So did its chains: no map names a preset the table frees here */
+   video_screen_shaders_driver_gone(&video_st->screen_shaders);
+   video_st->views_core.own  = 0;
+   video_st->views_frame.own = 0;
+   memset((void*)video_st->views_core.own_preset, 0,
+         sizeof(video_st->views_core.own_preset));
+   memset((void*)video_st->views_frame.own_preset, 0,
+         sizeof(video_st->views_frame.own_preset));
+   memset(video_st->views_core.own_gen, 0,
+         sizeof(video_st->views_core.own_gen));
+   memset(video_st->views_frame.own_gen, 0,
+         sizeof(video_st->views_frame.own_gen));
+   /* The windows' copies of views_core follow its generation */
+   video_st->views_core_gen++;
+#ifdef HAVE_THREADS
+   video_driver_views_core_publish(video_st, NULL);
+#endif
 #ifdef HAVE_VIDEO_WINDOWS
    video_driver_window_layouts_clear(video_st);
 #endif
@@ -5167,16 +5790,103 @@ static void video_driver_views_to_headset(struct retro_video_views *views,
 }
 #endif
 
+/* Main thread: the names as other threads read them */
+static void video_driver_views_publish_names(video_driver_state_t *video_st)
+{
+   unsigned i;
+   video_views_names_t names;
+   for (i = 0; i < RETRO_VIDEO_SCREENS_MAX; i++)
+      memcpy(names.name[i], video_st->views_screens.screens[i].name,
+            sizeof(names.name[i]));
+   video_views_names_publish(&video_st->views_names, &names);
+}
+
+/* Main thread: keeps @screens. True when they describe something new;
+ * live state alone is not. The names go out only when one changed. */
+static bool video_driver_views_take_screens(video_driver_state_t *video_st,
+      const video_views_screens_t *screens)
+{
+   unsigned i;
+   video_views_screens_t *kept = &video_st->views_screens;
+   bool described              = screens->count != kept->count;
+   bool named                  = false;
+   if (!memcmp(screens, kept, sizeof(*screens)))
+      return false;
+   for (i = 0; i < RETRO_VIDEO_SCREENS_MAX; i++)
+   {
+      video_views_screen_t s = screens->screens[i];
+      s.state                = kept->screens[i].state;
+      if (memcmp(&s, &kept->screens[i], sizeof(s)))
+         described = true;
+      if (strcmp(s.name, kept->screens[i].name))
+         named = true;
+   }
+   *kept = *screens;
+   if (named)
+      video_driver_views_publish_names(video_st);
+   return described;
+}
+
+/* The views test core's e2e reads these lines. */
+static void video_driver_views_log_screens(
+      const video_views_screens_t *screens)
+{
+   unsigned i;
+   for (i = 0; i < screens->count; i++)
+   {
+      const video_views_screen_t *s = &screens->screens[i];
+      RARCH_LOG("[Video] Screen %u: \"%s\", flags 0x%x, state %u, "
+            "show %u, base %u, size %.3f, anchor %u, opacity %.3f, "
+            "order %u, owners 0x%x, swap with %u, group %u.\n",
+            i + 1, s->name, s->flags, s->state, s->show, s->base, s->size,
+            s->anchor, s->opacity, s->order, s->owners, s->swap_with,
+            s->group);
+      if (s->show == RETRO_VIDEO_SCREEN_SHOW_LAYER)
+         RARCH_LOG("[Video] Screen %u layer: blend %u, z %u, "
+               "rect %.3f %.3f %.3f %.3f.\n",
+               i + 1, s->blend, s->z, s->x, s->y, s->width, s->height);
+   }
+}
+
+/* A blend's status flag is BLEND_ALPHA shifted by the blend. */
+typedef char video_driver_views_blend_flags_fit[
+   (RETRO_VIDEO_VIEWS_STATUS_BLEND_NONE
+      == (RETRO_VIDEO_VIEWS_STATUS_BLEND_ALPHA
+         << RETRO_VIDEO_SCREEN_BLEND_NONE)) ? 1 : -1];
+
+static void video_driver_screens_resolve(video_driver_state_t *video_st,
+      const settings_t *settings, const video_views_screens_t *screens);
+static unsigned video_driver_screens_insets(
+      const video_driver_state_t *video_st);
+static void video_driver_screens_publish(video_driver_state_t *video_st,
+      unsigned insets);
+static unsigned video_driver_views_screens_status(
+      const video_driver_state_t *video_st, uint32_t flags);
+static unsigned video_driver_views_screen_caps(
+      const video_driver_state_t *video_st, uint32_t flags, bool hdr_restricted);
+static unsigned video_driver_views_configured_hdr(
+      const video_driver_state_t *video_st, const settings_t *settings,
+      const video_views_map_t *map, const video_views_screens_t *screens,
+      bool described, unsigned *held, uint32_t *bases);
+
 bool video_driver_set_views(struct retro_video_views *views)
 {
+   bool described;
+   bool in_use;
+   unsigned skip = 0;
    video_views_map_t map;
+   video_views_screens_t screens;
    video_driver_state_t *video_st = &video_driver_st;
+   const settings_t *settings = config_get_ptr();
+   unsigned held = video_st->views_hdr_layers;
+   uint32_t bases = video_st->views_hdr_bases;
+   unsigned hdr;
 #ifdef HAVE_OPENXR
    int eyes[2];
    bool tracking = (video_driver_xr_headset()
          & VIDEO_XR_HEADSET_TRACKING) != 0;
 #endif
-   if (!views || !video_views_validate(views->views, views->num_views, &map))
+   if (!views || !video_views_validate_map(views, &map, &screens))
       return false;
 #ifdef HAVE_OPENXR
    /* What a headset follows is one pair of eyes. */
@@ -5185,12 +5895,60 @@ bool video_driver_set_views(struct retro_video_views *views)
          && !video_views_eye_pair(&map, eyes))
       return false;
 #endif
-   if (memcmp(&map, &video_st->views, sizeof(map)))
+   hdr = video_driver_views_configured_hdr(video_st, settings,
+         &map, &screens, true, &held, &bases);
+   if (map.image | map.layer | map.upright)
+   {
+      gfx_ctx_flags_t flags;
+      unsigned s;
+      unsigned status;
+      flags.flags = 0;
+      video_context_driver_get_flags(&flags);
+      status = video_driver_views_screen_caps(video_st, flags.flags, hdr != 0);
+      if (!(status & RETRO_VIDEO_VIEWS_STATUS_IMAGES))
+         skip |= map.image;
+      skip |= video_screen_prefs_upright_out(&map, &screens, status,
+            runloop_state_get_ptr()->system.rotation != 0);
+      for (s = 0; s < screens.count; s++)
+      {
+         unsigned blend = screens.screens[s].blend;
+         if (     (map.layer & (1u << s))
+               && blend <= RETRO_VIDEO_SCREEN_BLEND_NONE
+               && !(status & (RETRO_VIDEO_VIEWS_STATUS_BLEND_ALPHA << blend)))
+            skip |= 1u << s;
+      }
+   }
+   if (!video_screen_images_set(views, &map, skip, &map.rules_out))
+      return false;
+   video_st->views_hdr_layers    = held;
+   video_st->views_hdr_bases     = bases;
+   video_st->views_hdr_described = true;
+   retro_atomic_store_release_int(&video_st->views_hdr_restricted, hdr != 0);
+   if (     (views->flags & RETRO_VIDEO_VIEWS_FLAG_SCREENS)
+         && views->screens_left_out)
+      *views->screens_left_out = map.rules_out | skip;
+   in_use    = video_st->screen_prefs.in_use;
+   if (map.num_views && video_st->screen_prefs.core_loaded)
+      video_st->screen_prefs.in_use = true;
+   described = video_driver_views_take_screens(video_st, &screens);
+   /* The rows' values as they now resolve, before the next frame */
+   if (described || in_use != video_st->screen_prefs.in_use)
+   {
+      if (settings)
+      {
+         video_driver_screens_resolve(video_st, settings, &video_st->views_screens);
+         video_driver_screens_publish(video_st,
+               video_driver_screens_insets(video_st));
+      }
+   }
+   if (described || memcmp(&map, &video_st->views, sizeof(map)))
    {
       video_st->views = map;
       video_st->views_gen++;
       RARCH_LOG("[Video] View map: %u views, %u screens.\n",
             map.num_views, map.num_screens);
+      if (described)
+         video_driver_views_log_screens(&screens);
    }
 #ifdef HAVE_OPENXR
    video_driver_views_to_headset(views, tracking);
@@ -5222,12 +5980,18 @@ static void video_driver_views_set_count(video_driver_state_t *video_st,
 void video_driver_clear_views(void)
 {
    video_driver_state_t *video_st = &video_driver_st;
+   settings_t *settings           = config_get_ptr();
    video_driver_views_set_count(video_st, 0);
    memset(&video_st->views,        0, sizeof(video_st->views));
    memset(&video_st->views_split,  0, sizeof(video_st->views_split));
    memset(&video_st->views_core,   0, sizeof(video_st->views_core));
+   memset(&video_st->views_core_screens, 0, sizeof(video_st->views_core_screens));
    memset(&video_st->views_frame,  0, sizeof(video_st->views_frame));
+   memset(&video_st->views_skipped, 0, sizeof(video_st->views_skipped));
+   memset(&video_st->views_skipped_screens, 0, sizeof(video_st->views_skipped_screens));
    memset(&video_st->views_layout, 0, sizeof(video_st->views_layout));
+   memset(&video_st->views_screens, 0, sizeof(video_st->views_screens));
+   video_driver_views_publish_names(video_st);
    video_st->views_frame_dims   = 0;
    video_st->views_gen++;
    video_st->views_core_gen++;
@@ -5236,6 +6000,23 @@ void video_driver_clear_views(void)
    video_st->views_layout_valid = false;
    video_st->views_presented    = false;
    video_st->views_fallback     = false;
+   video_st->views_images_arranged = false;
+   video_st->views_hdr_layers      = 0;
+   video_st->views_hdr_bases       = 0;
+   video_st->views_hdr_described   = false;
+   video_driver_views_refresh_hdr(video_st, settings);
+   /* Without the core's defaults or its arrangement */
+   if (settings)
+   {
+      video_driver_screens_resolve(video_st, settings, &video_st->views_screens);
+      video_driver_screens_publish(video_st,
+            video_driver_screens_insets(video_st));
+   }
+#ifdef HAVE_THREADS
+   /* Withdraw the redraw's texture references before retiring them. */
+   video_driver_views_core_publish(video_st, NULL);
+#endif
+   video_screen_images_clear();
    video_st->headset_view     = VIDEO_HEADSET_VIEW_IMMERSIVE;
 #ifdef HAVE_VIDEO_WINDOWS
    /* The next content starts with no closes */
@@ -5246,6 +6027,454 @@ void video_driver_clear_views(void)
    video_st->windows_blank.flip_mode = 0;
    retro_atomic_store_release_int(&video_st->windows_blank_resend, 1);
 #endif
+}
+
+size_t video_driver_screen_label(unsigned screen, const char *fmt,
+      char *s, size_t len)
+{
+   video_views_names_t names;
+   if (screen < RETRO_VIDEO_SCREENS_MAX)
+   {
+      video_driver_get_screen_names(&names);
+      if (*names.name[screen])
+         return strlcpy(s, names.name[screen], len);
+   }
+   return (size_t)snprintf(s, len, fmt, screen + 1);
+}
+
+/* @screen's global values: the settings as loaded */
+static void video_driver_screen_global(const settings_t *settings,
+      unsigned screen, video_screen_values_t *out)
+{
+   memset(out, 0, sizeof(*out));
+#ifdef HAVE_VIDEO_WINDOWS
+   out->window_pos        = settings->uints.video_screen_window_pos[screen];
+   out->window_dims       = settings->uints.video_screen_window_dims[screen];
+   out->window_fullscreen = settings->bools.video_screen_window_fullscreen[screen];
+   out->window_pos_set    = settings->bools.video_screen_window_pos_set[screen];
+#endif
+   out->xr.x              = settings->floats.video_screen_xr_x[screen];
+   out->xr.y              = settings->floats.video_screen_xr_y[screen];
+   out->xr.z              = settings->floats.video_screen_xr_z[screen];
+   out->xr.yaw            = settings->floats.video_screen_xr_yaw[screen];
+   out->xr.pitch          = settings->floats.video_screen_xr_pitch[screen];
+   out->xr.roll           = settings->floats.video_screen_xr_roll[screen];
+   out->xr.scale          = settings->floats.video_screen_xr_scale[screen];
+   out->xr.visible        = settings->bools.video_screen_xr_visible[screen];
+   out->corner            = settings->uints.video_screen_corner[screen];
+   out->size              = settings->uints.video_screen_size[screen];
+   out->opacity           = settings->uints.video_screen_opacity[screen];
+   strlcpy(out->display, settings->arrays.video_screen_display[screen],
+         sizeof(out->display));
+   out->shader            = VIDEO_SCREEN_SHADER_GAME;
+   out->filter            = settings->bools.video_smooth
+      ? VIDEO_SCREEN_FILTER_SMOOTH : VIDEO_SCREEN_FILTER_SHARP;
+   out->integer           = settings->bools.video_scale_integer
+      ? VIDEO_SCREEN_INTEGER_ON : VIDEO_SCREEN_INTEGER_OFF;
+}
+
+/* The global settings' built-in defaults */
+static void video_driver_screen_defaults(video_screen_values_t *out)
+{
+   memset(out, 0, sizeof(*out));
+   video_views_xr_reset(&out->xr, 1);
+}
+
+static unsigned video_driver_screen_resolve(
+      const video_driver_state_t *video_st, const settings_t *settings,
+      const video_views_screens_t *screens, unsigned screen,
+      video_screen_values_t *out)
+{
+   video_driver_screen_global(settings, screen, out);
+   return video_screen_prefs_resolve(
+         video_st->screen_prefs.in_use ? &video_st->screen_prefs : NULL,
+         screens, out, screen, out);
+}
+
+/* Only the main thread can resolve preferences or inspect the Slang
+ * slots. A layer withheld for its encoding may vanish from the next map;
+ * remember its base while that selection can still participate. */
+static unsigned video_driver_views_configured_hdr(
+      const video_driver_state_t *video_st, const settings_t *settings,
+      const video_views_map_t *map, const video_views_screens_t *screens,
+      bool described, unsigned *held, uint32_t *bases)
+{
+   unsigned hdr = 0;
+#ifdef HAVE_SLANG
+   unsigned s, configured = 0, off = 0;
+   unsigned declared = (1u << map->num_screens) - 1u;
+   const video_screen_prefs_t *prefs = video_st->screen_prefs.core_loaded
+      || video_st->screen_prefs.in_use ? &video_st->screen_prefs : NULL;
+   if (     !settings || !settings->bools.video_shader_enable
+         || !(video_st->screen_presets & (1u << RARCH_SHADER_SLANG)))
+      return 0;
+#ifdef HAVE_MENU
+   if (video_st->menu_driver_shader
+         && (video_st->menu_driver_shader->flags & SHDR_FLAG_DISABLED))
+      return 0;
+#endif
+   for (s = 0; s < VIDEO_SCREEN_SHADERS_SLOTS; s++)
+   {
+      const video_screen_shaders_slot_t *slot = &video_st->screen_shaders.slot[s];
+      if (slot->screens && slot->preset && slot->type == RARCH_SHADER_SLANG)
+      {
+         int mode = video_shader_get_hdr_mode(slot->preset);
+         if (mode > 0 || (mode < 0 && slot->preset->slang_final_hdr))
+            configured |= slot->screens;
+      }
+   }
+   *held &= configured;
+   if (!configured)
+      return 0;
+   for (s = 0; s < RETRO_VIDEO_SCREENS_MAX; s++)
+   {
+      video_screen_values_t values;
+      unsigned bit = 1u << s;
+      if (!((declared | configured) & bit))
+         continue;
+      video_driver_screen_global(settings, s, &values);
+      video_screen_prefs_resolve(prefs, screens, &values, s, &values);
+      if (string_is_equal(values.display, VIDEO_WINDOW_DISPLAY_OFF))
+         off |= bit;
+   }
+   /* Until the first SET there is no topology to rule out a slot. */
+   if (!described)
+      return configured & ~off;
+   for (s = 0; s < RETRO_VIDEO_SCREENS_MAX; s++)
+   {
+      unsigned bit = 1u << s;
+      unsigned root;
+      if (!(configured & bit) || (off & bit))
+         continue;
+      if (declared & bit)
+      {
+         if (!(map->layer & bit))
+         {
+            *held &= ~bit;
+            hdr   |= bit & ~(map->viewless | map->rules_out);
+            continue;
+         }
+         if (     s >= screens->count
+               || screens->screens[s].blend > RETRO_VIDEO_SCREEN_BLEND_NONE
+               || ((map->viewless & bit) && !(*held & bit)))
+         {
+            *held &= ~bit;
+            continue;
+         }
+         root = screens->screens[s].base;
+      }
+      else if (*held & bit)
+         root = VIDEO_VIEWS_NIBBLE(*bases, s);
+      else
+         continue;
+      if (!(declared & ~(map->viewless | map->rules_out | map->layer | off)
+               & (1u << root)))
+         continue;
+      *bases = (*bases & ~(0xfu << (4 * s))) | (root << (4 * s));
+      *held |= bit;
+      hdr   |= bit;
+   }
+#else
+   (void)video_st;
+   (void)settings;
+   (void)map;
+   (void)screens;
+   (void)described;
+   (void)held;
+   (void)bases;
+#endif
+   return hdr;
+}
+
+void video_driver_views_refresh_hdr(video_driver_state_t *video_st,
+      const settings_t *settings)
+{
+   unsigned hdr = video_driver_views_configured_hdr(video_st, settings,
+         &video_st->views, &video_st->views_screens, video_st->views_hdr_described,
+         &video_st->views_hdr_layers, &video_st->views_hdr_bases);
+   retro_atomic_store_release_int(&video_st->views_hdr_restricted, hdr != 0);
+}
+
+/* Main thread: each screen's values for this frame */
+static void video_driver_screens_resolve(video_driver_state_t *video_st,
+      const settings_t *settings, const video_views_screens_t *screens)
+{
+   unsigned s;
+   for (s = 0; s < RETRO_VIDEO_VIEWS_MAX; s++)
+      video_st->screens_defaults[s] = video_driver_screen_resolve(video_st,
+            settings, screens, s, &video_st->screens_resolved[s]);
+}
+
+/* Main thread: the screens drawn over another as the next frame
+ * arranges them, so a Display choice made since the last frame counts;
+ * with no map, those whose Display is an Over value */
+static VIDEO_NOINLINE unsigned video_driver_screens_insets(
+      const video_driver_state_t *video_st)
+{
+   unsigned s;
+   unsigned insets = 0;
+   if (video_st->views_presented)
+   {
+      video_views_map_t map;
+      memset(&map, 0, sizeof(map));
+      map.num_screens = video_st->views_core.num_screens;
+      map.viewless    = video_st->views_core.viewless;
+      map.image       = video_st->views_core.image;
+      map.rules_out   = video_st->views_core.rules_out;
+      map.layer       = video_st->views_core.layer;
+      map.upright     = video_st->views_core.upright;
+      map.stack.caps  = video_st->views_core.stack.caps;
+      video_screen_prefs_arrange(video_st->screens_resolved,
+            video_st->screens_defaults, &video_st->views_screens,
+            video_st->views_images_arranged,
+            runloop_state_get_ptr()->system.rotation != 0, &map);
+      return map.over;
+   }
+   for (s = 0; s < RETRO_VIDEO_VIEWS_MAX; s++)
+      if (video_screen_prefs_over_base(
+               video_st->screens_resolved[s].display) >= 0)
+         insets |= 1u << s;
+   return insets;
+}
+
+/* Main thread: publishes each screen whose resolved values, defaults,
+ * own file and its state or bit in @insets differ from those last
+ * published */
+static void video_driver_screens_publish(video_driver_state_t *video_st,
+      unsigned insets)
+{
+   unsigned s;
+   /* A pick published before the next frame reads the driver's types,
+    * not the last frame's */
+   video_st->screen_shaders.types = video_st->screen_presets;
+   for (s = 0; s < RETRO_VIDEO_VIEWS_MAX; s++)
+   {
+      video_screen_shown_t *shown   = &video_st->screens_shown[s];
+      video_screen_shown_box_t *box = &video_st->screens_shown_box[s];
+      bool inset                    = ((insets >> s) & 1u) != 0;
+      const char *name              = s < RETRO_VIDEO_SCREENS_MAX
+         ? path_basename(video_st->screen_shaders.path[s]) : "";
+      bool failed                   = video_screen_shaders_state(
+            &video_st->screen_shaders, s)
+         == VIDEO_SCREEN_SHADER_STATE_FAILED;
+      if (     shown->inset    == inset
+            && shown->failed   == failed
+            && shown->defaults == video_st->screens_defaults[s]
+            && string_is_equal(shown->name, name)
+            && !memcmp(&shown->values, &video_st->screens_resolved[s],
+               sizeof(shown->values)))
+         continue;
+      memcpy(&shown->values, &video_st->screens_resolved[s],
+            sizeof(shown->values));
+      strlcpy(shown->name, name, sizeof(shown->name));
+      shown->defaults = video_st->screens_defaults[s];
+      shown->inset    = inset;
+      shown->failed   = failed;
+      retro_seqlatch_publish(&box->seq, box->words, shown, sizeof(*shown));
+   }
+   video_st->screens_insets = insets;
+}
+
+unsigned video_driver_screen_get(unsigned screen, video_screen_values_t *out)
+{
+   settings_t *settings = config_get_ptr();
+   if (screen >= RETRO_VIDEO_VIEWS_MAX || !settings)
+   {
+      video_driver_screen_defaults(out);
+      return 0;
+   }
+   return video_driver_screen_resolve(&video_driver_st, settings,
+         &video_driver_st.views_screens, screen, out);
+}
+
+void video_driver_screen_set(unsigned screen, unsigned bits,
+      const video_screen_values_t *values)
+{
+   video_screen_values_t defaults;
+   video_driver_state_t *video_st = &video_driver_st;
+   settings_t *settings           = config_get_ptr();
+   if (screen >= RETRO_VIDEO_VIEWS_MAX || !settings)
+      return;
+   if (video_st->screen_prefs.in_use)
+   {
+      /* Default clears the entry: the core's value or the global one
+       * shows through */
+      unsigned cleared = 0;
+      if (values)
+      {
+         if (!values->corner)
+            cleared |= VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_CORNER);
+         if (!values->size)
+            cleared |= VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_SIZE);
+         if (!values->opacity)
+            cleared |= VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_OPACITY);
+         cleared &= bits;
+         video_screen_prefs_set(&video_st->screen_prefs, screen, cleared,
+               NULL);
+      }
+      video_screen_prefs_set(&video_st->screen_prefs, screen,
+            bits & ~cleared, values);
+   }
+   else
+   {
+      /* Kept per core only */
+      bits &= ~(  VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_SHADER)
+                | VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_FILTER)
+                | VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_INTEGER));
+      if (!bits)
+         return;
+      if (!values)
+      {
+         video_driver_screen_defaults(&defaults);
+         values = &defaults;
+      }
+      if (bits & VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_DISPLAY))
+         strlcpy(settings->arrays.video_screen_display[screen],
+               values->display,
+               sizeof(settings->arrays.video_screen_display[screen]));
+      if (bits & VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_CORNER))
+         settings->uints.video_screen_corner[screen]  = values->corner;
+      if (bits & VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_SIZE))
+         settings->uints.video_screen_size[screen]    = values->size;
+      if (bits & VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_OPACITY))
+         settings->uints.video_screen_opacity[screen] = values->opacity;
+#ifdef HAVE_VIDEO_WINDOWS
+      {
+         unsigned *pos  = &settings->uints.video_screen_window_pos[screen];
+         unsigned *dims = &settings->uints.video_screen_window_dims[screen];
+         if (bits & VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_WINDOW_FULLSCREEN))
+            settings->bools.video_screen_window_fullscreen[screen] =
+               values->window_fullscreen;
+         if (bits & VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_WINDOW_X))
+            *pos  = VIDEO_POS_PACK(VIDEO_POS_X(values->window_pos),
+                  VIDEO_POS_Y(*pos));
+         if (bits & VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_WINDOW_Y))
+            *pos  = VIDEO_POS_PACK(VIDEO_POS_X(*pos),
+                  VIDEO_POS_Y(values->window_pos));
+         if (bits & VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_WINDOW_WIDTH))
+            *dims = VIDEO_SCALE_PACK(VIDEO_SCALE_W(values->window_dims),
+                  VIDEO_SCALE_H(*dims));
+         if (bits & VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_WINDOW_HEIGHT))
+            *dims = VIDEO_SCALE_PACK(VIDEO_SCALE_W(*dims),
+                  VIDEO_SCALE_H(values->window_dims));
+         if (bits & VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_WINDOW_POS_SET))
+            settings->bools.video_screen_window_pos_set[screen] =
+               values->window_pos_set;
+      }
+#endif
+      if (bits & VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_XR_X))
+         settings->floats.video_screen_xr_x[screen]     = values->xr.x;
+      if (bits & VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_XR_Y))
+         settings->floats.video_screen_xr_y[screen]     = values->xr.y;
+      if (bits & VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_XR_Z))
+         settings->floats.video_screen_xr_z[screen]     = values->xr.z;
+      if (bits & VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_XR_YAW))
+         settings->floats.video_screen_xr_yaw[screen]   = values->xr.yaw;
+      if (bits & VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_XR_PITCH))
+         settings->floats.video_screen_xr_pitch[screen] = values->xr.pitch;
+      if (bits & VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_XR_ROLL))
+         settings->floats.video_screen_xr_roll[screen]  = values->xr.roll;
+      if (bits & VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_XR_SCALE))
+         settings->floats.video_screen_xr_scale[screen] = values->xr.scale;
+      if (bits & VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_XR_VISIBLE))
+         settings->bools.video_screen_xr_visible[screen] = values->xr.visible;
+      settings->flags |= SETTINGS_FLG_MODIFIED;
+   }
+   if (bits & VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_SHADER))
+      video_screen_shaders_prepare(&video_st->screen_shaders,
+            video_st->screen_prefs.values, RETRO_VIDEO_SCREENS_MAX,
+            settings->paths.directory_video_shader);
+   video_driver_views_refresh_hdr(video_st, settings);
+   /* A write within a frame, as a bounds take is, reaches its windows */
+   video_st->screens_defaults[screen] = video_driver_screen_resolve(
+         video_st, settings, &video_st->views_screens, screen,
+         &video_st->screens_resolved[screen]);
+   /* Only a Display can make or end an inset */
+   video_driver_screens_publish(video_st,
+         (bits & VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_DISPLAY))
+         ? video_driver_screens_insets(video_st) : video_st->screens_insets);
+}
+
+void video_driver_screen_set_shader(unsigned screen, const char *path)
+{
+   video_screen_values_t values;
+   video_driver_state_t *video_st = &video_driver_st;
+   char *kept;
+   if (     screen >= RETRO_VIDEO_SCREENS_MAX
+         || !video_st->screen_prefs.in_use
+         || string_is_empty(path)
+         || strlen(path) >= sizeof(video_st->screen_shaders.path[screen]))
+      return;
+   kept = video_st->screen_shaders.path[screen];
+   if (!string_is_equal(kept, path))
+   {
+      strlcpy(kept, path, sizeof(video_st->screen_shaders.path[screen]));
+      video_st->screen_prefs.dirty = true;
+   }
+   memset(&values, 0, sizeof(values));
+   values.shader = VIDEO_SCREEN_SHADER_FILE;
+   video_driver_screen_set(screen,
+         VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_SHADER), &values);
+}
+
+int video_driver_get_screen_names(video_views_names_t *out)
+{
+   return video_views_names_read(&video_driver_st.views_names, out);
+}
+
+int video_driver_screen_names_stamp(void)
+{
+   return retro_atomic_load_acquire_int(&video_driver_st.views_names.seq);
+}
+
+int video_driver_screen_shown_read(unsigned screen, video_screen_shown_t *out)
+{
+   video_screen_shown_box_t *box;
+   if (screen >= RETRO_VIDEO_VIEWS_MAX)
+   {
+      memset(out, 0, sizeof(*out));
+      return 0;
+   }
+   box = &video_driver_st.screens_shown_box[screen];
+   return retro_seqlatch_read(&box->seq, box->words, out, sizeof(*out));
+}
+
+int video_driver_screen_shown_stamp(unsigned screen)
+{
+   if (screen >= RETRO_VIDEO_VIEWS_MAX)
+      return 0;
+   return retro_atomic_load_acquire_int(
+         &video_driver_st.screens_shown_box[screen].seq);
+}
+
+void video_driver_views_publish_caps(unsigned caps)
+{
+   retro_atomic_store_release_int(&video_driver_st.views_caps,
+         (int)(caps & (VIDEO_VIEWS_CAP_BLENDS | VIDEO_VIEWS_CAP_UPRIGHT)));
+}
+
+/* Screen support, including the arranger's internal turn capability. */
+static unsigned video_driver_views_screen_caps(
+      const video_driver_state_t *video_st, uint32_t flags, bool hdr_restricted)
+{
+   unsigned caps;
+   if (     !BIT32_GET(flags, GFX_CTX_FLAGS_VIDEO_VIEWS)
+         || BIT32_GET(flags, GFX_CTX_FLAGS_VIDEO_VIEWS_FALLBACK))
+      return 0;
+   if (!video_st->views_images)
+      return RETRO_VIDEO_VIEWS_STATUS_SCREENS;
+   caps = (unsigned)retro_atomic_load_acquire_int(&video_st->views_caps);
+   if (hdr_restricted)
+      caps &= ~VIDEO_VIEWS_CAP_BLENDS;
+   return RETRO_VIDEO_VIEWS_STATUS_SCREENS | RETRO_VIDEO_VIEWS_STATUS_IMAGES
+      | caps;
+}
+
+static unsigned video_driver_views_screens_status(
+      const video_driver_state_t *video_st, uint32_t flags)
+{
+   return video_driver_views_screen_caps(video_st, flags,
+         retro_atomic_load_acquire_int(&video_st->views_hdr_restricted) != 0);
 }
 
 unsigned video_driver_views_status(void)
@@ -5267,7 +6496,9 @@ unsigned video_driver_views_status(void)
    video_context_driver_get_flags(&flags);
    if (BIT32_GET(flags.flags, GFX_CTX_FLAGS_VIDEO_VIEWS))
    {
-      status |= RETRO_VIDEO_VIEWS_STATUS_PRESENTS;
+      status |= RETRO_VIDEO_VIEWS_STATUS_PRESENTS
+         | (video_driver_views_screens_status(&video_driver_st, flags.flags)
+               & ~VIDEO_VIEWS_CAP_UPRIGHT);
       /* A display of the driver's own per eye shows both while the
        * driver says so (the 3DS's 3D slider); a headset whatever the
        * window's mode. */
@@ -5518,62 +6749,85 @@ void video_driver_headset_poll(void)
 }
 #endif
 
-/* What the settings give every window's layout: all but the map, the
- * size, the stereo mode, the screens left out and the custom viewport,
- * which is the main window's. */
-static void video_driver_views_params(settings_t *settings,
-      video_views_layout_params_t *params)
+/* What the settings give every layout */
+static void video_driver_views_params(const settings_t *settings,
+      video_views_layout_settings_t *out)
 {
-   unsigned aspect_idx     = settings->uints.video_aspect_ratio_idx;
+   unsigned aspect_idx = settings->uints.video_aspect_ratio_idx;
 
-   params->custom_vp       = NULL;
-   params->single_aspect   = 0.0f;
-   params->stretch         = !settings->bools.video_force_aspect;
-   params->stereo_mode     = settings->uints.video_stereo_mode;
-   params->screen_layout   = settings->uints.video_screen_layout;
-   params->rotation        = retroarch_get_rotation() % 4;
-   params->swap_eyes       = settings->bools.video_stereo_swap_eyes;
-   params->scale_integer   = settings->bools.video_scale_integer;
+   /* The redraw compares and publishes the whole value. */
+   memset(out, 0, sizeof(*out));
+   out->stereo_mode    = settings->uints.video_stereo_mode;
+   out->screen_layout  = settings->uints.video_screen_layout;
+   out->rotation       = retroarch_get_rotation() % 4;
+   out->core_rotation  = (out->rotation - settings->uints.video_rotation) & 3u;
+   out->stretch        = !settings->bools.video_force_aspect;
+   out->swap_eyes      = settings->bools.video_stereo_swap_eyes;
+   out->scale_integer  = settings->bools.video_scale_integer;
 
+   if (aspect_idx == ASPECT_RATIO_CUSTOM)
+   {
+      if (     VIDEO_SCALE_W(settings->video_vp_custom.dims)
+            && VIDEO_SCALE_H(settings->video_vp_custom.dims))
+      {
+         out->custom_vp.pos  = settings->video_vp_custom.pos;
+         out->custom_vp.dims = settings->video_vp_custom.dims;
+      }
+   }
    /* The core's geometry covers the whole packed frame, so "core
     * provided" and square pixels mean each view's own aspect. */
-   if (     aspect_idx != ASPECT_RATIO_CUSTOM
-         && aspect_idx != ASPECT_RATIO_CORE
+   else if (aspect_idx != ASPECT_RATIO_CORE
          && aspect_idx != ASPECT_RATIO_SQUARE)
-      params->single_aspect = video_driver_get_aspect_ratio();
+      out->single_aspect = video_driver_get_aspect_ratio();
 }
 
 /* @custom_vp: the custom viewport, in the window's pixels, applies to
- * a one-screen map laid out in the window; @params->custom_vp then
- * points at @custom. */
-static void video_driver_views_layout_params(settings_t *settings,
+ * a one-screen map laid out in the window. */
+static void video_driver_views_layout_params(
+      const video_views_layout_settings_t *settings,
       const video_views_map_t *map, unsigned dims, unsigned stereo_mode,
-      bool custom_vp, unsigned exclude, video_views_rect_t *custom,
-      video_views_layout_params_t *params)
+      bool custom_vp, unsigned exclude, video_views_layout_params_t *params)
 {
-   video_driver_views_params(settings, params);
    params->map             = map;
+   params->custom_vp       = (custom_vp && settings->custom_vp.dims)
+      ? &settings->custom_vp : NULL;
+   params->single_aspect   = settings->single_aspect;
+   params->stretch         = settings->stretch;
    params->dims            = dims;
    params->stereo_mode     = stereo_mode;
+   params->screen_layout   = settings->screen_layout;
    params->exclude_screens = exclude;
-   if (settings->uints.video_aspect_ratio_idx == ASPECT_RATIO_CUSTOM)
-   {
-      custom->pos  = settings->video_vp_custom.pos;
-      custom->dims = settings->video_vp_custom.dims;
-      if (custom_vp && VIDEO_SCALE_W(custom->dims) && VIDEO_SCALE_H(custom->dims))
-         params->custom_vp = custom;
-   }
+   params->rotation        = settings->rotation;
+   params->core_rotation   = settings->core_rotation;
+   params->swap_eyes       = settings->swap_eyes;
+   params->scale_integer   = settings->scale_integer;
 }
 
-static void video_driver_views_layout(settings_t *settings,
+static void video_driver_views_layout(
+      const video_views_layout_settings_t *settings,
       const video_views_map_t *map, unsigned dims, unsigned stereo_mode,
       bool custom_vp, unsigned exclude, video_views_layout_t *out)
 {
    video_views_layout_params_t params;
-   video_views_rect_t custom;
    video_driver_views_layout_params(settings, map, dims, stereo_mode,
-         custom_vp, exclude, &custom, &params);
+         custom_vp, exclude, &params);
    video_views_layout(&params, out);
+}
+
+void video_driver_views_without_blends(video_frame_info_t *info, unsigned dims)
+{
+   unsigned exclude = 0;
+#ifdef HAVE_VIDEO_WINDOWS
+   if (info->windows)
+      exclude = (info->windows->plan.separate_mask
+               & ~info->windows->plan.main_mask)
+         | info->windows->plan.hidden_mask;
+#endif
+   video_views_stack_restrict(&info->views,
+         info->views.stack.caps & ~VIDEO_VIEWS_CAP_BLENDS,
+         info->views_settings.core_rotation != 0);
+   video_driver_views_layout(&info->views_settings, &info->views, dims,
+         info->views_layout.stereo_mode, true, exclude, &info->views_layout);
 }
 
 /* Whether @a and @b lay out the same: the custom viewport by value. */
@@ -5589,6 +6843,7 @@ static bool video_driver_views_params_same(
          || a->screen_layout   != b->screen_layout
          || a->exclude_screens != b->exclude_screens
          || a->rotation        != b->rotation
+         || a->core_rotation   != b->core_rotation
          || a->swap_eyes       != b->swap_eyes
          || a->scale_integer   != b->scale_integer)
       return false;
@@ -5602,14 +6857,14 @@ static bool video_driver_views_params_same(
  * again only when its parameters or views_core changed since
  * views_layout was, which then takes the new one. */
 static VIDEO_NOINLINE void video_driver_views_layout_frame(
-      video_driver_state_t *video_st, settings_t *settings,
+      video_driver_state_t *video_st,
+      const video_views_layout_settings_t *settings,
       unsigned dims, unsigned stereo_mode, unsigned exclude,
       video_views_layout_t *out)
 {
    video_views_layout_params_t params;
-   video_views_rect_t custom;
    video_driver_views_layout_params(settings, &video_st->views_core, dims,
-         stereo_mode, true, exclude, &custom, &params);
+         stereo_mode, true, exclude, &params);
    if (     video_st->views_layout_valid
          && video_st->views_layout_gen == video_st->views_core_gen
          && video_driver_views_params_same(&params,
@@ -5623,7 +6878,7 @@ static VIDEO_NOINLINE void video_driver_views_layout_frame(
    video_st->views_layout_key = params;
    if (params.custom_vp)
    {
-      video_st->views_layout_custom        = custom;
+      video_st->views_layout_custom        = *params.custom_vp;
       video_st->views_layout_key.custom_vp = &video_st->views_layout_custom;
    }
    video_st->views_layout_gen   = video_st->views_core_gen;
@@ -5631,36 +6886,20 @@ static VIDEO_NOINLINE void video_driver_views_layout_frame(
 }
 
 void video_driver_views_layout_flat(const video_views_map_t *map,
-      unsigned dims, bool window, video_views_layout_t *out)
+      const video_views_layout_settings_t *settings, unsigned dims,
+      bool window, video_views_layout_t *out)
 {
-   video_driver_views_layout(config_get_ptr(), map, dims,
-         VIDEO_STEREO_MODE_2D, window, 0, out);
+   video_driver_views_layout(settings, map, dims, VIDEO_STEREO_MODE_2D,
+         window, 0, out);
 }
 
 #ifdef HAVE_VIDEO_WINDOWS
-void video_driver_window_layout(const video_windows_frame_t *frame,
-      unsigned screen, unsigned dims, video_views_layout_t *out)
-{
-   video_driver_window_layout_screens(frame,
-         (screen < RETRO_VIDEO_VIEWS_MAX) ? 1u << screen : 0, dims, out);
-}
-
 void video_driver_window_layout_screens(const video_windows_frame_t *frame,
-      unsigned screens, unsigned dims, video_views_layout_t *out)
+      const video_views_layout_settings_t *settings, unsigned screens,
+      unsigned dims, video_views_layout_t *out)
 {
-   video_views_layout_params_t params;
-   params.map             = &frame->core;
-   params.custom_vp       = NULL;
-   params.single_aspect   = frame->single_aspect;
-   params.stretch         = frame->stretch;
-   params.dims            = dims;
-   params.stereo_mode     = frame->stereo_mode;
-   params.screen_layout   = frame->screen_layout;
-   params.exclude_screens = ~screens;
-   params.rotation        = frame->rotation;
-   params.swap_eyes       = frame->swap_eyes;
-   params.scale_integer   = frame->scale_integer;
-   video_views_layout(&params, out);
+   video_driver_views_layout(settings, &frame->core, dims,
+         settings->stereo_mode, false, ~screens, out);
 }
 
 #ifdef ANDROID
@@ -5799,6 +7038,27 @@ static VIDEO_NOINLINE void video_driver_windows_log_route(
 /* App thread: placement's inputs from the settings, the content and the
  * menu, and RetroArch's move asked for. @in has the frame's shown, now
  * and menu_open. */
+/* Follow over and layer links to the screen whose window hosts @s. */
+static unsigned video_driver_screen_host(const video_views_map_t *core,
+      unsigned s)
+{
+   unsigned seen = 0;
+   while (s < RETRO_VIDEO_VIEWS_MAX)
+   {
+      unsigned bit = 1u << s;
+      if (seen & bit)
+         break;
+      seen |= bit;
+      if (core->layer & bit)
+         s = core->stack.layers[s].root;
+      else if (core->over & bit)
+         s = VIDEO_VIEWS_NIBBLE(core->base, s);
+      else
+         break;
+   }
+   return s < RETRO_VIDEO_VIEWS_MAX ? s : 0;
+}
+
 static bool video_driver_windows_place(video_driver_state_t *video_st,
       settings_t *settings, const video_window_display_t *list,
       unsigned count, video_windows_place_in_t *in,
@@ -5816,7 +7076,7 @@ static bool video_driver_windows_place(video_driver_state_t *video_st,
    in->displays       = list;
    in->count          = count;
    in->screen_display = (const char (*)[VIDEO_WINDOW_DISPLAY_NAME_SIZE])
-      settings->arrays.video_screen_display;
+      video_st->screens_routed;
    in->menu_display   = settings->arrays.video_menu_display;
    in->menu_follows   = settings->uints.video_menu_follows;
    in->notifications  = settings->uints.video_notifications_window;
@@ -5838,6 +7098,24 @@ static bool video_driver_windows_place(video_driver_state_t *video_st,
 #else
    in->fixed          = false;
 #endif
+   in->over           = video_st->screens_routed_over;
+   in->base           = video_st->views_core.base;
+   if (in->over && video_st->views_core.layer)
+   {
+      unsigned s;
+      for (s = 0; s < RETRO_VIDEO_VIEWS_MAX; s++)
+         if (in->over & (1u << s))
+         {
+            unsigned b = VIDEO_VIEWS_NIBBLE(in->base, s);
+            if (b < RETRO_VIDEO_VIEWS_MAX
+                  && (video_st->views_core.layer & (1u << b)))
+            {
+               unsigned root = video_driver_screen_host(&video_st->views_core, b);
+               in->base = (in->base & ~(0xfu << (s * 4)))
+                  | ((uint32_t)(root & 0xfu) << (s * 4));
+            }
+         }
+   }
    in->switching      = runloop_st->content_switching;
    in->failed_move    = 0;
 #ifdef ANDROID
@@ -6012,7 +7290,11 @@ static void video_driver_windows_bounds_take(video_driver_state_t *video_st,
    {
       video_window_layouts_t *box = &video_st->window_layouts[w - 1];
       const video_window_bounds_t *b;
-      unsigned s = 0;
+      video_screen_values_t now;
+      unsigned s    = 0;
+      unsigned bits =
+           VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_WINDOW_WIDTH)
+         | VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_WINDOW_HEIGHT);
       bool changed;
       video_window_slot_take(&box->published, &box->held);
       if (!box->held)
@@ -6030,25 +7312,31 @@ static void video_driver_windows_bounds_take(video_driver_state_t *video_st,
          box->bounds_sizes = b->sizes;
          continue;
       }
-      changed = settings->uints.video_screen_window_dims[s] != b->dims;
+      video_driver_screen_resolve(video_st, settings, &video_st->views_screens,
+            s, &now);
+      changed = now.window_dims != b->dims;
 #ifdef HAVE_MENU
-      if (!settings->uints.video_screen_window_dims[s])
+      if (!now.window_dims)
          video_st->windows_rows_sized |= 1u << s;
 #endif
-      settings->uints.video_screen_window_dims[s] = b->dims;
+      now.window_dims = b->dims;
       if (b->moves != box->bounds_moves && b->pos_edit == b->edit)
       {
          changed = changed
-            || settings->uints.video_screen_window_pos[s] != b->pos
-            || !settings->bools.video_screen_window_pos_set[s];
-         settings->uints.video_screen_window_pos[s]     = b->pos;
-         settings->bools.video_screen_window_pos_set[s] = true;
+            || now.window_pos != b->pos
+            || !now.window_pos_set;
+         now.window_pos     = b->pos;
+         now.window_pos_set = true;
+         bits              |=
+              VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_WINDOW_X)
+            | VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_WINDOW_Y)
+            | VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_WINDOW_POS_SET);
       }
       box->bounds_moves = b->moves;
       box->bounds_sizes = b->sizes;
       if (changed)
       {
-         settings->flags |= SETTINGS_FLG_MODIFIED;
+         video_driver_screen_set(s, bits, &now);
 #ifdef HAVE_MENU
          video_st->windows_rows_moved |= 1u << s;
 #endif
@@ -6116,14 +7404,28 @@ static void video_driver_windows_hdr(const settings_t *settings,
    }
 }
 
+/* Borrow the display from the same snapshot as the inset's base. */
+static const char *video_driver_screen_route(const video_views_map_t *core,
+      const video_screen_values_t *resolved, bool presented, unsigned s)
+{
+   if (presented)
+   {
+      if ((core->left_out | core->layer) & (1u << s))
+         return VIDEO_WINDOW_DISPLAY_OFF;
+      if (core->over & (1u << s))
+         s = video_driver_screen_host(core, s);
+   }
+   return resolved[s].display;
+}
+
 /* This frame's windows, with or without content views, or NULL while
  * they are off or the driver has none; @now is the frame's clock
  * sample. Not inlined: the frame's stack has no room to spare. */
 static VIDEO_NOINLINE const video_windows_frame_t *video_driver_windows_frame(
       video_driver_state_t *video_st, settings_t *settings,
-      uint32_t flags, bool redraw, retro_time_t now)
+      uint32_t flags, bool redraw, const video_views_map_t *core,
+      retro_time_t now, const video_views_redraw_t *rd)
 {
-   video_views_layout_params_t params;
    static const video_windows_route_t route_none;
    const video_windows_route_t *route;
    unsigned i;
@@ -6181,38 +7483,33 @@ static VIDEO_NOINLINE const video_windows_frame_t *video_driver_windows_frame(
 #endif
    for (i = 0; i < RETRO_VIDEO_VIEWS_MAX; i++)
    {
-      const char *display        = settings->arrays.video_screen_display[i];
-      video_window_settings_t *w = &out->settings[i];
-      w->pos        = settings->uints.video_screen_window_pos[i];
-      w->dims       = settings->uints.video_screen_window_dims[i];
+      const char *display            = rd
+         ? video_driver_screen_route(core, rd->resolved, rd->presented, i)
+         : video_st->screens_routed[i];
+      const video_screen_values_t *v = rd ? &rd->resolved[i]
+         : &video_st->screens_resolved[i];
+      video_window_settings_t *w     = &out->settings[i];
+      w->pos        = v->window_pos;
+      w->dims       = v->window_dims;
       w->monitor    = 0;
       w->mode       = string_is_equal(display, VIDEO_WINDOW_DISPLAY_OFF)
          ? VIDEO_WINDOW_HIDDEN
          : (!i || string_is_equal(display, VIDEO_WINDOW_DISPLAY_MAIN))
          ? VIDEO_WINDOW_ATTACHED : VIDEO_WINDOW_SEPARATE;
-      w->fullscreen = settings->bools.video_screen_window_fullscreen[i];
-      w->pos_set    = settings->bools.video_screen_window_pos_set[i];
+      w->fullscreen = v->window_fullscreen;
+      w->pos_set    = v->window_pos_set;
       w->both       = string_is_equal(display, VIDEO_WINDOW_DISPLAY_BOTH);
       w->edit       = redraw ? 0 : video_st->windows_edit[i];
    }
-   /* Taken again only when it changed */
-   if (out->core_gen != video_st->views_core_gen)
+   /* Taken again only when it changed; a redraw's from the copy its
+    * views came from */
+   if (     out->core_gen != (rd ? rd->core_gen : video_st->views_core_gen)
+         || !video_window_core_restriction_same(&out->core, core))
    {
-      out->core       = video_st->views_core;
-      out->core_gen   = video_st->views_core_gen;
+      out->core       = *core;
+      out->core_gen   = rd ? rd->core_gen : video_st->views_core_gen;
    }
-   out->core_dims     = video_st->views_frame_dims;
-   video_driver_views_params(settings, &params);
-   out->single_aspect = params.single_aspect;
-   /* A driver with its own eyes lays its windows out flat, as its main
-    * one (the 3DS's bottom screen) */
-   out->stereo_mode   = BIT32_GET(flags, GFX_CTX_FLAGS_VIDEO_VIEWS_OWN_EYES)
-      ? VIDEO_STEREO_MODE_2D : params.stereo_mode;
-   out->screen_layout = params.screen_layout;
-   out->rotation      = params.rotation;
-   out->stretch       = params.stretch;
-   out->scale_integer = params.scale_integer;
-   out->swap_eyes     = params.swap_eyes;
+   out->core_dims     = rd ? rd->core_dims : video_st->views_frame_dims;
    /* Only the app thread takes display lists and lays out the UI; a
     * redraw keeps the last route */
    memset(out->window_ui, 0, sizeof(out->window_ui));
@@ -6287,8 +7584,7 @@ static VIDEO_NOINLINE const video_windows_frame_t *video_driver_windows_frame(
 #ifndef VIDEO_WINDOWS_PLACED
          video_windows_resolve(list, count,
                (const char (*)[VIDEO_WINDOW_DISPLAY_NAME_SIZE])
-               settings->arrays.video_screen_display, out->settings,
-               placed);
+               video_st->screens_routed, out->settings, placed);
 #ifdef HAVE_OVERLAY
          /* The overlay across a screen's own window on another touch
           * monitor, whose touches are then the overlay's */
@@ -6381,14 +7677,16 @@ static VIDEO_NOINLINE const video_windows_frame_t *video_driver_windows_frame(
       : video_driver_windows_logo_texture(out->logo);
 #endif
    memset(out->window_screens, 0, sizeof(out->window_screens));
-   /* With a display, its one window, whatever it shows */
+   /* With a display, its one window, whatever it shows; each window
+    * with its screens' insets */
    if (out->display)
       out->window_screens[VIDEO_WINDOWS_PRESENTATION] =
-         out->plan.separate_mask;
+         video_views_with_insets(&out->core, out->plan.separate_mask);
    else
       for (i = 1; i < RETRO_VIDEO_VIEWS_MAX; i++)
          if (out->plan.separate_mask & (1u << i))
-            out->window_screens[i] = 1u << i;
+            out->window_screens[i] =
+               video_views_with_insets(&out->core, 1u << i);
    /* Game Screen 1's own window takes an id no screen's window has */
    if (route->monitors && (out->plan.separate_mask & 1u))
    {
@@ -6396,7 +7694,7 @@ static VIDEO_NOINLINE const video_windows_frame_t *video_driver_windows_frame(
             out->core.num_screens);
       if (w)
       {
-         out->window_screens[w] = 1u;
+         out->window_screens[w] = video_views_with_insets(&out->core, 1u);
          out->settings[w]       = out->settings[0];
       }
       else
@@ -6412,6 +7710,21 @@ static VIDEO_NOINLINE const video_windows_frame_t *video_driver_windows_frame(
    if (!redraw)
       video_driver_windows_asked(video_st, out, display_was);
    return out;
+}
+
+/* Main thread: what routing reads, an inset taking its base's. Left out
+ * or an inset only by a map presented: a cleared one hides nothing. Not
+ * inlined: the frame's stack has no room to spare. */
+static VIDEO_NOINLINE void video_driver_screens_route(
+      video_driver_state_t *video_st, bool presented)
+{
+   unsigned s;
+   const video_views_map_t *core = &video_st->views_core;
+   video_st->screens_routed_over = presented ? core->over : 0;
+   for (s = 0; s < RETRO_VIDEO_VIEWS_MAX; s++)
+      strlcpy(video_st->screens_routed[s], video_driver_screen_route(core,
+               video_st->screens_resolved, presented, s),
+            sizeof(video_st->screens_routed[s]));
 }
 #endif
 
@@ -6449,48 +7762,308 @@ static VIDEO_NOINLINE const video_views_map_t *video_driver_views_split(
    return &video_st->views_split;
 }
 
-/* Fills the frame's views and layout. A repeated frame (no data), or one
- * that will not be presented (frameskip), reuses the last map, since the
- * driver's last presented (or repeated) textures still match it. @now
- * is the frame's clock sample. */
-static void video_driver_views_frame(video_driver_state_t *video_st,
+#ifdef HAVE_THREADS
+/* Main thread: what the redraw reads, when it changes */
+static VIDEO_NOINLINE void video_driver_views_core_publish(
+      video_driver_state_t *video_st,
+      const video_views_layout_settings_t *settings)
+{
+   video_views_redraw_t *pub = &video_st->views_published;
+   bool changed = false;
+   /* Snapshots, arrangement changes and driver teardown all advance
+    * core_gen for both maps. Screen settings can change independently. */
+   if (pub->core_gen != video_st->views_core_gen)
+   {
+      pub->core     = video_st->views_core;
+      memcpy(pub->scaled, video_st->views_frame.views, sizeof(pub->scaled));
+      pub->core_dims = video_st->views_frame_dims;
+      pub->core_gen = video_st->views_core_gen;
+      changed       = true;
+   }
+   if (settings && memcmp(&pub->settings, settings, sizeof(*settings)))
+   {
+      memcpy(&pub->settings, settings, sizeof(*settings));
+      changed = true;
+   }
+#ifdef HAVE_VIDEO_WINDOWS
+   if (memcmp(pub->resolved, video_st->screens_resolved, sizeof(pub->resolved)))
+   {
+      memcpy(pub->resolved, video_st->screens_resolved, sizeof(pub->resolved));
+      changed = true;
+   }
+#else
+   /* Without window routing only headset placement survives layout. */
+   {
+      unsigned s;
+      for (s = 0; s < RETRO_VIDEO_VIEWS_MAX; s++)
+      {
+         const video_screen_xr_t *xr = &video_st->screens_resolved[s].xr;
+         if (memcmp(&pub->xr[s], xr, sizeof(*xr)))
+         {
+            memcpy(&pub->xr[s], xr, sizeof(*xr));
+            changed = true;
+         }
+      }
+   }
+#endif
+   if (pub->presented != video_st->views_presented)
+   {
+      pub->presented = video_st->views_presented;
+      changed = true;
+   }
+   if (pub->fallback != video_st->views_fallback)
+   {
+      pub->fallback = video_st->views_fallback;
+      changed = true;
+   }
+   if (pub->threaded != video_st->thread_wrapper_active)
+   {
+      pub->threaded = video_st->thread_wrapper_active;
+      changed = true;
+   }
+   if (!changed)
+      return;
+   pub->serial++;
+   retro_seqlatch_publish(&video_st->views_redraw_box.seq,
+         video_st->views_redraw_box.words, pub, sizeof(*pub));
+   retro_atomic_store_release_int(&video_st->views_redraw_pending, 1);
+}
+
+/* Video thread: the redraw's copy, which the main thread may be
+ * arranging */
+static VIDEO_NOINLINE const video_views_redraw_t *video_driver_views_redraw(
+      video_driver_state_t *video_st)
+{
+   /* Clear before reading so a concurrent publication stays pending.
+    * Only the video thread consumes this snapshot. */
+   if (!retro_atomic_load_acquire_int(&video_st->views_redraw_pending))
+      return &video_st->views_redraw;
+   retro_atomic_exchange_int(&video_st->views_redraw_pending, 0);
+   retro_seqlatch_read(&video_st->views_redraw_box.seq,
+         video_st->views_redraw_box.words, &video_st->views_redraw,
+         sizeof(video_st->views_redraw));
+   return &video_st->views_redraw;
+}
+
+static const video_views_redraw_t *video_driver_worker_views(
+      video_driver_state_t *video_st, unsigned *dims)
+{
+   static const video_views_redraw_t empty;
+   const video_views_redraw_t *rd = video_thread_retained_views(dims);
+   if (rd)
+      return rd;
+   /* A serial driver can hand its retained frame over to a redraw.
+    * A publication headed to the ring still needs a worker receipt. */
+   rd = video_driver_views_redraw(video_st);
+   return rd->threaded ? &empty : rd;
+}
+#endif
+
+/* One notification a screen whose own preset cannot run */
+static VIDEO_NOINLINE void video_driver_screen_shaders_failed(
+      unsigned screens)
+{
+   char msg[NAME_MAX_LENGTH];
+   unsigned s;
+   for (s = 0; s < RETRO_VIDEO_SCREENS_MAX; s++)
+   {
+      if (!(screens & (1u << s)))
+         continue;
+      snprintf(msg, sizeof(msg),
+            msg_hash_to_str(MSG_VIDEO_SCREEN_SHADER_FAILED), s + 1);
+      runloop_msg_queue_push(msg, strlen(msg), 1, 180, false, NULL,
+            MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_WARNING);
+   }
+}
+
+/* Main thread: views_core's masks and arrangement for a frame that
+ * @arranged, which the screens' settings can move on any frame, its
+ * images on a frame drawn (@upload), and views_frame's copy;
+ * views_core_gen moves when they do. On a @repeat of the last frame,
+ * @map's NO_INPUT, viewless and image masks are taken, and a screen
+ * with views that frame did not draw is drawn black. Not in views,
+ * which set_views compares each map with. Not inlined: the frame's
+ * stack has no room to spare. */
+static VIDEO_NOINLINE void video_driver_views_arrange(
+      video_driver_state_t *video_st, const settings_t *settings,
+      const video_views_map_t *map, const video_views_screens_t *screens,
+      unsigned screen_status, bool arranged, bool repeat,
+      bool upload, bool presented, bool shader_active, bool turned)
+{
+   unsigned drawn;
+   /* Scaling changes only the views. The frame still holds the previous
+    * arrangement until the new one is published below. */
+   const size_t offset = offsetof(video_views_map_t, no_input);
+   const size_t bytes  = sizeof(video_views_map_t) - offset;
+   unsigned char *frame = (unsigned char*)&video_st->views_frame + offset;
+   video_views_map_t *core = &video_st->views_core;
+   if (!arranged && !upload)
+      return;
+   if (arranged)
+   {
+      if (repeat && map != core)
+      {
+         core->no_input = map->no_input;
+         core->viewless = map->viewless;
+         core->image    = map->image;
+         core->rules_out = map->rules_out;
+         core->layer    = map->layer;
+         core->upright  = map->upright;
+         core->stack.argb = map->stack.argb;
+         memcpy(core->image_dims, map->image_dims,
+               sizeof(core->image_dims));
+         memcpy(core->image_aspect, map->image_aspect,
+               sizeof(core->image_aspect));
+      }
+      core->stack.caps = screen_status
+         & (VIDEO_VIEWS_CAP_BLENDS | VIDEO_VIEWS_CAP_UPRIGHT);
+      video_st->views_images_arranged =
+         (screen_status & RETRO_VIDEO_VIEWS_STATUS_IMAGES) != 0;
+      video_screen_prefs_arrange(video_st->screens_resolved,
+            video_st->screens_defaults, screens,
+            video_st->views_images_arranged, turned, core);
+      drawn = ((1u << core->num_screens) - 1u)
+            & ~(core->viewless | core->left_out | core->blank | core->image);
+      /* The frame repeated has no pixels for a screen it did not draw */
+      if (repeat)
+         core->blank          |= drawn & ~video_st->views_drawn;
+      else
+         video_st->views_drawn = drawn;
+   }
+   /* Arranged or not: a texture the store let go is named by no frame
+    * drawn after it, nor by the redraw's box */
+   if (upload)
+   {
+      unsigned images   = presented
+         ? core->image & ~(core->left_out | core->blank) : 0;
+      unsigned nearest  = 0;
+      unsigned failed;
+      unsigned s;
+      /* Without screen information every screen takes Bilinear
+       * Filtering */
+      if (!screens->count && !settings->bools.video_smooth)
+         nearest = (1u << core->num_screens) - 1u;
+      for (s = 0; s < screens->count; s++)
+         if (video_st->screens_resolved[s].filter == VIDEO_SCREEN_FILTER_SHARP)
+            nearest |= 1u << s;
+      failed = video_screen_shaders_frame(&video_st->screen_shaders,
+            video_st->screens_resolved, screens->count,
+            video_st->screen_presets,
+            settings->bools.video_shader_enable && shader_active,
+            core);
+      if (failed)
+         video_driver_screen_shaders_failed(failed);
+      if (repeat && map == core)
+         video_screen_images_repeat(core, images, nearest);
+      else
+         video_screen_images_frame(core, images, nearest);
+   }
+   if (memcmp(frame, (const unsigned char*)core + offset, bytes))
+   {
+      memcpy(frame, (const unsigned char*)core + offset, bytes);
+      video_st->views_core_gen++;
+   }
+}
+
+/* Fills the frame's views and layout. While the driver's pixels are
+ * retained, only a map with matching packed views can rearrange them.
+ * @now is the frame's clock sample. Not inlined: the caller's stack
+ * is budgeted. */
+static VIDEO_NOINLINE void video_driver_views_frame(
+      video_driver_state_t *video_st,
       settings_t *settings, const void *data, bool render_frame,
       unsigned core_dims, unsigned dims, retro_time_t now,
-      video_frame_info_t *video_info)
+      video_frame_info_t *video_info, const video_views_redraw_t *rd)
 {
    gfx_ctx_flags_t flags;
    const video_views_map_t *map;
+   const video_views_screens_t *screens = &video_st->views_screens;
    bool allowed;
+   bool new_pixels;
    bool presented;
+   bool arranged = false;
+   bool repeat = false;
    bool redraw = false;
    bool windows = false;
+   video_views_map_t *core = &video_st->views_core;
+   const video_views_map_t *laid = core;
+   bool was_presented;
+   unsigned screen, map_gen, screen_status;
 #ifdef HAVE_THREADS
    /* A Win32 window drag has the video thread redraw the cached frame
     * beside the main thread, whose state this is: it lays out what was
-    * last presented and writes nothing. */
-   redraw      = video_thread_is_video_thread();
+    * last presented and writes none of it. */
+   if (!rd && video_thread_is_video_thread())
+      rd = video_driver_worker_views(video_st, NULL);
+   redraw = rd != NULL;
+   if (redraw)
+   {
+      laid     = &rd->core;
+      was_presented = rd->presented;
+      video_info->views_settings = rd->settings;
+   }
 #endif
 #ifdef HAVE_VIDEO_WINDOWS
    windows     = settings->bools.video_windows_enable;
 #endif
-   /* The core's map, or one its frames are cut into */
-   map         = &video_st->views;
-   if (!map->num_views)
-      map      = video_driver_views_split(video_st, settings, core_dims,
-            data && render_frame && !redraw);
+   /* A skipped refresh can replace the software cache without
+    * advancing the driver's texture or its accepted map. */
+   map = laid;
+   map_gen = 0;
+   if (!redraw)
+   {
+      bool software = data && data != RETRO_HW_FRAME_BUFFER_VALID;
+      unsigned replay = frame_cache_state() & FRAME_CACHE_REPLAY_MASK;
+      was_presented = video_st->views_presented;
+      video_driver_views_params(settings, &video_info->views_settings);
+      if (software && video_info->frame_repeat && render_frame && replay
+#ifdef HAVE_THREADS
+            && !video_thread_cached_replay_consumed(replay)
+#endif
+            )
+      {
+         map     = &video_st->views_skipped;
+         map_gen = video_st->views_skipped_gen;
+         screens = &video_st->views_skipped_screens;
+         /* Upload even if the core wrote into the same buffer. */
+         video_info->frame_repeat = false;
+#ifdef HAVE_THREADS
+         video_info->cached_replay = replay;
+#endif
+      }
+      else
+      {
+         map = &video_st->views;
+         if (!map->num_views)
+            map = video_driver_views_split(video_st, settings, core_dims,
+                  data && (render_frame || software) && !video_info->frame_repeat);
+         map_gen = video_st->views_gen;
+         if (software && !render_frame && !video_info->frame_repeat)
+         {
+            if (memcmp(&video_st->views_skipped, map, sizeof(*map)))
+            {
+               video_st->views_skipped = *map;
+               video_st->views_skipped_gen++;
+            }
+            if (memcmp(&video_st->views_skipped_screens, screens, sizeof(*screens)))
+               video_st->views_skipped_screens = *screens;
+         }
+      }
+   }
    flags.flags = 0;
-   if (map->num_views || windows)
+   if (map->num_views || was_presented || windows)
       video_context_driver_get_flags(&flags);
-   allowed     = map->num_views
-      && BIT32_GET(flags.flags, GFX_CTX_FLAGS_VIDEO_VIEWS);
+   allowed     = BIT32_GET(flags.flags, GFX_CTX_FLAGS_VIDEO_VIEWS);
+   screen_status = video_driver_views_screens_status(video_st, flags.flags);
+   new_pixels  = data && render_frame && !redraw && !video_info->frame_repeat;
    video_info->windows = NULL;
-   presented   = allowed && video_st->views_presented;
+   presented   = allowed && was_presented && !new_pixels;
    /* Snapshotted again only when the map or a size changed */
-   if (allowed && data && render_frame && !redraw)
+   if (allowed && new_pixels && map->num_views)
    {
       if (     !video_st->views_snap_valid
             || video_st->views_snap_map  != map
-            || video_st->views_snap_gen  != video_st->views_gen
+            || video_st->views_snap_gen  != map_gen
             || video_st->views_snap_core != core_dims
             || video_st->views_snap_dims != dims)
       {
@@ -6500,21 +8073,77 @@ static void video_driver_views_frame(video_driver_state_t *video_st,
          {
             video_st->views_core       = *map;
             video_st->views_frame_dims = core_dims;
-            video_st->views_core_gen++;
          }
+         /* A failed snapshot clears the frame's arrangement too. */
+         video_st->views_core_gen++;
          video_st->views_snap_map   = map;
-         video_st->views_snap_gen   = video_st->views_gen;
+         video_st->views_snap_gen   = map_gen;
          video_st->views_snap_core  = core_dims;
          video_st->views_snap_dims  = dims;
          video_st->views_snap_valid = true;
       }
       presented = video_st->views_snap_ok;
+      arranged  = presented;
    }
+   else if (presented && !redraw
+         && core->num_views   == map->num_views
+         && core->num_screens == map->num_screens
+         && !memcmp(core->views, map->views,
+               core->num_views * sizeof(core->views[0])))
+   {
+      repeat   = true;
+      arranged = true;
+   }
+   if (presented && !redraw && !arranged)
+   {
+      /* The accepted map describes different pixels. Keep the retained
+       * frame's screens while applying current output support and prefs. */
+      map = core;
+      screens = &video_st->views_core_screens;
+      repeat   = true;
+      arranged = true;
+   }
+   else if (arranged
+         && memcmp(&video_st->views_core_screens, screens, sizeof(*screens)))
+      video_st->views_core_screens = *screens;
+   if (!redraw)
+      video_driver_screens_resolve(video_st, settings, screens);
+   for (screen = 0; screen < RETRO_VIDEO_VIEWS_MAX; screen++)
+   {
+      video_info->headset_screens[screen] =
+#ifdef HAVE_THREADS
 #ifdef HAVE_VIDEO_WINDOWS
+         rd ? rd->resolved[screen].xr :
+#else
+         rd ? rd->xr[screen] :
+#endif
+#endif
+         video_st->screens_resolved[screen].xr;
+      video_views_xr_normalize(&video_info->headset_screens[screen]);
+   }
+   video_driver_views_arrange(video_st, settings, map, screens, screen_status,
+         arranged, repeat,
+         render_frame && !redraw, presented, video_info->shader_active,
+         video_info->views_settings.core_rotation != 0);
+#ifdef HAVE_THREADS
+   if (redraw && was_presented && (laid->stack.caps & ~screen_status))
+   {
+      /* A preset change can withdraw support before the next publication.
+       * Refit from the retained packing, using only still-supported members. */
+      video_info->views = *laid;
+      video_views_stack_restrict(&video_info->views,
+            laid->stack.caps & screen_status,
+            video_info->views_settings.core_rotation != 0);
+      laid = &video_info->views;
+   }
+#endif
+#ifdef HAVE_VIDEO_WINDOWS
+   if (!redraw)
+      video_driver_screens_route(video_st, presented);
    /* With or without views: it also places the menu and decides the
     * idle logo */
    video_info->windows = video_driver_windows_frame(video_st, settings,
-         flags.flags, redraw, now);
+         flags.flags, redraw, laid, now, rd);
    /* With no screen windows the overlay is in the main window */
    if (!video_info->windows && !redraw)
       video_driver_set_overlay_on_touch_screen(false);
@@ -6527,14 +8156,44 @@ static void video_driver_views_frame(video_driver_state_t *video_st,
        * those shown in both (Both) */
       unsigned stereo  = BIT32_GET(flags.flags,
             GFX_CTX_FLAGS_VIDEO_VIEWS_OWN_EYES)
-         ? VIDEO_STEREO_MODE_2D : settings->uints.video_stereo_mode;
+         ? VIDEO_STEREO_MODE_2D : video_info->views_settings.stereo_mode;
       unsigned exclude = video_info->windows
          ? ((video_info->windows->plan.separate_mask
                & ~video_info->windows->plan.main_mask)
             | video_info->windows->plan.hidden_mask) : 0;
       /* Laid out from the core's own map: a CPU filter's scaling must
        * not change a view's shape. The indices match the scaled map. */
-      video_info->views = video_st->views_frame;
+#ifdef HAVE_THREADS
+      if (redraw)
+      {
+         unsigned slot;
+         if (laid != &video_info->views)
+         {
+            const size_t offset = offsetof(video_views_map_t, num_views);
+            memcpy((unsigned char*)&video_info->views + offset,
+                  (const unsigned char*)laid + offset, sizeof(*laid) - offset);
+         }
+         /* A chain may have released its preset even while its pixels
+          * were retained (for example after a shader switch). */
+         for (slot = 0; laid->own_report && slot < VIDEO_SCREEN_SHADERS_SLOTS; slot++)
+            if (laid->own_preset[slot] && retro_atomic_load_acquire_int(
+                     &laid->own_report->released[slot]) >= laid->own_gen[slot])
+            {
+               unsigned s;
+               video_info->views.own_preset[slot] = NULL;
+               video_info->views.own_gen[slot] = 0;
+               for (s = 0; s < laid->num_screens; s++)
+                  if (VIDEO_VIEWS_NIBBLE(laid->own_slot, s) == slot
+                        && (laid->own & (1u << s)))
+                  {
+                     video_info->views.own &= ~(1u << s);
+                     video_info->views.unshaded |= 1u << s;
+                  }
+            }
+      }
+      else
+#endif
+         video_info->views = video_st->views_frame;
 #ifdef HAVE_OPENXR
       /* An accepted tracked map's eyes, while the headset tracks. */
       if (     !redraw && vr_saved_valid
@@ -6543,15 +8202,25 @@ static void video_driver_views_frame(video_driver_state_t *video_st,
 #endif
       /* A redraw leaves views_layout as the app thread last wrote it */
       if (redraw)
-         video_driver_views_layout(settings, &video_st->views_core,
-               video_info->dims, stereo, true, exclude,
+      {
+         video_driver_views_layout(&video_info->views_settings,
+               laid, video_info->dims, stereo, true, exclude,
                &video_info->views_layout);
+#ifdef HAVE_THREADS
+         memcpy(video_info->views.views, rd->scaled,
+               sizeof(video_info->views.views));
+#endif
+      }
       else
-         video_driver_views_layout_frame(video_st, settings,
-               video_info->dims, stereo, exclude,
-               &video_info->views_layout);
+         video_driver_views_layout_frame(video_st,
+               &video_info->views_settings, video_info->dims, stereo,
+               exclude, &video_info->views_layout);
       /* The menu was laid out whole for this frame. */
-      if (video_st->views_fallback)
+      if (
+#ifdef HAVE_THREADS
+            rd ? rd->fallback :
+#endif
+            video_st->views_fallback)
          video_info->views_layout.ui_per_eye = false;
    }
    else
@@ -6566,14 +8235,32 @@ static void video_driver_views_frame(video_driver_state_t *video_st,
     * clears the flag once it draws views again. */
    video_st->views_fallback = presented
       && BIT32_GET(flags.flags, GFX_CTX_FLAGS_VIDEO_VIEWS_FALLBACK);
+#ifdef HAVE_THREADS
+   video_driver_views_core_publish(video_st, &video_info->views_settings);
+#endif
+   /* The menu's rows: this frame's arrangement; a kept map's as last
+    * published, until a frame arranges again; with no map, the values'
+    * own */
+   video_driver_screens_publish(video_st, arranged
+         ? video_st->views_core.over : presented
+         ? video_st->screens_insets : video_driver_screens_insets(video_st));
    /* From the accepted map, not this frame: a frame that doesn't fit
     * it would otherwise free every chain, and the next rebuild them.
     * A map set during a staged content load is for the driver the load
     * is about to build, not the one presenting until then. */
-   if (!runloop_is_content_switching())
+   if (render_frame && !runloop_is_content_switching())
       video_driver_views_set_count(video_st,
-            allowed ? map->num_views : 0);
+            presented ? core->num_views : allowed ? map->num_views : 0);
 }
+
+#ifdef HAVE_THREADS
+void video_driver_redraw_views(video_frame_info_t *info, unsigned dims,
+      const video_views_redraw_t *retained)
+{
+   video_driver_views_frame(&video_driver_st, config_get_ptr(), NULL, true,
+         dims, dims, info->frame_time, info, retained);
+}
+#endif
 
 #ifdef HAVE_OVERLAY
 void video_driver_set_overlay_viewport(const struct overlay *active)
@@ -7529,6 +9216,7 @@ void video_driver_publish_vp_params(void)
          video_float_bits(settings->floats.video_vp_bias_portrait_x);
    v[VIDEO_VP_SLOT_BIAS_PORTRAIT_Y] =
          video_float_bits(settings->floats.video_vp_bias_portrait_y);
+   v[VIDEO_VP_SLOT_FOLD]            = (int)video_st->display_fold;
 #endif
 
    /* Compare before writing. This runs once per frame as the catch-all,
@@ -7612,6 +9300,7 @@ static void video_driver_read_vp_params(struct video_vp_param_snap *ps)
                video_bits_float(v[VIDEO_VP_SLOT_BIAS_PORTRAIT_X]);
          ps->bias_portrait_y   =
                video_bits_float(v[VIDEO_VP_SLOT_BIAS_PORTRAIT_Y]);
+         ps->fold              = (unsigned)v[VIDEO_VP_SLOT_FOLD];
 #endif
          return;
       }
@@ -7629,6 +9318,22 @@ unsigned video_driver_get_rotation_snapshot(void)
    return video_driver_read_vp_rotation(false);
 }
 
+#if defined(RARCH_MOBILE)
+/* The area a picture keeps to: above the fold while the display is half
+ * folded, unless it is taller than wide (screens stacked), which stays
+ * whole and centred, its seam on the fold. */
+static unsigned video_viewport_fold_area(unsigned full_dims, unsigned fold,
+      unsigned aspect_ratio_idx, float aspect)
+{
+   if (     fold
+         && VIDEO_SCALE_W(fold) < VIDEO_SCALE_H(full_dims)
+         && aspect_ratio_idx != ASPECT_RATIO_CUSTOM
+         && aspect >= 1.0f)
+      return VIDEO_SCALE_PACK(VIDEO_SCALE_W(full_dims), VIDEO_SCALE_W(fold));
+   return full_dims;
+}
+#endif
+
 void video_driver_update_viewport(
       struct video_viewport* vp, bool force_full, bool keep_aspect, bool y_down)
 {
@@ -7639,6 +9344,7 @@ void video_driver_update_viewport(
    video_driver_state_t *video_st  = &video_driver_st;
    const gfx_ctx_driver_t *ctx     = &video_st->current_video_context;
    void *ctx_data                  = (void*)video_st->context_data;
+   unsigned dims                   = vp->full_dims;
 
    vp->pos  = VIDEO_POS_PACK(0, 0);
    vp->dims = vp->full_dims;
@@ -7725,24 +9431,52 @@ void video_driver_update_viewport(
    }
 #endif
 
+#if defined(RARCH_MOBILE)
+   dims     = video_viewport_fold_area(vp->full_dims, ps.fold,
+         ps.aspect_ratio_idx, video_driver_aspect_ratio);
+   vp->dims = dims;
+#endif
+
    if (video_scale_integer && !force_full)
       video_viewport_get_scaled_integer(video_st,
             &ps,
             vp,
-            vp->full_dims,
+            dims,
             video_driver_aspect_ratio, keep_aspect, y_down, rotation);
    else if (keep_aspect && !force_full)
    {
       /* Calculate device_aspect, using translate_aspect if available
        * (e.g. for SD TV detection on Raspberry Pi) */
-      float device_aspect = (float)VIDEO_SCALE_W(vp->full_dims) / VIDEO_SCALE_H(vp->full_dims);
+      float device_aspect = (float)VIDEO_SCALE_W(dims) / VIDEO_SCALE_H(dims);
       if (ctx->translate_aspect)
          device_aspect = ctx->translate_aspect(ctx_data,
-            VIDEO_SCALE_W(vp->full_dims), VIDEO_SCALE_H(vp->full_dims));
-      video_viewport_get_scaled_aspect(&ps, vp, vp->full_dims,
+            VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims));
+      video_viewport_get_scaled_aspect(&ps, vp, dims,
             y_down, device_aspect, video_driver_aspect_ratio);
    }
+
+#if defined(RARCH_MOBILE)
+   /* Bottom-up origin: the area above the fold is the top of the window */
+   if (dims != vp->full_dims && !y_down)
+      vp->pos = VIDEO_POS_PACK(VIDEO_POS_X(vp->pos), VIDEO_POS_Y(vp->pos)
+            + (int)VIDEO_SCALE_H(vp->full_dims) - (int)VIDEO_SCALE_H(dims));
+#endif
 }
+
+#if defined(RARCH_MOBILE)
+void video_driver_set_display_fold(unsigned top, unsigned bottom)
+{
+   video_driver_state_t *video_st = &video_driver_st;
+   unsigned fold                  = VIDEO_SCALE_PACK(top, bottom);
+   if (fold == video_st->display_fold)
+      return;
+   video_st->display_fold = fold;
+   /* Published before the poke, so the resize it asks for reads it */
+   if (config_get_ptr())
+      video_driver_publish_vp_params();
+   video_driver_apply_state_changes();
+}
+#endif
 
 void video_driver_restore_cached(void *settings_data)
 {
@@ -7794,7 +9528,7 @@ bool video_driver_find_driver(
             case RETRO_HW_CONTEXT_D3D10:
             case RETRO_HW_CONTEXT_D3D11:
             case RETRO_HW_CONTEXT_D3D12:
-#if defined(HAVE_VULKAN) || defined(HAVE_D3D9) || defined(HAVE_D3D10) || defined(HAVE_D3D11) || defined(HAVE_D3D12) || defined(HAVE_OPENGL_CORE) || defined(HAVE_GCM) || defined(HAVE_DEKO3D)
+#if defined(HAVE_VULKAN) || defined(HAVE_D3D9) || defined(HAVE_D3D10) || defined(HAVE_D3D11) || defined(HAVE_D3D12) || defined(HAVE_GLCORE_DRIVER) || defined(HAVE_GCM) || defined(HAVE_DEKO3D)
                RARCH_LOG("[Video] Using HW render, %s driver forced.\n",
                      rdr_context_name);
 
@@ -7822,7 +9556,7 @@ bool video_driver_find_driver(
 
                /* If we have configured one of the HW render
                 * capable GL drivers, go with that. */
-#if defined(HAVE_OPENGL_CORE)
+#if defined(HAVE_GLCORE_DRIVER)
                if (     memcmp(settings->arrays.video_driver, "gl", 3) != 0
                      && memcmp(settings->arrays.video_driver, "glcore", 7) != 0)
                {
@@ -8473,9 +10207,10 @@ bool video_driver_texture_unload(uintptr_t *id)
    return true;
 }
 
-#ifdef CORE_INSTANCE_HAVE_CONSOLES
-static void video_driver_frame_present(const void *data, unsigned width,
-      unsigned height, size_t pitch);
+static bool video_driver_frame_present(const void *data, unsigned width,
+      unsigned height, size_t pitch, unsigned repeat);
+#ifdef HAVE_THREADS
+static void video_driver_cached_frame_worker(void);
 #endif
 
 /**
@@ -8503,29 +10238,42 @@ void video_driver_cached_frame(void)
    {
       const void *data;
       unsigned    dims;
+      unsigned    state;
       size_t      pitch;
+#ifdef HAVE_THREADS
+      if (video_thread_is_video_thread())
+      {
+         video_driver_cached_frame_worker();
+         if (!native) recording_st->data = recording;
+         return;
+      }
+#endif
 
       /* The tuple has to arrive whole: a pointer paired with another
        * frame's dimensions has the driver read height * pitch bytes
-       * out of a buffer that holds fewer.  frame_cb() re-enters the
-       * producer, which the compare in
-       * video_driver_cached_frame_publish() turns into a no-op for
-       * the tuple read here. */
-      frame_cache_snapshot(&data, &dims, &pitch);
+       * out of a buffer that holds fewer. */
+      frame_cache_snapshot(&data, &dims, &pitch, &state);
+      if (data == RETRO_HW_FRAME_BUFFER_VALID)
+         data = NULL;
 
-      video_driver_st.frame_repeat = true;
-#ifdef CORE_INSTANCE_HAVE_CONSOLES
-      /* frame_cb would stage it */
-      if (video_driver_st.session_consoles >= 2)
-         video_driver_frame_present(
-               (data != RETRO_HW_FRAME_BUFFER_VALID) ? data : NULL,
-               VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims), pitch);
-      else
+      {
+#ifdef HAVE_THREADS
+         frame_cache_repeat_ticket = state & FRAME_CACHE_REPLAY_MASK;
 #endif
-         cbs->frame_cb(
-               (data != RETRO_HW_FRAME_BUFFER_VALID) ? data : NULL,
-               VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims), pitch);
-      video_driver_st.frame_repeat = false;
+         video_driver_st.frame_repeat = true;
+#ifdef CORE_INSTANCE_HAVE_CONSOLES
+         /* frame_cb would stage it */
+         if (video_driver_st.session_consoles >= 2)
+            video_driver_frame_present(data, VIDEO_SCALE_W(dims),
+                  VIDEO_SCALE_H(dims), pitch, true);
+         else
+#endif
+            cbs->frame_cb(data, VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims), pitch);
+         video_driver_st.frame_repeat = false;
+#ifdef HAVE_THREADS
+         frame_cache_repeat_ticket = 0;
+#endif
+      }
    }
 
    if (!native) recording_st->data = recording;
@@ -8571,11 +10319,8 @@ void video_driver_cached_frame(void)
 
 #ifdef FRAME_CACHE_HAZARDS
 /* Bounded by the number of consumers that can be inside a read at
- * once: screenshot, translation, GameAI, the reinit snapshot and
- * the win32 sizemove tick.  Eight leaves headroom; a reader that
- * finds none free falls back to reporting no frame rather than
- * waiting, which is the same answer it would get from an
- * invalidated cache. */
+ * once: screenshot, translation, GameAI and the reinit snapshot.
+ * Eight leaves headroom; a reader without a slot reports no frame. */
 #define FRAME_CACHE_HAZARD_SLOTS 8
 
 static retro_atomic_ptr_t frame_cache_hazard[FRAME_CACHE_HAZARD_SLOTS];
@@ -8632,13 +10377,12 @@ static void frame_cache_hazard_drain(const void *ptr)
 
 /* Tuple publication.
  *
- * The (data, width, height, pitch) tuple is published under a
+ * The (data, dims, pitch, undrawn) tuple is published under a
  * seqlock: the producer stamps an odd sequence, writes the fields,
  * then stamps the next even one, and a reader that sees the stamp
  * move across its read starts over.  Readers hold nothing a publish
  * waits for, so video_driver_frame() pays two release stores and a
- * fence, and a replay -- which re-enters the producer from inside a
- * read -- is expressible without a recursive lock.
+ * fence. A replay reads the cache without republishing its pointer.
  *
  * The fields are relaxed-access atomics.  The stamp and the fences
  * carry the ordering; the accesses themselves need only be
@@ -8646,8 +10390,8 @@ static void frame_cache_hazard_drain(const void *ptr)
  * formal data races so a real one in this file still stands out
  * under ThreadSanitizer.
  *
- * Lifetime is the hazard array's job above; this only makes the four
- * fields move together.  Where the hazard path is compiled out, a
+ * Lifetime is the hazard array's job above; this only keeps the
+ * frame metadata coherent. Where the hazard path is compiled out, a
  * plain lock serves both jobs, as the single-threaded and
  * non-lock-free targets need.
  */
@@ -8662,7 +10406,7 @@ static retro_atomic_size_t frame_cache_seq;
 #define FRAME_CACHE_SEQ_TRIES 64
 
 static bool frame_cache_snapshot(const void **data,
-      unsigned *dims, size_t *pitch)
+      unsigned *dims, size_t *pitch, unsigned *state)
 {
    unsigned tries;
 
@@ -8680,6 +10424,8 @@ static bool frame_cache_snapshot(const void **data,
       *data   = (const void*)retro_atomic_load_relaxed_ptr(&frame_cache_data);
       *dims   = (unsigned)retro_atomic_load_relaxed_int(&frame_cache_dims);
       *pitch  = (size_t)retro_atomic_load_relaxed_size(&frame_cache_pitch);
+      if (state)
+         *state = (unsigned)retro_atomic_load_acquire_int(&frame_cache_undrawn);
 
       retro_atomic_thread_fence_acquire();
       s2      = retro_atomic_load_acquire_size(&frame_cache_seq);
@@ -8690,6 +10436,8 @@ static bool frame_cache_snapshot(const void **data,
    *data   = NULL;
    *dims   = 0;
    *pitch  = 0;
+   if (state)
+      *state = 0;
    return false;
 }
 
@@ -8703,12 +10451,9 @@ static void frame_cache_peek(const void **data,
    *pitch  = (size_t)retro_atomic_load_relaxed_size(&frame_cache_pitch);
 }
 
-/* Single producer: every caller runs on the runloop thread, and the
- * replay path reaches here only with the tuple it just read, which
- * the compare in video_driver_cached_frame_publish() drops before it
- * gets this far. */
+/* Single producer: every caller runs on the runloop thread. */
 static void frame_cache_store(const void *data,
-      unsigned dims, size_t pitch)
+      unsigned dims, size_t pitch, unsigned state)
 {
    size_t s = retro_atomic_load_relaxed_size(&frame_cache_seq);
 
@@ -8720,6 +10465,7 @@ static void frame_cache_store(const void *data,
    retro_atomic_store_relaxed_ptr(&frame_cache_data,   (void*)data);
    retro_atomic_store_relaxed_int(&frame_cache_dims,   (int)dims);
    retro_atomic_store_relaxed_size(&frame_cache_pitch, pitch);
+   retro_atomic_store_relaxed_int(&frame_cache_undrawn, (int)state);
 
    retro_atomic_store_release_size(&frame_cache_seq, s + 2);
 }
@@ -8745,12 +10491,14 @@ static INLINE void cached_frame_lock_release(void)
 #endif
 
 static bool frame_cache_snapshot(const void **data,
-      unsigned *dims, size_t *pitch)
+      unsigned *dims, size_t *pitch, unsigned *state)
 {
    cached_frame_lock_acquire();
    *data   = frame_cache_data;
    *dims   = frame_cache_dims;
    *pitch  = frame_cache_pitch;
+   if (state)
+      *state = frame_cache_undrawn;
    cached_frame_lock_release();
    return true;
 }
@@ -8758,16 +10506,17 @@ static bool frame_cache_snapshot(const void **data,
 static void frame_cache_peek(const void **data,
       unsigned *dims, size_t *pitch)
 {
-   frame_cache_snapshot(data, dims, pitch);
+   frame_cache_snapshot(data, dims, pitch, NULL);
 }
 
 static void frame_cache_store(const void *data,
-      unsigned dims, size_t pitch)
+      unsigned dims, size_t pitch, unsigned state)
 {
    cached_frame_lock_acquire();
    frame_cache_data   = data;
    frame_cache_dims   = dims;
    frame_cache_pitch  = pitch;
+   frame_cache_undrawn = state;
    cached_frame_lock_release();
 }
 #endif
@@ -8780,7 +10529,7 @@ bool video_driver_cached_frame_info(
    unsigned    d;
    size_t      p;
 
-   if (     frame_cache_snapshot(&data, &d, &p)
+   if (     frame_cache_snapshot(&data, &d, &p, NULL)
          && data)
    {
       if (dims)           *dims           = d;
@@ -8825,7 +10574,7 @@ void video_driver_cached_frame_read(
     * guards this ordering. */
    gen = retro_atomic_load_acquire_int(&frame_cache_generation);
 #endif
-   frame_cache_snapshot(&data, &dims, &pitch);
+   frame_cache_snapshot(&data, &dims, &pitch, NULL);
 
    /* Nothing to guard: the sentinel is not a pointer and an
     * empty cache has nothing to free.  Hand the callback NULL so
@@ -8888,7 +10637,7 @@ bool video_driver_cached_frame_is_hw_render(void)
    unsigned    dims;
    size_t      pitch;
 
-   frame_cache_snapshot(&data, &dims, &pitch);
+   frame_cache_snapshot(&data, &dims, &pitch, NULL);
    return (data == RETRO_HW_FRAME_BUFFER_VALID);
 }
 
@@ -8900,23 +10649,35 @@ bool video_driver_cached_frame_is_hw_render(void)
  * itself is published with a seqlock the reader retries against.
  *
  * A publish that would change nothing returns without stamping the
- * sequence.  That covers a core reusing its framebuffer, and it
- * covers the replay path, which re-enters here from inside a read
- * with the tuple it just took -- leaving the producer side single
- * writer and the replay free of a lock it would otherwise have to
- * re-enter. */
-void video_driver_cached_frame_publish(
-      const void *data, unsigned dims, size_t pitch)
+ * sequence. A core can reuse its framebuffer across both a drawn and
+ * skipped refresh, so the undrawn bit participates in that comparison. */
+static void video_driver_cached_frame_publish_state(
+      const void *data, unsigned dims, size_t pitch, bool undrawn,
+      bool mapped)
 {
+   static unsigned replay;
    const void *cur;
    const void *next;
    unsigned    cur_dims;
    size_t      cur_pitch;
+   unsigned    cur_state = frame_cache_state();
+   unsigned    state     = mapped ? FRAME_CACHE_MAPPED : 0;
 
    frame_cache_peek(&cur, &cur_dims, &cur_pitch);
 
    if (data)
+   {
       next = data;
+      if (undrawn)
+      {
+         /* The core may write new pixels at the same address. A
+          * worker's receipt for an older upload must not cover them. */
+         replay += 2;
+         if (!replay)
+            replay = 2;
+         state |= replay;
+      }
+   }
    else if (   dims  != cur_dims
             || pitch != cur_pitch)
       /* A duped frame carries no pixels, so the pointer retained above
@@ -8929,15 +10690,66 @@ void video_driver_cached_frame_publish(
        * the frame the driver already has. */
       next = NULL;
    else
+   {
       next = cur;
+      state = next ? cur_state : 0;
+   }
 
    if (     next  == cur
          && dims  == cur_dims
-         && pitch == cur_pitch)
+         && pitch == cur_pitch
+         && state == cur_state)
       return;
 
-   frame_cache_store(next, dims, pitch);
+   frame_cache_store(next, dims, pitch, state);
 }
+
+void video_driver_cached_frame_publish(
+      const void *data, unsigned dims, size_t pitch)
+{
+   video_driver_cached_frame_publish_state(data, dims, pitch, false, false);
+}
+
+static void video_driver_cached_frame_mark_drawn(void)
+{
+   /* Clear only the ticket: retirement may have withdrawn the pixel
+    * pointer while the serial driver used it. */
+#ifdef FRAME_CACHE_HAZARDS
+   retro_atomic_store_release_int(&frame_cache_undrawn,
+         (int)(frame_cache_state() & FRAME_CACHE_MAPPED));
+#else
+   cached_frame_lock_acquire();
+   frame_cache_undrawn &= FRAME_CACHE_MAPPED;
+   cached_frame_lock_release();
+#endif
+}
+
+#ifdef HAVE_THREADS
+static VIDEO_NOINLINE void video_driver_cached_frame_worker(void)
+{
+   const void *cached;
+   const void *data = NULL;
+   bool consumed;
+   unsigned dims, state, retained_dims = 0;
+   size_t pitch;
+   const video_views_redraw_t *rd = video_driver_worker_views(
+         &video_driver_st, &retained_dims);
+
+   frame_cache_snapshot(&cached, &dims, &pitch, &state);
+   /* Only a wrapper-owned stock loan can outlive an inline redraw.
+    * The core's cached pointer can be rewritten or retired at any time. */
+   if (cached && cached != RETRO_HW_FRAME_BUFFER_VALID && !rd->presented
+         && !(state & FRAME_CACHE_MAPPED) && (state & FRAME_CACHE_REPLAY_MASK))
+      data = video_thread_stock_take(dims, pitch, state);
+   if (!data && retained_dims && (rd->presented || cached != RETRO_HW_FRAME_BUFFER_VALID))
+      dims = retained_dims;
+   consumed = video_driver_frame_present(data, VIDEO_SCALE_W(dims),
+         VIDEO_SCALE_H(dims), pitch,
+         data ? VIDEO_REPLAY_WORKER_UPLOAD : VIDEO_REPLAY_WORKER_REPEAT);
+   if (data)
+      video_thread_stock_release(consumed);
+}
+#endif
 
 /* Producer-side invalidate: forget the cached frame.
  *
@@ -8949,7 +10761,7 @@ void video_driver_cached_frame_publish(
  * that releases memory, call video_driver_cached_frame_retire(). */
 void video_driver_cached_frame_invalidate(void)
 {
-   frame_cache_store(NULL, 0, 0);
+   frame_cache_store(NULL, 0, 0, false);
 }
 
 /* Producer-side retire: forget the cached frame and guarantee no
@@ -9236,22 +11048,23 @@ void video_driver_ff_frameskip_decide(retro_time_t now)
    video_st->ff_last_time = now;
 }
 
-static void video_driver_headset_screens(const settings_t *settings,
+/* Standalone callers have no views pass to supply the screen settings. */
+static void video_driver_headset_screens(
+      video_driver_state_t *video_st, const settings_t *settings,
       video_screen_xr_t *screens)
 {
    unsigned i;
+#ifdef HAVE_THREADS
+   if (video_thread_is_video_thread())
+      return;
+#endif
    for (i = 0; i < RETRO_VIDEO_VIEWS_MAX; i++)
    {
-      video_screen_xr_t *screen = &screens[i];
-      screen->x       = settings->floats.video_screen_xr_x[i];
-      screen->y       = settings->floats.video_screen_xr_y[i];
-      screen->z       = settings->floats.video_screen_xr_z[i];
-      screen->yaw     = settings->floats.video_screen_xr_yaw[i];
-      screen->pitch   = settings->floats.video_screen_xr_pitch[i];
-      screen->roll    = settings->floats.video_screen_xr_roll[i];
-      screen->scale   = settings->floats.video_screen_xr_scale[i];
-      screen->visible = settings->bools.video_screen_xr_visible[i];
-      video_views_xr_normalize(screen);
+      video_screen_values_t values;
+      video_driver_screen_resolve(video_st, settings, &video_st->views_screens,
+            i, &values);
+      screens[i] = values.xr;
+      video_views_xr_normalize(&screens[i]);
    }
 }
 
@@ -9269,7 +11082,7 @@ static void video_driver_headset_menu(const settings_t *settings,
    video_views_xr_normalize(menu);
 }
 
-void video_driver_build_info(video_frame_info_t *video_info)
+static void video_driver_build_info_base(video_frame_info_t *video_info)
 {
    video_viewport_settings_t *custom_vp             = NULL;
    runloop_state_t *runloop_st             = runloop_state_get_ptr();
@@ -9295,6 +11108,7 @@ void video_driver_build_info(video_frame_info_t *video_info)
 #ifdef HAVE_THREADS
    bool is_threaded                        =
          video_driver_thread_wrapper_active();
+   video_info->cached_replay               = 0;
 #endif
    /* The video thread's drivers edit their bits of 'flags' through
     * the atomic funnel; one acquire read sees them whole. */
@@ -9314,6 +11128,7 @@ void video_driver_build_info(video_frame_info_t *video_info)
 #endif
    /* Answered at the frame call, by whichever thread draws it */
    video_info->widgets_visible             = false;
+   video_info->frame_not_consumed          = false;
 #ifdef HAVE_MENU
    video_info->notifications_hidden        = settings->bools.notification_show_when_menu_is_alive
          && !(menu_st->flags & MENU_ST_FLAG_ALIVE);
@@ -9332,7 +11147,6 @@ void video_driver_build_info(video_frame_info_t *video_info)
    video_info->bfi_dark_frames             = settings->uints.video_bfi_dark_frames;
    video_info->shader_subframes            = video_st->headset_interval
       ? 1 : settings->uints.video_shader_subframes;
-   video_driver_headset_screens(settings, video_info->headset_screens);
    video_driver_headset_menu(settings, &video_info->headset_menu);
    video_info->headset_menu_placed         = settings->bools.video_openxr_menu_placed;
    video_info->headset_menu_follow         = settings->bools.video_openxr_menu_follow;
@@ -9344,9 +11158,7 @@ void video_driver_build_info(video_frame_info_t *video_info)
    video_info->headset_editing             = video_st->headset_editing;
    video_info->headset_interval            = video_st->headset_interval;
    video_info->headset_request_hz          = video_st->headset_request_hz;
-   video_info->screen_layout               = settings->uints.video_screen_layout;
    video_info->stereo_swap_eyes            = settings->bools.video_stereo_swap_eyes;
-   video_info->frame_repeat                = video_st->frame_repeat;
    video_info->headset_eye[0]              = -1;
    video_info->headset_eye[1]              = -1;
    video_info->current_subframe            = 0;
@@ -9395,7 +11207,7 @@ void video_driver_build_info(video_frame_info_t *video_info)
    video_info->stat_text_len               = 0;
    video_info->framecount_show             = settings->bools.video_framecount_show;
    video_info->time_show                   = settings->uints.video_time_show;
-   video_info->core_status_msg_show        = runloop_st->core_status_msg.set;
+   video_info->core_status_msg_show        = runloop_st->core_status_msg.len != 0;
    video_info->aspect_ratio_idx            = settings->uints.video_aspect_ratio_idx;
    video_info->post_filter_record          = settings->bools.video_post_filter_record;
    video_info->input_menu_swap_ok_cancel_buttons
@@ -9537,6 +11349,7 @@ void video_driver_build_info(video_frame_info_t *video_info)
       video_info->menu.font_color_blue                        = settings->uints.menu_font_color_blue;
       video_info->menu.changed_setting_color                  = settings->uints.menu_changed_setting_color;
       video_info->menu.playlist_show_history_icons            = settings->uints.playlist_show_history_icons;
+      video_info->menu.right_thumbnails                       = settings->uints.gfx_thumbnails;
       video_info->menu.left_thumbnails                        = settings->uints.menu_left_thumbnails;
       video_info->menu.ozone_header_icon                      = settings->uints.menu_ozone_header_icon;
       video_info->menu.ozone_header_separator                 = settings->uints.menu_ozone_header_separator;
@@ -9690,6 +11503,20 @@ void video_driver_build_info(video_frame_info_t *video_info)
    video_info->userdata                      = video_st->data;
 #endif
 
+}
+
+void video_driver_build_info(video_frame_info_t *video_info)
+{
+   video_driver_build_info_base(video_info);
+   video_info->frame_repeat = video_driver_st.frame_repeat;
+#ifdef HAVE_THREADS
+   if (video_thread_is_video_thread())
+      video_info->views_settings = video_driver_views_redraw(&video_driver_st)->settings;
+   else
+#endif
+      video_driver_views_params(config_get_ptr(), &video_info->views_settings);
+   video_driver_headset_screens(&video_driver_st, config_get_ptr(),
+         video_info->headset_screens);
 }
 
 /**
@@ -9909,7 +11736,7 @@ bool video_driver_has_headset_path(const char *ident)
 #ifdef HAVE_OPENXR_GL
    /* The desktop GL drivers, through a context in the window's share
     * group where the context driver makes one. */
-#ifdef HAVE_OPENGL_CORE
+#ifdef HAVE_GLCORE_DRIVER
    if (string_is_equal(ident, "glcore"))
       return true;
 #endif
@@ -10125,7 +11952,7 @@ bool video_driver_supports_10bit_source(void)
  * @mode */
 static bool video_driver_fp16_source_in(unsigned mode)
 {
-#if defined(HAVE_D3D11) || defined(HAVE_D3D12) || defined(HAVE_VULKAN) || defined(HAVE_OPENGL_CORE)
+#if defined(HAVE_D3D11) || defined(HAVE_D3D12) || defined(HAVE_VULKAN) || defined(HAVE_GLCORE_DRIVER)
    settings_t *settings = config_get_ptr();
    const char *ident = settings ? settings->arrays.video_driver : NULL;
    if (     !settings
@@ -10142,7 +11969,7 @@ static bool video_driver_fp16_source_in(unsigned mode)
 #ifdef HAVE_VULKAN
          !string_is_equal(ident, "vulkan") &&
 #endif
-#ifdef HAVE_OPENGL_CORE
+#ifdef HAVE_GLCORE_DRIVER
          !string_is_equal(ident, "glcore") &&
 #endif
          true)
@@ -10624,6 +12451,7 @@ static bool video_driver_android_gl_fallback(
          "falling back to \"gl\".\n");
    configuration_set_string(settings, settings->arrays.video_driver, "gl");
    video_st->current_video = &video_gl2;
+   video_driver_views_publish_caps(0);
    /* As before the first attempt: whatever the Vulkan context said
     * about the window, or its swapchain about HDR, does not carry
     * over. */
@@ -10661,6 +12489,7 @@ bool video_driver_init_internal(bool *video_is_threaded, bool verbosity_enabled)
 #endif
 
    video_driver_set_hdr_display(VIDEO_HDR_DISPLAY_UNKNOWN);
+   video_driver_views_publish_caps(0);
    video_driver_set_window_hdr_seen(false);
    video_driver_set_hdr_main_serves(0);
    video_driver_hdr_outcomes_clear();
@@ -10924,6 +12753,7 @@ bool video_driver_init_internal(bool *video_is_threaded, bool verbosity_enabled)
 #endif
       if (!ret)
       {
+         video_driver_views_publish_caps(0);
 #ifdef HAVE_WAYLAND
          gfx_ctx_wl_release_kept();
 #endif
@@ -10969,6 +12799,7 @@ bool video_driver_init_internal(bool *video_is_threaded, bool verbosity_enabled)
 
    if (!video_st->data)
    {
+      video_driver_views_publish_caps(0);
       RARCH_ERR("[Video] Cannot open video driver. Exiting...\n");
       return false;
    }
@@ -10981,6 +12812,9 @@ bool video_driver_init_internal(bool *video_is_threaded, bool verbosity_enabled)
 #endif
       video_st->max_geometry_capacity = 0;
       video_st->max_geometry_format = video_st->pix_fmt;
+      video_st->views_images        = driver->views_images;
+      video_st->screen_presets      = driver->screen_presets;
+      video_driver_views_refresh_hdr(video_st, settings);
       if (     driver->max_geometry_in_place
             && !video_driver_is_hw_context()
 #ifdef HAVE_VIDEO_FILTER
@@ -11816,13 +13650,78 @@ VIDEO_NOINLINE static void video_driver_frame_statistics(
    }
 }
 
-static void video_driver_frame_present(const void *data, unsigned width,
-      unsigned height, size_t pitch)
+#if defined(HAVE_GFX_WIDGETS)
+static void video_driver_msg_to_widgets(const char *msg, size_t len,
+      unsigned duration, enum message_queue_category category)
+{
+   gfx_widgets_push_notification(msg, len,
+         roundf((float)duration / 60.0f * 1000.0f), category);
+}
+#endif
+
+/* Write decimal digits directly into the status line. If a long
+ * translated label leaves little space, retain the leading digits. */
+static INLINE size_t video_status_frame_count(char *dst, size_t capacity,
+      uint64_t count)
+{
+   uint64_t n = count;
+   size_t digits = 1;
+   size_t len;
+
+   if (!capacity)
+      return 0;
+   /* Shorten the chain of dependent divisions for the digit count. */
+   while (n >= 10000)
+   {
+      n /= 10000;
+      digits += 4;
+   }
+   digits += (n >= 1000) + (n >= 100) + (n >= 10);
+   while (digits >= capacity)
+   {
+      count /= 10;
+      digits--;
+   }
+   len = digits;
+   dst[len] = '\0';
+   while (digits)
+   {
+      dst[--digits] = (char)('0' + count % 10);
+      count /= 10;
+   }
+   return len;
+}
+
+/* Keep the stored byte count, even when a long field fills the line.
+ * Leave off the separator if there is no room for any following text. */
+static INLINE size_t video_status_append(char *dst, size_t capacity,
+      size_t used, const char *field, size_t len)
+{
+   if (!len || used >= capacity)
+      return used;
+   if (used)
+   {
+      if (capacity - used <= 5)
+         return used;
+      memcpy(dst + used, " || ", 4);
+      used += 4;
+   }
+   if (len >= capacity - used)
+      len = capacity - used - 1;
+   memcpy(dst + used, field, len);
+   dst[used + len] = '\0';
+   return used + len;
+}
+
+static bool video_driver_frame_present(const void *data, unsigned width,
+      unsigned height, size_t pitch, unsigned repeat)
 {
    char status_text[256];
+   const char *status_line = status_text;
    unsigned dims        = VIDEO_SCALE_PACK(width, height);
    settings_t *settings = config_get_ptr();
    static char video_driver_msg[256];
+   const char *frame_msg = "";
    static retro_time_t last_render_time;
    static retro_time_t curr_time;
    static retro_time_t fps_time;
@@ -11836,6 +13735,8 @@ static void video_driver_frame_present(const void *data, unsigned width,
     * to ensure that the first frame is rendered */
    static bool last_frame_duped   = true;
    bool render_frame              = true;
+   bool consumed                  = false;
+   bool worker_redraw             = repeat >= VIDEO_REPLAY_WORKER_REPEAT;
    bool dupe_skipped              = false;
    bool convert_deferred          = false;
    bool convert_lent              = false;
@@ -11867,17 +13768,29 @@ static void video_driver_frame_present(const void *data, unsigned width,
 #endif
    recording_state_t *recording_st= recording_state_get_ptr();
 
+#ifdef HAVE_THREADS
+   if (repeat == true && data && frame_cache_repeat_ticket)
+   {
+      enum video_thread_stock_replay stock =
+         video_thread_stock_claim(frame_cache_repeat_ticket);
+      if (stock == VIDEO_THREAD_STOCK_IN_FLIGHT)
+         return false;
+      if (stock == VIDEO_THREAD_STOCK_REPEAT)
+         data = NULL;
+   }
+#endif
+
    /* Per-frame catch-all publish of the viewport-parameter snapshot
     * (main thread; plain settings toggles land within a frame, the
     * ordered publishes in set_rotation/set_aspect_ratio land before
     * their consumers). */
-   video_driver_publish_vp_params();
+   if (!worker_redraw)
+      video_driver_publish_vp_params();
 
    status_text[0]                 = '\0';
-   video_driver_msg[0]            = '\0';
 
    if (!video_driver_active)
-      return;
+      return false;
 
    /* The frame's time: the iteration's reading moved on to this
     * instant, or a reading of its own outside an iteration */
@@ -11897,21 +13810,13 @@ static void video_driver_frame_present(const void *data, unsigned width,
          || runloop_st->core_run_time > runloop_st->core_runtime_last)
       runloop_st->core_run_time     = 0;
 
-   /* Publish the new cached frame metadata atomically under the
-    * lifetime lock so concurrent off-thread readers (task workers
-    * for screenshots / translation) see a consistent (data,
-    * dims) tuple.  Same-thread cached_frame_replay callers
-    * (drivers' read_viewport setup, paused render) read without
-    * the lock -- they're on the runloop thread same as the
-    * producer here, so there's no race for them to lose. */
    if (data && data != RETRO_HW_FRAME_BUFFER_VALID && video_st->movie_frame)
       video_driver_movie_clear();
-   video_driver_cached_frame_publish(video_st->movie_frame && !data
-         ? RETRO_HW_FRAME_BUFFER_VALID : data, dims, pitch);
 
    core_dims = dims;
 
-   video_driver_build_info(&video_info);
+   video_driver_build_info_base(&video_info);
+   video_info.frame_repeat = repeat == true || repeat == VIDEO_REPLAY_WORKER_REPEAT;
    video_info.frame_time  = new_time;
    video_info.frame_mark  = new_mark;
    recording_gpu_frame_info(&video_info, true);
@@ -11936,28 +13841,32 @@ static void video_driver_frame_present(const void *data, unsigned width,
     *   current frame is not (i.e. if core was
     *   previously sending duped frames, ensure
     *   that the next frame update is captured) */
-   if (!(video_st->main_flags & VIDEO_FLAG_FF_DECIDED))
-      video_driver_ff_frameskip_decide(new_time);
-   video_st->main_flags &= ~VIDEO_FLAG_FF_DECIDED;
-   if (     video_info.input_driver_nonblock_state
-         && video_info.fastforward_frameskip
-         && !( menu_is_alive
-            || (last_frame_duped && !!data))
-      )
+   if (!worker_redraw)
    {
-      render_frame = !(video_st->main_flags & VIDEO_FLAG_FF_SKIP_FRAME);
-      /* A turn spent on a dupe leaves the next real frame to the rule
-       * above, so a core that skips rendering on the hint must render it */
-      if (render_frame && !data)
-         video_st->main_flags |=  VIDEO_FLAG_FF_FRAME_OWED;
+      if (!(video_st->main_flags & VIDEO_FLAG_FF_DECIDED))
+         video_driver_ff_frameskip_decide(new_time);
+      video_st->main_flags &= ~VIDEO_FLAG_FF_DECIDED;
+      if (     video_info.input_driver_nonblock_state
+            && video_info.fastforward_frameskip
+            && !( menu_is_alive
+               || (last_frame_duped && !!data))
+         )
+      {
+         render_frame = !(video_st->main_flags & VIDEO_FLAG_FF_SKIP_FRAME);
+         /* A turn spent on a dupe leaves the next real frame to the rule
+          * above, so a core that skips rendering on the hint must render it */
+         if (render_frame && !data)
+            video_st->main_flags |=  VIDEO_FLAG_FF_FRAME_OWED;
+      }
+      else
+      {
+         video_st->ff_nonblock_active = 0;
+         video_st->ff_accumulator     = 0;
+      }
+      if (data)
+         video_st->main_flags &= ~VIDEO_FLAG_FF_FRAME_OWED;
+      last_frame_duped = !data;
    }
-   else
-   {
-      video_st->ff_nonblock_active = 0;
-      video_st->ff_accumulator     = 0;
-   }
-   if (data)
-      video_st->main_flags &= ~VIDEO_FLAG_FF_FRAME_OWED;
 
    /* Skip Duplicate Frames: a repeat from the core is left unpresented,
     * so the display gets the content's own rate. Only a repeat the core
@@ -11969,7 +13878,7 @@ static void video_driver_frame_present(const void *data, unsigned width,
    if (     !data
          && render_frame
          && settings->bools.video_skip_dupe_frames
-         && !video_st->frame_repeat
+         && !repeat
          && !menu_is_alive
          && !video_info.input_driver_nonblock_state
          && !video_info.black_frame_insertion
@@ -11985,22 +13894,57 @@ static void video_driver_frame_present(const void *data, unsigned width,
       video_st->dupe_skip_hold   = VIDEO_DUPE_SKIP_HOLD;
       dupe_skipped               = true;
    }
-   else if (video_st->dupe_skip_hold && !video_st->frame_repeat)
+   else if (video_st->dupe_skip_hold && !repeat)
       video_st->dupe_skip_hold--;
+
+   /* Cache skipped software too. A redraw must never read packed
+    * pixels whose geometry may still be in flight to the backend. */
+   if (!repeat)
+   {
+      bool mapped = false;
+#ifdef HAVE_THREADS
+      if (video_st->thread_wrapper_active && data && data != RETRO_HW_FRAME_BUFFER_VALID
+            && (video_st->views.num_views
+               || settings->uints.video_split_screens != VIDEO_SPLIT_SCREENS_OFF))
+      {
+         const video_views_map_t *map = video_st->views.num_views
+            ? &video_st->views
+            : video_driver_views_split(video_st, settings, dims, true);
+         if (map->num_views && video_views_fit_frame(map, dims))
+         {
+            gfx_ctx_flags_t flags;
+            flags.flags = 0;
+            video_context_driver_get_flags(&flags);
+            mapped = BIT32_GET(flags.flags, GFX_CTX_FLAGS_VIDEO_VIEWS);
+         }
+      }
+#endif
+      video_driver_cached_frame_publish_state(video_st->movie_frame && !data
+            ? RETRO_HW_FRAME_BUFFER_VALID : data, dims, pitch,
+            !render_frame && data && data != RETRO_HW_FRAME_BUFFER_VALID, mapped);
+#ifdef HAVE_THREADS
+      if (video_st->thread_wrapper_active && !render_frame && data
+            && data != RETRO_HW_FRAME_BUFFER_VALID && !mapped
+            && video_driver_pix_fmt != RETRO_PIXEL_FORMAT_0RGB1555
+#ifdef HAVE_VIDEO_FILTER
+            && !video_st->state_filter
+#endif
+            )
+         video_thread_stock_offer(data, dims, pitch, frame_cache_state());
+#endif
+   }
 
    /* What the shader chains read as FrameTimeDelta, from the reading
     * taken at the top of this function. Measured between the frames
     * the driver is handed, so a frame dropped by fast-forward
     * frameskip does not shorten it, and zero until there is a
     * previous one to measure against. */
-   if (render_frame)
+   if (render_frame && !worker_redraw)
    {
       retro_atomic_store_relaxed_int(&video_st->frame_time_delta_us,
             last_render_time ? (int)(unsigned)(new_time - last_render_time) : 0);
       last_render_time              = new_time;
    }
-
-   last_frame_duped = !data;
 
    if (
             video_st->scaler_ptr
@@ -12203,35 +14147,48 @@ static void video_driver_frame_present(const void *data, unsigned width,
          /* last_fps moves once per fps_update_interval; format it
           * then, not on every frame in between. */
          static char  fps_text[16];
+         static size_t fps_len;
          static float fps_text_val = -1.0f;
          if (last_fps != fps_text_val)
          {
-            snprintf(fps_text, sizeof(fps_text), "FPS: %6.2f", last_fps);
+            int written = snprintf(fps_text, sizeof(fps_text), "FPS: %6.2f", last_fps);
+            fps_len = (size_t)written < sizeof(fps_text)
+                  ? (size_t)written : strlen(fps_text);
             fps_text_val = last_fps;
          }
-         _len += strlcpy(status_text + _len, fps_text,
-               sizeof(status_text) - _len);
+         /* Borrow cached single-field lines. Only compose into the
+          * scratch buffer when another field may follow. */
+         if (video_info.framecount_show || video_info.memory_show
+               || video_info.core_status_msg_show || video_info.time_show)
+            memcpy(status_text, fps_text, fps_len + 1);
+         else
+            status_line = fps_text;
+         _len = fps_len;
       }
 
       if (video_info.framecount_show)
       {
-         if (_len > 0)
+         /* Borrow the translation table entry until the language changes. */
+         static const char *label;
+         static size_t label_len;
+         static unsigned label_generation;
+         unsigned generation = msg_hash_get_generation();
+
+         if (label_generation != generation)
          {
-            status_text[  _len] = ' ';
-            status_text[++_len] = '|';
-            status_text[++_len] = '|';
-            status_text[++_len] = ' ';
-            status_text[++_len] = '\0';
+            label            = msg_hash_to_str(MSG_FRAMES);
+            label_len        = strlen(label);
+            label_generation = generation;
          }
-         _len += strlcpy(status_text + _len,
-               msg_hash_to_str(MSG_FRAMES),
-                 sizeof(status_text) - _len);
-         status_text[  _len]    = ':';
-         status_text[++_len]    = ' ';
-         status_text[++_len]    = '\0';
-         _len += snprintf(status_text + _len,
-                  sizeof(status_text) - _len,
-               "%" PRIu64, (uint64_t)video_st->frame_count);
+         _len = video_status_append(status_text, sizeof(status_text),
+               _len, label, label_len);
+         if (sizeof(status_text) - _len > 3)
+         {
+            status_text[_len++] = ':';
+            status_text[_len++] = ' ';
+            _len += video_status_frame_count(status_text + _len,
+                  sizeof(status_text) - _len, video_st->frame_count);
+         }
       }
 
       if (video_info.memory_show)
@@ -12239,6 +14196,7 @@ static void video_driver_frame_present(const void *data, unsigned width,
          /* The figures move once per memory_update_interval; the
           * text is formatted on that tick and copied in between. */
          static char mem_text[48];
+         static size_t mem_len;
 
          if (     (video_st->frame_count - last_memory_count) >= memory_update_interval
                || !mem_text[0])
@@ -12253,22 +14211,22 @@ static void video_driver_frame_present(const void *data, unsigned width,
             uint64_t used_memory  = (total_memory > free_memory)
                                   ? (total_memory - free_memory)
                                   : 0;
-            snprintf(mem_text, sizeof(mem_text), "MEM: %.2f/%.2fMB",
+            int written = snprintf(mem_text, sizeof(mem_text), "MEM: %.2f/%.2fMB",
                   used_memory  / (1024.0f * 1024.0f),
                   total_memory / (1024.0f * 1024.0f));
+            mem_len = (size_t)written < sizeof(mem_text)
+                  ? (size_t)written : strlen(mem_text);
             last_memory_count = video_st->frame_count;
          }
 
-         if (_len > 0)
+         if (!_len && !video_info.core_status_msg_show && !video_info.time_show)
          {
-            status_text[_len]   = ' ';
-            status_text[++_len] = '|';
-            status_text[++_len] = '|';
-            status_text[++_len] = ' ';
-            status_text[++_len] = '\0';
+            status_line = mem_text;
+            _len        = mem_len;
          }
-         _len += strlcpy(status_text + _len, mem_text,
-               sizeof(status_text) - _len);
+         else
+            _len = video_status_append(status_text, sizeof(status_text),
+                  _len, mem_text, mem_len);
       }
 
       if ((video_st->frame_count - last_fps_count) >= fps_update_interval)
@@ -12285,20 +14243,11 @@ static void video_driver_frame_present(const void *data, unsigned width,
           * a title halfway through being assembled. */
          VIDEO_TITLE_LOCK(video_st);
          title = VIDEO_TITLE_SCRATCH(video_st);
-         __len = strlcpy(title, video_st->title_buf,
-               VIDEO_WINDOW_TITLE_LEN);
+         __len = video_st->title_buf_len;
+         memcpy(title, video_st->title_buf, __len + 1);
 
-         if (*status_text)
-         {
-            title[  __len  ] = ' ';
-            title[++__len  ] = '|';
-            title[++__len  ] = '|';
-            title[++__len  ] = ' ';
-            title[++__len  ] = '\0';
-            __len += strlcpy(title + __len, status_text,
-                  VIDEO_WINDOW_TITLE_LEN - __len);
-         }
-
+         __len = video_status_append(title, VIDEO_WINDOW_TITLE_LEN,
+               __len, status_line, _len);
          video_title_publish(video_st, __len);
          VIDEO_TITLE_UNLOCK(video_st);
 
@@ -12315,8 +14264,9 @@ static void video_driver_frame_present(const void *data, unsigned width,
       last_memory_count = 0;
 
       VIDEO_TITLE_LOCK(video_st);
-      video_title_publish(video_st, strlcpy(VIDEO_TITLE_SCRATCH(video_st),
-            video_st->title_buf, VIDEO_WINDOW_TITLE_LEN));
+      memcpy(VIDEO_TITLE_SCRATCH(video_st), video_st->title_buf,
+            video_st->title_buf_len + 1);
+      video_title_publish(video_st, video_st->title_buf_len);
       VIDEO_TITLE_UNLOCK(video_st);
 
       status_text[0] = '\0';
@@ -12341,47 +14291,23 @@ static void video_driver_frame_present(const void *data, unsigned width,
          runloop_st->core_status_msg.str[0]   = '\0';
          runloop_st->core_status_msg.priority = 0;
          runloop_st->core_status_msg.duration = 0.0f;
-         runloop_st->core_status_msg.set      = false;
+         runloop_st->core_status_msg.len      = 0;
       }
       else
       {
-         /* If status text is already set, add status
-          * message at the end */
-         if (*status_text)
-         {
-            status_text[  _len] = ' ';
-            status_text[++_len] = '|';
-            status_text[++_len] = '|';
-            status_text[++_len] = ' ';
-            status_text[++_len] = '\0';
-            _len               += strlcpy(
-                  status_text         + _len,
-                  runloop_st->core_status_msg.str,
-                  sizeof(status_text) - _len);
-         }
-         else
-            _len = strlcpy(status_text,
-                  runloop_st->core_status_msg.str,
-                  sizeof(status_text));
+         const char *core_text = runloop_st->core_status_msg.str;
+         _len = video_status_append(status_text, sizeof(status_text),
+               _len, core_text, runloop_st->core_status_msg.len);
       }
-
    }
 
    if (video_info.time_show)
    {
       static char time_text[64];
+      static size_t time_len;
       static retro_time_t next_time_update;
       static unsigned time_show_last_format;
       time_t time_;
-
-      if (_len > 0)
-      {
-         status_text[  _len] = ' ';
-         status_text[++_len] = '|';
-         status_text[++_len] = '|';
-         status_text[++_len] = ' ';
-         status_text[++_len] = '\0';
-      }
 
       if (   !next_time_update
           || (new_time >= next_time_update)
@@ -12398,27 +14324,37 @@ static void video_driver_frame_present(const void *data, unsigned width,
          switch (video_info.time_show)
          {
             case TIME_SHOW_HM:
-               strftime(time_text, sizeof(time_text), "%H:%M", &tm_);
+               time_len = strftime(time_text, sizeof(time_text), "%H:%M", &tm_);
                time_update_interval = (60 - tm_.tm_sec) * 1000000;
                break;
             case TIME_SHOW_HMS:
-               strftime(time_text, sizeof(time_text), "%H:%M:%S", &tm_);
+               time_len = strftime(time_text, sizeof(time_text), "%H:%M:%S", &tm_);
                time_update_interval = 500000;
                break;
             case TIME_SHOW_HM_AMPM:
-               strftime_am_pm(time_text, sizeof(time_text), "%I:%M %p", &tm_);
+               time_len = strftime_am_pm(time_text, sizeof(time_text), "%I:%M %p", &tm_);
                time_update_interval = (60 - tm_.tm_sec) * 1000000;
                break;
             case TIME_SHOW_HMS_AMPM:
-               strftime_am_pm(time_text, sizeof(time_text), "%I:%M:%S %p", &tm_);
+               time_len = strftime_am_pm(time_text, sizeof(time_text), "%I:%M:%S %p", &tm_);
                time_update_interval = 500000;
                break;
          }
 
+         time_text[sizeof(time_text) - 1] = '\0';
+         if (!time_len)
+            time_text[0] = '\0';
          next_time_update = new_time + time_update_interval;
       }
 
-      _len += strlcpy(status_text + _len, time_text, sizeof(status_text) - _len);
+      if (!_len)
+      {
+         status_line = time_text;
+         _len        = time_len;
+      }
+      else
+         _len = video_status_append(status_text, sizeof(status_text),
+               _len, time_text, time_len);
    }
 
    /* Slightly messy code,
@@ -12463,7 +14399,7 @@ static void video_driver_frame_present(const void *data, unsigned width,
             VIDEO_CACHE_KEEPER);
       if ((output = video_driver_filter_lend(video_st->poke,
                   video_st->data, output_dims, video_st->state_out_bpp,
-                  &output_pitch)))
+                  &output_pitch, data, pitch, VIDEO_SCALE_H(dims))))
          filter_lent = true;
       else
       {
@@ -12498,7 +14434,7 @@ static void video_driver_frame_present(const void *data, unsigned width,
             &view_dims, dims);
 #endif
    video_driver_views_frame(video_st, settings, data, render_frame,
-         core_dims, view_dims, new_time, &video_info);
+         core_dims, view_dims, new_time, &video_info, NULL);
 
    if (runloop_st->msg_queue_delay > 0)
       runloop_st->msg_queue_delay--;
@@ -12513,27 +14449,8 @@ static void video_driver_frame_present(const void *data, unsigned width,
 #if defined(HAVE_GFX_WIDGETS)
       if (widgets_active)
       {
-         msg_queue_entry_t msg_entry;
-         bool msg_found                  = false;
-
-         msg_found                       = msg_queue_extract(
-               &runloop_st->msg_queue, &msg_entry);
-         runloop_st->msg_queue_size      = msg_queue_size(
-               &runloop_st->msg_queue);
-
-         if (msg_found)
-            gfx_widgets_msg_queue_push(
-                  NULL,
-                  msg_entry.msg,
-                  strlen(msg_entry.msg),
-                  roundf((float)msg_entry.duration / 60.0f * 1000.0f),
-                  msg_entry.title,
-                  msg_entry.icon,
-                  msg_entry.category,
-                  msg_entry.prio,
-                  false,
-                  menu_is_alive
-            );
+         msg_queue_consume(&runloop_st->msg_queue, video_driver_msg_to_widgets);
+         runloop_st->msg_queue_size = msg_queue_size(&runloop_st->msg_queue);
       }
       /* ...otherwise, just output message via
        * regular OSD notification text (if enabled) */
@@ -12542,12 +14459,20 @@ static void video_driver_frame_present(const void *data, unsigned width,
       if (video_info.font_enable)
 #endif
       {
-         const char *msg                 = NULL;
-         msg                             = msg_queue_pull(&runloop_st->msg_queue);
-         runloop_st->msg_queue_size      = msg_queue_size(&runloop_st->msg_queue);
-
-         if (msg)
-            strlcpy(video_driver_msg, msg, sizeof(video_driver_msg));
+         /* Hidden and skipped frames still count towards duration. */
+         if (render_frame && !video_info.notifications_hidden
+#if HAVE_MENU
+               && !(video_info.menu_st_flags & MENU_ST_FLAG_SCREENSAVER_ACTIVE)
+#endif
+            )
+         {
+            msg_queue_pull_copy(&runloop_st->msg_queue,
+                  video_driver_msg, sizeof(video_driver_msg));
+            frame_msg = video_driver_msg;
+         }
+         else
+            msg_queue_pull_copy(&runloop_st->msg_queue, NULL, 0);
+         runloop_st->msg_queue_size = msg_queue_size(&runloop_st->msg_queue);
       }
    }
 
@@ -12598,7 +14523,11 @@ static void video_driver_frame_present(const void *data, unsigned width,
        * the frame */
       else if (widgets_active
             && retro_atomic_load_relaxed_int(&p_dispwidget->worker))
-         gfx_widgets_status_text_to_frame(&video_info, status_text);
+      {
+         gfx_widgets_status_text_to_frame(&video_info, status_line, _len);
+         /* The worker owns this frame's copy. Skip direct delivery. */
+         _len = 0;
+      }
 #endif
 #ifdef HAVE_GFX_WIDGETS
       /* Under the wrapper the video thread answers this once it has
@@ -12628,17 +14557,20 @@ static void video_driver_frame_present(const void *data, unsigned width,
       if (frame_cb(
                video_st->data, data, dims,
                video_st->frame_count, (unsigned)pitch,
-#if HAVE_MENU
-                  ((video_info.menu_st_flags & MENU_ST_FLAG_SCREENSAVER_ACTIVE) > 0)
-               || video_info.notifications_hidden
-#else
-               video_info.notifications_hidden
-#endif
-               ? ""
-               : video_driver_msg,
+               frame_msg,
                &video_info))
-         video_st->main_flags |=  VIDEO_FLAG_ACTIVE;
-      else
+      {
+         consumed = !video_info.frame_not_consumed;
+         if (!worker_redraw)
+            video_st->main_flags |= VIDEO_FLAG_ACTIVE;
+         if (repeat == true && !video_info.frame_repeat && consumed
+#ifdef HAVE_THREADS
+               && !video_st->thread_wrapper_active
+#endif
+               )
+            video_driver_cached_frame_mark_drawn();
+      }
+      else if (!worker_redraw)
          video_st->main_flags &= ~VIDEO_FLAG_ACTIVE;
 
       if (convert_lent)
@@ -12678,7 +14610,7 @@ static void video_driver_frame_present(const void *data, unsigned width,
        && !((video_info.menu_st_flags & MENU_ST_FLAG_SCREENSAVER_ACTIVE))
 #endif
        && !video_info.notifications_hidden
-       && *status_text
+       && _len
       )
    {
 #if defined(HAVE_GFX_WIDGETS)
@@ -12690,26 +14622,7 @@ static void video_driver_frame_present(const void *data, unsigned width,
          if (!retro_atomic_load_relaxed_int(&p_dispwidget->worker))
 #endif
          {
-            /* Cap to widget buffer.  _len is the source length; if it
-             * would overflow, fall back to a clamping strlcpy and use
-             * its return as the new length. */
-            if (_len < sizeof(p_dispwidget->gfx_widgets_status_text))
-            {
-               memcpy(p_dispwidget->gfx_widgets_status_text,
-                     status_text, _len + 1);
-               p_dispwidget->gfx_widgets_status_text_len = _len;
-            }
-            else
-            {
-               p_dispwidget->gfx_widgets_status_text_len = strlcpy(
-                     p_dispwidget->gfx_widgets_status_text,
-                     status_text,
-                     sizeof(p_dispwidget->gfx_widgets_status_text));
-               if (p_dispwidget->gfx_widgets_status_text_len
-                     >= sizeof(p_dispwidget->gfx_widgets_status_text))
-                  p_dispwidget->gfx_widgets_status_text_len =
-                     sizeof(p_dispwidget->gfx_widgets_status_text) - 1;
-            }
+            gfx_widgets_update_status(p_dispwidget, status_line, _len);
          }
       }
       else
@@ -12717,7 +14630,7 @@ static void video_driver_frame_present(const void *data, unsigned width,
       {
          /* _len was tracked accurately through the status_text
           * build above — no strlen needed. */
-         runloop_msg_queue_push(status_text, _len, 2, 1, true, NULL,
+         runloop_msg_queue_push(status_line, _len, 2, 1, true, NULL,
                MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
       }
    }
@@ -12783,6 +14696,7 @@ static void video_driver_frame_present(const void *data, unsigned width,
    if (video_info.scanline_sync && !video_info.input_driver_nonblock_state)
       video_driver_scanline_after_frame(video_st,
             video_info.frame_time_target, runloop_st->core_run_time);
+   return consumed;
 }
 
 static void video_driver_frame_inst(unsigned slot, const void *data,
@@ -12809,7 +14723,8 @@ static void video_driver_frame_inst(unsigned slot, const void *data,
       return;
    }
 #endif
-   video_driver_frame_present(data, width, height, pitch);
+   video_driver_frame_present(data, width, height, pitch,
+         video_driver_st.frame_repeat);
 }
 
 static unsigned video_driver_session_bpp(enum retro_pixel_format format)
@@ -13097,7 +15012,7 @@ void video_driver_session_present(void)
       frame_cache_peek(&cached, &cached_dims, &cached_pitch);
       video_driver_frame_present(NULL, VIDEO_SCALE_W(dims),
             VIDEO_SCALE_H(dims),
-            cached_dims == dims ? cached_pitch : pitch);
+            cached_dims == dims ? cached_pitch : pitch, false);
       return;
    }
    own  = target == (uint8_t*)video_st->session_fallback;
@@ -13116,7 +15031,7 @@ void video_driver_session_present(void)
    if (video_st->session_map_dirty)
       video_driver_session_merge(video_st);
    video_driver_frame_present(target, VIDEO_SCALE_W(dims),
-         VIDEO_SCALE_H(dims), pitch);
+         VIDEO_SCALE_H(dims), pitch, false);
    video_st->session_fresh = 0;
 }
 
@@ -13174,6 +15089,17 @@ bool video_driver_session_set_views(unsigned console,
       return false;
    video_st->session_maps[console] = map;
    video_st->session_map_dirty     = true;
+   /* Taken as views alone: a screen without a view has no place */
+   if (     (views->flags & RETRO_VIDEO_VIEWS_FLAG_SCREENS)
+         && views->screens_left_out)
+   {
+      unsigned n = MIN(views->num_screens, RETRO_VIDEO_SCREENS_MAX);
+      *views->screens_left_out = ((1u << n) - 1)
+         & ~((1u << map.num_screens) - 1);
+   }
+   /* The consoles run the loaded core: its screen choices apply */
+   if (map.num_views && video_st->screen_prefs.core_loaded)
+      video_st->screen_prefs.in_use = true;
    return true;
 }
 

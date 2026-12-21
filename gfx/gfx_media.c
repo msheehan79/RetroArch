@@ -30,6 +30,9 @@
 #if !defined(GFX_MEDIA_ONLY) || defined(GFX_MEDIA_WITH_CONTROLS)
 #include "gfx_anim_preview.h"
 #include "gfx_media_controls.h"
+#ifdef HAVE_MENU_DVD
+#include "gfx_dvd_player.h"
+#endif
 #endif
 #if !defined(GFX_MEDIA_ONLY) || defined(GFX_MEDIA_WITH_CPU)
 #include <formats/image_yuv_blit.h>
@@ -211,8 +214,7 @@ bool gfx_media_player_state(gfx_anim_preview_t *session,
    const int64_t maximum = (int64_t)((~(uint64_t)0) >> 1);
    if (!state) return false;
    memset(state, 0, sizeof(*state));
-   if (!session || (session->type != IMAGE_TYPE_MP4
-            && session->type != IMAGE_TYPE_WEBM))
+   if (!session || (!image_type_is_movie(session->type)))
       return false;
    now = gfx_anim_preview_clock(session, wall_us);
    duration = image_transfer_anim_stream_duration_ns(session->stream, session->type);
@@ -227,7 +229,7 @@ bool gfx_media_player_state(gfx_anim_preview_t *session,
    state->position_us = session->seeking ? session->media_requested_us
       : session->media_origin_us > maximum - elapsed ? maximum
       : session->media_origin_us + elapsed;
-   if (!session->seeking && (session->type == IMAGE_TYPE_MP4 || session->type == IMAGE_TYPE_WEBM)
+   if (!session->seeking && (image_type_is_movie(session->type))
          && !session->loop_count && state->duration_us
          && state->position_us > state->duration_us)
       state->position_us %= state->duration_us;
@@ -348,12 +350,21 @@ static unsigned gfx_media_audio_current(const gfx_media_target_t *target)
    return target->audio_track_count;
 }
 
+/* Losing a pointer gesture must not turn gamepad navigation into seeks. */
+void gfx_media_controls_cancel_pointer(gfx_media_controls_t *c)
+{
+   if (!c) return;
+   c->pan_capture = c->pan_moved = false;
+   c->held = c->dragging = false;
+   c->hover = c->press_target = -1;
+   c->release_inhibit = true;
+}
+
 void gfx_media_controls_cancel(gfx_media_controls_t *c)
 {
    if (!c) return;
-   c->held = c->dragging = c->row_focus = false;
-   c->hover = c->press_target = -1;
-   c->release_inhibit = true;
+   gfx_media_controls_cancel_pointer(c);
+   c->row_focus = false;
 }
 
 void gfx_media_controls_reset(gfx_media_controls_t *c)
@@ -382,14 +393,112 @@ static int64_t gfx_media_drag_position(const gfx_media_controls_t *c, int x)
    return (duration / width) * offset + (duration % width) * offset / width;
 }
 
+static bool gfx_media_refresh_playback(gfx_media_controls_t *c,
+      const gfx_media_target_t *target, int64_t now)
+{
+   int64_t previous_duration = c->playback.duration_us;
+   if (!target->state(target->user, now, &c->playback))
+   {
+      gfx_media_controls_reset(c);
+      return false;
+   }
+   /* A drag cannot span a gap in the seekable timeline. */
+   if (c->dragging && (!c->playback.seekable || c->playback.duration_us <= 0))
+      gfx_media_controls_cancel_pointer(c);
+   else if (c->dragging && c->playback.duration_us != previous_duration)
+      c->drag_us = gfx_media_drag_position(c, c->last_x);
+   return true;
+}
+
+/* Split the space between buttons at its midpoint. Hover, press and
+ * release must agree, including beside the wider Shaders button. */
+static int gfx_media_button_at(const gfx_media_controls_t *c, int x, int y)
+{
+   const gfx_media_rect_t *buttons = c->layout.buttons;
+   const gfx_media_rect_t *panel = &c->layout.panel;
+   int count = (int)c->layout.button_count;
+   int i, bottom;
+   if (!count || x < buttons[0].x ||
+         x >= buttons[count-1].x + buttons[count-1].w)
+      return -1;
+   bottom = buttons[0].y + buttons[0].h;
+   /* Use half the empty padding, leaving the panel edge and any
+    * separate caption row outside the button targets. */
+   if (y >= bottom && ((!c->target.image && c->target.subtitle_tracks &&
+         !c->target.compact_captions) || y >= (bottom + panel->y + panel->h) / 2))
+      return -1;
+   /* Share the vertical gap with the timeline. A near miss just
+    * above Play should not jump to a different playback position. */
+   if (y < buttons[0].y)
+   {
+      int top = c->target.image ?
+            buttons[0].y - (buttons[0].y - panel->y) / 2 :
+            (c->layout.timeline.y + c->layout.timeline.h + buttons[0].y) / 2;
+      if (y < top)
+         return -1;
+   }
+   for (i = 0; i + 1 < count; i++)
+      if (x < (buttons[i].x + buttons[i].w + buttons[i+1].x) / 2)
+         break;
+   return i;
+}
+
+static void gfx_media_update_hover(gfx_media_controls_t *c, int x, int y)
+{
+   if (c->suppress_hover)
+      return;
+   c->hover = gfx_media_button_at(c, x, y);
+   if (c->hover < 0 && gfx_media_inside(&c->layout.panel, x, y))
+      c->hover = (int)c->layout.button_count;
+}
+
+static unsigned gfx_media_base_buttons(const gfx_media_target_t *target)
+{
+   return target->image ? 0 : target->settings ? 7 : target->step ? 6 : 4;
+}
+
+/* Input can refresh seekability between layout updates. Dispatch and
+ * draw the audio selector only in a slot reserved by the current layout. */
+static bool gfx_media_has_audio_button(const gfx_media_controls_t *c)
+{
+   return !c->target.image && c->layout.button_count > gfx_media_base_buttons(&c->target)
+      + (c->target.subtitle_tracks ? 1u : 0u) + (c->target.shaders ? 1u : 0u);
+}
+
+/* Audio, Subtitles and Shaders are appended in that order. Keep the
+ * selected action when an earlier button appears or disappears. */
+static unsigned gfx_media_remap_focus(const gfx_media_controls_t *c,
+      const gfx_media_target_t *target, unsigned count)
+{
+   unsigned old_end = c->layout.button_count;
+   unsigned end     = count;
+   if (c->focus >= old_end || target->image || c->target.image)
+      return 0;
+   if (c->target.shaders)
+   {
+      old_end--;
+      if (c->focus == old_end)
+         return target->shaders ? end - 1 : 0;
+   }
+   if (target->shaders)
+      end--;
+   if (c->target.subtitle_tracks && c->focus == old_end - 1)
+      return target->subtitle_tracks ? end - 1 : 0;
+   if (target->subtitle_tracks)
+      end--;
+   if (c->focus >= gfx_media_base_buttons(&c->target))
+      return end > gfx_media_base_buttons(target) ? end - 1 : 0;
+   return c->focus < gfx_media_base_buttons(target) ? c->focus : 0;
+}
+
 bool gfx_media_controls_update(gfx_media_controls_t *c, const gfx_media_target_t *target,
       unsigned width, unsigned height, int64_t now)
 {
-   int unit, gap, outer, bw, i, left, count;
-   bool bars_hidden;
+   int unit, gap, outer, bw, i, left, count, extra = 0;
+   bool bars_hidden, layout_changed;
    if (!c) return false;
    bars_hidden = c->statusbars_hidden;
-   if (!target || !target->user || !target->state || (!target->image && (!target->pause || !target->seek))
+   if (!target || !target->user || !target->state || (!target->image && (!target->pause || (!target->seek && !target->dvd_command)))
          || width < 96 || height < 96 || width > 65535 || height > 65535)
    {
       gfx_media_controls_reset(c);
@@ -408,46 +517,82 @@ bool gfx_media_controls_update(gfx_media_controls_t *c, const gfx_media_target_t
       c->last_activity = now;
       c->visible = true;
    }
-   c->target = *target;
-   if (!target->state(target->user, now, &c->playback))
-   {
-      gfx_media_controls_reset(c);
+   if (!gfx_media_refresh_playback(c, target, now))
       return false;
-   }
+   count = gfx_media_base_buttons(target)
+      + (target->subtitle_tracks ? 1 : 0)
+      + (c->playback.seekable && gfx_media_audio_count(target) > 1 ? 1 : 0);
+   if (target->shaders) count++;
+   if (target->image) count = 2 + (target->spread ? 1 : 0) + (target->document_page ? 2 : 0) + (target->chapter ? 2 : 0) + (target->shaders ? 1 : 0);
+   if (!count) { gfx_media_controls_reset(c); return false; }
    unit = (int)height / 24;
+   /* In portrait, height alone can make the gaps wider than the
+    * toolbar. Budget for each button plus the gaps and outer margins. */
+   if (unit > (int)width / (count + 3))
+      unit = (int)width / (count + 3);
    if (unit < 16) unit = 16;
    if (unit > 72) unit = 72;
    gap = unit / 3;
-   outer = bars_hidden ? 0 : gap;
+   /* Even at the minimum unit, leave most of the width for buttons. */
+   if (gap > (int)width / (4 * (count + 3)))
+      gap = (int)width / (4 * (count + 3));
+   outer = (bars_hidden || target->docked) ? 0 : gap;
+   /* A resize can move the timeline or put a new button under a
+    * held pointer. Cancel before replacing the original hit boxes. */
+   layout_changed = c->layout.panel.x != outer
+         || c->layout.panel.w != (int)width - 2 * outer
+         || c->layout.panel.y + c->layout.panel.h != (int)height - outer
+         || c->layout.button_count != (unsigned)count
+         || c->target.subtitle_tracks != target->subtitle_tracks
+         || c->target.compact_captions != target->compact_captions
+         || !!c->target.shaders != !!target->shaders
+         || gfx_media_base_buttons(&c->target) != gfx_media_base_buttons(target);
+   if (layout_changed)
+      c->focus = gfx_media_remap_focus(c, target, (unsigned)count);
+   c->target = *target;
+   if (layout_changed && c->held)
+      gfx_media_controls_cancel_pointer(c);
+   c->pan_width = width;
+   c->pan_height = height;
    c->layout.unit = unit;
    c->layout.panel.x = outer;
    c->layout.panel.w = (int)width - 2 * outer;
    c->layout.panel.h = target->image ? unit + 2 * gap
-      : (target->subtitle_tracks ? 4 : 3) * unit + 3 * gap;
+      : (target->subtitle_tracks && !target->compact_captions ? 4 : 3) * unit + 3 * gap;
    c->layout.panel.y = (int)height - c->layout.panel.h - outer;
    c->layout.timeline.x = 2 * gap;
    c->layout.timeline.y = c->layout.panel.y + unit + gap;
    c->layout.timeline.w = (int)width - 4 * gap;
    c->layout.timeline.h = unit / 2;
-   count = (target->settings ? 7 : target->step ? 6 : 4)
-      + (target->subtitle_tracks ? 1 : 0)
-      + (c->playback.seekable && gfx_media_audio_count(target) > 1 ? 1 : 0);
-   if (target->shaders) count++;
-   if (target->image) count = target->shaders ? 1 : 0;
-   if (!count) { gfx_media_controls_reset(c); return false; }
    c->layout.button_count = (unsigned)count;
    if (c->focus >= (unsigned)count) c->focus = 0;
    bw = (c->layout.panel.w - (count + 1) * gap) / count;
    if (bw > 3 * unit) bw = 3 * unit;
-   left = ((int)width - (count * bw + (count - 1) * gap)) / 2;
+   /* The final Shaders label needs more space than transport symbols.
+    * Keep at least a square target for each neighbour when borrowing. */
+   if (target->shaders && bw >= unit)
+   {
+      int available = c->layout.panel.w - (count + 1) * gap;
+      int remaining = (available - 4 * unit) / (count > 1 ? count - 1 : 1);
+      if (count > 1 && remaining < bw)
+         bw = remaining > unit ? remaining : unit;
+      extra = available - count * bw;
+      if (extra > 4 * unit - bw)
+         extra = 4 * unit - bw;
+   }
+   left = ((int)width - (count * bw + extra + (count - 1) * gap)) / 2;
    for (i = 0; i < count; i++)
    {
       c->layout.buttons[i].x = left + i * (bw + gap);
       c->layout.buttons[i].y = c->layout.panel.y
          + (target->image ? gap : 2 * unit + gap);
-      c->layout.buttons[i].w = bw;
+      c->layout.buttons[i].w = bw + (i == count - 1 ? extra : 0);
       c->layout.buttons[i].h = unit;
    }
+   /* A visible toolbar can move under a stationary pointer before
+    * auto-hide runs. Ignore coordinates from a cancelled gesture. */
+   if (layout_changed && c->visible && !c->release_inhibit)
+      gfx_media_update_hover(c, c->last_x, c->last_y);
    if (!c->hide_seconds) c->visible = true;
    if (c->hide_seconds && !c->playback.paused && !c->playback.seeking && !c->row_focus
          && !c->dragging && c->hover < 0 && now > c->last_activity
@@ -458,27 +603,58 @@ bool gfx_media_controls_update(gfx_media_controls_t *c, const gfx_media_target_t
    return true;
 }
 
+static bool gfx_media_button_seek(gfx_media_controls_t *c,
+      int64_t position, int64_t now)
+{
+   if (!c->target.seek(c->target.user, position, now))
+      return false;
+   /* Releasing a pending drag must not undo the newer seek. */
+   if (c->dragging)
+      gfx_media_controls_cancel_pointer(c);
+   return true;
+}
+
 static bool gfx_media_button(gfx_media_controls_t *c, unsigned button, int64_t now)
 {
    int64_t position = c->playback.seek_failed ? c->playback.seek_target_us
       : c->playback.position_us;
    const int64_t maximum = (int64_t)((~(uint64_t)0) >> 1);
    int64_t step = (int64_t)(c->seek_seconds ? c->seek_seconds : 5) * 1000000;
-   if (c->target.image && button != 0) return false;
-   if ((c->target.image && button == 0)
-         || (c->target.shaders && button + 1 == c->layout.button_count))
+   if (c->target.image && button < 2)
+   {
+      gfx_media_image_zoom_step(c, button != 0);
+      return true;
+   }
+   if (c->target.document_page && (button == 2 || button == 3))
+      return (c->target.directions & (button == 2 ? 1u : 2u)) &&
+            c->target.document_page(c->target.user, button == 3);
+   if (c->target.chapter && (button == 4 || button == 5))
+      return c->target.chapter(c->target.user, button == 5);
+   if (c->target.spread && button + 1 + (c->target.shaders ? 1u : 0u) == c->layout.button_count)
+   {
+      bool changed=c->target.spread(c->target.user,c->target.source_path);
+      if (changed) c->row_focus=false;
+      return changed;
+   }
+   if (c->target.shaders && button + 1 == c->layout.button_count)
       return c->target.shaders && c->target.shaders(c->target.settings_user);
+   if (c->target.image) return false;
    if (button == 0)
    {
       if (c->playback.paused && c->playback.duration_us > 0
             && c->playback.position_us >= c->playback.duration_us
-            && !c->target.seek(c->target.user, 0, now)) return false;
+            && !gfx_media_button_seek(c, 0, now)) return false;
       return c->target.pause(c->target.user, !c->playback.paused, now);
    }
-   if (c->playback.seekable && gfx_media_audio_count(&c->target) > 1
-         && button + (c->target.subtitle_tracks ? 2 : 1) + (c->target.shaders ? 1 : 0) == c->layout.button_count)
+   if (button == 3 && c->target.dvd_command)
+      return c->target.dvd_command(c->target.user,
+            1u << RETRO_DEVICE_ID_JOYPAD_Y);
+   if (button == gfx_media_base_buttons(&c->target) && gfx_media_has_audio_button(c))
    {
-      unsigned i, current = gfx_media_audio_current(&c->target);
+      unsigned i, current;
+      if (!c->playback.seekable || gfx_media_audio_count(&c->target) < 2)
+         return false;
+      current = gfx_media_audio_current(&c->target);
       for (i = 0; i < c->target.audio_track_count; i++)
       {
          current = current + 1 < c->target.audio_track_count ? current + 1 : 0;
@@ -502,45 +678,88 @@ static bool gfx_media_button(gfx_media_controls_t *c, unsigned button, int64_t n
    if (button >= 4)
    {
       unsigned mask = button == 4 ? 1 : 2;
-      return button < 6 && c->target.step && (c->target.directions & mask)
-         && c->target.step(c->target.navigation_user, button == 4 ? -1 : 1);
+      if (button >= 6 || !c->target.step || !(c->target.directions & mask)
+            || !c->target.step(c->target.navigation_user, button == 4 ? -1 : 1))
+         return false;
+      /* The old target may still receive a release before the next frame. */
+      if (c->held)
+         gfx_media_controls_cancel_pointer(c);
+      return true;
    }
    if (!c->playback.seekable) return false;
    if (button == 3)
    {
       if (!c->target.pause(c->target.user, true, now)) return false;
-      return c->target.seek(c->target.user, 0, now);
+      return gfx_media_button_seek(c, 0, now);
    }
    position = button == 1 ? (position > step ? position - step : 0)
       : position > maximum - step ? maximum : position + step;
-   return c->target.seek(c->target.user, position, now);
+   return gfx_media_button_seek(c, position, now);
+}
+
+unsigned gfx_media_page_directions(unsigned page, unsigned count, bool spread)
+{
+   if (page >= count) return 0;
+   return (page ? 1u : 0u) | (count - page > (spread ? 2u : 1u) ? 2u : 0u);
+}
+
+/* Appended controls such as CC
+ * can occupy the same indices as file navigation in smaller layouts. */
+static bool gfx_media_can_focus(const gfx_media_controls_t *c, unsigned index)
+{
+   if (c->target.document_page && (index == 2 || index == 3))
+      return (c->target.directions & (index == 2 ? 1u : 2u)) != 0;
+   if (!index || index >= gfx_media_base_buttons(&c->target))
+      return true;
+   if (index <= 3)
+      return c->playback.seekable || (index == 3 && c->target.dvd_command);
+   if (index <= 5)
+      return c->target.step && (c->target.directions & (index == 4 ? 1u : 2u));
+   return true;
 }
 
 bool gfx_media_controls_action(gfx_media_controls_t *c,
       enum gfx_media_action action, int64_t now)
 {
    if (!c || !c->target.user) return false;
-   if (!c->target.state(c->target.user, now, &c->playback))
-   {
-      gfx_media_controls_reset(c);
+   if (!gfx_media_refresh_playback(c, &c->target, now))
       return false;
-   }
    c->visible = true;
    c->last_activity = now;
    if (c->target.image && action != GFX_MEDIA_FOCUS
          && action != GFX_MEDIA_UNFOCUS && action != GFX_MEDIA_ACTIVATE
          && action != GFX_MEDIA_PREVIOUS && action != GFX_MEDIA_NEXT)
       return false;
+   /* A parked pointer must not compete with directional focus or
+    * keep the toolbar visible after leaving the button row. */
+   if (!c->held && (action == GFX_MEDIA_FOCUS || action == GFX_MEDIA_UNFOCUS ||
+         action == GFX_MEDIA_PREVIOUS || action == GFX_MEDIA_NEXT))
+   {
+      c->suppress_hover = true;
+      c->hover = -1;
+      c->mouse_tip = false;
+   }
    switch (action)
    {
-      case GFX_MEDIA_FOCUS: c->row_focus = true; return true;
+      case GFX_MEDIA_FOCUS:
+         if (!gfx_media_can_focus(c, c->focus))
+            c->focus = 0;
+         c->row_focus = true;
+         return true;
       case GFX_MEDIA_UNFOCUS: c->row_focus = false; return true;
       case GFX_MEDIA_PREVIOUS:
       case GFX_MEDIA_NEXT:
          if (c->row_focus)
          {
-            c->focus = (c->focus + (action == GFX_MEDIA_PREVIOUS
-                  ? c->layout.button_count - 1 : 1)) % c->layout.button_count;
+            unsigned count = c->layout.button_count;
+            unsigned step = action == GFX_MEDIA_PREVIOUS ? count - 1 : 1;
+            unsigned remaining = count;
+            while (remaining--)
+            {
+               c->focus = (c->focus + step) % count;
+               if (gfx_media_can_focus(c, c->focus))
+                  break;
+            }
             return true;
          }
          return gfx_media_button(c, action == GFX_MEDIA_PREVIOUS ? 1 : 2, now);
@@ -567,38 +786,97 @@ bool gfx_media_controls_action(gfx_media_controls_t *c,
    return false;
 }
 
+/* Use the padding around the painted timeline for seeking. The
+ * transport buttons begin one layout unit below the track's top. */
+static bool gfx_media_timeline_hit(const gfx_media_controls_t *c, int x, int y)
+{
+   gfx_media_rect_t hit = c->layout.timeline;
+   int above = hit.h / 2;
+   hit.y -= above;
+   hit.h = c->layout.unit + above;
+   return !c->target.image && gfx_media_inside(&hit, x, y) &&
+         gfx_media_button_at(c, x, y) < 0;
+}
+
+static float gfx_media_pan_axis(float pos, int delta, float travel)
+{
+   if (travel <= 0) return 0;
+   pos += 2.0f * delta / travel;
+   return pos < -1 ? -1 : pos > 1 ? 1 : pos;
+}
+
+static void gfx_media_pan_move(gfx_media_controls_t *c, int x, int y)
+{
+   float w = VIDEO_SCALE_W(c->target.image_dims);
+   float h = VIDEO_SCALE_H(c->target.image_dims);
+   float fit, scale;
+   if (!w || !h || (x == c->last_x && y == c->last_y)) return;
+   if (c->target.spread_active && c->target.scroll_spread && c->pan_height>0 && y!=c->last_y)
+   {
+      c->target.scroll_spread(c->target.user,(float)(c->last_y-y)/c->pan_height);
+      c->pan_moved=true;
+      if (!c->image_zoom) return;
+   }
+   fit = c->pan_width / w;
+   if (fit * h > c->pan_height) fit = c->pan_height / h;
+   scale = fit * (1.0f + 0.5f * c->image_zoom);
+   c->pan_x = gfx_media_pan_axis(c->pan_x, x-c->last_x, w*scale-c->pan_width);
+   c->pan_y = gfx_media_pan_axis(c->pan_y, y-c->last_y, h*scale-c->pan_height);
+   c->pan_moved = true;
+}
+
 void gfx_media_controls_pointer(gfx_media_controls_t *c, int x, int y,
       bool pressed, bool valid, int64_t now)
 {
-   int i;
    bool lost_release;
    if (!c || !c->target.user) return;
    if (!valid)
    {
-      c->held = c->dragging = false;
-      c->hover = c->press_target = -1;
-      c->release_inhibit = true;
+      gfx_media_controls_cancel_pointer(c);
       return;
    }
    if (x != c->last_x || y != c->last_y || pressed)
    {
+      c->suppress_hover = false;
       c->visible = true;
       c->last_activity = now;
    }
+   gfx_media_update_hover(c, x, y);
+   /* Hover takes over playback navigation. Keep the pad's target
+    * through taps, captured gestures and picture navigation. */
+   if (c->row_focus && !c->target.image && !pressed && !c->held &&
+         !c->release_inhibit && c->last_x >= 0 &&
+         (x != c->last_x || y != c->last_y) &&
+         c->hover >= 0 && (unsigned)c->hover < c->layout.button_count)
+      c->row_focus = false;
+   if (pressed && !c->release_inhibit && !c->held)
+   {
+      c->pan_capture = c->target.image && (c->image_zoom || c->target.spread_active) &&
+            (c->statusbars_hidden || !gfx_media_inside(&c->layout.panel, x, y));
+      c->pan_moved = false;
+   }
+   if (pressed && c->held && c->pan_capture)
+      gfx_media_pan_move(c, x, y);
    c->last_x = x; c->last_y = y;
-   c->hover = gfx_media_inside(&c->layout.panel, x, y) ? (int)c->layout.button_count : -1;
-   for (i = 0; i < (int)c->layout.button_count; i++)
-      if (gfx_media_inside(&c->layout.buttons[i], x, y)) c->hover = i;
+   /* A cancelled press may still be down. Recapturing it would
+    * treat the next up sample as a lost release and block a new tap. */
+   if (pressed && c->release_inhibit)
+      return;
    if (pressed && !c->held)
       c->press_target = c->hover >= 0 && c->hover < (int)c->layout.button_count ? c->hover : -1;
-   if (pressed && !c->release_inhibit && !c->held && c->playback.seekable && c->playback.duration_us > 0
-         && gfx_media_inside(&c->layout.timeline, x, y))
+   if (pressed && !c->held && c->playback.seekable && c->playback.duration_us > 0
+         && gfx_media_timeline_hit(c, x, y))
       c->dragging = true;
    if (pressed && c->dragging) c->drag_us = gfx_media_drag_position(c, x);
    /* Release commands come from the menu's pointer-up edge. A reset or
     * lost release cancels, rather than committing a stale drag later. */
    lost_release = !pressed && c->held;
-   if (lost_release) gfx_media_controls_cancel(c);
+   if (lost_release)
+   {
+      bool moved = c->pan_moved;
+      gfx_media_controls_cancel_pointer(c);
+      c->pan_moved = moved; /* The menu may deliver pointer-up after polling. */
+   }
    c->held = pressed;
    if (!pressed && !lost_release) c->release_inhibit = false;
 }
@@ -608,26 +886,28 @@ void gfx_media_controls_release(gfx_media_controls_t *c, int x, int y,
 {
    int i;
    if (!c || !c->target.user) return;
-   if (c->release_inhibit) return;
-   if (!c->target.state(c->target.user, now, &c->playback))
+   if (c->pan_capture || c->pan_moved)
    {
-      gfx_media_controls_reset(c);
+      /* Only held samples describe motion. A tap release can report the
+       * press origin, and a lifted touchscreen can report (0, 0). */
+      gfx_media_controls_cancel_pointer(c);
       return;
    }
+   if (c->release_inhibit) return;
+   if (!gfx_media_refresh_playback(c, &c->target, now) || c->release_inhibit)
+      return;
    c->visible = true; c->last_activity = now;
-   if (c->dragging || (!c->held && gfx_media_inside(&c->layout.timeline, x, y)))
+   if (c->dragging || (!c->held && gfx_media_timeline_hit(c, x, y)))
    {
       if (c->playback.seekable && c->playback.duration_us > 0)
          c->target.seek(c->target.user, gfx_media_drag_position(c, x), now);
    }
    else
-      for (i = 0; i < (int)c->layout.button_count; i++)
-         if (gfx_media_inside(&c->layout.buttons[i], x, y))
-         {
-            if (c->held && c->press_target != i) break;
-            gfx_media_button(c, (unsigned)i, now);
-            break;
-         }
+   {
+      i = gfx_media_button_at(c, x, y);
+      if (i >= 0 && (!c->held || c->press_target == i))
+         gfx_media_button(c, (unsigned)i, now);
+   }
    c->held = c->dragging = false;
    c->press_target = -1;
 }
@@ -665,6 +945,13 @@ void gfx_media_controls_thumbnail_target(gfx_thumbnail_t *thumbnail, gfx_media_t
    if (!out) return;
    memset(out, 0, sizeof(*out));
    if (!thumbnail) return;
+#ifdef HAVE_MENU_DVD
+   if (thumbnail->dvd_player)
+   {
+      gfx_dvd_player_target(thumbnail, out);
+      return;
+   }
+#endif
    out->user = thumbnail;
    out->identity = thumbnail->anim_sess;
    out->source_path = thumbnail->anim_sess
@@ -693,23 +980,44 @@ void gfx_media_controls_publish(const gfx_media_controls_t *c, gfx_media_mailbox
    if (slot == 3) return;
    v = &m->views[slot];
    memset(v, 0, sizeof(*v));
+   v->timeline_hover_x = -1;
    if (c)
    {
       v->settings_preview = c->settings_preview;
       v->statusbars_hidden = c->statusbars_hidden;
+      v->external_image = c->external_image;
    }
    if (c && c->target.user)
    {
       v->layout = c->layout;
       v->playback = c->playback;
       v->drag_us = c->drag_us;
+      if (c->visible && !c->held && !c->dragging &&
+            c->hover == (int)c->layout.button_count &&
+            c->playback.seekable && c->playback.duration_us > 0 &&
+            gfx_media_timeline_hit(c,c->last_x,c->last_y))
+      {
+         v->timeline_hover_x = c->last_x;
+         v->hover_us = gfx_media_drag_position(c,c->last_x);
+      }
       v->focus = c->focus;
       v->seek_seconds = c->seek_seconds ? c->seek_seconds : 5;
       v->directions = c->target.directions;
       v->subtitle_tracks = c->target.subtitle_tracks;
+      v->subtitle_active = c->subtitle_active;
+      v->mouse_tip = c->mouse_tip;
+      v->compact_captions = c->target.compact_captions;
       v->shaders = c->target.shaders != NULL;
       v->image = c->target.image;
-      v->audio_tracks = c->playback.seekable && gfx_media_audio_count(&c->target) > 1;
+      v->pages = c->target.document_page != NULL;
+      v->chapters = c->target.chapter != NULL;
+      v->spread = c->target.spread != NULL;
+   v->spread_active = c->target.spread_active;
+   v->image_zoom = c->image_zoom;
+      v->pan_x = c->pan_x;
+      v->pan_y = c->pan_y;
+      v->dvd = c->target.dvd_command != NULL;
+      v->audio_tracks = gfx_media_has_audio_button(c);
       if (c->target.select_audio && c->target.audio_tracks && c->target.audio_track_count)
       {
          unsigned current = gfx_media_audio_current(&c->target);
@@ -722,6 +1030,8 @@ void gfx_media_controls_publish(const gfx_media_controls_t *c, gfx_media_mailbox
          }
       }
       v->hover = c->hover;
+      v->button_pressed = c->held && !c->dragging &&
+            c->press_target >= 0 && c->press_target == c->hover;
       v->visible = c->visible;
       v->row_focus = c->row_focus;
       v->dragging = c->dragging;

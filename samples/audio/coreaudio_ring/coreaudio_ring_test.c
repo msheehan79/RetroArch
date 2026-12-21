@@ -5,7 +5,7 @@
  * disproved it instead, so what it establishes is worth stating
  * exactly.
  *
- * The capacity is the sample count rounded up to a power of two, which
+ * The historical ring used the sample count rounded up to a power of two, which
  * for six channels is not a whole number of frames - 4096 samples is
  * 682 frames and four over - so the cursors wrap four samples into a
  * frame. I had that noted as channel rotation for 5.1. It is not. The
@@ -25,7 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* The ring's arithmetic, as audio/drivers/coreaudio.c has it. */
+/* Historical power-of-two ring model. coreaudio_write tests the shipping driver. */
 static size_t ring_capacity(size_t frames_wanted, unsigned channels)
 {
    size_t samples = frames_wanted * (size_t)channels;
@@ -184,14 +184,12 @@ static void straddle_case(const char *name, unsigned channels,
    r.buffer    = (float*)calloc(cap, sizeof(float));
    in          = (float*)calloc(period, sizeof(float));
    out         = (float*)calloc(period, sizeof(float));
-   /* Start a half period short of the end, so the first write wraps
-    * and, the period dividing nothing in particular, so does each one
-    * after it. */
-   r.write_ptr = r.read_ptr = cap - period / 2;
-
    for (pass = 0; pass < 400; pass++)
    {
       size_t i, c;
+      /* The previous block has been drained. Place the empty ring at
+       * a different split point so every transfer really does wrap. */
+      r.write_ptr = r.read_ptr = cap - (1 + pass % (period - 1));
       for (i = 0; i < 64; i++)
          for (c = 0; c < channels; c++)
             in[i * channels + c] = sample_of(frame + i, (unsigned)c);

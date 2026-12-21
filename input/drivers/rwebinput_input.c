@@ -54,15 +54,20 @@ typedef struct rwebinput_key_to_code_map_entry
 
 typedef struct rwebinput_keyboard_event
 {
-   int type;
-   EmscriptenKeyboardEvent event;
+   uint32_t keycode;
+   /* Private to this queue. A Unicode scalar needs 21 bits and
+    * the callback only sets Shift, Ctrl, Alt and Meta. */
+   unsigned character : 21;
+   unsigned mod       : 10;
+   unsigned keydown   : 1;
 } rwebinput_keyboard_event_t;
 
 typedef struct rwebinput_keyboard_event_queue
 {
-   rwebinput_keyboard_event_t *events;
+   rwebinput_keyboard_event_t local[12];
+   rwebinput_keyboard_event_t *overflow;
    size_t count;
-   size_t max_size;
+   size_t overflow_capacity;
 } rwebinput_keyboard_event_queue_t;
 
 typedef struct rwebinput_pointer_states
@@ -252,45 +257,60 @@ static EM_BOOL rwebinput_keyboard_cb(int event_type,
    const EmscriptenKeyboardEvent *key_event, void *user_data)
 {
    rwebinput_input_t *rwebinput = (rwebinput_input_t*)user_data;
+   rwebinput_keyboard_event_queue_t *queue = &rwebinput->keyboard;
+   rwebinput_keyboard_event_t *event;
+   uint32_t character = 0;
+   uint16_t mod = 0;
 
    if (event_type == EMSCRIPTEN_EVENT_KEYPRESS)
       return EM_TRUE;
 
-   if (rwebinput->keyboard.count >= rwebinput->keyboard.max_size)
+   /* Keep the first events in place even when a burst needs more room. */
+   if (queue->count < ARRAY_SIZE(queue->local))
+      event = &queue->local[queue->count];
+   else
    {
-      size_t new_max                   = MAX(1, rwebinput->keyboard.max_size << 1);
-      void  *tmp                       = realloc(rwebinput->keyboard.events,
-         new_max * sizeof(rwebinput->keyboard.events[0]));
-      /* Two bugs in the pre-patch form.
-       *
-       * (1) 'events = realloc(events, ...)' is the classic realloc-
-       *     assign-self leak: on OOM realloc returns NULL but the
-       *     original buffer is still valid; the self-assign
-       *     overwrites the only pointer to it, leaking the whole
-       *     pending-event ring.
-       * (2) max_size was being updated unconditionally after the
-       *     realloc, before the return value was even inspected.
-       *     On OOM we then walked into the field writes below
-       *     which NULL-deref'd 'events' - but the recorded
-       *     max_size claimed the larger size, so any surviving
-       *     state said 'the buffer can hold 2N events' while
-       *     actually holding zero.
-       *
-       * On OOM drop this one event on the floor (the keyboard
-       * event ring is bounded and the loss of a single input
-       * event in a memory-starved system is survivable; we were
-       * going to crash previously).  Both max_size and events
-       * stay at their pre-realloc values. */
-      if (!tmp)
-         return EM_TRUE;
-      rwebinput->keyboard.events       = tmp;
-      rwebinput->keyboard.max_size     = new_max;
+      size_t index = queue->count - ARRAY_SIZE(queue->local);
+      if (index >= queue->overflow_capacity)
+      {
+         size_t capacity = queue->overflow_capacity;
+         rwebinput_keyboard_event_t *tmp;
+         if (capacity > SIZE_MAX / sizeof(*tmp) / 2)
+            return EM_TRUE;
+         capacity = capacity ? capacity * 2 : 16;
+         tmp = (rwebinput_keyboard_event_t*)realloc(queue->overflow,
+               capacity * sizeof(*tmp));
+         if (!tmp)
+            return EM_TRUE;
+         queue->overflow          = tmp;
+         queue->overflow_capacity = capacity;
+      }
+      event = &queue->overflow[index];
    }
 
-   rwebinput->keyboard.events[rwebinput->keyboard.count].type = event_type;
-   memcpy(&rwebinput->keyboard.events[rwebinput->keyboard.count].event,
-      key_event, sizeof(*key_event));
-   rwebinput->keyboard.count++;
+   /* Emscripten owns the strings. Decode them during the callback,
+    * leaving keymap translation and delivery for the next poll. */
+   if (utf8len(key_event->key) == 1)
+   {
+      const char *key_ptr = &key_event->key[0];
+      character           = utf8_walk(&key_ptr);
+   }
+
+   if (key_event->ctrlKey)
+      mod |= RETROKMOD_CTRL;
+   if (key_event->altKey)
+      mod |= RETROKMOD_ALT;
+   if (key_event->shiftKey)
+      mod |= RETROKMOD_SHIFT;
+   if (key_event->metaKey)
+      mod |= RETROKMOD_META;
+
+   event->keydown   = event_type == EMSCRIPTEN_EVENT_KEYDOWN;
+   event->character = character;
+   event->mod       = mod;
+   event->keycode   = encoding_crc32(0, (const uint8_t *)key_event->code,
+      strnlen(key_event->code, sizeof(key_event->code)));
+   queue->count++;
 
    return EM_TRUE;
 }
@@ -747,7 +767,7 @@ static void rwebinput_input_free(void *data)
    rwebinput_input_t *rwebinput = (rwebinput_input_t*)data;
 
    platform_emscripten_run_on_browser_thread_sync(rwebinput_remove_event_listeners, NULL);
-   free(rwebinput->keyboard.events);
+   free(rwebinput->keyboard.overflow);
    free(data);
 }
 
@@ -833,33 +853,10 @@ static void rwebinput_process_keyboard_events(
       rwebinput_input_t *rwebinput,
       rwebinput_keyboard_event_t *event)
 {
-   uint32_t keycode;
-   unsigned translated_keycode;
-   uint32_t character                       = 0;
-   uint16_t mod                             = 0;
-   const EmscriptenKeyboardEvent *key_event = &event->event;
-   bool keydown                             =
-      event->type == EMSCRIPTEN_EVENT_KEYDOWN;
-
-   /* a printable key: populate character field */
-   if (utf8len(key_event->key) == 1)
-   {
-      const char *key_ptr = &key_event->key[0];
-      character           = utf8_walk(&key_ptr);
-   }
-
-   if (key_event->ctrlKey)
-      mod |= RETROKMOD_CTRL;
-   if (key_event->altKey)
-      mod |= RETROKMOD_ALT;
-   if (key_event->shiftKey)
-      mod |= RETROKMOD_SHIFT;
-   if (key_event->metaKey)
-      mod |= RETROKMOD_META;
-
-   keycode = encoding_crc32(0, (const uint8_t *)key_event->code,
-      strnlen(key_event->code, sizeof(key_event->code)));
-   translated_keycode = input_keymaps_translate_keysym_to_rk(keycode);
+   unsigned translated_keycode = input_keymaps_translate_keysym_to_rk(event->keycode);
+   uint32_t character = event->character;
+   uint16_t mod       = event->mod;
+   bool keydown       = event->keydown;
 
    if (     translated_keycode == RETROK_BACKSPACE)
       character = '\b';
@@ -883,11 +880,15 @@ static void rwebinput_input_poll(void *data)
    size_t i;
    rwebinput_input_t *rwebinput      = (rwebinput_input_t*)data;
 
-   for (i = 0; i < rwebinput->keyboard.count; i++)
-      rwebinput_process_keyboard_events(rwebinput,
-         &rwebinput->keyboard.events[i]);
+   rwebinput_keyboard_event_queue_t *queue = &rwebinput->keyboard;
 
-   rwebinput->keyboard.count         = 0;
+   for (i = 0; i < queue->count && i < ARRAY_SIZE(queue->local); i++)
+      rwebinput_process_keyboard_events(rwebinput, &queue->local[i]);
+   for (; i < queue->count; i++)
+      rwebinput_process_keyboard_events(rwebinput,
+            &queue->overflow[i - ARRAY_SIZE(queue->local)]);
+
+   queue->count = 0;
 
    rwebinput->mouse.delta = rwebinput->mouse.pending_delta;
    rwebinput->mouse.pending_delta = 0;

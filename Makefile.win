@@ -9,6 +9,10 @@ HAVE_SCREENSHOTS = 1
 # objects agree again.
 HAVE_OVERLAY = 1
 HAVE_RPNG = 1
+HAVE_RJPEG ?= 1
+HAVE_RWEBP ?= 1
+HAVE_RGIF ?= 1
+HAVE_IMAGEVIEWER ?= 1
 HAVE_AUDIOMIXER = 1
 HAVE_RWAV = 1
 HAVE_DINPUT = 1
@@ -109,6 +113,10 @@ LIBS             := -lm -limm32
 DEFINES			  :=
 DEFINES          += -I. -Ilibretro-common/include -DRARCH_INTERNAL -DHAVE_SCREENSHOTS -DHAVE_OVERLAY
 LDFLAGS          := -L. -static-libgcc
+
+ifeq ($(HAVE_IMAGEVIEWER), 1)
+   DEFINES += -DHAVE_IMAGEVIEWER
+endif
 
 include Makefile.common
 

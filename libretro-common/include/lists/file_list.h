@@ -87,6 +87,11 @@ typedef struct file_list
     * NULL, as every file_list_t in tree is created, keeps one strdup()
     * per path, label and alt, as before. */
    struct file_list_strings *strings;
+   /* Localised status message ID for the file browser, or zero. */
+   unsigned browser_status;
+   bool browser_sortable;
+   /* Content preview rows can lend paths while sorting is unavailable. */
+   bool browser_preview;
 } file_list_t;
 
 void *file_list_get_userdata_at_offset(const file_list_t *list,
@@ -131,7 +136,8 @@ bool file_list_append(file_list_t *userdata, const char *path,
  * As file_list_append(), but a non-empty @path is a heap string
  * (malloc/strdup) the list takes over instead of copying: on success
  * the list frees it with the entry.  On failure @path stays the
- * caller's.
+ * caller's. A non-empty path or label already in this list's string
+ * store stays there, without another copy.
  **/
 bool file_list_append_owned(file_list_t *list, char *path,
       const char *label, unsigned type, size_t current_directory_ptr,
@@ -150,6 +156,11 @@ void file_list_clear(file_list_t *list);
 void file_list_free_userdata(const file_list_t *list, size_t index);
 
 void file_list_free_actiondata(const file_list_t *list, size_t idx);
+
+/* Replace the alternate text with list-owned storage for len bytes.
+ * Fill the returned bytes before using the row. The trailing NUL is
+ * already set. Failure leaves the previous text intact. */
+char *file_list_alloc_alt(file_list_t *list, size_t index, size_t len);
 
 void file_list_set_alt_at_offset(file_list_t *list, size_t index,
       const char *alt);
@@ -224,7 +235,9 @@ bool file_list_set_strings(file_list_t *list, size_t block_size);
  *
  * file_list_strings_new() makes one (@block_size 0 for the default),
  * with its creator holding it; file_list_strings_dup() copies a string
- * into it (NULL when no block could be had: copy it yourself) and only
+ * into it (NULL when no block could be had: copy it yourself), as does
+ * file_list_strings_dup_len() for the first @len bytes of a string
+ * (the source need not be terminated). Only
  * its holder adds to it, from one thread; file_list_strings_has() says
  * whether a pointer is in it, so its owner knows not to free() it.
  * Its strings are never freed or rewritten one by one: they live as
@@ -236,8 +249,15 @@ bool file_list_set_strings(file_list_t *list, size_t block_size);
  * blocks. One atomic each, no lock.
  */
 struct file_list_strings *file_list_strings_new(size_t block_size);
+/* Reserve @size bytes including the terminator. Fill once before sharing.
+ * The store owns the result. Returns NULL on allocation failure. */
+char *file_list_strings_alloc(struct file_list_strings *strings, size_t size);
+const char *file_list_shared_label(file_list_t *list, const char *label);
+
 char *file_list_strings_dup(struct file_list_strings *strings,
       const char *s);
+char *file_list_strings_dup_len(struct file_list_strings *strings,
+      const char *s, size_t len);
 bool file_list_strings_has(const struct file_list_strings *strings,
       const char *s);
 void file_list_strings_retain(struct file_list_strings *strings);

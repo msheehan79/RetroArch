@@ -28,15 +28,16 @@
 
 struct queue_elem
 {
-   char *msg;                          /* both point into the node's own block */
-   char *title;
+   /* Message then title follow the header. msg_size includes the NUL
+    * or is zero for an absent message. Any spare space starts with a
+    * NUL when there is no title. */
+   size_t msg_size;
+   size_t capacity;
    unsigned duration;
    unsigned prio;
    enum message_queue_icon icon;
    enum message_queue_category category;
 };
-#include <compat/strl.h>
-#include <compat/posix_string.h>
 
 bool msg_queue_initialize(msg_queue_t *queue, size_t len)
 {
@@ -122,52 +123,67 @@ bool msg_queue_deinitialize(msg_queue_t *queue)
  * Push a new message onto the queue. Silent when the queue is full
  * or an allocation fails; msg_queue_try_push() says so instead.
  **/
-bool msg_queue_try_push(msg_queue_t *queue, const char *msg,
+static bool msg_queue_push_internal(msg_queue_t *queue, const char *msg,
       unsigned prio, unsigned duration,
       const char *title,
-      enum message_queue_icon icon, enum message_queue_category category)
+      enum message_queue_icon icon, enum message_queue_category category,
+      bool flush)
 {
    size_t tmp_ptr = 0;
    struct queue_elem *new_elem = NULL;
 
-   if (!queue || queue->ptr >= queue->size)
+   size_t msg_len, title_len, block_len;
+   char *block;
+
+   if (!queue || queue->size <= 1 || (!flush && queue->ptr >= queue->size))
       return false;
 
-   /* The node and its strings are one block - the node first, the
-    * strings after it - allocated before the heap is touched, so a
-    * failure leaves the queue as it was, and freed as one. The node's
-    * pointers point into the block; nothing frees them on their own. */
+   msg_len   = msg   ? strlen(msg)   + 1 : 0;
+   title_len = title ? strlen(title) + 1 : 0;
+   block_len = sizeof(struct queue_elem);
+   if (msg_len > (size_t)-1 - block_len)
+      return false;
+   block_len += msg_len;
+   if (title_len > (size_t)-1 - block_len)
+      return false;
+   block_len += title_len;
+
+   if (flush)
    {
-      size_t msg_len   = msg   ? strlen(msg)   + 1 : 0;
-      size_t title_len = title ? strlen(title) + 1 : 0;
-      size_t block_len = sizeof(struct queue_elem);
-      char  *block;
-      /* The three parts are summed under check: a wrapped total would
-       * allocate less than the copies below write. */
-      if (msg_len > ((size_t)-1) - block_len)
-         return false;
-      block_len       += msg_len;
-      if (title_len > ((size_t)-1) - block_len)
-         return false;
-      block_len       += title_len;
-      if (!(block = (char*)malloc(block_len)))
-         return false;
-      new_elem        = (struct queue_elem*)block;
-      block          += sizeof(struct queue_elem);
-      new_elem->msg   = NULL;
-      new_elem->title = NULL;
-      if (msg)
+      /* A flush ends the lifetime of the last pull. Reuse its storage
+       * for per-frame status text, or the front if it was never pulled. */
+      struct queue_elem *reuse = queue->tmp;
+      if (!reuse && queue->ptr > 1)
+         reuse = queue->elems[1];
+      /* Allow the status line to shrink and grow again without
+       * retaining a large notification for a small counter. */
+      if (reuse && reuse->capacity >= msg_len + title_len
+            && reuse->capacity - (msg_len + title_len) <= 256)
       {
-         new_elem->msg = block;
-         memcpy(block, msg, msg_len);
-         block += msg_len;
+         if (reuse == queue->tmp)
+            queue->tmp = NULL;
+         else
+            queue->elems[1] = NULL;
+         new_elem = reuse;
       }
-      if (title)
-      {
-         new_elem->title = block;
-         memcpy(block, title, title_len);
-      }
+      if (queue->ptr > 1 || queue->tmp)
+         msg_queue_clear(queue);
    }
+
+   if (!new_elem)
+   {
+      if (!(new_elem = (struct queue_elem*)malloc(block_len)))
+         return false;
+      new_elem->capacity = msg_len + title_len;
+   }
+   block = (char*)(new_elem + 1);
+   new_elem->msg_size = msg_len;
+   if (msg)
+      memcpy(block, msg, msg_len);
+   if (title)
+      memcpy(block + msg_len, title, title_len);
+   else if (msg_len < new_elem->capacity)
+      block[msg_len] = '\0';
 
    /* A duration is pulls: a message asked for none at all is shown
     * once and gone, not kept until something replaces it. Nothing in
@@ -196,6 +212,24 @@ bool msg_queue_try_push(msg_queue_t *queue, const char *msg,
       tmp_ptr >>= 1;
    }
    return true;
+}
+
+bool msg_queue_try_push(msg_queue_t *queue, const char *msg,
+      unsigned prio, unsigned duration,
+      const char *title,
+      enum message_queue_icon icon, enum message_queue_category category)
+{
+   return msg_queue_push_internal(queue, msg, prio, duration, title, icon,
+         category, false);
+}
+
+void msg_queue_replace(msg_queue_t *queue, const char *msg,
+      unsigned prio, unsigned duration,
+      const char *title,
+      enum message_queue_icon icon, enum message_queue_category category)
+{
+   msg_queue_push_internal(queue, msg, prio, duration, title, icon,
+         category, true);
 }
 
 void msg_queue_push(msg_queue_t *queue, const char *msg,
@@ -263,6 +297,22 @@ static struct queue_elem *msg_queue_remove_front(msg_queue_t *queue)
    return front;
 }
 
+static struct queue_elem *msg_queue_pull_front(msg_queue_t *queue)
+{
+   struct queue_elem *front;
+   if (!queue || queue->ptr <= 1)
+      return NULL;
+
+   front = queue->elems[1];
+   if (--front->duration == 0)
+   {
+      /* Keep the last pull readable until the next pull or clear. */
+      free(queue->tmp);
+      queue->tmp = msg_queue_remove_front(queue);
+   }
+   return front;
+}
+
 /**
  * msg_queue_pull:
  * @queue             : pointer to queue object
@@ -274,24 +324,34 @@ static struct queue_elem *msg_queue_remove_front(msg_queue_t *queue)
  **/
 const char *msg_queue_pull(msg_queue_t *queue)
 {
-   struct queue_elem *front  = NULL;
+   struct queue_elem *front = msg_queue_pull_front(queue);
+   return front && front->msg_size ? (const char*)(front + 1) : NULL;
+}
 
-   /* Nothing in queue. */
-   if (!queue || queue->ptr == 1)
-      return NULL;
+static void msg_queue_copy_text(char *dst, size_t capacity,
+      const char *src, size_t size)
+{
+   if (!size)
+      dst[0] = '\0';
+   else if (size <= capacity)
+      memcpy(dst, src, size);
+   else
+   {
+      memcpy(dst, src, capacity - 1);
+      dst[capacity - 1] = '\0';
+   }
+}
 
-   front = queue->elems[1];
-   front->duration--;
-   if (front->duration > 0)
-      return front->msg;
-
-   /* The removed node is kept whole until the next pull or clear, so
-    * the message it returns stays valid that long. */
-   free(queue->tmp);
-   front      = msg_queue_remove_front(queue);
-   queue->tmp = front;
-
-   return front->msg;
+void msg_queue_pull_copy(msg_queue_t *queue, char *dst, size_t capacity)
+{
+   struct queue_elem *front = msg_queue_pull_front(queue);
+   if (!dst || !capacity)
+      return;
+   if (!front)
+      dst[0] = '\0';
+   else
+      msg_queue_copy_text(dst, capacity, (const char*)(front + 1),
+            front->msg_size);
 }
 
 /**
@@ -317,17 +377,48 @@ bool msg_queue_extract(msg_queue_t *queue, msg_queue_entry_t *queue_entry)
    queue_entry->prio     = front->prio;
    queue_entry->icon     = front->icon;
    queue_entry->category = front->category;
-   queue_entry->msg[0]   = '\0';
-   queue_entry->title[0] = '\0';
-
-   if (front->msg)
-      strlcpy(queue_entry->msg, front->msg, sizeof(queue_entry->msg));
-
-   if (front->title)
-      strlcpy(queue_entry->title, front->title, sizeof(queue_entry->title));
+   msg_queue_copy_text(queue_entry->msg, sizeof(queue_entry->msg),
+         (const char*)(front + 1), front->msg_size);
+   if (front->msg_size < front->capacity)
+   {
+      const char *title = (const char*)(front + 1) + front->msg_size;
+      size_t available = front->capacity - front->msg_size;
+      const char *end = (const char*)memchr(title, 0,
+            available < sizeof(queue_entry->title)
+            ? available : sizeof(queue_entry->title));
+      msg_queue_copy_text(queue_entry->title, sizeof(queue_entry->title),
+            title, end ? (size_t)(end - title) + 1 : available);
+   }
+   else
+      queue_entry->title[0] = '\0';
 
    free(front);
 
+   return true;
+}
+
+bool msg_queue_consume(msg_queue_t *queue, msg_queue_consumer_t cb)
+{
+   struct queue_elem *front;
+   char *msg;
+   size_t len;
+   const size_t limit = sizeof(((msg_queue_entry_t*)0)->msg) - 1;
+
+   if (!queue || queue->ptr <= 1 || !cb)
+      return false;
+
+   /* Detach before calling out so even a queue clear cannot invalidate
+    * the borrowed string. The node owns both strings in one block. */
+   front = msg_queue_remove_front(queue);
+   msg = (char*)(front + 1);
+   len = front->msg_size ? front->msg_size - 1 : 0;
+   if (len > limit)
+   {
+      len = limit;
+      msg[len] = '\0';
+   }
+   cb(front->msg_size ? msg : "", len, front->duration, front->category);
+   free(front);
    return true;
 }
 

@@ -20,8 +20,15 @@
 #include <stdint.h>
 #include <boolean.h>
 #include <retro_common_api.h>
+#include <retro_inline.h>
+#include <audio/conversion/simd.h>
 
 RETRO_BEGIN_DECLS
+
+/* Select the compiled vector backend before starting audio workers.
+ * Until initialized the scalar paths remain active. */
+extern bool audio_upmix_simd_enabled;
+void audio_upmix_init_simd(uint64_t features);
 
 /* Speaker positions.
  *
@@ -81,6 +88,15 @@ bool audio_layout_supported(uint32_t layout);
  * entry, RETRO_ENVIRONMENT_GET_AUDIO_SAMPLE_BATCH_MULTI). 'channels'
  * is the layout's count, which the caller has checked. */
 void audio_downmix_f32(float *out, const float *in, size_t frames, uint32_t layout, unsigned channels);
+/* Fold into FL/FR and silence the remaining slots. Stride is in samples
+ * and must be at least two. Input and output must not overlap. */
+void audio_downmix_wide(void *out, bool output_float, const void *in,
+      bool input_float, size_t frames, uint32_t layout, unsigned channels,
+      unsigned stride);
+void audio_downmix_rewind(void *out, bool output_float, const void *in,
+      bool input_float, size_t frames, uint32_t layout, unsigned channels);
+void audio_downmix_f32_to_s16(int16_t *out, const float *in, size_t frames,
+      uint32_t layout, unsigned channels);
 void audio_downmix_s16(int16_t *out, const int16_t *in, size_t frames, uint32_t layout, unsigned channels);
 /* audio_downmix_s16() and convert_s16_to_float() in one pass: the
  * int16 fold, each sample widened and scaled by gain / 32768 as the
@@ -94,6 +110,8 @@ void audio_downmix_s16_to_float(float *out, const int16_t *in, size_t frames,
  * positions only the source has folded into the destination's fronts
  * at the BS.775 gains, LFE dropped. The recorder's frame from any
  * batch. Equal layouts are a copy. */
+void audio_layout_remap_f32_to_s16(int16_t *out, uint32_t out_layout,
+      const float *in, uint32_t in_layout, size_t frames);
 void audio_layout_remap_s16(int16_t *out, uint32_t out_layout,
       const int16_t *in, uint32_t in_layout, size_t frames);
 
@@ -131,6 +149,9 @@ void audio_layout_permute(void *out, const void *in, size_t frames,
  * what leaves this stage is never read as the other. This is the
  * plain matrix, not a decoder of a surround-encoded mix; it makes
  * every stereo core fill the room and is deliberately mild. */
+#define UPMIX_CENTRE_GAIN 0.5f        /* -6 dB on the sum */
+#define UPMIX_REAR_GAIN   0.70710678f /* -3 dB */
+
 typedef struct audio_upmix
 {
    uint32_t layout;     /* the mask; AUDIO_LAYOUT_STEREO passes through */
@@ -146,8 +167,45 @@ typedef struct audio_upmix
                              * slow filter's small steps are not lost */
 } audio_upmix_t;
 
+/* The canonical wide frame on a multi-channel core's ring: a slot per
+ * speaker position bit, FL and FR first. */
+#define AUDIO_PIPE_CANON_CHANNELS      11
+
 /* Refuses a layout audio_layout_supported() does not, leaving stereo. */
 bool audio_upmix_init(audio_upmix_t *up, uint32_t layout, unsigned rate);
+
+#if defined(__SSE2__) || defined(AUDIO_HAVE_NEON)
+/* Narrow stereo or surround directly into canonical ring frames.
+ * Unsupported layouts leave the destination untouched. */
+bool audio_upmix_narrow_canonical(int16_t *out, const float *in,
+      size_t frames, unsigned channels, uint32_t layout);
+/* Write packed surround input directly to canonical ring frames.
+ * Unsupported layouts return false without touching the destination. */
+bool audio_upmix_widen_canonical(float *out, const int16_t *in,
+      size_t frames, unsigned channels, uint32_t layout);
+#endif
+
+#ifdef __SSE2__
+/* Float stereo and a complete set of discrete speakers to device PCM. */
+void audio_upmix_pack_discrete(audio_upmix_t *up, int16_t *out,
+      const float *front, const float *extras, const int16_t *pcm,
+      unsigned stride, unsigned last, size_t frames);
+/* Packed or strided quad, 5.1 or 7.1 with integer fronts and float extras. */
+void audio_upmix_narrow_surround(audio_upmix_t *up, int16_t *out,
+      const int16_t *in, const float *extras, unsigned stride, unsigned last_pair, size_t frames);
+#endif
+/* Advance the filter from strided fronts when packed output bypasses upmix. */
+void audio_upmix_track_bass_s16(audio_upmix_t *up, const int16_t *in, unsigned stride, size_t frames);
+/* Complete 5.1 or 7.1 extras start after FL/FR in device order.
+ * Stride and last_pair are sample offsets from FC to the next frame's
+ * FC and to this frame's final surround pair respectively. */
+void audio_upmix_discrete_s16(audio_upmix_t *up, int16_t *out,
+      const int16_t *in, const int16_t *extras, unsigned stride, unsigned last_pair, size_t frames);
+/* Supply stereo in or PCM at front_stride, and one of extras/extra_pcm. */
+void audio_upmix_discrete_f32(audio_upmix_t *up, float *out,
+      const float *in, const int16_t *pcm, const float *extras,
+      const int16_t *extra_pcm, unsigned stride, unsigned last_pair,
+      unsigned front_stride, size_t frames);
 
 /* frames of interleaved stereo in, frames * channels floats out.
  * out must not overlap in. With stereo this is a copy. */
@@ -158,6 +216,11 @@ void audio_upmix_process(audio_upmix_t *up, float *out, const float *in, size_t 
  * the whole path stays integer and never rounds through float. The
  * two forms keep their own filter memory; a pipeline uses one. */
 void audio_upmix_process_s16(audio_upmix_t *up, int16_t *out, const int16_t *in, size_t frames);
+/* Generate device channels from the first pair of each wide PCM frame. */
+void audio_upmix_strided_pcm(audio_upmix_t *up, void *out, const int16_t *in,
+      unsigned front_stride, size_t frames, bool floating);
+void audio_upmix_process_s16_to_float(audio_upmix_t *up, float *out,
+      const int16_t *in, size_t frames);
 
 RETRO_END_DECLS
 

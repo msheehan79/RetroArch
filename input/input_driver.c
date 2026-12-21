@@ -113,6 +113,7 @@
 #include "../core_instance.h"
 #include "../driver.h"
 #include "../frontend/frontend_driver.h"
+#include "../frontend/clipboard.h"
 #include "../list_special.h"
 #include "../paths.h"
 #include "../performance_counters.h"
@@ -296,12 +297,57 @@ struct retro_keybind *input_config_binds[MAX_USERS] = {
 };
 typedef char input_binds_rows_for_sixteen[(MAX_USERS == 16) ? 1 : -1];
 
+/* What a bind's button and its axis are called, for the binds that are
+ * called anything: a controller's profile names some of its buttons
+ * and axes, and a user's bind takes the name over when the menu fills
+ * it in from the profile. The rest have no name.
+ *
+ * They were two tables with room for two names for every bind of
+ * every user - 50,176 bytes of pointers, nearly all null. Each user
+ * has a list of the binds that have a name, which is as long as there
+ * are such binds: none for a keyboard, a couple of dozen for a
+ * controller whose profile names everything. */
+struct input_bind_label_entry
+{
+   struct input_bind_label label;
+   uint8_t id;
+};
+
+typedef struct
+{
+   struct input_bind_label_entry *list;
+   retro_atomic_int_t edits;
+   uint8_t count;
+   uint8_t room;
+} input_bind_label_list_t;
+
+static input_bind_label_list_t input_config_label_lists[MAX_USERS];
+static input_bind_label_list_t input_autoconf_label_lists[MAX_USERS];
+
+/* A menu poll invalidates the input caches even when no bind was
+ * edited. Only count the rows that supply this guide. Both counters
+ * advance, so their unsigned sum advances on a change to either row.
+ * This is a redraw hint, not synchronization for accessing the rows. */
+unsigned input_config_bind_edits(unsigned user, unsigned pad)
+{
+   unsigned edits = 0;
+   if (user < MAX_USERS)
+      edits = (unsigned)retro_atomic_load_relaxed_int(
+            &input_config_label_lists[user].edits);
+   if (pad < MAX_USERS)
+      edits += (unsigned)retro_atomic_load_relaxed_int(
+            &input_autoconf_label_lists[pad].edits);
+   return edits;
+}
+
 /* A row that is its user's own, to be written: the one it has, or a
  * copy of the shared one it had. NULL if there is no memory for one. */
 static struct retro_keybind *input_binds_row_own(
       struct retro_keybind **rows, unsigned who)
 {
    struct retro_keybind *row = rows[who];
+   input_bind_label_list_t *labels = rows == input_config_binds
+         ? input_config_label_lists : input_autoconf_label_lists;
    if (     row == input_binds_first_user
          || row == input_binds_other_users
          || row == input_binds_no_profile)
@@ -314,6 +360,7 @@ static struct retro_keybind *input_binds_row_own(
       rows[who] = own;
       row       = own;
    }
+   retro_atomic_fetch_add_int(&labels[who].edits, 1);
    return row;
 }
 
@@ -435,32 +482,6 @@ retro_atomic_int_t input_binds_generation;
  * input_port_keys_get(). Taken back to none by a change to a bind. */
 static unsigned input_keys_ports_at_poll;
 
-/* What a bind's button and its axis are called, for the binds that are
- * called anything: a controller's profile names some of its buttons
- * and axes, and a user's bind takes the name over when the menu fills
- * it in from the profile. The rest have no name.
- *
- * They were two tables with room for two names for every bind of
- * every user - 50,176 bytes of pointers, nearly all null. Each user
- * has a list of the binds that have a name, which is as long as there
- * are such binds: none for a keyboard, a couple of dozen for a
- * controller whose profile names everything. */
-struct input_bind_label_entry
-{
-   struct input_bind_label label;
-   uint8_t id;
-};
-
-typedef struct
-{
-   struct input_bind_label_entry *list;
-   uint8_t count;
-   uint8_t room;
-} input_bind_label_list_t;
-
-static input_bind_label_list_t input_config_label_lists[MAX_USERS];
-static input_bind_label_list_t input_autoconf_label_lists[MAX_USERS];
-
 /* a bind with no name: both null, as an empty place in the tables was */
 static const struct input_bind_label input_bind_label_none = { NULL, NULL };
 
@@ -534,6 +555,7 @@ static void input_bind_label_take(input_bind_label_list_t *l,
    }
    got->joykey  = NULL;
    got->joyaxis = NULL;
+   retro_atomic_fetch_add_int(&l->edits, 1);
 }
 
 /* One bind's names forgotten: its place in the list goes to the last. */
@@ -547,6 +569,7 @@ static void input_bind_label_drop(input_bind_label_list_t *l, unsigned id)
       free(l->list[i].label.joykey);
       free(l->list[i].label.joyaxis);
       l->list[i] = l->list[--l->count];
+      retro_atomic_fetch_add_int(&l->edits, 1);
       return;
    }
 }
@@ -560,6 +583,8 @@ static void input_bind_label_list_free(input_bind_label_list_t *l)
       free(l->list[i].label.joyaxis);
    }
    free(l->list);
+   if (l->count)
+      retro_atomic_fetch_add_int(&l->edits, 1);
    l->list  = NULL;
    l->count = 0;
    l->room  = 0;
@@ -579,6 +604,32 @@ const struct input_bind_label *input_autoconf_bind_names(
    if (port >= MAX_USERS)
       return &input_bind_label_none;
    return input_bind_label_find(&input_autoconf_label_lists[port], id);
+}
+
+const char *input_autoconf_physical_label(unsigned port,
+      const struct retro_keybind *bind)
+{
+   const input_bind_label_list_t *labels;
+   unsigned i;
+   if (port >= MAX_USERS || (bind->joykey == NO_BTN && bind->joyaxis == AXIS_NONE))
+      return NULL;
+
+   /* Only named binds can answer. A profile may use the same physical
+    * control for several actions and give it a name on just one. */
+   labels = &input_autoconf_label_lists[port];
+   for (i = 0; i < labels->count; i++)
+   {
+      const struct input_bind_label_entry *entry = &labels->list[i];
+      const struct retro_keybind *profile = input_autoconf_bind(port, entry->id);
+      if (bind->joykey != NO_BTN)
+      {
+         if (bind->joykey == profile->joykey && !string_is_empty(entry->label.joykey))
+            return entry->label.joykey;
+      }
+      else if (bind->joyaxis == profile->joyaxis && !string_is_empty(entry->label.joyaxis))
+         return entry->label.joyaxis;
+   }
+   return NULL;
 }
 
 void input_config_bind_names_take(unsigned user, unsigned id,
@@ -1567,14 +1618,6 @@ INPUT_NOINLINE static bool input_port_pad_not_behind(unsigned port,
 {
    const input_port_pads_t *pads = input_port_pads_for(port, joypad_info);
    return pads && !(pads->has_pad[id >> 5] & (1u << (id & 31)));
-}
-
-/* ... and the same for the RetroPad's sixteen together. */
-INPUT_NOINLINE static bool input_port_pad_behind_none(unsigned port,
-      const rarch_joypad_info_t *joypad_info)
-{
-   const input_port_pads_t *pads = input_port_pads_for(port, joypad_info);
-   return pads && !(pads->has_pad[0] & 0xffff);
 }
 
 /* The port's set that @joykeys is the buttons of; NULL where the two
@@ -2647,6 +2690,20 @@ static bool input_gun_mouse_button_down(unsigned port, unsigned mbutton)
       && (input_pointers.frame[i].buttons & bit) != 0;
 }
 
+static INLINE int16_t input_pad_mouse_mask(const input_port_keys_t *k,
+      unsigned port)
+{
+   unsigned ret = 0;
+   unsigned mouse = k->pad_mbuttons;
+   for (; mouse; mouse &= mouse - 1)
+   {
+      unsigned i = (unsigned)compat_ctz(mouse);
+      if (input_bind_mouse_button_down(k, port, k->mbutton[i]))
+         ret |= (1u << i);
+   }
+   return (int16_t)ret;
+}
+
 /* The RetroPad buttons, or one bind, of @port from the keys and mouse
  * buttons bound to them: what an input driver's own code for
  * RETRO_DEVICE_JOYPAD worked out. Keys do not count while the keyboard
@@ -2659,19 +2716,8 @@ static int16_t input_joypad_from_keys(input_driver_t *input, void *data,
    const input_port_keys_t *k = input_port_keys_get(input, data, port);
 
    if (id == RETRO_DEVICE_ID_JOYPAD_MASK)
-   {
-      unsigned i;
-      unsigned ret   = keyboard_mapping_blocked ? 0 : k->pad_keys;
-      /* the few, if any, bound to a mouse button */
-      unsigned mouse = k->pad_mbuttons;
-      for (; mouse; mouse &= mouse - 1)
-      {
-         i = (unsigned)compat_ctz(mouse);
-         if (input_bind_mouse_button_down(k, port, k->mbutton[i]))
-            ret |= (1u << i);
-      }
-      return (int16_t)ret;
-   }
+      return (int16_t)((keyboard_mapping_blocked ? 0 : k->pad_keys)
+            | input_pad_mouse_mask(k, port));
 
    if (id < RARCH_BIND_LIST_END)
    {
@@ -3030,6 +3076,32 @@ INPUT_NOINLINE static int32_t input_state_wrap_slow(
    return ret;
 }
 
+/* The same RetroPad bit can be held by two devices. Keep their edges
+ * distinct for the menu, but deliver and cache the usual combined mask.
+ * The port's resolved pad already skips a driver with no binds. */
+static INLINE int32_t input_port_button_mask(input_driver_t *input,
+      void *data, const input_device_driver_t *joypad,
+      rarch_joypad_info_t *joypad_info, bool blocked, unsigned port,
+      uint32_t *sources)
+{
+   const input_port_keys_t *k = input_port_keys_get(input, data, port);
+   input_driver_state_t *st = &input_driver_st;
+   uint16_t keys = blocked ? 0 : k->pad_keys;
+   int16_t pad = (joypad && k->pad_any16)
+         ? input_joypad_port_state(joypad, joypad_info, port) : 0;
+   int32_t ret = pad | keys;
+   if (sources)
+      *sources = (uint16_t)pad | ((uint32_t)keys << 16);
+   if (k->pad_mbuttons)
+      ret |= input_pad_mouse_mask(k, port);
+   if (!(st->frame_valid.joypad_cache & (1u << port)))
+   {
+      st->joypad_state_cache[port] = ret;
+      st->frame_valid.joypad_cache |= 1u << port;
+   }
+   return ret;
+}
+
 /* A read of a device through the binds. Ahead of the work above, and
  * inline where it is asked:
  *
@@ -3073,32 +3145,11 @@ static INLINE int32_t input_state_wrap(
          return 0;
       }
    }
-   /* The RetroPad's mask for a port none of whose sixteen a pad may be
-    * behind - with one controller, every port but one, and each of them
-    * is asked every frame: the pad drivers have nothing to say, so it
-    * is what the keys and the mouse hold, kept for the frame as the
-    * work above keeps it. */
    else if (binds && device == RETRO_DEVICE_JOYPAD
          && id == RETRO_DEVICE_ID_JOYPAD_MASK
          && input && input->keys_down && _port < MAX_USERS)
-   {
-      const input_port_keys_t *k = input_port_keys_get(input, data, _port);
-      if (     !k->pad_any16
-            || input_port_pad_behind_none(_port, joypad_info))
-      {
-         input_driver_state_t *input_st = &input_driver_st;
-         int32_t ret                    = keyboard_mapping_blocked ? 0 : k->pad_keys;
-         if (k->pad_mbuttons)
-            ret |= input_joypad_from_keys(input, data,
-                  keyboard_mapping_blocked, _port, RETRO_DEVICE_ID_JOYPAD_MASK);
-         if (!(input_st->frame_valid.joypad_cache & (1 << _port)))
-         {
-            input_st->joypad_state_cache[_port]  = ret;
-            input_st->frame_valid.joypad_cache  |= (1 << _port);
-         }
-         return ret;
-      }
-   }
+      return input_port_button_mask(input, data, joypad, joypad_info,
+            keyboard_mapping_blocked, _port, NULL);
    return input_state_wrap_slow(input, data, joypad,          joypad_info, binds, keyboard_mapping_blocked,
          _port, device, idx, id);
 }
@@ -4988,7 +5039,7 @@ static int16_t input_state_device(
  * The steps of every macro are in one pool, so room is by what is
  * written and not by what could be: sixteen macros, thirty-two steps
  * to one, 256 steps in all. */
-#define INPUT_MACROS_MAX       16
+#define INPUT_MACROS_MAX       INPUT_ENTRY_ROWS
 #define INPUT_MACRO_STEPS_MAX  32
 #define INPUT_MACRO_POOL       256
 
@@ -5016,6 +5067,7 @@ static struct
    uint16_t users;     /* bit u: one is playing for user u */
    uint16_t pool_used;
    uint8_t  count;
+   uint8_t  slots[INPUT_MACROS_MAX]; /* one-based index per menu number */
 } input_macros;
 
 /* What is kept of the users' remaps of the pad.
@@ -5108,6 +5160,21 @@ static void input_macro_stop(unsigned user)
       | input_remap_kept.halves | input_macros.users;
 }
 
+/* Configuration files may use numbers above the menu range. */
+INPUT_NOINLINE static unsigned input_macro_index(unsigned number)
+{
+   unsigned i;
+   if (number - 1 < INPUT_MACROS_MAX)
+   {
+      unsigned slot = input_macros.slots[number - 1];
+      return slot ? slot - 1 : input_macros.count;
+   }
+   for (i = 0; i < input_macros.count; i++)
+      if (input_macros.macro[i].number == number)
+         break;
+   return i;
+}
+
 /* Macro @number starts for @user, from its first step; one already
  * playing for them is left for it. False if there is no such macro. */
 bool input_macro_start(unsigned number, unsigned user)
@@ -5120,9 +5187,7 @@ bool input_macro_start(unsigned number, unsigned user)
     * played. Not started. */
    if (!config_get_ptr()->bools.input_remap_binds_enable)
       return false;
-   for (m = 0; m < input_macros.count; m++)
-      if (input_macros.macro[m].number == number)
-         break;
+   m = input_macro_index(number);
    if (m == input_macros.count || !input_macros.macro[m].count)
       return false;
    input_macros.run[user].macro = (uint8_t)m;
@@ -5867,43 +5932,42 @@ static bool input_overlay_add_inputs_inner(overlay_desc_t *desc,
    {
       case OVERLAY_TYPE_BUTTONS:
          {
-            int i;
-
-            /* Check custom binds in the mask */
-            for (i = 0; i < CUSTOM_BINDS_U32_COUNT; ++i)
+            unsigned i;
+            for (i = 0; i < CUSTOM_BINDS_U32_COUNT; i++)
             {
-               /* Get bank */
-               uint32_t bank_mask = BITS_GET_ELEM(desc->button_mask,i);
-               unsigned        id = i * 32;
+               uint32_t mask = BITS_GET_ELEM(desc->button_mask, i);
+               /* Command binds share the last word with custom binds. */
+               if (i == CUSTOM_BINDS_U32_COUNT - 1)
+                  mask &= UINT32_MAX >> (CUSTOM_BINDS_U32_COUNT * 32
+                        - RARCH_CUSTOM_BIND_LIST_END);
+               if (!mask)
+                  continue;
 
-               /* Worth pursuing? Have we got any bits left in here? */
-               while (bank_mask)
+               if (ol_state)
                {
-                  /* If this bit is set then we need to query the pad
-                   * The button must be pressed.*/
-                  if (bank_mask & 1)
+                  /* A chord lights only when every required bit is held. */
+                  if ((BITS_GET_ELEM(ol_state->buttons, i) & mask) != mask)
                   {
-                     if (id >= RARCH_CUSTOM_BIND_LIST_END)
-                        break;
-
-                     /* Light up the button if pressed */
-                     if (     ol_state
-                           ? !BIT256_GET(ol_state->buttons, id)
-                           : !input_state_internal(input_st,
-                              settings, port, RETRO_DEVICE_JOYPAD, 0, id))
+                     desc->touch_mask = 0;
+                     return false;
+                  }
+               }
+               else
+               {
+                  /* Query physical inputs in ascending bind order. */
+                  do
+                  {
+                     unsigned id = i * 32 + (unsigned)compat_ctz(mask);
+                     if (!input_state_internal(input_st, settings, port,
+                              RETRO_DEVICE_JOYPAD, 0, id))
                      {
-                        /* We need ALL of the inputs to be active,
-                         * abort. */
                         desc->touch_mask = 0;
                         return false;
                      }
-
-                     desc->touch_mask   |= (1 << OVERLAY_MAX_TOUCH);
-                  }
-
-                  bank_mask >>= 1;
-                  ++id;
+                     mask &= mask - 1;
+                  } while (mask);
                }
+               desc->touch_mask |= 1u << OVERLAY_MAX_TOUCH;
             }
 
             return (desc->touch_mask != 0);
@@ -5976,6 +6040,17 @@ static bool input_overlay_add_inputs(input_overlay_t *ol,
 {
    size_t i;
    bool button_pressed      = false;
+
+   /* Without touches, keys and axes are clear. A zero stick
+    * threshold can still produce synthetic D-pad buttons. */
+   if (show_touched && !ol_state->touch_count)
+   {
+      for (i = 0; i < CUSTOM_BINDS_U32_COUNT; i++)
+         if (BITS_GET_ELEM(ol_state->buttons, i))
+            break;
+      if (i == CUSTOM_BINDS_U32_COUNT)
+         return false;
+   }
 
    for (i = 0; i < ol->active->size; i++)
    {
@@ -6433,7 +6508,7 @@ static bool input_overlay_poll(
 static void input_overlay_update_desc_geom(input_overlay_t *ol,
       struct overlay_desc *desc)
 {
-   if (!OVERLAY_HAS_IMAGE(&desc->image) || !(desc->flags & OVERLAY_DESC_MOVABLE))
+   if (!(desc->flags & OVERLAY_DESC_HAS_IMAGE) || !(desc->flags & OVERLAY_DESC_MOVABLE))
       return;
 
    /* unchanged: a D3D driver would map and rewrite its vertex buffer,
@@ -6455,24 +6530,29 @@ static void input_overlay_update_desc_geom(input_overlay_t *ol,
 
 #ifdef HAVE_RPNG
 /* Show one frame of a two-frame APNG, from the pair composed at load.
- * False when the surface is still the video thread's, the submit
- * failed or was dropped: the caller keeps its current state, so the
- * next poll tries again instead of the press or release being lost. */
+ * The pair is the pack's and never written again, so the surface
+ * uploads the frame from where it lies, the video thread included.
+ * False when the surface is still the video thread's or the submit
+ * failed: the caller keeps its current state, so the next poll tries
+ * again instead of the press or release being lost. */
 static bool input_overlay_update_apng_frame(input_overlay_t *ol,
       size_t i, int target_frame)
 {
    gfx_surface_t *s    = (gfx_surface_t*)ol->surfaces[i];
    const uint32_t *pix = ol->anim_2frame_pix[i];
-   size_t frame_len;
+   gfx_surface_src_t src;
 
-   if (!pix || !s || !s->num_slots || s->inflight)
+   if (!pix || !s || s->inflight)
       return false;
 
    /* the second frame is past the first and the two shared rows */
-   frame_len = VIDEO_SCALE_AREA(s->dims) + 2 * VIDEO_SCALE_W(s->dims);
-   switch (gfx_surface_submit_pixels(s,
-            pix + (target_frame ? frame_len : 0),
-            ol->images[i]->supports_rgba))
+   src.pixels       = pix + (target_frame
+         ? VIDEO_SCALE_AREA(s->dims) + 2 * VIDEO_SCALE_W(s->dims) : 0);
+   src.payload      = NULL;
+   src.payload_free = NULL;
+   src.pixfmt       = IMAGE_PIXFMT_8888;
+   src.rgba         = ol->images[i]->supports_rgba;
+   switch (gfx_surface_submit_external(s, &src, NULL, NULL))
    {
       case GFX_SURFACE_SUBMIT_DONE:
       case GFX_SURFACE_SUBMIT_QUEUED:
@@ -6489,7 +6569,7 @@ static void input_overlay_update_2frame(input_overlay_t *ol)
 {
    size_t i;
 
-   if (!ol->anim_2frame || !ol->surfaces)
+   if (!(ol->flags & INPUT_OVERLAY_HAS_PAIRS) || !ol->surfaces)
       return;
 
    for (i = 0; i < ol->num_images; i++)
@@ -6623,8 +6703,8 @@ static void input_overlay_post_poll(
        * image of the pack, not per page entry, so they are indexed
        * by pack_image_index rather than image_index. */
       if (     desc->touch_mask != 0
-            && ol->anim_2frame
-            && OVERLAY_HAS_IMAGE(&desc->image)
+            && (ol->flags & INPUT_OVERLAY_HAS_PAIRS)
+            && (desc->flags & OVERLAY_DESC_HAS_IMAGE)
             && desc->pack_image_index < ol->num_images
             && ol->anim_2frame[desc->pack_image_index])
          ol->anim_2frame_pressed[desc->pack_image_index] = 1;
@@ -6848,7 +6928,7 @@ static void input_overlay_set_vertex_geom(input_overlay_t *ol)
    if (!ol->iface->vertex_geom)
       return;
 
-   if (OVERLAY_HAS_IMAGE(&ol->active->image))
+   if (ol->active->flags & OVERLAY_HAS_BASE_IMAGE)
       ol->iface->vertex_geom(ol->iface_data, 0,
             ol->active->mod_x, ol->active->mod_y,
             ol->active->mod_w, ol->active->mod_h);
@@ -6856,7 +6936,7 @@ static void input_overlay_set_vertex_geom(input_overlay_t *ol)
    for (i = 0; i < ol->active->size; i++)
    {
       struct overlay_desc *desc = &ol->active->descs[i];
-      if (OVERLAY_HAS_IMAGE(&desc->image))
+      if (desc->flags & OVERLAY_DESC_HAS_IMAGE)
          ol->iface->vertex_geom(ol->iface_data, desc->image_index,
                desc->mod_x, desc->mod_y, desc->mod_w, desc->mod_h);
       desc->sent_dx = 0.0f;
@@ -7025,21 +7105,12 @@ static void input_overlay_free_images(input_overlay_t *ol)
    if (ol->anim_data)
       for (i = 0; i < ol->num_images; i++)
          free(ol->anim_data[i]);
-   free(ol->anim_stream);
-   free(ol->anim_data);
-   free(ol->anim_len);
-   free(ol->anim_player);
-   free(ol->anim_resend);
    if (ol->anim_2frame_pix)
       for (i = 0; i < ol->num_images; i++)
          free(ol->anim_2frame_pix[i]);
-   free(ol->anim_2frame);
-   free(ol->anim_2frame_pressed);
-   free(ol->anim_2frame_cur);
-   free(ol->anim_2frame_pix);
+   free(ol->anim_data);
    ol->anim_stream         = NULL;
    ol->anim_data           = NULL;
-   ol->anim_len            = NULL;
    ol->anim_player         = NULL;
    ol->anim_resend         = NULL;
    ol->anim_2frame         = NULL;
@@ -7093,18 +7164,10 @@ void input_overlay_free_overlay(struct overlay *overlay)
  *
  * Frees overlay handle.
  **/
-static void input_overlay_free(input_overlay_t *ol)
+static input_overlay_t *input_overlay_parked;
+
+static void input_overlay_free_memory(input_overlay_t *ol)
 {
-   if (!ol)
-      return;
-
-   /* The driver's page refers to the pack's textures: it lets go of
-    * them first, before they are unloaded - under threaded video a
-    * frame can be drawn between the two calls. */
-   if (ol->iface && ol->iface->enable)
-      ol->iface->enable(ol->iface_data, false);
-
-   input_overlay_release_textures(ol);
    input_overlay_free_images(ol);
 
    input_overlay_free_overlays(ol);
@@ -7119,6 +7182,41 @@ static void input_overlay_free(input_overlay_t *ol)
    free(ol->alpha_sent);
 
    free(ol);
+}
+
+static void input_overlay_free(input_overlay_t *ol)
+{
+   if (!ol)
+      return;
+
+   /* The driver's page refers to the pack's textures: it lets go of
+    * them first, before they are unloaded - under threaded video a
+    * frame can be drawn between the two calls. */
+   if (ol->iface && ol->iface->enable)
+      ol->iface->enable(ol->iface_data, false);
+
+   input_overlay_release_textures(ol);
+   /* A page queued for the driver reads the pack's pixels when it is
+    * handed on: the pack waits for it, parked, and goes at a poll. */
+   if (!input_overlay_retired_free())
+   {
+      ol->parked_next      = input_overlay_parked;
+      input_overlay_parked = ol;
+      return;
+   }
+   input_overlay_free_memory(ol);
+}
+
+void input_overlay_reap(void)
+{
+   if (!input_overlay_retired_free())
+      return;
+   while (input_overlay_parked)
+   {
+      input_overlay_t *ol  = input_overlay_parked;
+      input_overlay_parked = ol->parked_next;
+      input_overlay_free_memory(ol);
+   }
 }
 
 void input_overlay_auto_rotate_(
@@ -7157,33 +7255,17 @@ void input_overlay_auto_rotate_(
    if (screen_orientation == active_overlay_orientation)
       return;
 
-   /* Attempt to find index of overlay corresponding
-    * to opposite orientation */
+   /* Only explicitly named targets can switch orientation. */
    for (i = 0; i < ol->active->size; i++)
    {
-      overlay_desc_t *desc = &ol->active->descs[i];
-
-      if (!desc)
-         continue;
-
-      if (*desc->next_index_name)
+      const overlay_desc_t *desc = &ol->active->descs[i];
+      if (desc->flags & (screen_orientation == OVERLAY_ORIENTATION_PORTRAIT
+               ? OVERLAY_DESC_TARGET_PORTRAIT : OVERLAY_DESC_TARGET_LANDSCAPE))
       {
-         bool next_overlay_found = false;
-         if (active_overlay_orientation == OVERLAY_ORIENTATION_LANDSCAPE)
-            next_overlay_found = (strstr(desc->next_index_name, "portrait") != 0);
-         else
-            next_overlay_found = (strstr(desc->next_index_name, "landscape") != 0);
-
-         if (next_overlay_found)
-         {
-            /* We have a valid target overlay
-             * > Trigger 'overly next' command event
-             * Note: tmp == false. This prevents CMD_EVENT_OVERLAY_NEXT
-             * from calling input_overlay_auto_rotate_() again */
-            ol->next_index     = desc->next_index;
-            command_event(CMD_EVENT_OVERLAY_NEXT, &tmp);
-            break;
-         }
+         /* Passing false prevents recursive auto-rotation. */
+         ol->next_index = desc->next_index;
+         command_event(CMD_EVENT_OVERLAY_NEXT, &tmp);
+         break;
       }
    }
 }
@@ -7483,38 +7565,55 @@ static void input_overlay_poll_mouse(settings_t *settings,
  * input_overlay_track_touch_inputs
  * @state : Overlay input state for this poll
  * @old_state : Overlay input state for previous poll
+ * @old_index_lut : Previous touch index for each current touch, or -1
  *
  * Matches current touch inputs to previous poll's, based on distance.
- * Updates old_touch_index_lut and assigns -1 to any new inputs.
  */
 static void input_overlay_track_touch_inputs(
-      input_overlay_state_t *state, input_overlay_state_t *old_state)
+      input_overlay_state_t *state, input_overlay_state_t *old_state,
+      int8_t *old_index_lut)
 {
-   int *const old_index_lut = input_driver_st.old_touch_index_lut;
    int i, j, t, new_idx;
    float x_dist, y_dist, sq_dist, outlier;
    float min_sq_dist[OVERLAY_MAX_TOUCH];
 
-   memset(old_index_lut, -1, sizeof(int) * OVERLAY_MAX_TOUCH);
+   if (!state->touch_count)
+      return;
+
+   if (!old_state->touch_count)
+   {
+      memset(old_index_lut, -1, sizeof(*old_index_lut) * OVERLAY_MAX_TOUCH);
+      return;
+   }
 
    /* Compute (squared) distances and match new indexes to old */
    for (i = 0; i < state->touch_count; i++)
    {
-      min_sq_dist[i] = 3e8f;
+      int x = VIDEO_POS_X(state->touch[i]);
+      int y = VIDEO_POS_Y(state->touch[i]);
+      float best;
+      int best_idx = 0;
 
-      for (j = 0; j < old_state->touch_count; j++)
+      /* There is always a first candidate. */
+      x_dist = x - VIDEO_POS_X(old_state->touch[0]);
+      y_dist = y - VIDEO_POS_Y(old_state->touch[0]);
+      best   = x_dist * x_dist + y_dist * y_dist;
+      for (j = 1; j < old_state->touch_count; j++)
       {
-         x_dist  = VIDEO_POS_X(state->touch[i]) - VIDEO_POS_X(old_state->touch[j]);
-         y_dist  = VIDEO_POS_Y(state->touch[i]) - VIDEO_POS_Y(old_state->touch[j]);
+         x_dist = x - VIDEO_POS_X(old_state->touch[j]);
+         y_dist = y - VIDEO_POS_Y(old_state->touch[j]);
 
          sq_dist = x_dist * x_dist + y_dist * y_dist;
 
-         if (sq_dist < min_sq_dist[i])
+         if (sq_dist < best)
          {
-            min_sq_dist[i]   = sq_dist;
-            old_index_lut[i] = j;
+            best     = sq_dist;
+            best_idx = j;
          }
       }
+      if (state->touch_count > old_state->touch_count)
+         min_sq_dist[i] = best < 3e8f ? best : 3e8f;
+      old_index_lut[i] = best < 3e8f ? (int8_t)best_idx : -1;
    }
 
    /* If touch_count increased, find the outliers and assign -1 */
@@ -7607,10 +7706,10 @@ INPUT_NOINLINE static void input_poll_overlay(
       float axis_threshold)
 {
    input_overlay_state_t *old_ol_state;
+   int8_t old_touch_index_lut[OVERLAY_MAX_TOUCH];
    int i, j;
    input_overlay_t *ol                      = (input_overlay_t*)ol_data;
    int blocked_touch_idx                    = -1;
-   uint16_t key_mod                         = 0;
    uint16_t ptrdev_touch_mask               = 0;
    uint16_t hitbox_touch_mask               = 0;
    bool button_pressed                      = false;
@@ -7706,13 +7805,15 @@ INPUT_NOINLINE static void input_poll_overlay(
       ol_state->touch_count = i;
 
       /* Update lookup table of new to old touch indexes */
-      input_overlay_track_touch_inputs(ol_state, old_ol_state);
+      input_overlay_track_touch_inputs(ol_state, old_ol_state,
+            old_touch_index_lut);
 
       /* Poll overlay */
       for (i = 0; i < ol_state->touch_count; i++)
       {
          input_overlay_state_t polled_data;
-         int old_i           = input_st->old_touch_index_lut[i];
+         input_overlay_state_t *out = i ? &polled_data : ol_state;
+         int old_i           = old_touch_index_lut[i];
          bool hitbox_pressed = false;
 
          if (old_i != -1)
@@ -7735,9 +7836,6 @@ INPUT_NOINLINE static void input_poll_overlay(
             }
          }
 
-         /* its keys, sticks and buttons: its touches are not used */
-         memset(&polled_data, 0, offsetof(input_overlay_state_t, touch));
-
          /* Check hitboxes only if this touch pointer
           * is not controlling a pointing device.
           * Drivers hide the overlay while views draw the UI per eye. */
@@ -7745,31 +7843,40 @@ INPUT_NOINLINE static void input_poll_overlay(
              && !(ol->flags & INPUT_OVERLAY_GAMEPAD_HIDDEN)
              && !(views && views->ui_per_eye)
              && !BIT16_GET(ptrdev_touch_mask, i))
+         {
+            /* The first touch owns the cleared frame state. Later
+             * touches need private storage for exclusive hitboxes. */
+            if (i)
+               memset(out, 0, offsetof(input_overlay_state_t, touch));
             hitbox_pressed = input_overlay_poll(
-                  ol, &polled_data, i, old_i,
+                  ol, out, i, old_i,
                   VIDEO_POS_X(ol_state->touch[i]),
                   VIDEO_POS_Y(ol_state->touch[i]), touch_scale);
+         }
          else
             ol->flags &= ~INPUT_OVERLAY_BLOCKED;
 
          if (hitbox_pressed)
          {
             /* Block touch pointer if overlay_next was pressed */
-            if (BIT256_GET(polled_data.buttons, RARCH_OVERLAY_NEXT))
+            if (BIT256_GET(out->buttons, RARCH_OVERLAY_NEXT))
                blocked_touch_idx = i;
 
-            bits_or_bits(ol_state->buttons.data,
-                  polled_data.buttons.data,
-                  ARRAY_SIZE(polled_data.buttons.data));
+            if (i)
+            {
+               bits_or_bits(ol_state->buttons.data,
+                     polled_data.buttons.data,
+                     ARRAY_SIZE(polled_data.buttons.data));
 
-            for (j = 0; j < (int)ARRAY_SIZE(ol_state->keys); j++)
-               ol_state->keys[j] |= polled_data.keys[j];
+               for (j = 0; j < (int)ARRAY_SIZE(ol_state->keys); j++)
+                  ol_state->keys[j] |= polled_data.keys[j];
 
-            /* Fingers pressed later take priority and matched up
-             * with overlay poll priorities. */
-            for (j = 0; j < 4; j++)
-               if (polled_data.analog[j])
-                  ol_state->analog[j] = polled_data.analog[j];
+               /* Fingers pressed later take priority and matched up
+                * with overlay poll priorities. */
+               for (j = 0; j < 4; j++)
+                  if (polled_data.analog[j])
+                     ol_state->analog[j] = polled_data.analog[j];
+            }
 
             hitbox_touch_mask |= (1 << i);
          }
@@ -7793,55 +7900,75 @@ INPUT_NOINLINE static void input_poll_overlay(
                ptr_state->count, old_ptr_count);
    }
 
-   if (     OVERLAY_GET_KEY(ol_state, RETROK_LSHIFT)
-         || OVERLAY_GET_KEY(ol_state, RETROK_RSHIFT))
-      key_mod |= RETROKMOD_SHIFT;
-
-   if (     OVERLAY_GET_KEY(ol_state, RETROK_LCTRL)
-         || OVERLAY_GET_KEY(ol_state, RETROK_RCTRL))
-      key_mod |= RETROKMOD_CTRL;
-
-   if (     OVERLAY_GET_KEY(ol_state, RETROK_LALT)
-         || OVERLAY_GET_KEY(ol_state, RETROK_RALT))
-      key_mod |= RETROKMOD_ALT;
-
-   if (     OVERLAY_GET_KEY(ol_state, RETROK_LMETA)
-         || OVERLAY_GET_KEY(ol_state, RETROK_RMETA))
-      key_mod |= RETROKMOD_META;
-
-   /* CAPSLOCK SCROLLOCK NUMLOCK */
-   for (i = (int)ARRAY_SIZE(ol_state->keys); i-- > 0;)
+   /* Only touches set overlay keys. Keep the release poll, then
+    * skip unchanged words before collecting modifiers. */
+   if (ol_state->touch_count || old_ol_state->touch_count)
    {
-      if (ol_state->keys[i] != old_ol_state->keys[i])
+      uint16_t key_mod = 0;
+      uint32_t changed = 0;
+      i = (int)ARRAY_SIZE(ol_state->keys);
+      while (i && !changed)
       {
-         uint32_t orig_bits = old_ol_state->keys[i];
-         uint32_t new_bits  = ol_state->keys[i];
-         osk_state_changed  = true;
+         i--;
+         changed = ol_state->keys[i] ^ old_ol_state->keys[i];
+      }
 
-         for (j = 0; j < 32; j++)
-            if ((orig_bits & (1 << j)) != (new_bits & (1 << j)))
-            {
-               unsigned rk = i * 32 + j;
-               uint32_t c  = input_keymaps_translate_rk_to_ascii((enum retro_key)rk, (enum retro_mod)key_mod);
-               input_keyboard_event(new_bits & (1 << j),
-                     rk, c, key_mod, RETRO_DEVICE_POINTER);
-            }
+      if (changed)
+      {
+         osk_state_changed = true;
+         if (     OVERLAY_GET_KEY(ol_state, RETROK_LSHIFT)
+               || OVERLAY_GET_KEY(ol_state, RETROK_RSHIFT))
+            key_mod |= RETROKMOD_SHIFT;
+
+         if (     OVERLAY_GET_KEY(ol_state, RETROK_LCTRL)
+               || OVERLAY_GET_KEY(ol_state, RETROK_RCTRL))
+            key_mod |= RETROKMOD_CTRL;
+
+         if (     OVERLAY_GET_KEY(ol_state, RETROK_LALT)
+               || OVERLAY_GET_KEY(ol_state, RETROK_RALT))
+            key_mod |= RETROKMOD_ALT;
+
+         if (     OVERLAY_GET_KEY(ol_state, RETROK_LMETA)
+               || OVERLAY_GET_KEY(ol_state, RETROK_RMETA))
+            key_mod |= RETROKMOD_META;
+      }
+
+      while (changed)
+      {
+         uint32_t new_bits = ol_state->keys[i];
+         do
+         {
+            unsigned bit = (unsigned)compat_ctz(changed);
+            unsigned rk  = i * 32 + bit;
+            uint32_t c   = input_keymaps_translate_rk_to_ascii(
+                  (enum retro_key)rk, (enum retro_mod)key_mod);
+            input_keyboard_event((new_bits & (1u << bit)) != 0,
+                  rk, c, key_mod, RETRO_DEVICE_POINTER);
+            changed &= changed - 1;
+         } while (changed);
+
+         while (i && !changed)
+         {
+            i--;
+            changed = ol_state->keys[i] ^ old_ol_state->keys[i];
+         }
       }
    }
 
-   /* Map "analog" buttons to analog axes like regular input drivers do. */
-   for (j = 0; j < 4; j++)
+   /* Map the four adjacent +/- bind pairs to analog axes. */
    {
-      unsigned bind_plus  = RARCH_ANALOG_LEFT_X_PLUS + 2 * j;
-      unsigned bind_minus = bind_plus + 1;
-
-      if (ol_state->analog[j])
-         continue;
-
-      if ((BIT256_GET(INPUT_OVERLAY_ST(ol)->buttons, bind_plus)))
-         ol_state->analog[j] += 0x7fff;
-      if ((BIT256_GET(INPUT_OVERLAY_ST(ol)->buttons, bind_minus)))
-         ol_state->analog[j] -= 0x7fff;
+      uint32_t buttons = BITS_GET_ELEM(INPUT_OVERLAY_ST(ol)->buttons, 0);
+      if (buttons & (0xffu << RARCH_ANALOG_LEFT_X_PLUS))
+         for (j = 0; j < 4; j++)
+         {
+            unsigned plus = RARCH_ANALOG_LEFT_X_PLUS + 2 * j;
+            if (!(buttons & (3u << plus)) || ol_state->analog[j])
+               continue;
+            if (buttons & (1u << plus))
+               ol_state->analog[j] += 0x7fff;
+            if (buttons & (2u << plus))
+               ol_state->analog[j] -= 0x7fff;
+         }
    }
 
    /* Check for analog_dpad_mode.
@@ -7930,7 +8057,7 @@ INPUT_NOINLINE static void input_poll_overlay(
 
          for (t = 0; t < ol_state->touch_count; t++)
          {
-            int old_t = input_st->old_touch_index_lut[t];
+            int old_t = old_touch_index_lut[t];
             if (old_t >= 0 && BIT32_GET(desc->old_touch_mask, old_t))
             {
                input_st->flags |= INP_FLAG_MENU_PRESS_CANCEL;
@@ -7979,14 +8106,19 @@ INPUT_NOINLINE static void input_poll_overlay(
  **/
 enum retro_key input_config_translate_str_to_rk(const char *str, size_t len)
 {
-   size_t i;
+   const struct input_key_map *entry;
+   char first;
    if (len == 1 && ISALPHA((int)*str))
       return (enum retro_key)(RETROK_a + (TOLOWER((int)*str) - (int)'a'));
-   for (i = 0; input_config_key_map[i].str; i++)
-   {
-      if (string_is_equal_noncase(input_config_key_map[i].str, str))
-         return input_config_key_map[i].key;
-   }
+   /* What most binds in a configuration file say */
+   if (*str == 'n' && string_is_equal(str, "nul"))
+      return RETROK_UNKNOWN;
+   /* All key names begin with a lowercase ASCII letter. */
+   first = (char)(*str | 0x20);
+   for (entry = input_config_key_map; entry->str[0]; entry++)
+      if (entry->str[0] == first
+            && string_is_equal_noncase(entry->str + 1, str + 1))
+         return (enum retro_key)entry->key;
    return RETROK_UNKNOWN;
 }
 
@@ -8062,18 +8194,8 @@ size_t input_config_get_bind_string(
 
 #ifndef RARCH_CONSOLE
    {
-      char key[64];
-      key[0] = '\0';
-
-      input_keymaps_translate_rk_to_str(RETRO_KEYBIND_KEY(bind), key, sizeof(key));
-      if (     key[0] == 'n'
-            && key[1] == 'u'
-            && key[2] == 'l'
-            && key[3] == '\0'
-         )
-         *key = '\0';
-      /*empty?*/
-      else if (*key != '\0')
+      const char *key = input_keymaps_get_key_name(RETRO_KEYBIND_KEY(bind));
+      if (*key && RETRO_KEYBIND_KEY(bind) != RETROK_UNKNOWN)
       {
          if (delim)
             _len  = BIND_STR_CLAMP(
@@ -8613,6 +8735,64 @@ static bool input_keyboard_line_event(
    return ret;
 }
 
+/* Paste into the edit buffer only. A pasted Return must never activate
+ * the setting's completion callback. Reserve once, then filter directly
+ * into the gap so that replacing a selection is all or nothing. */
+static bool input_keyboard_line_paste(const char *text, size_t length, void *userdata)
+{
+   input_driver_state_t *input_st = (input_driver_state_t*)userdata;
+   input_keyboard_line_t *line = &input_st->keyboard_line;
+   size_t i, n = 0, cut = 0;
+   char *dst;
+
+   for (i = 0; i < length; i++)
+      if ((unsigned char)text[i] >= 0x20 && text[i] != 0x7f)
+         n++;
+   if (!n)
+      return false;
+#ifdef HAVE_LANGEXTRA
+   if (!line->select_all && line->size)
+      cut = input_keyboard_composition_cut(line);
+#endif
+   if (!(dst = input_keyboard_line_room(line, cut, n)))
+      return false;
+   if (n == length)
+      memcpy(dst, text, n);
+   else
+   {
+      size_t out = 0;
+      for (i = 0; i < length; i++)
+         if ((unsigned char)text[i] >= 0x20 && text[i] != 0x7f)
+            dst[out++] = text[i];
+   }
+#ifdef HAVE_LANGEXTRA
+   input_keyboard_composition = 0;
+#endif
+   if (!line->rtl)
+      line->rtl = input_keyboard_text_rtl(dst, n);
+   osk_update_last_codepoint_of_line(&input_st->osk_last_codepoint,
+         &input_st->osk_last_codepoint_len, line->buffer, line->size);
+   input_st->osk_textbox_focus = true;
+   return true;
+}
+
+static bool input_keyboard_command_modifier(uint16_t mod)
+{
+#if defined(__APPLE__)
+   return (mod & (RETROKMOD_META | RETROKMOD_CTRL | RETROKMOD_ALT)) == RETROKMOD_META;
+#else
+   return (mod & (RETROKMOD_META | RETROKMOD_CTRL | RETROKMOD_ALT)) == RETROKMOD_CTRL;
+#endif
+}
+
+static void input_keyboard_line_clipboard(input_driver_state_t *input_st, bool paste)
+{
+   if (paste)
+      frontend_clipboard_read_text(input_keyboard_line_paste, input_st);
+   else if (input_st->keyboard_line.size)
+      frontend_clipboard_set_text(input_st->keyboard_line.buffer);
+}
+
 bool input_osk_native_active(void)
 {
    /* Drivers that can report the panel state themselves raise the
@@ -8754,6 +8934,11 @@ void input_event_osk_append(
       const char *word,
       size_t len)
 {
+   if (*osk_idx == OSK_UPPERCASE_LATIN && (ptr == 0 || ptr == 1))
+   {
+      input_keyboard_line_clipboard(&input_driver_st, ptr == 1);
+      return;
+   }
 #ifdef HAVE_LANGEXTRA
    if (memcmp(word, "\xe2\x87\xa6", 4) == 0) /* backspace character */
       input_keyboard_event(true, '\x7f', '\x7f', 0, RETRO_DEVICE_KEYBOARD);
@@ -11183,6 +11368,7 @@ void input_autoconf_binds_none(unsigned port)
    row = input_autoconf_binds[port];
    if (row == input_binds_no_profile)
       return;
+   retro_atomic_fetch_add_int(&input_autoconf_label_lists[port].edits, 1);
    for (i = 0; i < RARCH_BIND_LIST_END; i++)
    {
       row[i].joykey  = NO_BTN;
@@ -13587,8 +13773,12 @@ void input_config_set_device_display_name(unsigned port, const char *name)
    input_driver_state_t *input_st = &input_driver_st;
    if (name && *name)
    {
-      strlcpy(input_st->input_device_info[port].display_name, name,
-            sizeof(input_st->input_device_info[port].display_name));
+      input_device_info_t *device = &input_st->input_device_info[port];
+      if (!string_is_equal(device->display_name, name))
+      {
+         strlcpy(device->display_name, name, sizeof(device->display_name));
+         input_plays_as_gen++;
+      }
       input_config_retag_devices(input_st);
    }
 }
@@ -13632,8 +13822,12 @@ void input_config_set_device_ident(unsigned port, uint32_t ident,
 
 void input_config_set_device_vid(unsigned port, uint16_t vid)
 {
-   input_driver_state_t *input_st        = &input_driver_st;
-   input_st->input_device_info[port].vid = vid;
+   input_driver_state_t *input_st = &input_driver_st;
+   if (input_st->input_device_info[port].vid != vid)
+   {
+      input_st->input_device_info[port].vid = vid;
+      input_plays_as_gen++;
+   }
 }
 
 void input_config_set_device_pid(unsigned port, uint16_t pid)
@@ -13665,7 +13859,11 @@ void input_config_clear_device_name(unsigned port)
 void input_config_clear_device_display_name(unsigned port)
 {
    input_driver_state_t *input_st = &input_driver_st;
-   input_st->input_device_info[port].display_name[0] = '\0';
+   if (*input_st->input_device_info[port].display_name)
+   {
+      input_st->input_device_info[port].display_name[0] = '\0';
+      input_plays_as_gen++;
+   }
    input_config_retag_devices(input_st);
 }
 
@@ -13727,10 +13925,9 @@ void input_config_set_mouse_device(unsigned idx, const char *device,
    info->hidden = hidden;
 }
 
-const char *input_config_get_mouse_device(unsigned idx)
+const input_mouse_info_t *input_config_get_mouse_info(void)
 {
-   return (idx < MAX_INPUT_DEVICES)
-      ? input_driver_st.input_mouse_info[idx].device : "";
+   return input_driver_st.input_mouse_info;
 }
 
 bool input_config_mouse_offered(unsigned idx)
@@ -13758,12 +13955,6 @@ uint16_t input_config_get_mouse_pid(unsigned idx)
 {
    return (idx < MAX_INPUT_DEVICES)
       ? input_driver_st.input_mouse_info[idx].pid : 0;
-}
-
-bool input_config_get_mouse_hidden(unsigned idx)
-{
-   return (idx < MAX_INPUT_DEVICES)
-      && input_driver_st.input_mouse_info[idx].hidden;
 }
 
 void input_config_clear_keyboard_display_names(void)
@@ -13849,11 +14040,15 @@ void input_keyboard_mapping_bits(unsigned mode, unsigned key)
 void config_read_keybinds_conf(void *data)
 {
    unsigned i;
-   config_file_t            *conf = (config_file_t*)data;
-   bool key_store[RETROK_LAST]    = {0};
+   uint32_t named;
+   bool names                  = false;
+   config_file_t *conf         = (config_file_t*)data;
+   bool key_store[RETROK_LAST] = {0};
 
    if (!conf)
       return;
+
+   named = input_config_users_named(conf, &names);
 
    for (i = 0; i < MAX_USERS; i++)
    {
@@ -13861,60 +14056,37 @@ void config_read_keybinds_conf(void *data)
 
       for (j = 0; input_config_bind_map_get_valid(j); j++)
       {
-         char str[NAME_MAX_LENGTH];
-         char prefix[16];
-         const struct input_bind_map *keybind =
-            (const struct input_bind_map*)INPUT_CONFIG_BIND_MAP_GET(j);
+         char key[64];
+         size_t _len = 0;
+         const struct input_bind_map *map = INPUT_CONFIG_BIND_MAP_GET(j);
          /* worked on aside, and written if the file changes it: a
           * user the file says nothing about keeps the shared row */
-         struct retro_keybind now        = input_config_binds[i][j];
-         struct retro_keybind *bind      = &now;
-         bool meta                       = false;
-         const char *btn                 = NULL;
-         struct config_entry_list *entry = NULL;
+         struct retro_keybind now = input_config_binds[i][j];
 
-         if (!bind || !RETRO_KEYBIND_VALID(bind) || !keybind || !keybind->valid)
+         /* The hotkeys are the first user's */
+         if (!RETRO_KEYBIND_VALID(&now) || !map->base || (map->meta && i))
             continue;
-
-         meta                       = keybind->meta;
-         btn                        = keybind->base;
-
-         prefix[0]                  = '\0';
-         input_config_get_prefix(prefix, sizeof(prefix), i, meta);
-
-         if (!*prefix || !btn)
-            continue;
-
-         fill_pathname_join_delim(str, prefix, btn,  '_', sizeof(str));
 
          /* Clear old mapping bit unless just recently set */
-         if (!key_store[RETRO_KEYBIND_KEY(bind)])
-            input_keyboard_mapping_bits(0, RETRO_KEYBIND_KEY(bind));
+         if (!key_store[RETRO_KEYBIND_KEY(&now)])
+            input_keyboard_mapping_bits(0, RETRO_KEYBIND_KEY(&now));
 
-         entry                      = config_get_entry(conf, str);
-         if (entry && entry->value && *entry->value)
-            RETRO_KEYBIND_SET_KEY(bind,
-                  input_config_translate_str_to_rk(
-                     entry->value, strlen(entry->value)));
+         if (     (named & ((uint32_t)1 << i))
+               && (_len = input_config_bind_key(key, sizeof(key), i, j)))
+         {
+            struct input_bind_label got = { NULL, NULL };
+            input_config_read_bind(conf, key, _len, sizeof(key), &now,
+                  names ? &got : NULL);
+            if (got.joykey || got.joyaxis)
+               input_config_bind_names_take(i, j, &got);
+            if (memcmp(&now, &input_config_binds[i][j], sizeof(now)))
+               *input_config_bind_edit(i, j) = now;
+         }
 
          /* Store new mapping bit and remember it for a while
           * so that next clear leaves the new key alone */
-         input_keyboard_mapping_bits(1, RETRO_KEYBIND_KEY(bind));
-         key_store[RETRO_KEYBIND_KEY(bind)]       = true;
-
-         {
-            /* the names the file gives it, if it gives any */
-            struct input_bind_label got = { NULL, NULL };
-            input_config_parse_joy_button  (str, conf, prefix, btn, bind,
-                  &got);
-            input_config_parse_joy_axis    (str, conf, prefix, btn, bind,
-                  &got);
-            input_config_bind_names_take(i, j, &got);
-         }
-         input_config_parse_mouse_button(str, conf, prefix, btn, bind);
-
-         if (memcmp(&now, &input_config_binds[i][j], sizeof(now)))
-            *input_config_bind_edit(i, j) = now;
+         input_keyboard_mapping_bits(1, RETRO_KEYBIND_KEY(&now));
+         key_store[RETRO_KEYBIND_KEY(&now)] = true;
       }
    }
    /* binds read from a file are binds changed */
@@ -14374,9 +14546,12 @@ void input_overlay_check_mouse_cursor(void)
 }
 
 static void input_overlay_loaded_move_images(input_overlay_t *ol,
-      struct string_list *image_list, struct string_list *anim_list)
+      struct string_list *image_list)
 {
    size_t i;
+#ifdef HAVE_RPNG
+   bool animated = false;
+#endif
 
    ol->images = (struct texture_image**)malloc(ol->num_images * sizeof(struct texture_image *));
 
@@ -14389,39 +14564,45 @@ static void input_overlay_loaded_move_images(input_overlay_t *ol,
    }
 
    for (i = 0; i < ol->num_images; i++)
+   {
       ol->images[i] = (struct texture_image*)image_list->elems[i].attr.p;
+#ifdef HAVE_RPNG
+      if (image_list->elems[i].userdata)
+         animated = true;
+#endif
+   }
 
 #ifdef HAVE_RPNG
    /* The animated images' file bytes, and a stream over each: the
     * pack owns both from here, and frees them with the images. A
     * pack with no animation allocates nothing. */
-   if (anim_list && anim_list->size >= ol->num_images)
    {
-      size_t animated = 0;
-      for (i = 0; i < ol->num_images; i++)
-         if (anim_list->elems[i].attr.p)
-            animated++;
-      if (     animated
-            && (ol->anim_data    = (void**)calloc(ol->num_images, sizeof(void*)))
-            && (ol->anim_len     = (size_t*)calloc(ol->num_images, sizeof(size_t)))
-            && (ol->anim_stream  = (void**)calloc(ol->num_images, sizeof(void*)))
-            && (ol->anim_player  = (void**)calloc(ol->num_images, sizeof(void*)))
-            && (ol->anim_resend  = (uint8_t*)calloc(ol->num_images, sizeof(uint8_t)))
-            && (ol->anim_2frame  = (uint8_t*)calloc(ol->num_images, sizeof(uint8_t)))
-            && (ol->anim_2frame_pressed = (uint8_t*)calloc(ol->num_images, sizeof(uint8_t)))
-            && (ol->anim_2frame_cur     = (uint8_t*)calloc(ol->num_images, sizeof(uint8_t)))
-            && (ol->anim_2frame_pix     = (uint32_t**)calloc(ol->num_images, sizeof(uint32_t*))))
+      if (ol->images && !animated)
+         return;
+      if (     ol->images
+            && (ol->anim_data = (void**)calloc(ol->num_images,
+                  3 * sizeof(void*) + sizeof(uint32_t*) + 4 * sizeof(uint8_t))))
       {
+         /* Keep the pointer arrays together before the byte arrays. */
+         size_t n = ol->num_images;
+         ol->anim_stream         = ol->anim_data + n;
+         ol->anim_player         = ol->anim_stream + n;
+         ol->anim_2frame_pix     = (uint32_t**)(ol->anim_player + n);
+         ol->anim_resend         = (uint8_t*)(ol->anim_2frame_pix + n);
+         ol->anim_2frame         = ol->anim_resend + n;
+         ol->anim_2frame_pressed = ol->anim_2frame + n;
+         ol->anim_2frame_cur     = ol->anim_2frame_pressed + n;
+
          for (i = 0; i < ol->num_images; i++)
          {
             overlay_anim_src_t *src =
-               (overlay_anim_src_t*)anim_list->elems[i].attr.p;
+               (overlay_anim_src_t*)image_list->elems[i].userdata;
             if (!src)
                continue;
             ol->anim_data[i]   = src->data;
-            ol->anim_len[i]    = src->len;
+            src->data          = NULL;
             ol->anim_stream[i] = rpng_apng_stream_open(
-                  (const uint8_t*)src->data, src->len);
+                  (const uint8_t*)ol->anim_data[i], src->len);
             if (ol->anim_stream[i])
             {
                rpng_apng_stream_t *st = (rpng_apng_stream_t*)ol->anim_stream[i];
@@ -14434,7 +14615,10 @@ static void input_overlay_loaded_move_images(input_overlay_t *ol,
                /* A two-frame APNG is an unpressed/pressed pair. Both
                 * frames are composed here, once: the second depends
                 * on the first, so composing on demand would decode
-                * both on every press. Anything that goes wrong leaves
+                * both on every press. Where every frame replaces the
+                * canvas the stream decodes each straight into its
+                * place in the stack. A pair needs neither the stream
+                * nor the file again; anything that goes wrong leaves
                 * it an ordinary looping animation. */
                if (     num_frames == 2
                      && w == ol->images[i]->width
@@ -14443,38 +14627,63 @@ static void input_overlay_loaded_move_images(input_overlay_t *ol,
                   size_t frame_len = (size_t)w * h;
                   uint32_t *pix    = (uint32_t*)malloc((size_t)w
                         * INPUT_OVERLAY_2FRAME_ROWS(h) * sizeof(uint32_t));
+                  /* stacked: the frame, its last row, the next
+                   * frame's first row, the next frame */
+                  uint32_t *next   = pix ? pix + frame_len + 2 * w : NULL;
                   const uint32_t *frame;
                   int duration_ms  = 0;
 
+                  if (pix)
+                     rpng_apng_stream_set_output_stride(st, pix, w);
                   if (     pix
                         && (frame = rpng_apng_stream_next(st, &duration_ms)))
                   {
-                     /* stacked: the frame, its last row, the next
-                      * frame's first row, the next frame */
-                     memcpy(pix, frame, frame_len * sizeof(uint32_t));
-                     memcpy(pix + frame_len, frame + frame_len - w,
-                           w * sizeof(uint32_t));
+                     if (frame != pix)
+                        memcpy(pix, frame, frame_len * sizeof(uint32_t));
+                     rpng_apng_stream_set_output_stride(st, next, w);
                      if ((frame = rpng_apng_stream_next(st, &duration_ms)))
                      {
-                        memcpy(pix + frame_len + w, frame,
+                        if (frame != next)
+                           memcpy(next, frame, frame_len * sizeof(uint32_t));
+                        /* the shared rows, from within the stack */
+                        memmove(pix + frame_len, pix + frame_len - w,
                               w * sizeof(uint32_t));
-                        memcpy(pix + frame_len + 2 * w, frame,
-                              frame_len * sizeof(uint32_t));
+                        memmove(pix + frame_len + w, next,
+                              w * sizeof(uint32_t));
                         ol->anim_2frame_pix[i] = pix;
                         ol->anim_2frame[i]     = INPUT_OVERLAY_2FRAME_PAIR;
                         pix                    = NULL;
                      }
                   }
                   free(pix);
-                  rpng_apng_stream_rewind(st);
+                  if (ol->anim_2frame[i])
+                  {
+                     rpng_apng_stream_close(st);
+                     free(ol->anim_data[i]);
+                     ol->anim_stream[i] = NULL;
+                     ol->anim_data[i]   = NULL;
+                  }
+                  else
+                  {
+                     rpng_apng_stream_set_output_stride(st, NULL, 0);
+                     rpng_apng_stream_rewind(st);
+                  }
                }
+               ol->flags |= ol->anim_2frame[i]
+                     ? INPUT_OVERLAY_HAS_PAIRS : INPUT_OVERLAY_HAS_LOOPS;
             }
          }
+         return;
       }
    }
-   if (anim_list)
-      for (i = 0; i < anim_list->size; i++)
-         free(anim_list->elems[i].attr.p);
+
+   /* Allocation failed before the file bytes could transfer. */
+   for (i = 0; i < image_list->size; i++)
+   {
+      overlay_anim_src_t *src = (overlay_anim_src_t*)image_list->elems[i].userdata;
+      if (src)
+         free(src->data);
+   }
 #endif
 }
 
@@ -14518,21 +14727,14 @@ static void input_overlay_loaded(retro_task_t *task,
       {
          size_t i;
          for (i = 0; i < data->image_list->size; i++)
-            image_texture_free((struct texture_image*)data->image_list->elems[i].attr.p);
-         string_list_free(data->image_list);
-      }
-      if (data->anim_list)
-      {
-         size_t i;
-         for (i = 0; i < data->anim_list->size; i++)
          {
-            overlay_anim_src_t *src =
-               (overlay_anim_src_t*)data->anim_list->elems[i].attr.p;
+            struct string_list_elem *elem = &data->image_list->elems[i];
+            overlay_anim_src_t *src = (overlay_anim_src_t*)elem->userdata;
+            image_texture_free((struct texture_image*)elem->attr.p);
             if (src)
                free(src->data);
-            free(src);
          }
-         string_list_free(data->anim_list);
+         string_list_free(data->image_list);
       }
       free(data);
       return;
@@ -14548,6 +14750,8 @@ static void input_overlay_loaded(retro_task_t *task,
       ol->flags   |= INPUT_OVERLAY_IS_OSK;
    if (data->flags & OVERLAY_LOADER_HAS_LEDS)
       ol->flags   |= INPUT_OVERLAY_HAS_LEDS;
+   if (data->flags & OVERLAY_LOADER_NO_ANIM)
+      ol->flags   |= INPUT_OVERLAY_NO_ANIM;
 
    /* One block for the sent alphas and the pass's scratch, sized for
     * the page with the most images. Without it every alpha is set
@@ -14569,10 +14773,8 @@ static void input_overlay_loaded(retro_task_t *task,
 #endif
 
    if (ol->num_images > 0)
-      input_overlay_loaded_move_images(ol, data->image_list, data->anim_list);
+      input_overlay_loaded_move_images(ol, data->image_list);
    string_list_free(data->image_list);
-   if (data->anim_list)
-      string_list_free(data->anim_list);
 
    free(data);
 
@@ -14731,8 +14933,13 @@ void input_overlay_init(void)
          && *settings->paths.path_osk_overlay;
    const char *path_overlay       = input_overlay_path(want_osk);
    bool want_hidden               = input_overlay_want_hidden();
+   /* A pack loaded under the other animation setting is reloaded */
+   uint16_t no_anim               =
+         settings->bools.input_overlay_allow_animated_images
+         ? 0 : INPUT_OVERLAY_NO_ANIM;
    bool overlay_shown             = ol
          && (ol->flags & INPUT_OVERLAY_ENABLE)
+         && (ol->flags & INPUT_OVERLAY_NO_ANIM) == no_anim
          && string_is_equal(path_overlay, ol->path);
    /* A cached pack is reusable only while it still has something to
     * upload from: the pixels are released once they are on the GPU,
@@ -14740,6 +14947,7 @@ void input_overlay_init(void)
     * from its path instead. */
    bool overlay_cached            = ol_cache
          && (ol_cache->flags & INPUT_OVERLAY_ALIVE)
+         && (ol_cache->flags & INPUT_OVERLAY_NO_ANIM) == no_anim
          && string_is_equal(path_overlay, ol_cache->path)
          && input_overlay_has_source(ol_cache);
    bool overlay_hidden            = !ol && overlay_cached;
@@ -14770,8 +14978,9 @@ void input_overlay_init(void)
       input_overlay_deinit();
 
    /* Start task */
-   task_push_overlay_load_default(
-         input_overlay_loaded, path_overlay, want_osk, NULL);
+   task_push_overlay_load_default(input_overlay_loaded, path_overlay,
+           (want_osk ? OVERLAY_LOADER_IS_OSK : 0)
+         | (no_anim  ? OVERLAY_LOADER_NO_ANIM : 0), NULL);
 }
 #endif
 
@@ -15602,7 +15811,7 @@ INPUT_NOINLINE static void input_hotkey_set_make(unsigned port)
  * entry reaches is down while the entry's sources are; a command is
  * given once, when they go down, after the frame's input has been
  * gone through. With no entry there is one test a frame. */
-#define INPUT_ENTRIES_MAX 16
+#define INPUT_ENTRIES_MAX INPUT_ENTRY_ROWS
 
 enum
 {
@@ -15634,6 +15843,7 @@ static struct
    uint8_t  count;
    uint8_t  key_count;
    uint8_t  command_count;
+   uint8_t slots[INPUT_ENTRIES_MAX]; /* one-based entry index per menu row */
 } input_entries;
 
 /* The commands an entry can reach: ones that have no hotkey and need
@@ -15687,6 +15897,7 @@ void input_entries_clear(void)
    input_entry_capture.number  = 0;
    input_entries.work          = 0;
    input_entries.count         = 0;
+   memset(input_entries.slots, 0, sizeof(input_entries.slots));
    input_entries.key_count     = 0;
    input_entries.command_count = 0;
    input_entries.on            = 0;
@@ -15699,8 +15910,8 @@ unsigned input_entries_count(void)
 }
 
 /* One word of an entry, between @s and @end with the spaces at its
- * ends left off, copied into @out. */
-static bool input_entry_word(const char *s, const char *end,
+ * ends left off, copied into @out. Return the length or zero on failure. */
+static size_t input_entry_word(const char *s, const char *end,
       char *out, size_t len)
 {
    size_t n;
@@ -15710,10 +15921,10 @@ static bool input_entry_word(const char *s, const char *end,
       end--;
    n = (size_t)(end - s);
    if (!n || n >= len)
-      return false;
+      return 0;
    memcpy(out, s, n);
    out[n] = '\0';
-   return true;
+   return n;
 }
 
 /* " held 2s" or " pressed 80%" between @s and @end: its number, in
@@ -15753,6 +15964,83 @@ static unsigned input_entry_amount(const char *s, const char *end,
    return n;
 }
 
+/* Targets are single identifiers. Borrow the trimmed span and keep
+ * the configuration parser's 63-byte word limit. */
+static bool input_entry_parse_target(input_entry_t *e, const char *word)
+{
+   const char *end;
+   size_t n;
+   unsigned i;
+   while (*word == ' ' || *word == '\t')
+      word++;
+   end = word;
+   while (*end && *end != ' ' && *end != '\t')
+      end++;
+   n = (size_t)(end - word);
+   if (!n || n >= 64)
+      return false;
+   if (*end)
+   {
+      const char *tail = end;
+      while (*tail == ' ' || *tail == '\t')
+         tail++;
+      if (*tail)
+         return false;
+   }
+
+   for (i = RARCH_FIRST_META_KEY; i < RARCH_BIND_LIST_END; i++)
+   {
+      const struct input_bind_map *bind = &input_config_bind_map[i];
+      if (bind->base_size == n + 1
+            && !memcmp(bind->base, word, n))
+      {
+         /* The enabler is held to reach the other hotkeys. */
+         if (i == RARCH_ENABLE_HOTKEY)
+            return false;
+         e->kind   = INPUT_ENTRY_HOTKEY;
+         e->target = (uint16_t)i;
+         return true;
+      }
+   }
+   if (n >= 6 && !memcmp(word, "macro_", 6))
+   {
+      /* a macro by its number, for the first user or the one after @ */
+      unsigned number = 0, user = 1;
+      const char *d   = word + 6;
+      if (*d < '0' || *d > '9')
+         return false;
+      for (; *d >= '0' && *d <= '9'; d++)
+         if ((number = number * 10 + (unsigned)(*d - '0')) > 255)
+            return false;
+      if (*d == '@')
+      {
+         user = 0;
+         d++;
+         if (*d < '0' || *d > '9')
+            return false;
+         for (; *d >= '0' && *d <= '9'; d++)
+            if ((user = user * 10 + (unsigned)(*d - '0')) > MAX_USERS)
+               return false;
+      }
+      if (d != end || !number || !user)
+         return false;
+      e->kind   = INPUT_ENTRY_MACRO;
+      e->target = (uint16_t)(number | ((user - 1) << 8));
+      return true;
+   }
+   for (i = 0; i < ARRAY_SIZE(input_entry_commands); i++)
+   {
+      const char *name = input_entry_commands[i].name;
+      if (!strncmp(name, word, n) && !name[n])
+      {
+         e->kind   = INPUT_ENTRY_COMMAND;
+         e->target = input_entry_commands[i].cmd;
+         return true;
+      }
+   }
+   return false;
+}
+
 /* An entry read from how the configuration writes it, "sources :
  * target", into @out. False if it does not read as one. */
 static bool input_entry_parse(unsigned number, const char *spec,
@@ -15772,8 +16060,6 @@ static bool input_entry_parse(unsigned number, const char *spec,
 
    e.pad    = 0;
    e.key    = RETROK_UNKNOWN;
-   e.target = 0;
-   e.kind   = 0;
    e.number = (uint8_t)number;
    e.hold   = 0;
    e.depth  = 0;
@@ -15817,13 +16103,14 @@ static bool input_entry_parse(unsigned number, const char *spec,
    {
       const char *plus = (const char*)memchr(s, '+', (size_t)(colon_src - s));
       const char *end  = plus ? plus : colon_src;
+      size_t word_len  = input_entry_word(s, end, word, sizeof(word));
 
-      if (!input_entry_word(s, end, word, sizeof(word)))
+      if (!word_len)
          return false;
       if (!strncmp(word, "key_", 4))
       {
          enum retro_key key = input_config_translate_str_to_rk(
-               word + 4, strlen(word + 4));
+               word + 4, word_len - 4);
          /* one key to an entry, and one there is */
          if (key == RETROK_UNKNOWN || key >= RETROK_LAST
                || e.key != RETROK_UNKNOWN)
@@ -15847,62 +16134,8 @@ static bool input_entry_parse(unsigned number, const char *spec,
    if (!e.pad && e.key == RETROK_UNKNOWN)
       return false;
 
-   /* what it is: a hotkey by its bind's name, or a command */
-   if (!input_entry_word(colon + 1, colon + 1 + strlen(colon + 1),
-            word, sizeof(word)))
+   if (!input_entry_parse_target(&e, colon + 1))
       return false;
-   for (i = RARCH_FIRST_META_KEY; i < RARCH_BIND_LIST_END; i++)
-   {
-      const char *base = input_config_bind_map_get_base(i);
-      if (base && !strcmp(base, word))
-      {
-         e.kind   = INPUT_ENTRY_HOTKEY;
-         e.target = (uint16_t)i;
-         break;
-      }
-   }
-   /* the enabler is held to reach the others: it is not reached */
-   if (e.kind == INPUT_ENTRY_HOTKEY && e.target == RARCH_ENABLE_HOTKEY)
-      return false;
-   if (!e.kind && !strncmp(word, "macro_", 6))
-   {
-      /* a macro by its number, for the first user or the one after @ */
-      unsigned number = 0, user = 1;
-      const char *d   = word + 6;
-      if (*d < '0' || *d > '9')
-         return false;
-      for (; *d >= '0' && *d <= '9'; d++)
-         if ((number = number * 10 + (unsigned)(*d - '0')) > 255)
-            return false;
-      if (*d == '@')
-      {
-         user = 0;
-         d++;
-         if (*d < '0' || *d > '9')
-            return false;
-         for (; *d >= '0' && *d <= '9'; d++)
-            if ((user = user * 10 + (unsigned)(*d - '0')) > MAX_USERS)
-               return false;
-      }
-      if (*d || !number || !user)
-         return false;
-      e.kind   = INPUT_ENTRY_MACRO;
-      e.target = (uint16_t)(number | ((user - 1) << 8));
-   }
-   if (!e.kind)
-   {
-      for (i = 0; i < ARRAY_SIZE(input_entry_commands); i++)
-      {
-         if (strcmp(input_entry_commands[i].name, word))
-            continue;
-         e.kind   = INPUT_ENTRY_COMMAND;
-         e.target = input_entry_commands[i].cmd;
-         break;
-      }
-   }
-   if (!e.kind)
-      return false;
-
    *out = e;
    return true;
 }
@@ -15919,7 +16152,7 @@ static uint32_t input_macros_unread;
 /* The keys the entries name, for the driver, made again from the
  * entries; and every entry counted as up, so that one whose sources
  * are down when the entries change is given when they next go down. */
-static void input_entries_changed(void)
+INPUT_NOINLINE static void input_entries_changed(void)
 {
    unsigned i;
    input_entries.key_count = 0;
@@ -15935,30 +16168,62 @@ static void input_entries_changed(void)
    input_entries_work_update();
 }
 
-/* Entry @number is what @spec says: the one of that number if there is
- * one, a new one if there is room. False, and nothing changed, if
- * @spec does not read as an entry or there is no room. */
-bool input_entry_add(unsigned number, const char *spec)
+/* Menu rows use numbers 1 through 16. Higher configuration numbers
+ * remain valid and uncommon enough to scan for. */
+INPUT_NOINLINE static unsigned input_entry_find_other(unsigned number)
 {
    unsigned i;
-   input_entry_t e;
-
-   if (!number || number > 255 || !input_entry_parse(number, spec, &e))
-      return false;
    for (i = 0; i < input_entries.count; i++)
       if (input_entries.entry[i].number == number)
          break;
+   return i;
+}
+
+static INLINE unsigned input_entry_index(unsigned number)
+{
+   if (number - 1 < INPUT_ENTRIES_MAX)
+   {
+      unsigned slot = input_entries.slots[number - 1];
+      return slot ? slot - 1 : input_entries.count;
+   }
+   return input_entry_find_other(number);
+}
+
+static INLINE input_entry_t *input_entry_find(unsigned number)
+{
+   unsigned i = input_entry_index(number);
+   return i < input_entries.count ? &input_entries.entry[i] : NULL;
+}
+
+INPUT_NOINLINE static bool input_entry_store(const input_entry_t *entry)
+{
+   unsigned number = entry->number;
+   unsigned i      = input_entry_index(number);
    if (i == input_entries.count)
    {
       if (input_entries.count >= INPUT_ENTRIES_MAX)
          return false;
       input_entries.count++;
+      if (number - 1 < INPUT_ENTRIES_MAX)
+         input_entries.slots[number - 1] = (uint8_t)(i + 1);
    }
-   input_entries.entry[i] = e;
+   input_entries.entry[i] = *entry;
    if (number < 32)
       input_entries_unread &= ~((uint32_t)1 << number);
    input_entries_changed();
    return true;
+}
+
+/* Entry @number is what @spec says: the one of that number if there is
+ * one, a new one if there is room. False, and nothing changed, if
+ * @spec does not read as an entry or there is no room. */
+bool input_entry_add(unsigned number, const char *spec)
+{
+   input_entry_t e;
+
+   if (!number || number > 255 || !input_entry_parse(number, spec, &e))
+      return false;
+   return input_entry_store(&e);
 }
 
 static void input_entry_capture_end(const char *msg)
@@ -16084,15 +16349,20 @@ bool input_entry_remove(unsigned number)
       && (input_entries_unread & ((uint32_t)1 << number)) != 0;
    if (number < 32)
       input_entries_unread &= ~((uint32_t)1 << number);
-   for (i = 0; i < input_entries.count; i++)
-      if (input_entries.entry[i].number == number)
-         break;
+   i = input_entry_index(number);
    if (i == input_entries.count)
       return unread;
    if (input_entry_capture.number == number)
       input_entry_capture_end(NULL);
+   if (number - 1 < INPUT_ENTRIES_MAX)
+      input_entries.slots[number - 1] = 0;
    for (; i + 1 < input_entries.count; i++)
+   {
+      unsigned moved = input_entries.entry[i + 1].number;
       input_entries.entry[i] = input_entries.entry[i + 1];
+      if (moved - 1 < INPUT_ENTRIES_MAX)
+         input_entries.slots[moved - 1] = (uint8_t)(i + 1);
+   }
    input_entries.count--;
    input_entries_changed();
    return true;
@@ -16104,14 +16374,61 @@ static size_t input_entry_pad_names(unsigned pad, char *s, size_t len)
 {
    unsigned i;
    size_t at = 0;
-   for (i = 0; i < RARCH_FIRST_CUSTOM_BIND; i++)
+   if (!len)
+      return 0;
+   for (i = 0; i < RARCH_FIRST_CUSTOM_BIND && pad && at < len - 1; i++, pad >>= 1)
    {
       const char *base;
-      if (!(pad & (1u << i)) || !(base = input_config_bind_map_get_base(i)))
+      if (!(pad & 1) || !(base = input_config_bind_map_get_base(i)))
          continue;
-      at += (size_t)snprintf(s + at, at < len ? len - at : 0, "%s%s",
-            at ? "+" : "", base);
+      if (at)
+         s[at++] = '+';
+      while (*base && at < len - 1)
+         s[at++] = *base++;
    }
+   s[at] = '\0';
+   return at;
+}
+
+/* Append a target name, reserving the last byte for the terminator. */
+static size_t input_entry_append_target(char *s, size_t at, size_t limit,
+      const char *name)
+{
+   if (at && at < limit)
+      s[at++] = '|';
+   while (at < limit && *name)
+      s[at++] = *name++;
+   return at;
+}
+
+/* Append a byte-sized number, counting even the digits that do not
+ * fit. The caller reserves and writes the terminator. */
+static size_t input_entry_append_byte(char *s, size_t at, size_t limit,
+      unsigned value)
+{
+   unsigned digits = 1 + (value >= 10) + (value >= 100);
+   size_t end = at + digits;
+   do
+   {
+      if (--end < limit)
+         s[end] = (char)('0' + value % 10);
+      value /= 10;
+   } while (end > at);
+   return at + digits;
+}
+
+/* Return the full length like snprintf, even for a short menu buffer. */
+static size_t input_entry_format_macro(char *s, size_t len, unsigned target)
+{
+   size_t at = strlcpy(s, "macro_", len);
+   at = input_entry_append_byte(s, at, len - 1, target & 0xff);
+   if (target >> 8)
+   {
+      if (at < len - 1)
+         s[at] = '@';
+      at = input_entry_append_byte(s, at + 1, len - 1, (target >> 8) + 1);
+   }
+   s[at < len ? at : len - 1] = '\0';
    return at;
 }
 
@@ -16124,22 +16441,24 @@ size_t input_entry_targets(char *s, size_t len)
    size_t at = 0;
    if (!len)
       return 0;
-   s[0] = '\0';
-   for (i = RARCH_FIRST_META_KEY; i < RARCH_BIND_LIST_END; i++)
+   for (i = RARCH_FIRST_META_KEY; i < RARCH_BIND_LIST_END && at < len - 1; i++)
    {
-      const char *base = input_config_bind_map_get_base(i);
-      if (i == RARCH_ENABLE_HOTKEY || !base || !*base)
-         continue;
-      at += (size_t)snprintf(s + at, at < len ? len - at : 0, "%s%s",
-            at ? "|" : "", base);
+      const char *base = input_config_bind_map[i].base;
+      if (i != RARCH_ENABLE_HOTKEY && base && *base)
+         at = input_entry_append_target(s, at, len - 1, base);
    }
-   for (i = 0; i < ARRAY_SIZE(input_entry_commands); i++)
-      at += (size_t)snprintf(s + at, at < len ? len - at : 0, "%s%s",
-            at ? "|" : "", input_entry_commands[i].name);
-   for (i = 0; i < input_macros.count; i++)
-      at += (size_t)snprintf(s + at, at < len ? len - at : 0, "%smacro_%u",
-            at ? "|" : "", (unsigned)input_macros.macro[i].number);
-   return at < len ? at : len - 1;
+   for (i = 0; i < ARRAY_SIZE(input_entry_commands) && at < len - 1; i++)
+      at = input_entry_append_target(s, at, len - 1, input_entry_commands[i].name);
+   for (i = 0; i < input_macros.count && at < len - 1; i++)
+   {
+      if (at)
+         s[at++] = '|';
+      at += input_entry_format_macro(s + at, len - at, input_macros.macro[i].number);
+      if (at >= len)
+         return len - 1;
+   }
+   s[at] = '\0';
+   return at;
 }
 
 /* What a target is called in the menu: a hotkey by its name there, a
@@ -16154,8 +16473,8 @@ size_t input_entry_target_desc(const char *target, char *s, size_t len)
       return 0;
    for (i = RARCH_FIRST_META_KEY; i < RARCH_BIND_LIST_END; i++)
    {
-      const char *base = input_config_bind_map_get_base(i);
-      if (base && !strcmp(base, target))
+      const char *base = input_config_bind_map[i].base;
+      if (base && *base == *target && !strcmp(base, target))
          return strlcpy(s, input_config_bind_map_get_desc(i), len);
    }
    for (i = 0; i < ARRAY_SIZE(input_entry_commands); i++)
@@ -16171,97 +16490,94 @@ size_t input_entry_target_desc(const char *target, char *s, size_t len)
 bool input_entry_set_from_pad(unsigned number, unsigned pad,
       const char *target)
 {
-   char spec[256];
-   size_t at;
-   if (!pad || !target || !*target)
+   input_entry_t e = {0};
+   if (!number || number > 255 || !(uint16_t)pad || !target)
       return false;
-   at = input_entry_pad_names(pad, spec, sizeof(spec));
-   snprintf(spec + at, sizeof(spec) - at, " : %s", target);
-   return input_entry_add(number, spec);
+   e.pad    = (uint16_t)pad;
+   e.key    = RETROK_UNKNOWN;
+   e.number = (uint8_t)number;
+   return input_entry_parse_target(&e, target) && input_entry_store(&e);
 }
 
-/* What entry @number is, changed to @target, its sources and time
- * held kept. */
+/* Validate before replacing the target. Leave the sources, hold time
+ * and button depth untouched on both success and failure. */
 bool input_entry_set_target(unsigned number, const char *target)
 {
-   char spec[256];
-   char *colon;
-   if (!target || !*target || !input_entry_spec(number, spec, sizeof(spec)))
+   input_entry_t *entry = input_entry_find(number);
+   input_entry_t e;
+   if (!entry || !target)
       return false;
-   if (!(colon = strstr(spec, " : ")))
+   e = *entry;
+   if (!input_entry_parse_target(&e, target))
       return false;
-   snprintf(colon, sizeof(spec) - (size_t)(colon - spec), " : %s", target);
-   return input_entry_add(number, spec);
+   *entry = e;
+   if (number < 32)
+      input_entries_unread &= ~((uint32_t)1 << number);
+   input_entries_changed();
+   return true;
 }
 
 /* How long entry @number's sources must be held first, in tenths of a
  * second: 0 for at once. */
 unsigned input_entry_hold(unsigned number)
 {
-   unsigned i;
-   for (i = 0; i < input_entries.count; i++)
-      if (input_entries.entry[i].number == number)
-         return input_entries.entry[i].hold;
-   return 0;
+   const input_entry_t *entry = input_entry_find(number);
+   return entry ? entry->hold : 0;
 }
 
 /* ... and set: up to 25 seconds. False if there is no such entry. */
 bool input_entry_set_hold(unsigned number, unsigned tenths)
 {
-   unsigned i;
-   if (tenths > 250)
+   input_entry_t *entry;
+   if (tenths > 250 || !(entry = input_entry_find(number)))
       return false;
-   for (i = 0; i < input_entries.count; i++)
-      if (input_entries.entry[i].number == number)
-      {
-         input_entries.entry[i].hold = (uint8_t)tenths;
-         if (number < 32)
-            input_entries_unread &= ~((uint32_t)1 << number);
-         input_entries_changed();
-         return true;
-      }
-   return false;
+   entry->hold = (uint8_t)tenths;
+   if (number < 32)
+      input_entries_unread &= ~((uint32_t)1 << number);
+   input_entries_changed();
+   return true;
 }
 
 /* How far in entry @number's buttons must be pushed, in percent: 0 for
  * any press. */
 unsigned input_entry_depth(unsigned number)
 {
-   unsigned i;
-   for (i = 0; i < input_entries.count; i++)
-      if (input_entries.entry[i].number == number)
-         return input_entries.entry[i].depth;
-   return 0;
+   const input_entry_t *entry = input_entry_find(number);
+   return entry ? entry->depth : 0;
 }
 
 /* ... and set. False if there is no such entry. */
 bool input_entry_set_depth(unsigned number, unsigned percent)
 {
-   unsigned i;
-   if (percent > 100)
+   input_entry_t *entry;
+   if (percent > 100 || !(entry = input_entry_find(number)))
       return false;
-   for (i = 0; i < input_entries.count; i++)
-      if (input_entries.entry[i].number == number)
-      {
-         input_entries.entry[i].depth = (uint8_t)percent;
-         if (number < 32)
-            input_entries_unread &= ~((uint32_t)1 << number);
-         input_entries_changed();
-         return true;
-      }
-   return false;
+   entry->depth = (uint8_t)percent;
+   if (number < 32)
+      input_entries_unread &= ~((uint32_t)1 << number);
+   input_entries_changed();
+   return true;
 }
 
-/* What entry @number is, as the configuration names it, in @s; its
- * length, 0 for none. */
+static size_t input_entry_format_target(const input_entry_t *e,
+      char *s, size_t len)
+{
+   unsigned i;
+   if (e->kind == INPUT_ENTRY_HOTKEY)
+      return strlcpy(s, input_config_bind_map_get_base(e->target), len);
+   if (e->kind == INPUT_ENTRY_MACRO)
+      return input_entry_format_macro(s, len, e->target);
+   for (i = 0; i < ARRAY_SIZE(input_entry_commands); i++)
+      if (input_entry_commands[i].cmd == e->target)
+         return strlcpy(s, input_entry_commands[i].name, len);
+   *s = '\0';
+   return 0;
+}
+
 size_t input_entry_target(unsigned number, char *s, size_t len)
 {
-   char spec[256];
-   const char *colon;
-   if (!len || !input_entry_spec(number, spec, sizeof(spec))
-         || !(colon = strstr(spec, " : ")))
-      return 0;
-   return strlcpy(s, colon + 3, len);
+   const input_entry_t *e = input_entry_find(number);
+   return e && len ? input_entry_format_target(e, s, len) : 0;
 }
 
 /* Entry @number as the configuration writes it, in @s; its length, 0
@@ -16269,55 +16585,45 @@ size_t input_entry_target(unsigned number, char *s, size_t len)
  * same entry. */
 size_t input_entry_spec(unsigned number, char *s, size_t len)
 {
-   unsigned i;
-   size_t at = 0;
-   const input_entry_t *e = NULL;
-
-   for (i = 0; i < input_entries.count; i++)
-      if (input_entries.entry[i].number == number)
-         e = &input_entries.entry[i];
+   size_t at;
+   const input_entry_t *e = input_entry_find(number);
    if (!e || !len)
       return 0;
-   s[0] = '\0';
-
    at = input_entry_pad_names(e->pad, s, len);
    if (e->key != RETROK_UNKNOWN)
    {
-      char key[64];
-      key[0] = '\0';
-      input_keymaps_translate_rk_to_str((enum retro_key)e->key, key, sizeof(key));
-      at += (size_t)snprintf(s + at, at < len ? len - at : 0, "%skey_%s",
-            at ? "+" : "", key);
+      at += strlcpy(s + at, at ? "+key_" : "key_", len - at);
+      if (at < len)
+         at += strlcpy(s + at,
+               input_keymaps_get_key_name((enum retro_key)e->key), len - at);
    }
-   if (e->hold)
-      at += (size_t)snprintf(s + at, at < len ? len - at : 0,
-            (e->hold % 10) ? " held %u.%us" : " held %us",
-            (unsigned)(e->hold / 10), (unsigned)(e->hold % 10));
-   if (e->depth)
-      at += (size_t)snprintf(s + at, at < len ? len - at : 0,
-            " pressed %u%%", (unsigned)e->depth);
+   if (e->hold && at < len)
+   {
+      at += strlcpy(s + at, " held ", len - at);
+      at = input_entry_append_byte(s, at, len - 1, e->hold / 10);
+      if (e->hold % 10)
+      {
+         if (at < len - 1)
+            s[at] = '.';
+         at = input_entry_append_byte(s, at + 1, len - 1, e->hold % 10);
+      }
+      if (at < len - 1)
+         s[at++] = 's';
+      s[at < len ? at : len - 1] = '\0';
+   }
+   if (e->depth && at < len)
+   {
+      at += strlcpy(s + at, " pressed ", len - at);
+      at = input_entry_append_byte(s, at, len - 1, e->depth);
+      if (at < len - 1)
+         s[at++] = '%';
+      s[at < len ? at : len - 1] = '\0';
+   }
 
-   if (e->kind == INPUT_ENTRY_HOTKEY)
-      at += (size_t)snprintf(s + at, at < len ? len - at : 0, " : %s",
-            input_config_bind_map_get_base(e->target));
-   else if (e->kind == INPUT_ENTRY_MACRO)
-   {
-      if (e->target >> 8)
-         at += (size_t)snprintf(s + at, at < len ? len - at : 0,
-               " : macro_%u@%u", (unsigned)(e->target & 0xff),
-               (unsigned)(e->target >> 8) + 1);
-      else
-         at += (size_t)snprintf(s + at, at < len ? len - at : 0,
-               " : macro_%u", (unsigned)(e->target & 0xff));
-   }
-   else
-   {
-      const char *name = "";
-      for (i = 0; i < ARRAY_SIZE(input_entry_commands); i++)
-         if (input_entry_commands[i].cmd == e->target)
-            name = input_entry_commands[i].name;
-      at += (size_t)snprintf(s + at, at < len ? len - at : 0, " : %s", name);
-   }
+   if (at < len)
+      at += strlcpy(s + at, " : ", len - at);
+   if (at < len)
+      at += input_entry_format_target(e, s + at, len - at);
    return at < len ? at : len - 1;
 }
 
@@ -16327,6 +16633,7 @@ void input_macros_clear(void)
    for (user = 0; user < MAX_USERS; user++)
       if (input_macros.users & (1u << user))
          input_macro_stop(user);
+   memset(input_macros.slots, 0, sizeof(input_macros.slots));
    input_macros.count     = 0;
    input_macros.pool_used = 0;
 }
@@ -16341,28 +16648,26 @@ unsigned input_macros_count(void)
  * none, and the frames it lasts: "down 2, down+right 2, - 1, a 4".
  * False, and nothing added, if it does not read as one, is longer than
  * a macro may be, or there is no room left for its steps. */
-static bool input_macro_parse(const char *spec,
-      input_macro_step_t *step, unsigned *count)
+INPUT_NOINLINE static bool input_macro_parse(const char *spec,
+      input_macro_step_t *step, unsigned capacity, unsigned *count)
 {
-   char word[64];
    unsigned i;
-   unsigned steps      = 0;
-   const char *s       = spec;
-   const char *end_all = spec ? spec + strlen(spec) : NULL;
+   unsigned steps = 0;
+   const char *s = spec;
 
-   if (!spec)
+   if (!s || !*s)
       return false;
 
-   while (s < end_all)
+   for (;;)
    {
-      const char *comma = (const char*)memchr(s, ',', (size_t)(end_all - s));
-      const char *end   = comma ? comma : end_all;
+      const char *comma = s + strcspn(s, ",");
+      const char *end   = comma;
       const char *sp;
       const char *b;
       unsigned frames   = 0;
       unsigned buttons  = 0;
 
-      if (steps == INPUT_MACRO_STEPS_MAX)
+      if (steps == capacity)
          return false;
       /* the frames: the last word of the step */
       while (end > s && (end[-1] == ' ' || end[-1] == '\t'))
@@ -16383,14 +16688,22 @@ static bool input_macro_parse(const char *spec,
       {
          const char *plus = (const char*)memchr(b, '+', (size_t)(sp - b));
          const char *bend = plus ? plus : sp;
-         if (!input_entry_word(b, bend, word, sizeof(word)))
+         const char *name = b;
+         const char *last = bend;
+         size_t n;
+         while (name < last && (*name == ' ' || *name == '\t'))
+            name++;
+         while (last > name && (last[-1] == ' ' || last[-1] == '\t'))
+            last--;
+         n = (size_t)(last - name);
+         if (!n || n >= 64)
             return false;
-         if (strcmp(word, "-"))
+         if (n != 1 || *name != '-')
          {
             for (i = 0; i < RARCH_FIRST_CUSTOM_BIND; i++)
             {
                const char *base = input_config_bind_map_get_base(i);
-               if (base && !strcmp(base, word))
+               if (base && *base == *name && !strncmp(base, name, n) && !base[n])
                   break;
             }
             if (i == RARCH_FIRST_CUSTOM_BIND)
@@ -16405,12 +16718,12 @@ static bool input_macro_parse(const char *spec,
       step[steps].frames  = (uint16_t)frames;
       steps++;
       /* a comma is between two steps: not after the last */
-      if (comma && comma + 1 == end_all)
+      if (!*comma)
+         break;
+      s = comma + 1;
+      if (!*s)
          return false;
-      s = comma ? comma + 1 : end_all;
    }
-   if (!steps)
-      return false;
    *count = steps;
    return true;
 }
@@ -16426,9 +16739,7 @@ bool input_macro_remove(unsigned number)
 
    if (number < 32)
       input_macros_unread &= ~((uint32_t)1 << number);
-   for (m = 0; m < input_macros.count; m++)
-      if (input_macros.macro[m].number == number)
-         break;
+   m = input_macro_index(number);
    if (m == input_macros.count)
       return unread;
    for (user = 0; user < MAX_USERS; user++)
@@ -16439,8 +16750,13 @@ bool input_macro_remove(unsigned number)
    memmove(&input_macros.pool[first], &input_macros.pool[first + count],
          (input_macros.pool_used - first - count) * sizeof(input_macros.pool[0]));
    input_macros.pool_used = (uint16_t)(input_macros.pool_used - count);
+   if (number - 1 < INPUT_MACROS_MAX)
+      input_macros.slots[number - 1] = 0;
    for (i = m; i + 1 < input_macros.count; i++)
    {
+      unsigned moved = input_macros.macro[i + 1].number;
+      if (moved - 1 < INPUT_MACROS_MAX)
+         input_macros.slots[moved - 1] = (uint8_t)(i + 1);
       input_macros.macro[i]       = input_macros.macro[i + 1];
       input_macros.macro[i].first = (uint16_t)(input_macros.macro[i].first - count);
    }
@@ -16448,38 +16764,37 @@ bool input_macro_remove(unsigned number)
    return true;
 }
 
-static bool input_macro_keep(unsigned number,
-      const input_macro_step_t *step, unsigned steps)
+/* Publish only complete, validated steps at the end of the pool. */
+INPUT_NOINLINE static void input_macro_keep(unsigned number, unsigned steps)
 {
-   if (     input_macros.count >= INPUT_MACROS_MAX
-         || input_macros.pool_used + steps > INPUT_MACRO_POOL)
-      return false;
-   memcpy(&input_macros.pool[input_macros.pool_used], step,
-         steps * sizeof(step[0]));
    input_macros.macro[input_macros.count].first  = input_macros.pool_used;
    input_macros.macro[input_macros.count].count  = (uint8_t)steps;
    input_macros.macro[input_macros.count].number = (uint8_t)number;
    input_macros.pool_used                        = (uint16_t)(input_macros.pool_used + steps);
    input_macros.count++;
+   if (number - 1 < INPUT_MACROS_MAX)
+      input_macros.slots[number - 1] = input_macros.count;
    if (number < 32)
       input_macros_unread &= ~((uint32_t)1 << number);
-   return true;
 }
 
 /* A new macro, @number: false if there is one of that number already,
  * @spec does not read as a macro, or there is no room. */
-bool input_macro_add(unsigned number, const char *spec)
+INPUT_NOINLINE bool input_macro_add(unsigned number, const char *spec)
 {
-   unsigned i, steps;
-   input_macro_step_t step[INPUT_MACRO_STEPS_MAX];
-
-   if (!number || number > 255)
+   unsigned steps;
+   unsigned room = INPUT_MACRO_POOL - input_macros.pool_used;
+   if (!number || number > 255 || !room
+         || input_macros.count >= INPUT_MACROS_MAX
+         || input_macro_index(number) != input_macros.count)
       return false;
-   for (i = 0; i < input_macros.count; i++)
-      if (input_macros.macro[i].number == number)
-         return false;
-   return input_macro_parse(spec, step, &steps)
-       && input_macro_keep(number, step, steps);
+   if (room > INPUT_MACRO_STEPS_MAX)
+      room = INPUT_MACRO_STEPS_MAX;
+   if (!input_macro_parse(spec, input_macros.pool + input_macros.pool_used,
+            room, &steps))
+      return false;
+   input_macro_keep(number, steps);
+   return true;
 }
 
 /* Macro @number is what @spec says, whether or not there was one of
@@ -16488,51 +16803,97 @@ bool input_macro_add(unsigned number, const char *spec)
 bool input_macro_set(unsigned number, const char *spec)
 {
    unsigned i, steps;
-   unsigned old_steps = 0;
+   unsigned old_steps;
    input_macro_step_t step[INPUT_MACRO_STEPS_MAX];
 
-   if (!number || number > 255 || !input_macro_parse(spec, step, &steps))
+   if (!number || number > 255)
       return false;
-   for (i = 0; i < input_macros.count; i++)
-      if (input_macros.macro[i].number == number)
-         old_steps = input_macros.macro[i].count;
-   if (     input_macros.pool_used - old_steps + steps > INPUT_MACRO_POOL
-         || (!old_steps && input_macros.count >= INPUT_MACROS_MAX))
+   i = input_macro_index(number);
+   if (i == input_macros.count)
+      return input_macro_add(number, spec);
+
+   /* A replacement may need the old steps' space. Validate it before
+    * moving any live steps or stopping playback. */
+   old_steps = input_macros.macro[i].count;
+   if (!input_macro_parse(spec, step, INPUT_MACRO_STEPS_MAX, &steps)
+         || input_macros.pool_used - old_steps + steps > INPUT_MACRO_POOL)
       return false;
-   if (old_steps)
-      input_macro_remove(number);
-   return input_macro_keep(number, step, steps);
+   input_macro_remove(number);
+   memcpy(input_macros.pool + input_macros.pool_used, step,
+         steps * sizeof(step[0]));
+   input_macro_keep(number, steps);
+   return true;
 }
 
 /* Macro @number as the configuration writes it, in @s; its length, 0
  * if there is no such macro. What input_macro_add() reads back as the
  * same macro. */
-size_t input_macro_spec(unsigned number, char *s, size_t len)
+INPUT_NOINLINE size_t input_macro_spec(unsigned number, char *s, size_t len)
 {
    unsigned m, i;
    size_t at = 0;
 
-   for (m = 0; m < input_macros.count; m++)
-      if (input_macros.macro[m].number == number)
-         break;
+   m = input_macro_index(number);
    if (m == input_macros.count || !len)
       return 0;
-   s[0] = '\0';
-   for (i = 0; i < input_macros.macro[m].count; i++)
+   /* Reserve the terminator. A truncated row keeps the leading digits
+    * of its final frame count, just as the configuration text does. */
+   len--;
+   for (i = 0; i < input_macros.macro[m].count && at < len; i++)
    {
       const input_macro_step_t *st =
          &input_macros.pool[input_macros.macro[m].first + i];
+      unsigned frames = st->frames;
+      unsigned digits, j;
       if (i)
-         at += (size_t)snprintf(s + at, at < len ? len - at : 0, ", ");
+      {
+         s[at++] = ',';
+         if (at == len)
+            break;
+         s[at++] = ' ';
+         if (at == len)
+            break;
+      }
       if (st->buttons)
-         at += input_entry_pad_names(st->buttons, s + at, at < len ? len - at : 0);
+         at += input_entry_pad_names(st->buttons, s + at, len - at + 1);
       else
-         at += (size_t)snprintf(s + at, at < len ? len - at : 0, "-");
-      at += (size_t)snprintf(s + at, at < len ? len - at : 0, " %u",
-            (unsigned)st->frames);
+         s[at++] = '-';
+      if (at == len)
+         break;
+      s[at++] = ' ';
+      digits = 1 + (frames >= 10) + (frames >= 100)
+            + (frames >= 1000) + (frames >= 10000);
+      if (digits > len - at)
+      {
+         do
+         {
+            frames /= 10;
+            digits--;
+         } while (digits > len - at);
+      }
+      for (j = digits; j; j--)
+      {
+         s[at + j - 1] = (char)('0' + frames % 10);
+         frames /= 10;
+      }
+      at += digits;
    }
-   return at < len ? at : len - 1;
+   s[at] = '\0';
+   return at;
 }
+
+/* Keep the keys inline so the menu can borrow them without a table
+ * of pointers. Both prefixes have the same length. */
+#define INPUT_ROW_KEYS(prefix) { \
+   prefix "1",  prefix "2",  prefix "3",  prefix "4", \
+   prefix "5",  prefix "6",  prefix "7",  prefix "8", \
+   prefix "9",  prefix "10", prefix "11", prefix "12", \
+   prefix "13", prefix "14", prefix "15", prefix "16" }
+const char input_entry_keys[2][INPUT_ENTRY_ROWS][sizeof("input_combo_16")] = {
+   INPUT_ROW_KEYS("input_combo_"),
+   INPUT_ROW_KEYS("input_macro_")
+};
+#undef INPUT_ROW_KEYS
 
 /* The entries and macros there are, written into the configuration as
  * it reads them back; and the line of any that there is not, taken
@@ -16540,7 +16901,6 @@ size_t input_macro_spec(unsigned number, char *s, size_t len)
 void input_entries_write(void *data)
 {
    unsigned i;
-   char key[32];
    char spec[512];
    config_file_t *conf = (config_file_t*)data;
 
@@ -16548,7 +16908,7 @@ void input_entries_write(void *data)
       return;
    for (i = 1; i <= INPUT_ENTRIES_MAX; i++)
    {
-      snprintf(key, sizeof(key), "input_combo_%u", i);
+      const char *key = input_entry_keys[0][i - 1];
       if (input_entry_spec(i, spec, sizeof(spec)))
          config_set_string(conf, key, spec);
       else if (!(input_entries_unread & ((uint32_t)1 << i)))
@@ -16556,7 +16916,7 @@ void input_entries_write(void *data)
    }
    for (i = 1; i <= INPUT_MACROS_MAX; i++)
    {
-      snprintf(key, sizeof(key), "input_macro_%u", i);
+      const char *key = input_entry_keys[1][i - 1];
       if (input_macro_spec(i, spec, sizeof(spec)))
          config_set_string(conf, key, spec);
       else if (!(input_macros_unread & ((uint32_t)1 << i)))
@@ -16580,10 +16940,9 @@ void input_entries_read(void *data)
       return;
    for (i = 1; i <= INPUT_MACROS_MAX; i++)
    {
-      char key[32];
-      struct config_entry_list *entry;
-      snprintf(key, sizeof(key), "input_macro_%u", i);
-      entry = config_get_entry(conf, key);
+      const char *key = input_entry_keys[1][i - 1];
+      struct config_entry_list *entry = config_get_entry_len(conf, key,
+            sizeof("input_macro_1") - 1 + (i >= 10));
       if (!entry || !entry->value || !*entry->value)
          continue;
       if (!input_macro_add(i, entry->value))
@@ -16596,10 +16955,9 @@ void input_entries_read(void *data)
    }
    for (i = 1; i <= INPUT_ENTRIES_MAX; i++)
    {
-      char key[32];
-      struct config_entry_list *entry;
-      snprintf(key, sizeof(key), "input_combo_%u", i);
-      entry = config_get_entry(conf, key);
+      const char *key = input_entry_keys[0][i - 1];
+      struct config_entry_list *entry = config_get_entry_len(conf, key,
+            sizeof("input_combo_1") - 1 + (i >= 10));
       if (!entry || !entry->value || !*entry->value)
          continue;
       if (!input_entry_add(i, entry->value))
@@ -16812,6 +17170,7 @@ static INPUT_FORCEINLINE void input_keys_pressed(
       bool is_menu,
       unsigned libretro_device,
       unsigned input_hotkey_block_delay,
+      const uint8_t *direct,
       input_bits_t *p_new_state,
       const retro_keybind_set *binds,
       const input_device_driver_t *joypad,
@@ -16820,6 +17179,7 @@ static INPUT_FORCEINLINE void input_keys_pressed(
       bool input_hotkey_device_merge)
 {
    uint32_t maybe_held[(RARCH_BIND_LIST_END + 31) / 32];
+   uint32_t sources = 0;
    unsigned hot_word;
    unsigned i;
    int32_t ret                    = 0;
@@ -16929,15 +17289,34 @@ static INPUT_FORCEINLINE void input_keys_pressed(
     * asking for them again here was a call a port, every frame. */
    if (     !(input_st->flags & INP_FLAG_BLOCK_LIBRETRO_INPUT)
          && !(!is_menu && !libretro_device))
-      ret = input_state_wrap(
-            input_st->current_driver,
-            input_st->current_data,
-            joypad,
-            joypad_info,
-            binds,
-            kb_blocked,
-            port, RETRO_DEVICE_JOYPAD, 0,
-            RETRO_DEVICE_ID_JOYPAD_MASK);
+   {
+      input_driver_t *input = input_st->current_driver;
+      if (input && input->keys_down)
+         ret = input_port_button_mask(input, input_st->current_data,
+               joypad, joypad_info, kb_blocked, port, is_menu ? &sources : NULL);
+      else
+      {
+         ret = input_state_wrap_slow(input, input_st->current_data,
+               joypad, joypad_info, binds, kb_blocked, port,
+               RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_MASK);
+         sources = (uint16_t)ret;
+      }
+   }
+
+#ifdef HAVE_MENU
+   if (is_menu)
+   {
+      struct menu_state *menu = menu_state_get_ptr();
+      uint32_t pressed = sources & ~menu->legend_held[port];
+      menu->legend_held[port] = sources;
+      if (pressed)
+      {
+         menu->legend_port = port;
+         menu->legend_keyboard = (pressed >> 16) != 0;
+         menu->legend_pointer = false;
+      }
+   }
+#endif
 
    /* what a controller or a key holds is not the overlay's alone */
    input_st->system_buttons_not_overlay |= (uint16_t)ret;
@@ -17177,6 +17556,7 @@ static INPUT_FORCEINLINE void input_keys_pressed(
             {
                /* Do not block "other source" (input overlay) presses */
                if (     !other_pressed
+                     && !BIT_GET(direct, i)
                      && (   (shared_pressed && !bit_pressed)
                          || input_hotkey_blocked(&blk, i))
                      && !input_hotkey_shared_passes(&blk, shared_pressed,
@@ -17877,6 +18257,29 @@ void input_driver_keyboard_line_append(const char *utf8, size_t len)
 static char input_text_entry_label_buf[256];
 static enum input_text_type input_text_entry_type_val;
 
+#if defined(HAVE_COCOATOUCH) || defined(ANDROID)
+/* Seed a newly opened line directly in the storage the platform borrows.
+ * Set fixed before presenting the keyboard, which may call back into us. */
+bool input_keyboard_line_init_native(struct input_keyboard_line *line,
+      const char *initial_text)
+{
+   size_t len;
+   char *buffer = (char*)malloc(INPUT_NATIVE_KEYBOARD_BUFFER_SIZE);
+   if (!buffer)
+      return false;
+
+   len = strlcpy(buffer, initial_text ? initial_text : "",
+         INPUT_NATIVE_KEYBOARD_BUFFER_SIZE);
+   line->buffer   = buffer;
+   line->capacity = INPUT_NATIVE_KEYBOARD_BUFFER_SIZE - 1;
+   line->size     = len > line->capacity ? line->capacity : len;
+   line->ptr      = line->size;
+   line->rtl      = len && input_keyboard_text_rtl(initial_text, len);
+   line->fixed    = true;
+   return true;
+}
+#endif
+
 /* A line of text is opened for @cb, after any line that was open is let
  * go. Returns where the line's buffer pointer is kept, which the menu
  * reads its text through. The keys go to the line, not to the binds,
@@ -17904,38 +18307,22 @@ const char **input_driver_text_entry_open(void *userdata,
    buffer = input_keyboard_start_line(userdata,
          &input_driver_st.keyboard_line, cb);
    input_keyboard_capture_hold(INPUT_KEYBOARD_CAPTURE_TEXT);
+#if defined(HAVE_COCOATOUCH)
+   if (ios_keyboard_start(&input_driver_st.keyboard_line, label, initial_text))
+      return buffer;
+#elif defined(ANDROID)
+   if (     config_get_ptr()->bools.input_android_system_keyboard
+         && android_keyboard_start(&input_driver_st.keyboard_line,
+               label, initial_text))
+      return buffer;
+#endif
+
    if (!string_is_empty(initial_text))
    {
       input_driver_keyboard_line_append(initial_text, strlen(initial_text));
       input_driver_st.keyboard_line.select_all =
             input_driver_st.keyboard_line.size > 0;
    }
-
-#if defined(HAVE_COCOATOUCH)
-   if (ios_keyboard_start((char**)buffer,
-         &input_driver_st.keyboard_line.size,
-         &input_driver_st.keyboard_line.ptr,
-         label, cb, userdata))
-   {
-      input_driver_st.keyboard_line.select_all = false;
-      input_driver_st.keyboard_line.capacity   =
-            INPUT_NATIVE_KEYBOARD_BUFFER_SIZE - 1;
-      input_driver_st.keyboard_line.fixed      = true;
-   }
-#elif defined(ANDROID)
-   if (     config_get_ptr()->bools.input_android_system_keyboard
-         && android_keyboard_start((char**)buffer,
-            &input_driver_st.keyboard_line.size,
-            &input_driver_st.keyboard_line.ptr,
-            label, cb, userdata))
-   {
-      input_driver_st.keyboard_line.select_all = false;
-      input_driver_st.keyboard_line.capacity   =
-            INPUT_NATIVE_KEYBOARD_BUFFER_SIZE - 1;
-      input_driver_st.keyboard_line.fixed      = true;
-   }
-#endif
-
    return buffer;
 }
 
@@ -18514,7 +18901,9 @@ const input_pointer_view_t *input_driver_pointer_view(void)
    view.flags   = INPUT_PTR_VIEW_VALID;
    view.mouse_pos = input_driver_device_pos(0, RARCH_DEVICE_MOUSE_SCREEN, 0);
    if (input_driver_device_state(0, RETRO_DEVICE_MOUSE, 0,
-            RETRO_DEVICE_ID_MOUSE_LEFT))
+            RETRO_DEVICE_ID_MOUSE_LEFT)
+         || (input_pointers.count &&
+               (input_pointers.frame[0].buttons & INPUT_POINTER_MENU_CLICK)))
       view.flags |= INPUT_PTR_VIEW_MOUSE_LEFT;
    if (input_driver_device_state(0, RETRO_DEVICE_MOUSE, 0,
             RETRO_DEVICE_ID_MOUSE_RIGHT))
@@ -18763,20 +19152,61 @@ void input_driver_capture_pad(unsigned pad, bool poll,
    if (!joypad)
       return;
    {
+      const input_pad_view_t *view = NULL;
+      bool checked;
+
       if (poll && joypad->poll)
          joypad->poll();
 
+      /* Borrow only after polling. The menu keeps its readings across
+       * polls, so write them straight into the caller's storage. */
+      if (joypad->view && pad < MAX_USERS)
+      {
+         checked = input_snapshot_driver_checked(joypad);
+         if (checked)
+            view = joypad->view(pad);
+      }
+      else
+         checked = buttons && joypad->get_buttons
+               && input_snapshot_driver_checked(joypad);
+
       if (buttons)
       {
-         /* a driver checked to answer the same either way writes them
-          * all at once, where they are kept */
-         if (joypad->get_buttons && input_snapshot_driver_checked(joypad))
+         unsigned words = num_buttons >> 5;
+         unsigned bits  = num_buttons & 31;
+         if (view && words >= ARRAY_SIZE(buttons->data))
+            memcpy(buttons->data, view->buttons.data, sizeof(buttons->data));
+         else if (view && num_buttons == 219)
          {
-            joypad->get_buttons(pad, buttons);
-            /* only the first @num_buttons are asked for */
-            for (i = num_buttons >> 5; i < ARRAY_SIZE(buttons->data); i++)
-               buttons->data[i] &= (i == (num_buttons >> 5))
-                  ? ((1u << (num_buttons & 31)) - 1) : 0;
+            /* The menu captures six whole words and part of the seventh. */
+            memcpy(buttons->data, view->buttons.data,
+                  words * sizeof(buttons->data[0]));
+            buttons->data[words] = view->buttons.data[words] & ((1u << bits) - 1);
+            buttons->data[words + 1] = 0;
+         }
+         else if (view && num_buttons && num_buttons <= 32)
+         {
+            buttons->data[0] = num_buttons == 32 ? view->buttons.data[0]
+                  : view->buttons.data[0] & ((1u << bits) - 1);
+            for (i = 1; i < ARRAY_SIZE(buttons->data); i++)
+               buttons->data[i] = 0;
+         }
+         else if (view || (checked && joypad->get_buttons))
+         {
+            if (!view)
+               joypad->get_buttons(pad, buttons);
+            else if (words)
+               memcpy(buttons->data, view->buttons.data,
+                     words * sizeof(buttons->data[0]));
+            i = words;
+            if (bits && i < ARRAY_SIZE(buttons->data))
+            {
+               buttons->data[i] = (view ? view->buttons.data[i] : buttons->data[i])
+                     & ((1u << bits) - 1);
+               i++;
+            }
+            for (; i < ARRAY_SIZE(buttons->data); i++)
+               buttons->data[i] = 0;
          }
          else
             for (i = 0; i < num_buttons; i++)
@@ -18785,15 +19215,35 @@ void input_driver_capture_pad(unsigned pad, bool poll,
       }
 
       if (axes)
-         for (i = 0; i < num_axes; i++)
+      {
+         i = 0;
+         if (view)
+         {
+            i = num_axes < INPUT_PAD_VIEW_AXES ? num_axes : INPUT_PAD_VIEW_AXES;
+            memcpy(axes, view->axes, i * sizeof(*axes));
+         }
+         for (; i < num_axes; i++)
          {
             axes[i]  = joypad->axis(pad, AXIS_POS(i));
             axes[i] += joypad->axis(pad, AXIS_NEG(i));
          }
-
+      }
       if (hats)
          for (i = 0; i < num_hats; i++)
          {
+            if (view && i < INPUT_PAD_VIEW_HATS)
+            {
+               unsigned dirs = view->hats >> (4 * i);
+               if (dirs & 1)
+                  hats[i] |= HAT_UP_MASK;
+               if (dirs & 2)
+                  hats[i] |= HAT_DOWN_MASK;
+               if (dirs & 4)
+                  hats[i] |= HAT_LEFT_MASK;
+               if (dirs & 8)
+                  hats[i] |= HAT_RIGHT_MASK;
+               continue;
+            }
             if (joypad->button(pad, HAT_MAP(i, HAT_UP_MASK)))
                hats[i] |= HAT_UP_MASK;
             if (joypad->button(pad, HAT_MAP(i, HAT_DOWN_MASK)))
@@ -18806,92 +19256,75 @@ void input_driver_capture_pad(unsigned pad, bool poll,
    }
 }
 
-/* What each connected controller holds down, a word a slot, into
- * @held[MAX_INPUT_DEVICES]: its buttons folded onto 32 bits, its hats'
- * directions onto bits 28-31, so a new press sets a bit; and where its
- * axes are, into @axes[MAX_INPUT_DEVICES], each signed as axis() gives
- * its two directions. Returns the slots that have a controller.
- *
- * For the menu's look for a press, every frame two controllers show
- * one name. A pad read through the snapshot bridge is read where this
- * poll left it - the driver's own state where the driver lends it, or
- * the copy the core's and the hotkeys' reads already took - so nothing
- * is copied and the driver is not called again; a hat no reader asked
- * for joins the copy from here on, as for any reader. The rest are
- * asked as input_driver_capture_pad() asks them. */
-uint32_t input_driver_pads_held(uint32_t *held,
-      int16_t (*axes)[INPUT_PAD_VIEW_AXES])
+/* For the menu's press indicator when controllers share a name.
+ * Fold the buttons onto 32 bits and the hat directions onto bits 28-31.
+ * Read axes in place on the snapshot bridge, filling any missing axes
+ * and hats as other readers do. */
+const int16_t *input_driver_pad_held(unsigned s, uint32_t *held,
+      int16_t scratch[INPUT_PAD_VIEW_AXES])
 {
-   unsigned s;
-   uint32_t named                      = 0;
-   input_driver_state_t *input_st      = &input_driver_st;
-   const input_device_driver_t *joypad = INPUT_JOYPAD_FOR_READ(input_st,
-         input_st->primary_joypad);
-   bool bridged                        =
-         joypad == &input_snapshot_bridge.adapter;
+   unsigned w;
+   uint32_t down = 0;
+   uint32_t hats = 0;
+   const int16_t *axes = scratch;
+   const input_device_driver_t *joypad;
 
-   for (s = 0; s < MAX_INPUT_DEVICES; s++)
+   if (s >= MAX_INPUT_DEVICES || !*input_driver_st.input_device_info[s].name)
+      return NULL;
+
+   joypad = INPUT_JOYPAD_FOR_READ(&input_driver_st, input_driver_st.primary_joypad);
+   if (!joypad)
    {
-      unsigned w;
-      uint32_t down = 0;
-      uint32_t hats = 0;
-
-      if (!*input_st->input_device_info[s].name)
-         continue;
-      named |= 1u << s;
-      if (!joypad)
-      {
-         held[s] = 0;
-         memset(axes[s], 0, sizeof(axes[s]));
-         continue;
-      }
-      if (bridged && s < MAX_USERS)
-      {
-         const input_pad_view_t *view = input_snapshot_view(s);
-         input_pad_snapshot_t *snap   = &input_snapshot_bridge.pads[s];
-         /* a copy holds the hats and axes read before; a lent view,
-          * all */
-         if (view == &snap->copy)
-         {
-            unsigned h;
-            for (h = 0; h < INPUT_SNAPSHOT_HATS; h++)
-               if (!(snap->hats_known & (1 << h)))
-                  input_snapshot_fetch_hat(input_snapshot_bridge.real,
-                        &snap->copy, s, h);
-            for (h = 0; h < INPUT_SNAPSHOT_AXES; h++)
-               if (!(snap->axes_known & (1 << h)))
-                  input_snapshot_fetch_axis(input_snapshot_bridge.real,
-                        &snap->copy, s, h);
-            snap->hats_known = snap->hats_used =
-               (1 << INPUT_SNAPSHOT_HATS) - 1;
-            snap->axes_known = snap->axes_used =
-               (1 << INPUT_SNAPSHOT_AXES) - 1;
-         }
-         for (w = 0; w < ARRAY_SIZE(view->buttons.data); w++)
-            down |= view->buttons.data[w];
-         hats = view->hats;
-         memcpy(axes[s], view->axes, sizeof(axes[s]));
-      }
-      else
-      {
-         /* as the bind capture reads one: the buttons the menu binds */
-         uint16_t pad_hats[INPUT_PAD_VIEW_HATS];
-         input_bits_t buttons;
-         BIT256_CLEAR_ALL(buttons);
-         memset(pad_hats, 0, sizeof(pad_hats));
-         input_driver_capture_pad(s, false, &buttons, 219,
-               axes[s], INPUT_PAD_VIEW_AXES, pad_hats, INPUT_PAD_VIEW_HATS);
-         for (w = 0; w < ARRAY_SIZE(buttons.data); w++)
-            down |= buttons.data[w];
-         for (w = 0; w < INPUT_PAD_VIEW_HATS; w++)
-            hats |= (uint32_t)(pad_hats[w] >> HAT_RIGHT_SHIFT) << (w * 4);
-      }
-      /* every hat onto the same four bits */
-      hats   |= hats >> 8;
-      hats   |= hats >> 4;
-      held[s] = down | ((hats & 0xf) << 28);
+      *held = 0;
+      memset(scratch, 0, INPUT_PAD_VIEW_AXES * sizeof(*scratch));
+      return scratch;
    }
-   return named;
+   if (joypad == &input_snapshot_bridge.adapter && s < MAX_USERS)
+   {
+      const input_pad_view_t *view = input_snapshot_view(s);
+      input_pad_snapshot_t *snap   = &input_snapshot_bridge.pads[s];
+      /* a copy holds the hats and axes read before; a lent view,
+       * all */
+      if (view == &snap->copy)
+      {
+         unsigned h;
+         for (h = 0; h < INPUT_SNAPSHOT_HATS; h++)
+            if (!(snap->hats_known & (1 << h)))
+               input_snapshot_fetch_hat(input_snapshot_bridge.real,
+                     &snap->copy, s, h);
+         for (h = 0; h < INPUT_SNAPSHOT_AXES; h++)
+            if (!(snap->axes_known & (1 << h)))
+               input_snapshot_fetch_axis(input_snapshot_bridge.real,
+                     &snap->copy, s, h);
+         snap->hats_known = snap->hats_used =
+            (1 << INPUT_SNAPSHOT_HATS) - 1;
+         snap->axes_known = snap->axes_used =
+            (1 << INPUT_SNAPSHOT_AXES) - 1;
+      }
+      for (w = 0; w < ARRAY_SIZE(view->buttons.data); w++)
+         down |= view->buttons.data[w];
+      hats = view->hats;
+      axes = view->axes;
+   }
+   else
+   {
+      /* as the bind capture reads one: the buttons the menu binds */
+      uint16_t pad_hats[INPUT_PAD_VIEW_HATS];
+      input_bits_t buttons;
+      BIT256_CLEAR_ALL(buttons);
+      memset(pad_hats, 0, sizeof(pad_hats));
+      input_driver_capture_pad(s, false, &buttons, 219,
+            scratch, INPUT_PAD_VIEW_AXES, pad_hats, INPUT_PAD_VIEW_HATS);
+      for (w = 0; w < ARRAY_SIZE(buttons.data); w++)
+         down |= buttons.data[w];
+      for (w = 0; w < INPUT_PAD_VIEW_HATS; w++)
+         hats |= (uint32_t)(pad_hats[w] >> HAT_RIGHT_SHIFT) << (w * 4);
+   }
+   /* every hat onto the same four bits */
+   hats   |= hats >> 8;
+   hats   |= hats >> 4;
+   *held = down | ((hats & 0xf) << 28);
+   return axes;
 }
 
 /* The device drivers are polled, and nothing else of a poll is done:
@@ -19263,6 +19696,8 @@ void input_driver_poll(void)
    }
 
 #ifdef HAVE_OVERLAY
+   /* What waited for a page queued for the driver last frame */
+   input_overlay_reap();
    if (      input_st->overlay_ptr
          && (input_st->overlay_ptr->flags & INPUT_OVERLAY_ALIVE))
    {
@@ -19285,7 +19720,8 @@ void input_driver_poll(void)
          input_overlay_load_active_geom(
                input_st->overlay_ptr, input_overlay_opacity);
 #ifdef HAVE_RPNG
-      input_overlay_animate(input_st->overlay_ptr, cpu_features_get_time_usec());
+      if (input_st->overlay_ptr->flags & INPUT_OVERLAY_HAS_LOOPS)
+         input_overlay_animate(input_st->overlay_ptr, cpu_features_get_time_usec());
 #endif
       input_poll_overlay(
             !!(input_st->flags & INP_FLAG_KB_MAPPING_BLOCKED),
@@ -21233,6 +21669,7 @@ void input_driver_collect_system_input(input_driver_state_t *input_st,
    uint32_t hotkey_share;
 #ifdef HAVE_MENU
    uint32_t menu_users                 = 0;
+   uint32_t guide_ports                = 0;
    bool all_users_control_menu         = settings->bools.input_all_users_control_menu;
    bool display_kb                     = menu_input_dialog_get_display_kb();
    bool menu_is_alive                  = (menu_state_get_ptr()->flags &
@@ -21334,6 +21771,12 @@ void input_driver_collect_system_input(input_driver_state_t *input_st,
          int stick_below;
          int stick_above;
          int16_t stick_xy[2];
+         uint16_t directions = 0;
+         struct menu_state *guide = menu_state_get_ptr();
+
+         if (settings->uints.input_joypad_index[port] < MAX_USERS
+               && input_st->input_device_info[joypad_info.joy_idx].name[0])
+            guide_ports |= 1U << port;
 
          input_stick_limits(joypad_info.axis_threshold, false,
                &stick_below, &stick_above);
@@ -21396,6 +21839,7 @@ void input_driver_collect_system_input(input_driver_state_t *input_st,
                   if (ret <= stick_below || ret >= stick_above)
                   {
                      unsigned neg = (ret <= stick_below) ? 1 : 0;
+                     directions |= 1U << (s * 4 + a * 2 + neg);
                      BIT256_SET_PTR(current_bits, playlist
                            ? (unsigned)INPUT_ANALOG_AXIS_BIND(
                                  RETRO_DEVICE_INDEX_ANALOG_RIGHT, a) + neg
@@ -21404,6 +21848,13 @@ void input_driver_collect_system_input(input_driver_state_t *input_st,
                }
             }
          }
+         if (directions & ~guide->legend_sticks[port])
+         {
+            guide->legend_port = port;
+            guide->legend_keyboard = false;
+            guide->legend_pointer = false;
+         }
+         guide->legend_sticks[port] = directions;
       }
 #endif /* HAVE_MENU */
 
@@ -21417,6 +21868,7 @@ void input_driver_collect_system_input(input_driver_state_t *input_st,
 #endif
             settings->uints.input_libretro_device[port],
             block_delay,
+            settings->uints.input_hotkey_direct,
             current_bits,
             (const retro_keybind_set *)input_config_binds,
             joypad,
@@ -21426,6 +21878,24 @@ void input_driver_collect_system_input(input_driver_state_t *input_st,
    }
 
 #ifdef HAVE_MENU
+   if (menu_is_alive)
+   {
+      struct menu_state *guide = menu_state_get_ptr();
+      unsigned source = guide->legend_port;
+      unsigned pad_port = source;
+      if ((guide_ports || source) && !(guide_ports & (1U << source)))
+      {
+         pad_port = guide_ports ? (unsigned)compat_ctz(guide_ports) : 0;
+         /* A keyboard user need not have a pad. Keep that user's
+          * unified binds until another source acts or access changes. */
+         if (!guide->legend_keyboard || !settings->bools.menu_unified_controls
+               || source >= max_users
+               || (!all_users_control_menu && !(menu_users & (1U << source))))
+            guide->legend_port = pad_port;
+      }
+      guide->legend_pad = guide_ports
+            ? settings->uints.input_joypad_index[pad_port] : MAX_USERS;
+   }
    if (menu_input_active)
    {
       /* Gather keyboard input, if enabled
@@ -21465,6 +21935,7 @@ void input_driver_collect_system_input(input_driver_state_t *input_st,
                && *MENU_STATE_TEXT(menu_st->driver_data);
          /* Escape is read once, however many of these it is */
          int menu_escape_down        = -1;
+         uint16_t keys               = 0;
          unsigned i;
 
          for (i = 0; i < ARRAY_SIZE(menu_keys); i++)
@@ -21485,8 +21956,15 @@ void input_driver_collect_system_input(input_driver_state_t *input_st,
                else if (id == RETRO_DEVICE_ID_JOYPAD_B)
                   id = RETRO_DEVICE_ID_JOYPAD_A;
             }
+            keys |= 1U << id;
             BIT256_SET_PTR(current_bits, id);
          }
+         if (keys & ~menu_st->legend_keys)
+         {
+            menu_st->legend_keyboard = true;
+            menu_st->legend_pointer = false;
+         }
+         menu_st->legend_keys = keys;
 
          for (i = 0; i < ARRAY_SIZE(menu_hotkey_ids); i++)
          {
@@ -21586,9 +22064,16 @@ void input_driver_collect_system_input(input_driver_state_t *input_st,
                      (const retro_keybind_set *)input_config_binds,
                      0,
                      RETRO_DEVICE_KEYBOARD, 0, osk_keys[i]))
+            {
+               /* A held clipboard modifier must not enter the highlighted
+                * character before the hex editor receives C or V. */
+               if ((osk_keys[i] == RETROK_LCTRL || osk_keys[i] == RETROK_RCTRL)
+                     && menu_picker_active())
+                  continue;
                BIT256_SET_PTR(current_bits,
                      (swap_ok_cancel_buttons && id == RETRO_DEVICE_ID_JOYPAD_A)
                      ? RETRO_DEVICE_ID_JOYPAD_B : id);
+            }
          }
       }
    }
@@ -22150,6 +22635,21 @@ static void input_keyboard_event_now_act(bool down, unsigned code,
       if (!down)
          return;
 
+      if (input_keyboard_command_modifier(mod))
+      {
+         if (code == RETROK_a && !input_osk_native_active())
+         {
+            line->select_all = line->size != 0;
+            input_st->osk_textbox_focus = true;
+            return;
+         }
+         if ((code == RETROK_c || code == RETROK_v) && !input_osk_native_active())
+         {
+            input_keyboard_line_clipboard(input_st, code == RETROK_v);
+            return;
+         }
+      }
+
       if (code == RETROK_TAB)
       {
          input_st->osk_textbox_focus = !input_st->osk_textbox_focus;
@@ -22227,6 +22727,20 @@ static void input_keyboard_event_now_act(bool down, unsigned code,
    }
    else
    {
+#ifdef HAVE_MENU
+      if (down && (code == RETROK_c || code == RETROK_v)
+            && input_keyboard_command_modifier(mod))
+      {
+         if (code == RETROK_c && !(mod & RETROKMOD_SHIFT) && menu_driver_copy_viewer_image())
+            return;
+         if (code == RETROK_v && menu_driver_paste_load_content())
+            return;
+         if (!(mod & RETROKMOD_SHIFT)
+               && (menu_picker_clipboard_shortcut(code == RETROK_v)
+                  || menu_path_clipboard_shortcut(code == RETROK_v)))
+            return;
+      }
+#endif
       if (code == RETROK_UNKNOWN)
          return;
 

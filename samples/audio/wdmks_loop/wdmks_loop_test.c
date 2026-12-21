@@ -66,20 +66,54 @@ retro_time_t      test_mark_to_usec(retro_perf_tick_t span);
 
 /* A packet goes to a device that takes it at once. */
 static unsigned ioctl_calls;
+static bool report_position;
+static DWORD position_error;
+static DWORDLONG device_position[2]; /* PlayOffset, WriteOffset */
+static LPOVERLAPPED rejected_submission;
+static DWORD submission_error = ERROR_DEVICE_NOT_CONNECTED;
+static bool reject_state_change;
+static ULONG *observed_state;
 static BOOL test_ioctl(HANDLE h, DWORD code, LPVOID in, DWORD in_size,
       LPVOID out, DWORD out_size, LPDWORD returned, LPOVERLAPPED ov)
 {
    (void)h; (void)code; (void)in; (void)in_size;
    (void)out; (void)out_size; (void)returned; (void)ov;
    ioctl_calls++;
+   if (observed_state && !ov && out && out_size == sizeof(ULONG))
+      memcpy(observed_state, out, sizeof(ULONG));
+   if (reject_state_change && !ov && out_size == sizeof(ULONG))
+   {
+      SetLastError(ERROR_BUSY);
+      return FALSE;
+   }
+   if (ov && ov == rejected_submission)
+   {
+      SetLastError(submission_error);
+      return FALSE;
+   }
+   if (position_error && out && out_size == sizeof(device_position) && !ov)
+   {
+      SetLastError(position_error);
+      return FALSE;
+   }
+   if (report_position && out && out_size == sizeof(device_position) && returned && !ov)
+   {
+      memcpy(out, device_position, out_size);
+      *returned = out_size;
+   }
    return TRUE;
 }
 #define DeviceIoControl test_ioctl
 /* And a packet the device holds is one it has not finished. */
+static DWORD packet_result = ERROR_IO_INCOMPLETE;
+static LPOVERLAPPED completed_packet;
+static unsigned completion_polls;
 static BOOL test_overlapped(HANDLE h, LPOVERLAPPED ov, LPDWORD moved, BOOL wait)
 {
    (void)h; (void)ov; (void)moved; (void)wait;
-   SetLastError(ERROR_IO_INCOMPLETE);
+   if (ov == completed_packet && completion_polls++ > 0)
+      return TRUE;
+   SetLastError(packet_result);
    return FALSE;
 }
 #define GetOverlappedResult test_overlapped
@@ -190,7 +224,6 @@ static unsigned fifo_frames;
 static void loop_setup(wdmks_t *w)
 {
    memset(w, 0, sizeof(*w));
-   w->rt_fifo_bytes = fifo_frames * FRAME;
    w->stream.handle = (HANDLE)(uintptr_t)1;  /* not INVALID, never used */
    w->stream.looped = true;
    w->frame_bytes   = FRAME;
@@ -201,6 +234,7 @@ static void loop_setup(wdmks_t *w)
    w->rt_buf        = (unsigned char*)malloc(LOOP_BYTES);
    w->rt_size       = LOOP_BYTES;
    w->rt_ahead      = LOOP_BYTES;    /* held ahead: the whole loop, as before */
+   wdmks_rt_set_limits(w, fifo_frames * FRAME);
    w->rt_pos        = &fake_pos;
    fake_pos         = 0;
    /* As wdmks_rt_get_buffer leaves it. */
@@ -261,6 +295,7 @@ static void run_fragment_wait(void)
    {
       loop_setup(&w);
       w.rt_ahead = RATE * 64 / 1000 * FRAME;
+      wdmks_rt_set_limits(&w, fifo_frames * FRAME);
       w.rt_thread = (sthread_t*)(uintptr_t)1;
       w.nonblock = false;
       while (wdmks_rt_ring_room(&w))
@@ -270,9 +305,17 @@ static void run_fragment_wait(void)
             n = sizeof(tone);
          retro_spsc_write(&w.rt_ring, tone, n);
       }
+      check(wdmks_set_pass_bytes(&w, FRAME) == FRAME
+            && wdmks_rt_ring_room(&w) == FRAME && !wdmks_write_avail(&w),
+            "reserved frame is writable but excluded from rate-control room");
+      wdmks_set_pass_bytes(&w, 0);
       retro_atomic_store_release_int(&w.rt_run, 1);
       wait_model = &w;
       wait_elapsed = 0;
+      retro_spsc_skip(&w.rt_ring, FRAME);
+      check(wdmks_write(&w, tone, FRAME + 1) == FRAME
+            && !wait_elapsed && !wdmks_rt_ring_room(&w),
+            "filling the last frame never parks for a trailing byte");
       if (mode == 0)
          check(wdmks_wait_writable(&w, sizeof(tone)) >= sizeof(tone),
                "writable wait survives a normal fragment");
@@ -372,7 +415,7 @@ static void run_contract(const char *name, put_fn put, bool pump)
 
    printf("%s\n", name);
    loop_setup(&w);
-   margin = wdmks_rt_margin(&w);
+   margin = w.rt_margin;
    check(margin % FRAME == 0 && margin >= FRAME && margin < LOOP_BYTES / 4 + 1,
          "the resync margin is whole frames, a frame or more, under a quarter loop");
    check(margin == (fifo_frames ? fifo_frames + RATE / 2000 : RATE * 2 / 1000) * FRAME,
@@ -474,7 +517,7 @@ static void run_contract(const char *name, put_fn put, bool pump)
     * got to. What the loop held was for the old cursor. */
    fill_tone(tone, sizeof(tone), 0x20);
    put(&w, tone, LOOP_BYTES / 4);
-   w.rt_origin = true;        /* as wdmks_start() leaves it */
+   wdmks_rt_prepare_start(&w);
    fake_pos    = 0;
    sample(&w, pump);
    check(region_is_silent(&w, 0, LOOP_BYTES),
@@ -594,7 +637,12 @@ static void run_wide_register(void)
          "the position is the whole count modulo the loop");
    check(wdmks_rt_register_read(&w) != (ULONG)(reg[0] % LOOP_BYTES),
          "which is not where the low word alone would put it");
+   reg[1] = 0;
+   reg[0] = LOOP_BYTES - 1;
+   check(wdmks_rt_register_read(&w) == LOOP_BYTES - 1, "in-range wide offset is preserved");
    w.rt_pos_wide = false;
+   reg[0] = LOOP_BYTES;
+   check(wdmks_rt_register_read(&w) == 0, "narrow register wraps at the loop boundary");
    reg[0]        = 1000;
    check(wdmks_rt_register_read(&w) == 1000, "a 32-bit register is read as it is");
 }
@@ -623,6 +671,28 @@ static void run_capture_fold(void)
    check(out16[0] == 200 && out16[1] == -300 && out16[2] == 32767
          && out16[3] == -16384, "each the average of its pair, without wrapping");
 
+   {
+      int16_t stereo[2 * 131];
+      int16_t mono[131];
+      size_t i;
+      for (i = 0; i < ARRAY_SIZE(mono); i++)
+      {
+         stereo[2 * i]     = (int16_t)i;
+         stereo[2 * i + 1] = (int16_t)(i + 2);
+      }
+      took = wdmks_mic_fold(&m, (const unsigned char*)stereo, sizeof(stereo));
+      check(took == sizeof(stereo) && FIFO_READ_AVAIL(m.fifo) == sizeof(mono),
+            "multi-batch capture includes the final short batch");
+      if (FIFO_READ_AVAIL(m.fifo) == sizeof(mono))
+      {
+         fifo_read(m.fifo, mono, sizeof(mono));
+         for (i = 0; i < ARRAY_SIZE(mono); i++)
+            if (mono[i] != (int16_t)(i + 1))
+               break;
+         check(i == ARRAY_SIZE(mono), "converted batches preserve sample order");
+      }
+   }
+
    m.frame_bytes = 8;
    m.out_bytes   = 4;
    m.is_float    = true;
@@ -640,9 +710,13 @@ static void run_capture_fold(void)
 
    /* A fifo with room for two samples takes two frames of the three. */
    fifo_free(m.fifo);
-   m.fifo        = fifo_new(2 * 4);   /* two floats */
+   m.fifo        = fifo_new(2 * sizeof(float) + 1);
    took = wdmks_mic_fold(&m, (const unsigned char*)f32, 12);
    check(took == 8, "only what the fifo takes, in whole samples");
+   fifo_read(m.fifo, outf, sizeof(outf));
+   took = wdmks_mic_fold(&m, (const unsigned char*)f32, sizeof(float) + 1);
+   check(took == sizeof(float) && FIFO_READ_AVAIL(m.fifo) == sizeof(float),
+         "mono capture leaves a partial input sample unconsumed");
    fifo_free(m.fifo);
 }
 
@@ -719,7 +793,7 @@ static void run_capture_loop(void)
 
    /* A lap went by unobserved: the read cursor comes up to the
     * hardware and nothing stale is delivered. */
-   m.rt_last_mark -= (retro_perf_tick_t)LOOP_FRAMES * 1000000 / RATE * 2;
+   m.rt_last_mark -= m.rt_ring_marks;
    hw_play(LOOP_BYTES / 3);
    check(wdmks_mic_rt_drain(&m) && FIFO_READ_AVAIL(m.fifo) == 0
          && m.rt_read == fake_pos, "laps lost: the cursor moves up to the hardware");
@@ -734,6 +808,31 @@ static void run_capture_loop(void)
    check(wdmks_mic_rt_drain(&m) && FIFO_READ_AVAIL(m.fifo) == 0
          && m.rt_read == fake_pos, "an overrun drops what was overwritten");
 
+   fifo_free(m.fifo);
+   m.fifo = fifo_new(2 * FRAME);
+   check(m.fifo != NULL, "small capture FIFO created");
+   if (!m.fifo)
+      return;
+   m.rt_have_last = false;
+   fake_pos = LOOP_BYTES - FRAME + 1;
+   wdmks_mic_rt_drain(&m);
+   hw_play(3 * FRAME);
+   check(wdmks_mic_rt_drain(&m) && FIFO_READ_AVAIL(m.fifo) == 2 * FRAME,
+         "partial drain from a mid-frame origin crosses the loop boundary");
+   if (FIFO_READ_AVAIL(m.fifo) == 2 * FRAME)
+   {
+      fifo_read(m.fifo, out, 2 * FRAME);
+      check(!memcmp(out, loop + LOOP_BYTES - FRAME, FRAME)
+            && !memcmp(out + FRAME, loop, FRAME),
+            "wrapped capture begins on a frame boundary");
+   }
+   check(wdmks_mic_rt_drain(&m) && FIFO_READ_AVAIL(m.fifo) == FRAME,
+         "remaining complete frame drains without hardware movement");
+   if (FIFO_READ_AVAIL(m.fifo) == FRAME)
+   {
+      fifo_read(m.fifo, out, FRAME);
+      check(!memcmp(out, loop + FRAME, FRAME), "remaining frame arrives in order");
+   }
    fifo_free(m.fifo);
 }
 
@@ -891,7 +990,8 @@ static void run_held_ahead(void)
    fifo_frames = 48;
    loop_setup(&w);
    w.rt_ahead = ahead;
-   margin     = wdmks_rt_margin(&w);
+   wdmks_rt_set_limits(&w, fifo_frames * FRAME);
+   margin     = w.rt_margin;
    check(margin == (48 + RATE / 2000) * FRAME,
          "the margin is the FIFO's, not cut to a quarter of the audio held");
    /* The notification is what paces every wait: it is taken */
@@ -932,12 +1032,17 @@ static void run_held_ahead(void)
     * fires twice a loop, so half the loop is held ahead */
    loop_setup(&w);
    w.rt_ahead = ahead;
+   wdmks_rt_set_limits(&w, fifo_frames * FRAME);
    wdmks_rt_ahead_for_loop(&w);
    check(w.rt_ahead == LOOP_BYTES / 2 - (LOOP_BYTES / 2) % FRAME,
          "a loop of more than two fragments holds half of it ahead");
    w.rt_ahead = LOOP_BYTES / 2;
    wdmks_rt_ahead_for_loop(&w);
    check(w.rt_ahead == LOOP_BYTES / 2, "a loop of two fragments is left as asked");
+   w.rt_ahead = SIZE_MAX;
+   wdmks_rt_ahead_for_loop(&w);
+   check(w.rt_ahead == LOOP_BYTES - FRAME,
+         "a smaller device loop caps the fragment before the software queue is sized");
    loop_teardown(&w);
 }
 
@@ -967,7 +1072,11 @@ static void run_geometry(unsigned latency_ms, unsigned fifo)
    size_t        under_before = 0, under_late = 0, under_after = 0;
    char          what[96];
 
-   wdmks_rt_geometry(latency_ms, RATE, FRAME, &ahead, &loop);
+   if (!wdmks_rt_geometry(latency_ms, RATE, FRAME, &ahead, &loop))
+   {
+      check(false, "test playback geometry fits the pin byte limit");
+      return;
+   }
    snprintf(what, sizeof(what), "-- geometry: %u ms setting, %u-frame FIFO:"
          " loop %u bytes, %u held --", latency_ms, fifo,
          (unsigned)loop, (unsigned)ahead);
@@ -979,12 +1088,13 @@ static void run_geometry(unsigned latency_ms, unsigned fifo)
    w.rt_buf   = (unsigned char*)calloc(1, loop);
    w.rt_size  = loop;
    w.rt_ahead = ahead;
+   wdmks_rt_set_limits(&w, fifo_frames * FRAME);
    retro_spsc_free(&w.rt_ring);
    w.rt_ring_size = wdmks_rt_ring_bytes(ahead);
    retro_spsc_init(&w.rt_ring, w.rt_ring_size);
    fake_pos = 0;
 
-   margin   = wdmks_rt_margin(&w);
+   margin   = w.rt_margin;
    fragment = ahead;
    chunk    = wdmks_buffer_size(&w) / 2;
    check(margin >= (size_t)fifo * FRAME,
@@ -1054,9 +1164,37 @@ static void run_lend(void)
    memcpy(region, tone, got);
    check(wdmks_write_end(&w, got) == (ssize_t)got, "and publishes it");
    check(retro_spsc_read_avail(&w.rt_ring) == got, "into the ring");
-   wdmks_rt_pump_once(&w);
+   {
+      unsigned calls = ioctl_calls;
+      w.rt_pos = NULL;
+      position_error = ERROR_BUSY;
+      check(!wdmks_rt_pump_once(&w) && ioctl_calls == calls + 1
+            && retro_spsc_read_avail(&w.rt_ring) == got,
+            "a missed cursor query leaves the queued span for the next refill");
+      position_error = 0;
+      calls = ioctl_calls;
+      report_position = true;
+      check(wdmks_rt_pump_once(&w) == got && ioctl_calls == calls + 1,
+            "one position ioctl supplies both clock and room for the refill");
+      report_position = false;
+      w.rt_pos = &fake_pos;
+   }
    check(find_in_loop(&w, tone, got) < w.rt_size,
          "the pump moves it into the loop unchanged");
+
+   wdmks_rt_prepare_start(&w);
+   w.rt_barrier = true;
+   fake_pos = (ULONG)(w.rt_size - w.rt_margin - FRAME);
+   /* Leave two frames before the queue wraps, one before the device wraps. */
+   got = retro_spsc_write_begin(&w.rt_ring, &region) - 2 * FRAME;
+   retro_spsc_write_end(&w.rt_ring, got);
+   retro_spsc_skip(&w.rt_ring, got);
+   retro_spsc_write(&w.rt_ring, tone, 3 * FRAME);
+   check(wdmks_rt_pump_once(&w) == 3 * FRAME && w.rt_write == 2 * FRAME
+         && !memcmp(w.rt_buf + w.rt_size - FRAME, tone, FRAME)
+         && !memcmp(w.rt_buf, tone + FRAME, 2 * FRAME)
+         && !retro_spsc_read_avail(&w.rt_ring),
+         "one refill preserves frame order across different queue and device wraps");
 
    before = retro_spsc_read_avail(&w.rt_ring);
    got    = wdmks_write_begin(&w, 64, &region);
@@ -1071,7 +1209,7 @@ static void run_lend(void)
       for (i = 0; i < 1024; i++)
          flt[i] = (float)((int)(i % 200) - 100) / 128.0f;
       convert_float_to_s32(want, flt, 1024, 24);
-      w.cvt            = (unsigned char*)malloc(16);
+      w.convert_to_s32 = true;
       w.stream.fmt.bits = 24;
       got = wdmks_write_begin(&w, sizeof(flt), &region);
       check(got == sizeof(flt), "an integer pin lends too");
@@ -1080,8 +1218,33 @@ static void run_lend(void)
       wdmks_rt_pump_once(&w);
       check(find_in_loop(&w, (const unsigned char*)want, sizeof(want))
             < w.rt_size, "converted in place to the pin's integers");
-      free(w.cvt);
-      w.cvt = NULL;
+      retro_spsc_clear(&w.rt_ring);
+      got = wdmks_write_begin(&w, 64, &region);
+      check(got == 64, "threaded integer ring grants a short span");
+      if (got == 64)
+      {
+         memcpy(region, flt, got);
+         check(wdmks_write_end(&w, 128) == 64
+               && retro_spsc_read_avail(&w.rt_ring) == 64
+               && retro_spsc_read(&w.rt_ring, tone, 64) == 64
+               && !memcmp(tone, want, 64),
+               "threaded commit publishes only the granted integer samples");
+      }
+      /* Leave one sample before the physical wrap, splitting a
+       * stereo frame across the two conversion destinations. */
+      retro_spsc_clear(&w.rt_ring);
+      got = retro_spsc_write_begin(&w.rt_ring, &region) - sizeof(float);
+      retro_spsc_write_end(&w.rt_ring, got);
+      retro_spsc_skip(&w.rt_ring, got);
+      w.frame_bytes = 2 * sizeof(float);
+      wdmks_rt_set_limits(&w, fifo_frames * FRAME);
+      check(wdmks_write(&w, flt, sizeof(flt)) == sizeof(flt)
+            && retro_spsc_read(&w.rt_ring, tone, sizeof(tone)) == sizeof(tone)
+            && !memcmp(tone, want, sizeof(want)),
+            "ordinary write converts across the refill ring wrap");
+      w.frame_bytes = FRAME;
+      wdmks_rt_set_limits(&w, fifo_frames * FRAME);
+      w.convert_to_s32 = false;
    }
 
    w.ac3 = (rac3_encoder_t*)(uintptr_t)1;
@@ -1116,20 +1279,58 @@ static void run_lend(void)
       for (i = 0; i < 256; i++)
          flt[i] = (float)((int)(i % 200) - 100) / 128.0f;
       convert_float_to_s32(want, flt, 256, 24);
-      w.cvt             = (unsigned char*)malloc(16);
+      w.convert_to_s32  = true;
       w.stream.fmt.bits = 24;
       got = wdmks_write_begin(&w, 256 * sizeof(float), &region);
       memcpy(region, flt, got);
       wdmks_write_end(&w, got);
       check(!memcmp(pkt[1], want, 256 * sizeof(int32_t)),
             "converted in place to the pin's integers");
-      free(w.cvt);
-      w.cvt = NULL;
+      {
+         size_t first = w.next;
+         got = wdmks_write_begin(&w, 64, &region);
+         check(got == 64, "short integer packet span granted");
+         if (got == 64)
+         {
+            memcpy(region, flt, got);
+            memset(pkt[first] + got, 0x55, sizeof(float));
+            check(wdmks_write_end(&w, 128) == 64
+                  && w.packets[first].header.DataUsed == 64
+                  && !memcmp(pkt[first], want, 64)
+                  && pkt[first][64] == 0x55,
+                  "conversion and submission stop at the granted span");
+         }
+      }
+      w.packet_bytes = 512;
+      {
+         size_t first = w.next;
+         check(wdmks_write(&w, flt, 1024) == 1024
+               && !memcmp(pkt[first], want, 512)
+               && !memcmp(pkt[(first + 1) % WDMKS_PACKETS], want + 128, 512),
+               "ordinary write converts directly into successive integer packets");
+      }
+      w.convert_to_s32 = false;
 
       w.packets[w.next].pending = true;
       check(!wdmks_write_begin(&w, 64, &region) && !region,
             "a packet the device still holds is not lent");
       w.packets[w.next].pending = false;
+      {
+         unsigned lent = w.next;
+         unsigned held = (lent + 1) % WDMKS_PACKETS;
+         calls = ioctl_calls;
+         got = wdmks_write_begin(&w, 64, &region);
+         check(got == 64 && region == pkt[lent], "packet lent before completion error");
+         w.packets[held].pending = true;
+         packet_result = ERROR_OPERATION_ABORTED;
+         check(!wdmks_write_avail(&w) && !wdmks_alive(&w),
+               "availability query detects a later packet failure during the lend");
+         check(wdmks_write_end(&w, got) == -1 && !w.lend_packet_bytes
+               && w.next == lent && ioctl_calls == calls,
+               "failed stream releases the outstanding lend without submission");
+         packet_result = ERROR_IO_INCOMPLETE;
+         w.packets[held].pending = false;
+      }
       retro_atomic_int_init(&w.dead, 0);
       for (i = 0; i < WDMKS_PACKETS; i++)
          w.packets[i].data = NULL;
@@ -1149,6 +1350,14 @@ static void run_lend(void)
    }
    check(!wdmks_write_begin(&w, 64, &region) && !region,
          "a full ring refuses");
+   retro_spsc_skip(&w.rt_ring, FRAME - 1);
+   check(!wdmks_write_begin(&w, FRAME, &region) && !region,
+         "less than one frame of room cannot be lent");
+   retro_spsc_skip(&w.rt_ring, 1);
+   check(!wdmks_write_begin(&w, FRAME - 1, &region) && !region
+         && wdmks_write_begin(&w, FRAME, &region) == FRAME,
+         "a subframe request leaves the available frame for the next lend");
+   wdmks_write_end(&w, 0);
    w.rt_thread = NULL;
    loop_teardown(&w);
 }
@@ -1159,6 +1368,405 @@ static void run_lend(void)
 /* published moves the cursor and the count exactly as the copy in     */
 /* wdmks_rt_write() would. An integer pin keeps the copy.              */
 /* ------------------------------------------------------------------ */
+
+static void run_clock_fit_restart(void)
+{
+   wdmks_t w = {0};
+   double ppm;
+   w.rate = 48000;
+   w.clk_freq = 1000;
+   check(wdmks_start(&w, false), "clock fit stream starts");
+   wdmks_clock_sample_qpc(&w, 1, 1000);
+   wdmks_clock_sample_qpc(&w, 48049, 2000);
+   wdmks_clock_sample_qpc(&w, 96097, 3000);
+   check(wdmks_start(&w, false) && wdmks_device_clock_ppm(&w, &ppm)
+         && ppm >= 999 && ppm <= 1001, "already-running start preserves the measured rate");
+   check(wdmks_stop(&w) && wdmks_start(&w, false)
+         && !wdmks_device_clock_ppm(&w, &ppm), "restart clears the previous rate estimate");
+   wdmks_clock_sample_qpc(&w, 96098, 13000);
+   wdmks_clock_sample_qpc(&w, 144098, 14000);
+   wdmks_clock_sample_qpc(&w, 192098, 15000);
+   check(wdmks_device_clock_ppm(&w, &ppm) && ppm == 0,
+         "rate fit excludes the pause and measures the restarted stream");
+   wdmks_clock_sample_qpc(&w, 192098, 15000);
+   check(w.clk_n == 2 && wdmks_device_clock_ppm(&w, &ppm) && ppm == 0,
+         "repeated presentation sample keeps its original weight");
+   wdmks_clock_sample_qpc(&w, 150000, 16000);
+   check(!wdmks_device_clock_ppm(&w, &ppm), "position reset invalidates the rate");
+   wdmks_clock_sample_qpc(&w, 198048, 17000);
+   wdmks_clock_sample_qpc(&w, 246096, 18000);
+   check(wdmks_device_clock_ppm(&w, &ppm) && ppm >= 999 && ppm <= 1001,
+         "rate recovers after a position reset");
+   wdmks_clock_sample_qpc(&w, 0, 0);
+   check(wdmks_device_clock_ppm(&w, &ppm), "missing timestamp preserves the rate");
+   wdmks_clock_sample_qpc(&w, 0, 19000);
+   check(!wdmks_device_clock_ppm(&w, &ppm), "timestamped frame zero clears the rate");
+   wdmks_clock_sample_qpc(&w, 0, 29000);
+   wdmks_clock_sample_qpc(&w, 1, 30000);
+   wdmks_clock_sample_qpc(&w, 48001, 31000);
+   wdmks_clock_sample_qpc(&w, 96001, 32000);
+   check(wdmks_device_clock_ppm(&w, &ppm) && ppm == 0,
+         "rate fit excludes time spent at frame zero");
+}
+
+static void run_packet_position(void)
+{
+   wdmks_t w = {0};
+   unsigned calls;
+   double ppm;
+   w.frame_bytes = FRAME;
+   check(wdmks_start(&w, false), "packet clock stream starts");
+   report_position = true;
+   device_position[0] = 19 * FRAME;
+   check(wdmks_frames_consumed(&w) == 19, "packet clock reads the device count");
+   report_position = false;
+   check(wdmks_start(&w, false) && wdmks_frames_consumed(&w) == 19,
+         "already-running packet stream retains its count on a missed query");
+   report_position = true;
+   device_position[0] += 3 * FRAME;
+   check(wdmks_frames_consumed(&w) == 22, "packet clock recovers at the device count");
+   report_position = false;
+   check(wdmks_stop(&w) && wdmks_start(&w, false) && !wdmks_frames_consumed(&w),
+         "restarted packet clock starts empty until the device reports a position");
+   report_position = true;
+   check(wdmks_frames_consumed(&w) == 22, "restarted packet clock acquires a position");
+   w.clk_ppm = 37;
+   position_error = ERROR_BUSY;
+   check(wdmks_frames_consumed(&w) == 22 && wdmks_alive(&w),
+         "temporary packet position error keeps playback available");
+   check(wdmks_device_clock_ppm(&w, &ppm) && ppm == 37,
+         "temporary position error retains the measured device rate");
+   position_error = ERROR_DEVICE_NOT_CONNECTED;
+   check(wdmks_frames_consumed(&w) == 22 && !wdmks_alive(&w),
+         "packet position disconnect preserves the final frame count");
+   ppm = 123;
+   check(!wdmks_device_clock_ppm(&w, &ppm) && ppm == 123,
+         "disconnected packet clock leaves the rate unavailable and the output untouched");
+   calls = ioctl_calls;
+   position_error = 0;
+   check(wdmks_frames_consumed(&w) == 22 && !wdmks_start(&w, false) && ioctl_calls == calls,
+         "disconnected packet clock returns its count without another device request");
+   report_position = false;
+   device_position[0] = 0;
+}
+
+static void run_missed_lap_clock(bool presentation)
+{
+   wdmks_t w;
+   double ppm;
+   loop_setup(&w);
+   w.rt_presentation = presentation;
+   w.clk_freq = 1000;
+   wdmks_rt_advance(&w, 0);
+   wdmks_clock_sample_qpc(&w, 1, 1000);
+   wdmks_clock_sample_qpc(&w, w.rate + 1, 2000);
+   wdmks_clock_sample_qpc(&w, 2 * w.rate + 1, 3000);
+   check(wdmks_device_clock_ppm(&w, &ppm) && ppm == 0, "clock measured before missed lap");
+   w.rt_last_mark -= w.rt_ring_marks;
+   wdmks_rt_advance(&w, 0);
+   if (presentation)
+      check(w.clk_have_anchor && wdmks_device_clock_ppm(&w, &ppm) && ppm == 0,
+            "missed register lap preserves the presentation clock fit");
+   else
+      check(!w.clk_have_anchor && !wdmks_device_clock_ppm(&w, &ppm),
+            "missed register lap invalidates the register clock fit");
+   loop_teardown(&w);
+}
+
+static void run_presentation_gap(bool threaded)
+{
+   wdmks_t w;
+   loop_setup(&w);
+   report_position = true;
+   device_position[0] = 0;
+   device_position[1] = 999;
+   wdmks_rt_probe_presentation(&w);
+   check(w.rt_presentation, "timestamped frame zero selects the presentation clock");
+   if (threaded)
+      w.rt_thread = (sthread_t*)(uintptr_t)1;
+   device_position[0] = 9000;
+   device_position[1] = 1000;
+   if (threaded)
+      wdmks_rt_pump_once(&w);
+   check(wdmks_frames_consumed(&w) == 9000, "presentation count uses the device origin");
+   report_position = false;
+   hw_play(FRAME);
+   if (threaded)
+      wdmks_rt_pump_once(&w);
+   check(wdmks_frames_consumed(&w) == 9000,
+         "missed presentation sample preserves the absolute frame count");
+   report_position = true;
+   device_position[0] = 0;
+   device_position[1] = 0;
+   if (threaded)
+      wdmks_rt_pump_once(&w);
+   check(wdmks_frames_consumed(&w) == 9000,
+         "untimestamped presentation reply preserves the last frame count");
+   device_position[0] = 9003;
+   device_position[1] = 1010;
+   if (threaded)
+      wdmks_rt_pump_once(&w);
+   check(wdmks_frames_consumed(&w) == 9003, "presentation count resumes at the device position");
+   device_position[0] = device_position[1] = 0;
+   report_position = false;
+   w.rt_thread = NULL;
+   if (threaded)
+   {
+      w.rt_clock_probed = true;
+      w.rt_event = CreateEvent(NULL, FALSE, FALSE, NULL);
+      check(w.rt_event != NULL, "restart notification event created");
+      if (w.rt_event)
+      {
+         /* The simulated pump has published its final count. Give stop
+          * a joinable refill thread with rt_run already clear. */
+         w.rt_thread = sthread_create(wdmks_rt_refill_thread, &w);
+         check(w.rt_thread && wdmks_stop(&w) && wdmks_frames_consumed(&w) == 9003,
+               "stopped presentation stream retains the last threaded count on a missed query");
+         check(wdmks_start(&w, false) && w.rt_thread,
+               "presentation stream restarts with a refill thread");
+         check(wdmks_frames_consumed(&w) == 0,
+               "restarted thread holds zero until its first valid presentation sample");
+         wdmks_stop(&w);
+         CloseHandle(w.rt_event);
+      }
+   }
+   loop_teardown(&w);
+}
+
+static void run_capture_geometry(void)
+{
+   wdmks_mic_t m = {0};
+   size_t fifo, pin;
+   m.rate = 48000;
+   m.frame_bytes = 8;
+   m.out_bytes = 4;
+   m.stream.looped = true;
+   check(wdmks_mic_geometry(&m, 1, &fifo, &pin) && fifo == 1024 && pin == 512,
+         "small WaveRT capture uses the 64-frame floor");
+   check(!wdmks_mic_geometry(&m, UINT32_MAX, &fifo, &pin),
+         "oversized WaveRT capture is rejected before allocation");
+   m.stream.looped = false;
+   check(wdmks_mic_geometry(&m, 1, &fifo, &pin) && fifo == 1024 && pin == 384,
+         "small packet capture keeps its one-millisecond floor");
+   check(!wdmks_mic_geometry(&m, UINT32_MAX, &fifo, &pin),
+         "oversized capture packets are rejected before allocation");
+}
+
+static void run_geometry_limit(void)
+{
+   size_t ahead, loop;
+   unsigned frames = UINT32_MAX / 8;
+   check(wdmks_rt_geometry(frames, 1000, 4, &ahead, &loop)
+         && ahead == (size_t)frames * 4 && loop == UINT32_MAX - 7,
+         "largest representable stereo playback loop keeps both fragments");
+   check(!wdmks_rt_geometry(frames + 1, 1000, 4, &ahead, &loop),
+         "a playback loop above the pin byte limit is rejected");
+}
+
+static void run_large_ring_resync(void)
+{
+   wdmks_t w = {0};
+   w.frame_bytes = 4;
+   w.rt_size = UINT32_MAX - 3;
+   w.rt_margin = 16;
+   wdmks_rt_resync(&w, (ULONG)(w.rt_size - 1), false);
+   check(w.rt_write == 16 && w.rt_written_bytes == 17,
+         "resync across the 32-bit boundary keeps the aligned margin");
+}
+
+static void run_render_position_wrap(void)
+{
+   wdmks_t w;
+   unsigned calls = ioctl_calls;
+   loop_setup(&w);
+   w.rt_pos = NULL;
+   report_position = true;
+   device_position[0] = LOOP_BYTES - 2 * FRAME + 1;
+   check(wdmks_frames_consumed(&w) == 0, "position property establishes playback origin");
+   device_position[0] = FRAME + 1;
+   check(wdmks_frames_consumed(&w) == 3, "position property counts frames across wrap");
+   check(wdmks_frames_consumed(&w) == 3, "stationary position keeps the same frame count");
+   device_position[0] += 2 * FRAME;
+   check(wdmks_frames_consumed(&w) == 5 && ioctl_calls == calls + 4,
+         "playback count advances with one property query per sample");
+   report_position = false;
+   check(wdmks_frames_consumed(&w) == 5, "missing position sample preserves the count");
+   report_position = true;
+   device_position[0] += 3 * FRAME;
+   check(wdmks_frames_consumed(&w) == 8,
+         "next valid position includes frames played across the missed sample");
+   device_position[0] += FRAME - 1;
+   check(wdmks_frames_consumed(&w) == 8 && w.rt_last_pos == device_position[0],
+         "position property retains subframe progress from a mid-frame origin");
+   device_position[0] = 0;
+   report_position = false;
+   loop_teardown(&w);
+}
+
+static void run_capture_position_wait(void)
+{
+   wdmks_mic_driver_t d = {0};
+   wdmks_mic_t m = {0};
+   int16_t loop[8] = {0};
+   int16_t out = 0;
+   unsigned calls;
+
+   m.frame_bytes = m.out_bytes = sizeof(out);
+   m.rate = RATE;
+   m.rt_size = sizeof(loop);
+   m.rt_buf = (unsigned char*)loop;
+   m.stream.looped = m.running = true;
+   m.fifo = fifo_new(sizeof(loop));
+   m.rt_event = CreateEvent(NULL, TRUE, TRUE, NULL);
+   check(m.fifo && m.rt_event, "capture position wait fixture created");
+   if (m.fifo && m.rt_event)
+   {
+      report_position = true;
+      calls = ioctl_calls;
+      check(wdmks_mic_read(&d, &m, &out, sizeof(out)) == 0
+            && ioctl_calls - calls == 1 + WDMKS_WAIT_LAPS,
+            "stalled capture read samples position once initially and once per wake");
+
+      calls = ioctl_calls;
+      check(wdmks_mic_wait_readable(&d, &m, 0) == 0 && ioctl_calls == calls + 1,
+            "zero-length probe checks the empty capture device once");
+
+      /* One captured frame reaches the end of the loop at position zero. */
+      loop[7] = -321;
+      m.rt_read = m.rt_last_pos = sizeof(loop) - sizeof(out);
+      calls = ioctl_calls;
+      check(wdmks_mic_wait_readable(&d, &m, sizeof(out)) == sizeof(out)
+            && ioctl_calls == calls + 1,
+            "one capture position query makes the wrapped frame readable");
+      check(wdmks_mic_wait_readable(&d, &m, 0) == sizeof(out)
+            && ioctl_calls == calls + 1, "buffered capture satisfies a zero-length probe");
+      check(wdmks_mic_read(&d, &m, &out, sizeof(out)) == sizeof(out)
+            && out == loop[7] && ioctl_calls == calls + 1,
+            "reading the buffered frame needs no second position query");
+      fifo_write(m.fifo, &loop[7], sizeof(out));
+      position_error = ERROR_BUSY;
+      check(wdmks_mic_wait_readable(&d, &m, 2 * sizeof(out)) == sizeof(out)
+            && wdmks_mic_alive(&d, &m), "temporary position error keeps capture available");
+      position_error = ERROR_DEVICE_NOT_CONNECTED;
+      check(wdmks_mic_wait_readable(&d, &m, 2 * sizeof(out)) == sizeof(out)
+            && !wdmks_mic_alive(&d, &m), "position disconnect leaves buffered capture readable");
+      position_error = 0;
+      calls = ioctl_calls;
+      check(wdmks_mic_read(&d, &m, &out, sizeof(out)) == sizeof(out) && out == loop[7]
+            && wdmks_mic_read(&d, &m, &out, sizeof(out)) == -1 && ioctl_calls == calls,
+            "disconnected WaveRT capture drains the FIFO without another position query");
+      report_position = false;
+   }
+   if (m.rt_event)
+      CloseHandle(m.rt_event);
+   fifo_free(m.fifo);
+}
+
+static void run_rejected_pause(void)
+{
+   wdmks_t w;
+   loop_setup(&w);
+   /* Model a running worker; a rejected pause must leave it untouched. */
+   w.rt_thread = sthread_create(wdmks_rt_refill_thread, &w);
+   check(w.rt_thread != NULL, "pause test has a joinable refill thread");
+   if (w.rt_thread)
+   {
+      sthread_t *thread = w.rt_thread;
+      reject_state_change = true;
+      check(!wdmks_stop(&w) && w.running && w.rt_thread == thread,
+            "rejected pause preserves the refill thread");
+      reject_state_change = false;
+      check(wdmks_stop(&w) && !w.running && !w.rt_thread,
+            "successful pause retry releases the refill thread");
+   }
+   loop_teardown(&w);
+}
+
+static void run_cyclic_thread_restart(void)
+{
+   wdmks_t w;
+   loop_setup(&w);
+   w.rt_clock_probed = true;
+   w.rt_event = CreateEvent(NULL, FALSE, FALSE, NULL);
+   check(w.rt_event != NULL, "cyclic restart notification event created");
+   if (w.rt_event)
+   {
+      wdmks_frames_consumed(&w);
+      hw_play(3 * FRAME);
+      check(wdmks_frames_consumed(&w) == 3, "direct playback counts three frames");
+      w.rt_pos = NULL;
+      report_position = false;
+      check(wdmks_stop(&w) && wdmks_start(&w, false) && w.rt_thread
+            && wdmks_frames_consumed(&w) == 3,
+            "refill thread inherits the direct count before its first cursor reading");
+      wdmks_stop(&w);
+      CloseHandle(w.rt_event);
+   }
+   loop_teardown(&w);
+}
+
+static void run_no_refill_queue(void)
+{
+   wdmks_t w;
+   unsigned char frame[FRAME] = {1, 2, 3, 4};
+   loop_setup(&w);
+   retro_spsc_free(&w.rt_ring);
+   w.running = false;
+   w.rt_clock_probed = true;
+   check(wdmks_start(&w, false) && !w.rt_thread
+         && wdmks_write(&w, frame, FRAME) == FRAME
+         && !memcmp(w.rt_buf + w.rt_margin, frame, FRAME),
+         "WaveRT starts and writes directly without a refill queue");
+   check(wdmks_stop(&w) && wdmks_start(&w, false) && !w.rt_thread,
+         "WaveRT restarts without a refill queue");
+   check(region_is_silent(&w, 0, w.rt_size),
+         "restarted device loop is silent before its first cursor sample");
+   loop_teardown(&w);
+}
+
+static void run_stalled_loop_write(void)
+{
+   wdmks_t w;
+   unsigned char frame[FRAME] = {0};
+   unsigned calls;
+   loop_setup(&w);
+   w.nonblock = false;
+   w.rt_pos = NULL;
+   w.rt_event = CreateEvent(NULL, TRUE, TRUE, NULL);
+   check(w.rt_event != NULL, "stalled loop notification event created");
+   if (w.rt_event)
+   {
+      void *region = NULL;
+      report_position = true;
+      calls = ioctl_calls;
+      check(!wdmks_write_begin(&w, FRAME - 1, &region) && !region
+            && ioctl_calls == calls && w.rt_origin,
+            "subframe direct lend skips the device query and preserves the cursor origin");
+      /* Fill to the write limit, then wake without moving the device. */
+      {
+         size_t room = wdmks_rt_free(&w);
+         w.rt_written_bytes += room;
+         w.rt_write = (w.rt_write + room) % w.rt_size;
+      }
+      calls = ioctl_calls;
+      check(wdmks_write(&w, frame, sizeof(frame)) == 0
+            && ioctl_calls - calls == 1 + WDMKS_WAIT_LAPS,
+            "stalled write samples position once initially and once per wake");
+      report_position = false;
+      w.rt_pos = &fake_pos;
+      fake_pos = FRAME - 1;
+      check(wdmks_write_avail(&w) == 0 && w.rt_played_bytes == FRAME - 1,
+            "a sub-frame advance counts as played but offers no writable frame");
+      fake_pos++;
+      check(wdmks_write_avail(&w) == FRAME
+            && wdmks_write(&w, frame, FRAME) == FRAME
+            && wdmks_write_avail(&w) == 0,
+            "the last byte frees exactly one writable frame");
+      CloseHandle(w.rt_event);
+      w.rt_event = NULL;
+   }
+   loop_teardown(&w);
+}
 
 static void run_lend_loop(void)
 {
@@ -1171,9 +1779,15 @@ static void run_lend_loop(void)
    printf("-- lend pair, no refill thread --\n");
    loop_setup(&w);
 
+   /* The margin from this mid-frame register value lands one byte
+    * before wrap. The first lend starts at the next complete frame. */
+   fake_pos = (ULONG)(w.rt_size - w.rt_margin - 1);
    fill_tone(tone, sizeof(tone), 11);
    got = wdmks_write_begin(&w, sizeof(tone), &region);
    at  = w.rt_write;
+   check(at == 0 && w.rt_written_bytes - w.rt_played_bytes
+         == w.rt_margin + 1,
+         "mid-frame playback resync includes the alignment byte across wrap");
    check(region == (void*)(w.rt_buf + at),
          "the loop is lent at the write cursor");
    check(got && got <= sizeof(tone) && got % FRAME == 0
@@ -1187,11 +1801,25 @@ static void run_lend_loop(void)
          "the cursor and the count move as the copy moves them");
    check(!memcmp(w.rt_buf + at, tone, got), "the audio is in the loop");
 
-   at  = w.rt_write;
-   got = wdmks_write_begin(&w, 64, &region);
-   check(got == 64 && region == (void*)(w.rt_buf + at), "a second lend");
-   check(wdmks_write_end(&w, 0) == 0 && w.rt_write == at,
-         "abandoned, the cursor stays");
+   {
+      unsigned char silence[64] = {0};
+      at  = w.rt_write;
+      got = wdmks_write_begin(&w, sizeof(silence), &region);
+      check(got == sizeof(silence) && region == w.rt_buf + at, "a second lend");
+      if (got == sizeof(silence))
+         memset(region, 0x55, got);
+      check(wdmks_write_end(&w, 0) == 0 && w.rt_write == at
+            && !memcmp(w.rt_buf + at, silence, sizeof(silence)),
+            "abandoned samples are silenced without advancing the cursor");
+
+      got = wdmks_write_begin(&w, sizeof(silence), &region);
+      if (got == sizeof(silence))
+         memcpy(region, tone, got);
+      check(wdmks_write_end(&w, FRAME + 1) == FRAME && w.rt_write == at + FRAME
+            && !memcmp(w.rt_buf + at, tone, FRAME)
+            && !memcmp(w.rt_buf + at + FRAME, silence, sizeof(silence) - FRAME),
+            "partial commit keeps the whole-frame prefix and silences the tail");
+   }
 
    /* Two frames before the wrap: the span ends there, and the frames
     * past it come from the next lend at the top of the loop. */
@@ -1207,19 +1835,755 @@ static void run_lend_loop(void)
    wdmks_write_end(&w, 0);
 
    /* The loop must never hold float the hardware could play */
-   w.cvt = (unsigned char*)malloc(16);
+   w.convert_to_s32 = true;
    check(!wdmks_write_begin(&w, 64, &region) && !region,
          "an integer pin refuses, and keeps the copy");
-   free(w.cvt);
-   w.cvt = NULL;
+   {
+      float input[16];
+      int32_t expected[16];
+      unsigned i;
+      for (i = 0; i < 16; i++)
+         input[i] = ((int)i - 7) / 8.0f;
+      w.stream.fmt.bits = 24;
+      convert_float_to_s32(expected, input, 16, 24);
+      w.frame_bytes = 2 * sizeof(float);
+      wdmks_rt_set_limits(&w, fifo_frames * FRAME);
+      wdmks_rt_resync(&w, 1, false);
+      check(w.rt_write == w.rt_margin + w.frame_bytes
+            && w.rt_written_bytes - w.rt_played_bytes == w.rt_write - 1,
+            "a byte-granular resync leaves the write cursor frame-aligned");
+      w.rt_write = w.rt_size - 2 * FRAME;
+      check(wdmks_write(&w, input, sizeof(input)) == sizeof(input)
+            && !memcmp(w.rt_buf + w.rt_size - 2 * FRAME, expected, 2 * FRAME)
+            && !memcmp(w.rt_buf, (unsigned char*)expected + 2 * FRAME,
+                  sizeof(expected) - 2 * FRAME),
+            "ordinary write converts on both sides of the mapped loop wrap");
+      w.frame_bytes = FRAME;
+      wdmks_rt_set_limits(&w, fifo_frames * FRAME);
+   }
+   w.convert_to_s32 = false;
 
    /* Full: room as the copy would see it, none */
    while (wdmks_write(&w, tone, sizeof(tone)) > 0) { }
    check(!wdmks_write_begin(&w, 64, &region) && !region,
          "a full loop refuses");
-   check(!w.rt_lend_loop, "and leaves no lend open");
+   check(!w.rt_lend_loop_bytes, "and leaves no lend open");
 
    loop_teardown(&w);
+}
+
+static void run_capture_submit_disconnect(void)
+{
+   wdmks_mic_t m = {0};
+   unsigned calls;
+   rejected_submission = &m.packets[1].overlapped;
+   check(!wdmks_mic_start(NULL, &m) && m.packets[0].pending && !m.packets[1].pending,
+         "capture disconnect preserves ownership of previously submitted packets");
+   rejected_submission = NULL;
+   calls = ioctl_calls;
+   check(!wdmks_mic_start(NULL, &m) && ioctl_calls == calls,
+         "disconnected capture pin rejects restart without further device requests");
+}
+
+static void run_capture_start_retry(void)
+{
+   wdmks_mic_t m = {0};
+   ULONG state = RA_KSSTATE_STOP;
+   unsigned calls;
+   observed_state = &state;
+   submission_error = ERROR_BUSY;
+   rejected_submission = &m.packets[1].overlapped;
+   check(!wdmks_mic_start(NULL, &m) && !m.running && state == RA_KSSTATE_PAUSE
+         && m.packets[0].pending && !m.packets[1].pending,
+         "failed capture submission leaves the partially queued pin paused");
+   rejected_submission = &m.packets[0].overlapped;
+   calls = ioctl_calls;
+   check(wdmks_mic_start(NULL, &m) && m.running && state == RA_KSSTATE_RUN
+         && m.packets[WDMKS_PACKETS - 1].pending,
+         "capture retry fills the remaining packets without resubmitting the first");
+   check(ioctl_calls - calls == WDMKS_PACKETS,
+         "retry submits only the remaining packets and the RUN request");
+   check(wdmks_mic_stop(NULL, &m) && state == RA_KSSTATE_PAUSE,
+         "microphone pauses with its packets queued");
+   calls = ioctl_calls;
+   check(wdmks_mic_start(NULL, &m) && state == RA_KSSTATE_RUN && ioctl_calls == calls + 1,
+         "resume from pause needs only the RUN request");
+   rejected_submission = NULL;
+   submission_error = ERROR_DEVICE_NOT_CONNECTED;
+   observed_state = NULL;
+}
+
+static void run_capture_requeue_retry(bool restart)
+{
+   wdmks_mic_t m = {0};
+   int16_t samples[2] = {321, -456};
+   int16_t captured[2] = {0};
+   m.frame_bytes = m.out_bytes = m.packet_bytes = sizeof(int16_t);
+   m.fifo = fifo_new(sizeof(captured));
+   check(m.fifo != NULL, "capture retry FIFO created");
+   if (!m.fifo)
+      return;
+   m.packets[0].data = (unsigned char*)&samples[0];
+   m.packets[1].data = (unsigned char*)&samples[1];
+   wdmks_mic_start(NULL, &m);
+   m.packets[0].header.DataUsed = m.packets[1].header.DataUsed = sizeof(int16_t);
+   submission_error = ERROR_BUSY;
+   completed_packet = rejected_submission = &m.packets[0].overlapped;
+   completion_polls = 1;
+   check(!wdmks_mic_packets_drain(&m) && FIFO_READ_AVAIL(m.fifo) == sizeof(int16_t),
+         "failed requeue retains the completed sample");
+   rejected_submission = NULL;
+   submission_error = ERROR_DEVICE_NOT_CONNECTED;
+   completed_packet = &m.packets[1].overlapped;
+   if (restart)
+      check(wdmks_mic_stop(NULL, &m) && wdmks_mic_start(NULL, &m),
+            "paused stream restores the missing capture packet");
+   check(wdmks_mic_packets_drain(&m) && FIFO_READ_AVAIL(m.fifo) == sizeof(captured),
+         "capture continues with the next older pending packet");
+   if (FIFO_READ_AVAIL(m.fifo) == sizeof(captured))
+   {
+      fifo_read(m.fifo, captured, sizeof(captured));
+      check(!memcmp(captured, samples, sizeof(samples)), "capture retry preserves sample order");
+   }
+   completed_packet = NULL;
+   fifo_free(m.fifo);
+}
+
+static void run_partial_capture_packet(bool stereo)
+{
+   wdmks_mic_driver_t d = {0};
+   wdmks_mic_t m = {0};
+   int16_t mono[] = {101, 202, 303};
+   /* The final unpaired sample is an incomplete stereo frame. */
+   int16_t pairs[] = {100, 102, 200, 204, 300, 306, -999};
+   int16_t *packet = stereo ? pairs : mono;
+   int16_t queued = -1;
+   int16_t out[4] = {0};
+   unsigned calls = ioctl_calls;
+   m.fifo = fifo_new(2 * sizeof(queued));
+   check(m.fifo != NULL, "partial packet capture FIFO created");
+   if (!m.fifo)
+      return;
+   m.out_bytes = sizeof(queued);
+   m.frame_bytes = stereo ? 2 * m.out_bytes : m.out_bytes;
+   m.running = true;
+   m.packet_bytes = stereo ? sizeof(pairs) : sizeof(mono);
+   m.packets[0].data = (unsigned char*)packet;
+   m.packets[0].pending = true;
+   m.packets[0].header.DataUsed = (ULONG)m.packet_bytes;
+   completed_packet = &m.packets[0].overlapped;
+   completion_polls = 1;
+   check(wdmks_mic_read(&d, &m, out, sizeof(queued) - 1) == 0
+         && !FIFO_READ_AVAIL(m.fifo) && completion_polls == 1
+         && ioctl_calls == calls && !out[0],
+         "sub-sample read leaves the empty FIFO and pending packet alone");
+   fifo_write(m.fifo, &queued, sizeof(queued));
+   check(wdmks_mic_read(&d, &m, out, sizeof(queued) - 1) == 0
+         && FIFO_READ_AVAIL(m.fifo) == sizeof(queued) && !out[0],
+         "sub-sample read preserves the queued sample");
+   check(wdmks_mic_wait_readable(&d, &m, sizeof(out)) == 2 * sizeof(queued)
+         && m.packet_read == m.frame_bytes && ioctl_calls == calls,
+         "capture fills available FIFO space and retains the packet tail");
+   m.packets[1].pending = true;
+   completed_packet = &m.packets[1].overlapped;
+   completion_polls = 0;
+   check(wdmks_mic_read(&d, &m, out, sizeof(out)) == sizeof(out)
+         && out[0] == queued && !memcmp(out + 1, mono, sizeof(mono))
+         && m.next == 1 && !m.packet_read && ioctl_calls == calls + 1,
+         stereo ? "resumed stereo capture averages each pair and drops the incomplete frame"
+                : "read resumes the capture packet in order and resubmits it once");
+   check(!completion_polls, "full FIFO defers the next packet completion poll");
+   d.nonblock = true;
+   check(wdmks_mic_read(&d, &m, out, sizeof(queued)) == 0
+         && completion_polls == 1, "an empty FIFO polls the next packet on demand");
+   completed_packet = NULL;
+   fifo_free(m.fifo);
+}
+
+static void run_buffered_capture_error(void)
+{
+   wdmks_mic_driver_t d = {0};
+   wdmks_mic_t m = {0};
+   int16_t input[2] = {321, -456};
+   int16_t output[3] = {0};
+   m.out_bytes = m.frame_bytes = sizeof(int16_t);
+   m.running = true;
+   m.packets[0].pending = true;
+   m.fifo = fifo_new(sizeof(output));
+   check(m.fifo != NULL, "capture FIFO created");
+   if (!m.fifo)
+      return;
+   fifo_write(m.fifo, input, sizeof(input));
+   packet_result = ERROR_OPERATION_ABORTED;
+   check(wdmks_mic_wait_readable(&d, &m, sizeof(output)) == sizeof(input),
+         "wait reports buffered capture after a packet error");
+   completed_packet = &m.packets[0].overlapped;
+   completion_polls = 0;
+   check(!wdmks_mic_alive(&d, &m) && !wdmks_mic_start(&d, &m) && m.packets[0].pending,
+         "failed microphone retains the outstanding packet for teardown");
+   check(wdmks_mic_read(&d, &m, output, sizeof(output)) == sizeof(input)
+         && !memcmp(input, output, sizeof(input)),
+         "oversized read returns the captured samples in order");
+   check(wdmks_mic_read(&d, &m, output, sizeof(output)) == -1,
+         "next read reports the error once buffered capture is exhausted");
+   check(!completion_polls, "later reads skip polling the failed capture packet");
+   fifo_write(m.fifo, output, sizeof(output));
+   completion_polls = 0;
+   completed_packet = &m.packets[0].overlapped;
+   check(wdmks_mic_wait_readable(&d, &m, sizeof(output) + sizeof(int16_t))
+         == sizeof(output) && !completion_polls,
+         "full capture FIFO satisfies an oversized wait without polling");
+   check(wdmks_mic_read(&d, &m, output, sizeof(output) - 1) == 2 * sizeof(int16_t)
+         && FIFO_READ_AVAIL(m.fifo) == sizeof(int16_t) && !completion_polls,
+         "odd-sized buffered read leaves the last whole sample queued");
+   completed_packet = NULL;
+   packet_result = ERROR_IO_INCOMPLETE;
+   fifo_free(m.fifo);
+}
+
+static void run_packet_release(void)
+{
+   wdmks_packet_t packets[WDMKS_PACKETS] = {0};
+   packets[0].pending = true;
+   check(!wdmks_packets_release(packets),
+         "outstanding packet keeps its enclosing stream alive");
+   packet_result = ERROR_OPERATION_ABORTED;
+   wdmks_packets_reclaim(INVALID_HANDLE_VALUE, packets, WDMKS_PACKETS);
+   check(!packets[0].pending && wdmks_packets_release(packets),
+         "confirmed cancellation releases the packet and stream");
+   packet_result = ERROR_IO_INCOMPLETE;
+}
+
+static void run_packet_wait_wrap(void)
+{
+   wdmks_t w = {0};
+   uint8_t input[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+   uint8_t last[4], first[4];
+   HANDLE event = CreateEvent(NULL, TRUE, FALSE, NULL);
+
+   check(event != NULL, "wrapped packet completion event created");
+   if (!event)
+      return;
+   w.rate = 48000;
+   w.frame_bytes = 4;
+   w.packet_bytes = sizeof(first);
+   w.next = WDMKS_PACKETS - 1;
+   w.packets[w.next].data = last;
+   w.packets[0].data = first;
+   w.packets[0].pending = true;
+   w.packets[0].overlapped.hEvent = event;
+   w.packets[1].pending = true;
+
+   check(wdmks_write_avail(&w) == sizeof(last),
+         "only the final packet is reachable before wrap");
+   check(wdmks_wait_writable(&w, sizeof(input)) == 0
+         && w.packets[0].pending, "timeout leaves the wrapped packet held");
+   SetEvent(event);
+   completion_polls = 0;
+   completed_packet = &w.packets[0].overlapped;
+   check(wdmks_wait_writable(&w, sizeof(input)) == sizeof(input)
+         && !w.packets[0].pending && w.packets[1].pending,
+         "completion opens room across wrap up to the next held packet");
+   w.nonblock = true;
+   check(wdmks_write(&w, input, sizeof(input)) == sizeof(input)
+         && w.next == 1 && !memcmp(last, input, sizeof(last))
+         && !memcmp(first, input + sizeof(last), sizeof(first)),
+         "write fills the reported room in submission order");
+   w.next = 0;
+   w.nonblock = false;
+   completed_packet = &w.packets[1].overlapped;
+   completion_polls = 0;
+   check(wdmks_write(&w, input, sizeof(first) + 1) == sizeof(first)
+         && !completion_polls && w.next == 1,
+         "a trailing byte never polls the next held packet");
+   completed_packet = NULL;
+   packet_result = ERROR_OPERATION_ABORTED;
+   w.next = 0;
+   check(wdmks_write_avail(&w) == 0 && w.packets[1].pending,
+         "failed completion invalidates room before the held packet");
+   w.next = 1;
+   retro_atomic_store_release_int(&w.dead, 0);
+   w.nonblock = false;
+   w.packets[1].overlapped.hEvent = event;
+   check(wdmks_write(&w, input, sizeof(first)) == -1 && w.packets[1].pending,
+         "failed completion on a signaled event stops a blocking write");
+   packet_result = ERROR_IO_INCOMPLETE;
+   CloseHandle(event);
+}
+
+static void run_pcm_submit_disconnect(void)
+{
+   wdmks_t w = {0};
+   uint8_t input[8] = {0};
+   uint8_t packets[2][4];
+   unsigned calls;
+   w.running = true;
+   w.frame_bytes = w.packet_bytes = 4;
+   w.packets[0].data = packets[0];
+   w.packets[1].data = packets[1];
+   rejected_submission = &w.packets[1].overlapped;
+   check(wdmks_write(&w, input, sizeof(input)) == 4 && w.next == 1
+         && !w.packets[1].pending, "disconnect returns only the submitted PCM prefix");
+   rejected_submission = NULL;
+   calls = ioctl_calls;
+   check(!wdmks_alive(&w) && !wdmks_write_avail(&w)
+         && wdmks_write(&w, input, 4) == -1 && ioctl_calls == calls,
+         "disconnected packet stream offers no room or further submissions");
+}
+
+static void run_render_packet_sizes(void)
+{
+   /* Four packets at 48 kHz reach one 1536-frame burst at 128 ms. */
+   check(wdmks_render_packet_bytes(127, 48000, 4, true) == 6096,
+         "below one burst the carrier packet follows latency");
+   check(wdmks_render_packet_bytes(128, 48000, 4, true) == 6144,
+         "one burst fits exactly at the latency boundary");
+   check(wdmks_render_packet_bytes(129, 48000, 4, true) == 6144,
+         "above the boundary the carrier packet holds one burst");
+   check(wdmks_render_packet_bytes(129, 48000, 4, false) == 6192,
+         "PCM packets can grow beyond one carrier burst");
+   check(wdmks_render_packet_bytes(0, 48000, 4, true) == 192,
+         "minimum carrier packet holds one millisecond");
+   check(wdmks_render_packet_bytes(9, 44100, 6, false) == 594,
+         "PCM packet ends on a whole frame at 44.1 kHz");
+   check(!wdmks_render_packet_bytes(UINT32_MAX, 48000, 4, false),
+         "unrepresentable PCM packet size is rejected");
+   check(wdmks_render_packet_bytes(UINT32_MAX, 48000, 4, true) == IEC61937_AC3_BURST_BYTES,
+         "large latency still needs only one AC-3 burst per packet");
+}
+
+static void run_ac3_packets(void)
+{
+   wdmks_t w;
+   float pcm[1536 * 2] = {0};
+   float gather[1536 * 2 + RAC3_MAX_FRAME_BYTES / sizeof(float)];
+   uint8_t expected[IEC61937_AC3_BURST_BYTES];
+   uint8_t packets[WDMKS_PACKETS][IEC61937_AC3_BURST_BYTES];
+   size_t packet_bytes = 1600;
+   size_t tail_bytes = sizeof(expected) % packet_bytes;
+   size_t i;
+
+   for (i = 0; i < sizeof(pcm) / sizeof(*pcm); i++)
+      pcm[i] = (float)((int)(i % 31) - 15) / 32.0f;
+
+   memset(&w, 0, sizeof(w));
+   memset(packets, 0x55, sizeof(packets));
+   w.nonblock = true;
+   w.frame_bytes = 4;
+   w.ac3_frame_size = 2 * sizeof(float);
+   w.ac3_encoded_capacity = RAC3_MAX_FRAME_BYTES;
+   w.ac3_in = gather;
+   for (i = 0; i < WDMKS_PACKETS; i++)
+      w.packets[i].data = packets[i];
+   w.ac3 = rac3_encoder_new(48000, 3, 448);
+   wdmks_set_render_packet_bytes(&w, sizeof(expected));
+   check(w.ac3 != NULL, "stereo AC-3 encoder created");
+   if (!w.ac3)
+      return;
+
+   memset(gather, 0x55, sizeof(gather));
+   check(wdmks_write(&w, pcm, sizeof(pcm)) == sizeof(pcm)
+         && w.next == 1 && !w.ac3_burst_len && ((uint8_t*)gather)[0] == 0x55,
+         "complete burst goes straight to the free packet");
+   memcpy(expected, packets[0], sizeof(expected));
+   check(expected[0] == 0x72 && expected[1] == 0xf8,
+         "packet starts with the IEC61937 sync word");
+
+   w.packets[1].overlapped.hEvent = CreateEvent(NULL, TRUE, TRUE, NULL);
+   check(w.packets[1].overlapped.hEvent != NULL, "blocking AC-3 packet event created");
+   if (w.packets[1].overlapped.hEvent)
+   {
+      w.nonblock = false;
+      w.packets[1].pending = true;
+      completed_packet = &w.packets[1].overlapped;
+      completion_polls = 0;
+      check(wdmks_write(&w, pcm, sizeof(pcm)) == sizeof(pcm)
+            && completion_polls == 2 && w.next == 2 && !w.ac3_burst_len
+            && ((uint8_t*)gather)[0] == 0x55
+            && packets[1][0] == 0x72 && packets[1][1] == 0xf8,
+            "blocking write wraps directly in the packet returned during its wait");
+      completed_packet = NULL;
+      CloseHandle(w.packets[1].overlapped.hEvent);
+      w.packets[1].overlapped.hEvent = NULL;
+      w.nonblock = true;
+   }
+
+   /* Start each encoder with the same history so the entire burst can
+    * be compared with the aligned first write above. */
+   for (i = 1; i < sizeof(float); i++)
+   {
+      float backing[1536 * 2 + 1];
+      unsigned char *unaligned = (unsigned char*)backing + i;
+      rac3_encoder_free(w.ac3);
+      w.ac3 = rac3_encoder_new(48000, 3, 448);
+      check(w.ac3 != NULL, "fresh encoder for unaligned input comparison");
+      if (!w.ac3)
+         return;
+      w.next = 0;
+      memcpy(unaligned, pcm, sizeof(pcm));
+      memset(gather, 0x55, sizeof(gather));
+      memset(packets[0], 0x55, sizeof(packets[0]));
+      check(wdmks_write(&w, unaligned, sizeof(pcm)) == sizeof(pcm)
+            && !memcmp(gather, pcm, sizeof(pcm))
+            && !memcmp(packets[0], expected, sizeof(expected)),
+            "unaligned complete input is gathered and produces the aligned burst");
+   }
+
+   rac3_encoder_free(w.ac3);
+   w.ac3 = rac3_encoder_new(48000, 3, 448);
+   if (!w.ac3)
+   {
+      check(false, "fresh encoder for direct payload comparison");
+      return;
+   }
+   w.next = 0;
+   wdmks_set_render_packet_bytes(&w, 4096);
+   w.packets[0].pending = true;
+   completed_packet = &w.packets[0].overlapped;
+   completion_polls = 1;
+   w.packets[1].pending = true;
+   memset(packets, 0x55, sizeof(packets));
+   memset(gather, 0x55, sizeof(gather));
+   check(wdmks_write(&w, pcm, sizeof(pcm)) == sizeof(pcm)
+         && w.ac3_burst_at == 4096 && ((uint8_t*)gather)[0] == 0x55
+         && !memcmp(packets[0], expected, 4096),
+         "completed first packet holds the complete payload without staging");
+   completed_packet = NULL;
+   w.packets[1].pending = false;
+   w.packets[2].pending = true;
+   check(wdmks_wait_writable(&w, sizeof(pcm)) == sizeof(pcm),
+         "one free packet drains the padding and permits a nonblocking block");
+   w.nonblock = false;
+   check(wdmks_wait_writable(&w, sizeof(pcm) - w.ac3_frame_size)
+         == sizeof(pcm) - w.ac3_frame_size,
+         "blocking gather reserves its final frame after draining padding");
+   w.packets[2].pending = false;
+   w.packets[3].pending = true;
+   check(wdmks_wait_writable(&w, 0) == sizeof(pcm) - w.ac3_frame_size,
+         "a spare packet cannot finish the next two-packet burst in blocking mode");
+   w.nonblock = true;
+   check(wdmks_wait_writable(&w, 0) == sizeof(pcm),
+         "a spare packet permits one nonblocking block after the tail");
+   w.packets[3].pending = false;
+   check(wdmks_wait_writable(&w, 0) == 2 * sizeof(pcm),
+         "the full queue holds the tail, a complete burst and one gathered block");
+   check(wdmks_write(&w, pcm, 0) == 0 && !w.ac3_burst_len
+         && w.packets[1].header.DataUsed == 2048
+         && !memcmp(packets[1], expected + 4096, 2048) && packets[1][2048] == 0x55,
+         "retry writes only the remaining padding");
+   w.packets[2].pending = true;
+   completed_packet = &w.packets[2].overlapped;
+   completion_polls = 0;
+   check(wdmks_write(&w, pcm, sizeof(pcm)) == sizeof(pcm)
+         && completion_polls == 1 && w.next == 2 && !w.ac3_burst_at
+         && w.ac3_pending_frame_bytes && packets[2][0] == 0x55
+         && ((uint8_t*)gather)[0] == 0x55,
+         "busy payload packet retains only the encoded frame");
+   {
+      uint8_t reference[IEC61937_AC3_BURST_BYTES];
+      check(iec61937_wrap_ac3((uint8_t*)gather + sizeof(pcm),
+               w.ac3_pending_frame_bytes, 0, reference, sizeof(reference)) == sizeof(reference),
+            "reference burst for deferred split payload");
+      rejected_submission = &w.packets[3].overlapped;
+      submission_error = ERROR_BUSY;
+      check(wdmks_write(&w, pcm, 0) == 0 && !w.ac3_pending_frame_bytes
+            && w.ac3_burst_at == 4096 && !memcmp(packets[2], reference, 4096),
+            "retry packs the payload directly and retains the padding offset");
+      rejected_submission = NULL;
+      submission_error = ERROR_DEVICE_NOT_CONNECTED;
+      check(wdmks_write(&w, pcm, 0) == 0 && !w.ac3_burst_len && !w.next
+            && !memcmp(packets[3], reference + 4096, 2048),
+            "remaining padding drains on the next completion");
+   }
+   completed_packet = NULL;
+
+   rac3_encoder_free(w.ac3);
+   w.ac3 = rac3_encoder_new(48000, 3, 448);
+   check(w.ac3 != NULL, "fresh encoder for staged burst comparison");
+   if (!w.ac3)
+      return;
+   w.next = 0;
+   wdmks_set_render_packet_bytes(&w, packet_bytes);
+   w.packets[1].pending = true;
+   memset(packets, 0x55, sizeof(packets));
+   check(wdmks_start(&w, false), "packet stream starts");
+   check(wdmks_write(&w, pcm, sizeof(pcm) / 2) == sizeof(pcm) / 2,
+         "half a PCM block is gathered before pause");
+   check(wdmks_stop(&w) && wdmks_start(&w, false),
+         "packet stream resumes with a partial PCM block");
+   check(wdmks_write(&w, pcm + 1536, sizeof(pcm) / 2) == sizeof(pcm) / 2
+         && w.ac3_burst_at == packet_bytes && w.ac3_burst_len == sizeof(expected)
+         && !memcmp(packets[0], expected, packet_bytes),
+         "short packet write retains the remaining burst tail");
+   check(w.ac3_packed_bytes == 8 + 1792
+         && !memcmp((uint8_t*)gather + w.ac3_packed_bytes,
+               (uint8_t*)pcm + w.ac3_packed_bytes, sizeof(expected) - w.ac3_packed_bytes),
+         "448 kbps at 48 kHz packs the frame without staging padding");
+   check(wdmks_write_avail(&w) == 0,
+         "free packets behind the held packet offer no write room");
+   check(wdmks_write(&w, pcm, sizeof(pcm)) == 0 && w.next == 1
+         && packets[1][0] == 0x55, "busy packet holds off new input");
+   check(wdmks_stop(&w) && wdmks_start(&w, false),
+         "packet stream resumes with a partially submitted burst");
+   w.packets[1].pending = false;
+   w.packets[2].pending = true;
+   check(wdmks_wait_writable(&w, 0) == 0,
+         "one packet cannot drain the held tail before accepting PCM");
+   wdmks_set_render_packet_bytes(&w, 1024);
+   check(wdmks_wait_writable(&w, 0) == 2 * w.packet_bytes,
+         "a tail larger than the queue can still make partial progress");
+   wdmks_set_render_packet_bytes(&w, packet_bytes);
+   check(wdmks_write(&w, pcm, sizeof(pcm)) == 0 && w.next == 2
+         && w.ac3_burst_at == 2 * packet_bytes && w.ac3_burst_len == sizeof(expected)
+         && !w.ac3_in_frames && packets[2][0] == 0x55,
+         "second short write advances the held burst without accepting new PCM");
+   w.packets[2].pending = false;
+   check(wdmks_write(&w, pcm, 0) == 0 && !w.ac3_pending_frame_bytes && !w.ac3_burst_len
+         && !w.next, "resumed burst completes across the packet ring");
+   for (i = 1; i < WDMKS_PACKETS; i++)
+   {
+      size_t used = i == WDMKS_PACKETS - 1 ? tail_bytes : packet_bytes;
+      check(w.packets[i].header.DataUsed == used && packets[i][used] == 0x55
+            && !memcmp(packets[i], expected + i * packet_bytes, used),
+            "resumed packet contains its exact slice of the reference burst");
+   }
+   w.packets[(w.next + 1) % WDMKS_PACKETS].pending = true;
+   check(wdmks_wait_writable(&w, sizeof(pcm)) == sizeof(pcm),
+         "one reachable packet permits one nonblocking gather block");
+   w.nonblock = false;
+   check(wdmks_write(&w, pcm, sizeof(pcm) / 2) == sizeof(pcm) / 2
+         && wdmks_wait_writable(&w, 0) == sizeof(pcm) / 2 - w.ac3_frame_size,
+         "blocking room excludes gathered PCM and the frame that would wait");
+   w.packets[1].pending = false;
+   wdmks_set_render_packet_bytes(&w, 1024);
+   check(wdmks_wait_writable(&w, 0) == sizeof(pcm) / 2,
+         "a fully free undersized queue allows the first burst to start");
+   w.ac3_in_frames = 0;
+   w.nonblock = true;
+   {
+      unsigned calls = ioctl_calls;
+      w.next = 0;
+      wdmks_set_render_packet_bytes(&w, sizeof(expected));
+      w.packets[0].pending = true;
+      memset(gather, 0x55, sizeof(pcm));
+      memset(expected, 0x55, sizeof(expected));
+      packet_result = ERROR_OPERATION_ABORTED;
+      check(wdmks_write(&w, pcm, sizeof(pcm)) == -1 && w.packets[0].pending
+            && !memcmp(gather, expected, sizeof(expected)) && ioctl_calls == calls,
+            "fatal packet completion stops AC-3 wrapping and submission");
+      retro_atomic_store_release_int(&w.dead, 0);
+      w.packets[0].pending = false;
+      w.packets[1].pending = true;
+      wdmks_set_render_packet_bytes(&w, packet_bytes);
+      w.ac3_burst_at = 0;
+      w.ac3_burst_len = sizeof(expected);
+      check(wdmks_write(&w, pcm, sizeof(pcm)) == -1
+            && w.ac3_burst_at == packet_bytes && !w.ac3_in_frames
+            && ioctl_calls == calls + 1,
+            "fatal completion after a staged packet rejects new PCM immediately");
+      packet_result = ERROR_IO_INCOMPLETE;
+   }
+   rac3_encoder_free(w.ac3);
+}
+
+/* Mono's gather area is exactly one carrier burst. The compressed
+ * frame starts immediately after it, including on a blocked write. */
+static void run_mono_ac3_packets(bool blocking)
+{
+   wdmks_t w = {0};
+   float pcm[1536] = {0};
+   uint8_t packet[IEC61937_AC3_BURST_BYTES];
+   size_t max_frame, capacity;
+   uint8_t *storage;
+   unsigned i;
+
+   w.ac3 = rac3_encoder_new(44100, AUDIO_SPEAKER_FRONT_CENTER, 192);
+   check(w.ac3 != NULL, "44.1 kHz mono encoder created");
+   if (!w.ac3)
+      return;
+   max_frame = rac3_encoder_frame_bytes(w.ac3);
+   capacity = sizeof(pcm) + max_frame;
+   storage = (uint8_t*)malloc(capacity + 1);
+   check(storage != NULL, "mono PCM and encoder frame storage allocated");
+   if (storage)
+   {
+      storage[capacity] = 0xa5;
+      w.ac3_encoded_capacity = max_frame;
+      w.ac3_in = (float*)storage;
+      w.ac3_frame_size = sizeof(float);
+      w.nonblock = !blocking;
+      w.rate = 44100;
+      w.frame_bytes = 4;
+      wdmks_set_render_packet_bytes(&w, sizeof(packet));
+      for (i = 0; i < 2; i++)
+      {
+         unsigned calls = ioctl_calls;
+         unsigned type = 0;
+         size_t payload = 0;
+         size_t expected = i ? max_frame : max_frame - 2;
+         w.packets[i].data = packet;
+         w.packets[i].pending = true;
+         if (blocking)
+         {
+            w.packets[i].overlapped.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+            check(w.packets[i].overlapped.hEvent != NULL, "AC-3 timeout event created");
+            if (!w.packets[i].overlapped.hEvent)
+               break;
+         }
+         check(wdmks_wait_writable(&w, sizeof(float)) == sizeof(pcm) - (blocking ? sizeof(float) : 0)
+               && w.packets[i].pending && ioctl_calls == calls,
+               "a short PCM gather can proceed while the AC-3 packet is busy");
+         check(wdmks_write(&w, pcm, sizeof(pcm) - sizeof(float)) == sizeof(pcm) - sizeof(float)
+               && wdmks_wait_writable(&w, 0) == (blocking ? 0 : sizeof(float)),
+               "only a nonblocking write can finish the block without a free packet");
+         completed_packet = &w.packets[i].overlapped;
+         completion_polls = 0;
+         check(wdmks_write(&w, pcm + 1535, sizeof(float)) == sizeof(float)
+               && w.ac3_pending_frame_bytes == expected && !memcmp(storage, pcm, sizeof(pcm)),
+               "busy packet retains the encoded mono frame and leaves gathered PCM intact");
+         check(completion_polls == 1 && ioctl_calls == calls && w.next == i
+               && !w.ac3_burst_at && w.packets[i].pending,
+               blocking ? "timed-out write retains the entire burst without submitting"
+                        : "busy full-size AC-3 packet is polled once");
+         w.packets[i + 1].pending = true;
+         check(wdmks_wait_writable(&w, 0) == sizeof(pcm) - (blocking ? sizeof(float) : 0)
+               && w.ac3_pending_frame_bytes == expected && ioctl_calls == calls,
+               "one free packet serves the deferred burst before the next PCM block");
+         w.packets[i + 1].pending = false;
+         if (blocking)
+            SetEvent(w.packets[i].overlapped.hEvent);
+         check(wdmks_write(&w, pcm, 0) == 0 && !w.ac3_pending_frame_bytes && !w.ac3_burst_len
+               && iec61937_probe(packet, sizeof(packet), &type, &payload)
+               && type == IEC61937_AC3 && payload == expected,
+               i ? "larger 44.1 kHz frame drains" : "smaller 44.1 kHz frame drains");
+         check(wdmks_write(&w, pcm, 0) == 0 && ioctl_calls == calls + 1
+               && w.next == i + 1, "retry submits the staged burst exactly once");
+         if (blocking)
+            CloseHandle(w.packets[i].overlapped.hEvent);
+         completed_packet = NULL;
+         check(storage[capacity] == 0xa5, "byte after mono frame storage is intact");
+      }
+      free(storage);
+   }
+   rac3_encoder_free(w.ac3);
+}
+
+static void run_ac3_queue_capacity(bool nonblock)
+{
+   wdmks_t w = {0};
+   float pcm[WDMKS_PACKETS + 1][1536] = {0};
+   float gather[1536 + RAC3_MAX_FRAME_BYTES / sizeof(float)];
+   uint8_t packets[WDMKS_PACKETS][IEC61937_AC3_BURST_BYTES];
+   size_t expected = sizeof(pcm) - (nonblock ? 0 : sizeof(float));
+   unsigned i;
+   w.ac3 = rac3_encoder_new(48000, AUDIO_SPEAKER_FRONT_CENTER, 192);
+   check(w.ac3 != NULL, "queue capacity encoder created");
+   if (!w.ac3)
+      return;
+   w.frame_bytes = 4;
+   w.ac3_frame_size = sizeof(float);
+   w.ac3_encoded_capacity = RAC3_MAX_FRAME_BYTES;
+   w.ac3_in = gather;
+   wdmks_set_render_packet_bytes(&w, sizeof(packets[0]));
+   w.nonblock = nonblock;
+   for (i = 0; i < WDMKS_PACKETS; i++)
+      w.packets[i].data = packets[i];
+
+   /* Keep the first submission in flight when the writer wraps. */
+   rejected_submission = &w.packets[0].overlapped;
+   submission_error = ERROR_IO_PENDING;
+   check(wdmks_buffer_size(&w) == WDMKS_PACKETS * sizeof(pcm[0])
+         && wdmks_wait_writable(&w, sizeof(pcm)) == expected,
+         "AC-3 write room includes gather space beyond the packet queue");
+   check(wdmks_write(&w, pcm, expected) == (ssize_t)expected
+         && !w.next && w.packets[0].pending && !wdmks_wait_writable(&w, 0)
+         && (nonblock ? w.ac3_pending_frame_bytes != 0 : w.ac3_in_frames == 1535),
+         "advertised AC-3 room is consumed exactly when the ring wraps");
+   rejected_submission = NULL;
+   submission_error = ERROR_DEVICE_NOT_CONNECTED;
+   rac3_encoder_free(w.ac3);
+}
+
+static void run_ac3_multiblock_write(bool reject_submit)
+{
+   wdmks_t w = {0};
+   float pcm[3][1536], gather[1536 + RAC3_MAX_FRAME_BYTES / sizeof(float)];
+   uint8_t packets[3][IEC61937_AC3_BURST_BYTES];
+   uint8_t frame[RAC3_MAX_FRAME_BYTES], expected[IEC61937_AC3_BURST_BYTES];
+   rac3_encoder_t *reference = rac3_encoder_new(48000, AUDIO_SPEAKER_FRONT_CENTER, 192);
+   unsigned i, j;
+   w.ac3 = rac3_encoder_new(48000, AUDIO_SPEAKER_FRONT_CENTER, 192);
+   check(reference && w.ac3, "multi-block AC-3 encoders created");
+   if (reference && w.ac3)
+   {
+      w.frame_bytes = 4;
+      w.ac3_frame_size = sizeof(float);
+      wdmks_set_render_packet_bytes(&w, sizeof(expected));
+      w.ac3_encoded_capacity = RAC3_MAX_FRAME_BYTES;
+      w.ac3_in = gather;
+      w.nonblock = true;
+      memset(packets, 0, sizeof(packets));
+      for (i = 0; i < 3; i++)
+      {
+         w.packets[i].data = packets[i];
+         for (j = 0; j < 1536; j++)
+            pcm[i][j] = (float)((int)((i + 1) * j % 31) - 15) / 32.0f;
+      }
+      w.packets[1].pending = true;
+      check(wdmks_write(&w, pcm, sizeof(pcm)) == 2 * sizeof(pcm[0])
+            && w.next == 1 && w.ac3_pending_frame_bytes,
+            "multi-block write accepts the submitted and staged blocks");
+      check(wdmks_write(&w, pcm[2], sizeof(pcm[2])) == 0 && w.next == 1,
+            "third block waits for the staged burst");
+      w.packets[1].pending = false;
+      if (reject_submit)
+      {
+         rejected_submission = &w.packets[1].overlapped;
+         submission_error = ERROR_BUSY;
+         check(wdmks_write(&w, pcm[2], sizeof(pcm[2])) == -1
+               && w.next == 1 && w.ac3_pending_frame_bytes
+               && !w.packets[1].pending && !w.dead,
+               "rejected deferred burst retains its frame for retry");
+         rejected_submission = NULL;
+         submission_error = ERROR_DEVICE_NOT_CONNECTED;
+      }
+      check(wdmks_write(&w, pcm[2], sizeof(pcm[2])) == sizeof(pcm[2])
+            && w.next == 3 && !w.ac3_pending_frame_bytes,
+            "retry drains the staged burst before accepting the third block");
+      for (i = 0; i < 3; i++)
+      {
+         size_t n = rac3_encode_frame(reference, pcm[i], frame, sizeof(frame));
+         check(n && iec61937_wrap_ac3(frame, n, 0, expected, sizeof(expected))
+               == sizeof(expected) && !memcmp(packets[i], expected, sizeof(expected)),
+               "submitted packet matches the uninterrupted encoder sequence");
+      }
+      check(wdmks_start(&w, false) && wdmks_alive(&w),
+            "packet stream is running before the fatal error");
+      w.next = 0;
+      w.packets[1].pending = !reject_submit;
+      if (reject_submit)
+         rejected_submission = &w.packets[1].overlapped;
+      else
+         packet_result = ERROR_OPERATION_ABORTED;
+      check(wdmks_write(&w, pcm[0], sizeof(float)) == sizeof(float),
+            "one input sample is accepted before the multi-block write");
+      check(wdmks_write(&w, (const uint8_t*)pcm + sizeof(float),
+               sizeof(pcm) - sizeof(float)) == sizeof(pcm[0]) - sizeof(float)
+            && w.next == 1 && w.packets[1].pending == !reject_submit,
+            "fatal second packet counts only newly accepted PCM from the first burst");
+      rejected_submission = NULL;
+      check(wdmks_write(&w, pcm[1], sizeof(pcm[1])) == -1,
+            "next write reports the dead AC-3 stream");
+      check(!wdmks_alive(&w) && !wdmks_start(&w, false),
+            "fatal packet error ends playback even before stop");
+      check(wdmks_stop(&w) && !wdmks_start(&w, false) && !wdmks_alive(&w),
+            "stopping a failed packet stream does not make it resumable");
+      packet_result = ERROR_IO_INCOMPLETE;
+   }
+   if (reference)
+      rac3_encoder_free(reference);
+   if (w.ac3)
+      rac3_encoder_free(w.ac3);
 }
 
 int main(void)
@@ -1227,11 +2591,44 @@ int main(void)
    run_fragment_wait();
    run_lend();
    run_lend_loop();
+   run_rejected_pause();
+   run_cyclic_thread_restart();
+   run_no_refill_queue();
+   run_stalled_loop_write();
+   run_capture_position_wait();
+   run_capture_geometry();
+   run_geometry_limit();
+   run_large_ring_resync();
+   run_render_position_wrap();
+   run_missed_lap_clock(false);
+   run_missed_lap_clock(true);
+   run_presentation_gap(false);
+   run_presentation_gap(true);
+   run_packet_position();
+   run_clock_fit_restart();
    run_ranges();
    run_wide_pcm_pin();
    run_wide_register();
    run_capture_fold();
    run_packet_events();
+   run_capture_submit_disconnect();
+   run_capture_start_retry();
+   run_capture_requeue_retry(false);
+   run_capture_requeue_retry(true);
+   run_partial_capture_packet(false);
+   run_partial_capture_packet(true);
+   run_buffered_capture_error();
+   run_packet_release();
+   run_packet_wait_wrap();
+   run_pcm_submit_disconnect();
+   run_render_packet_sizes();
+   run_ac3_packets();
+   run_ac3_queue_capacity(false);
+   run_ac3_queue_capacity(true);
+   run_ac3_multiblock_write(false);
+   run_ac3_multiblock_write(true);
+   run_mono_ac3_packets(false);
+   run_mono_ac3_packets(true);
    run_capture_loop();
    run_held_ahead();
    run_geometry(2, 46);

@@ -699,7 +699,6 @@ static int frontend_darwin_parse_drive_list(void *data, bool load_content)
    int ret = -1;
 #if TARGET_OS_IPHONE || defined(HAVE_APPLE_STORE)
 #ifdef HAVE_MENU
-   struct string_list *str_list          = NULL;
    file_list_t *list                     = (file_list_t*)data;
    enum msg_hash_enums enum_idx          = load_content
       ? MENU_ENUM_LABEL_FILE_DETECT_CORE_LIST_PUSH_DIR
@@ -716,15 +715,11 @@ static int frontend_darwin_parse_drive_list(void *data, bool load_content)
             enum_idx,
             FILE_TYPE_DIRECTORY, 0, 0, NULL);
 
-   str_list = string_list_new();
-   // only add / if it's jailbroken
-   dir_list_append(str_list, "/private/var", NULL, true, false, false, false);
-   if (str_list->size > 0)
+   if (dir_list_has_visible_entry("/private/var"))
       menu_entries_append(list, "/",
             msg_hash_to_str(MENU_ENUM_LABEL_FILE_DETECT_CORE_LIST_PUSH_DIR),
             enum_idx,
             FILE_TYPE_DIRECTORY, 0, 0, NULL);
-   string_list_free(str_list);
 
 #if !TARGET_OS_TV
    if (   filebrowser_get_type() == FILEBROWSER_NONE ||
@@ -1000,6 +995,17 @@ static enum rarch_display_type frontend_darwin_get_display_type(void)
    return RARCH_DISPLAY_OSX;
 }
 
+#ifdef HAVE_DYNAMIC
+static const char *frontend_darwin_core_name(bool salamander)
+{
+#if (TARGET_OS_IPHONE && defined(HAVE_FRAMEWORKS)) || (TARGET_OS_OSX && defined(HAVE_APPLE_STORE))
+   return salamander ? NULL : "framework";
+#else
+   return salamander ? NULL : "dylib";
+#endif
+}
+#endif
+
 frontend_ctx_driver_t frontend_ctx_darwin = {
    frontend_darwin_get_env,         /* get_env */
    NULL,                            /* init */
@@ -1031,5 +1037,229 @@ frontend_ctx_driver_t frontend_ctx_darwin = {
    NULL,                            /* set_gamemode        */
    frontend_darwin_get_display_type,
    "darwin",                        /* ident               */
-   NULL                             /* get_video_driver    */
+   NULL,                             /* get_video_driver    */
+   NULL, /* root_in_drive_list */
+   NULL, /* set_power_plan */
+#ifdef HAVE_DYNAMIC
+   frontend_darwin_core_name
+#endif
 };
+
+#include "../clipboard.h"
+#if TARGET_OS_OSX
+#import <AppKit/NSPasteboard.h>
+#elif TARGET_OS_IPHONE && !TARGET_OS_TV
+#import <UIKit/UIPasteboard.h>
+#endif
+
+static NSString *darwin_clipboard_string(void)
+{
+   NSString *value = nil;
+#if TARGET_OS_OSX
+   value = [[NSPasteboard generalPasteboard] stringForType:NSStringPboardType];
+#elif TARGET_OS_IPHONE && !TARGET_OS_TV
+   value = [UIPasteboard generalPasteboard].string;
+#endif
+   return value;
+}
+
+char *frontend_clipboard_get_text(void)
+{
+   const char *utf8 = [darwin_clipboard_string() UTF8String];
+   return utf8 ? strdup(utf8) : NULL;
+}
+
+bool frontend_clipboard_read_text(frontend_clipboard_reader_t reader, void *userdata)
+{
+   /* UTF8String borrows the NSString's storage. Keep the receiver live
+    * through the callback even under ARC's early-release optimization. */
+#if __has_feature(objc_arc)
+   __attribute__((objc_precise_lifetime))
+#endif
+   NSString *value = darwin_clipboard_string();
+   const char *utf8 = [value UTF8String];
+   return utf8 && reader && reader(utf8, strlen(utf8), userdata);
+}
+
+bool frontend_clipboard_set_text(const char *text)
+{
+   NSString *value = text ? [NSString stringWithUTF8String:text] : nil;
+   if (!value)
+      return false;
+#if TARGET_OS_OSX
+   NSPasteboard *board = [NSPasteboard generalPasteboard];
+   [board declareTypes:[NSArray arrayWithObject:NSStringPboardType] owner:nil];
+   return [board setString:value forType:NSStringPboardType];
+#elif TARGET_OS_IPHONE && !TARGET_OS_TV
+   [UIPasteboard generalPasteboard].string = value;
+   return true;
+#else
+   return false;
+#endif
+}
+
+char *frontend_clipboard_get_file(void)
+{
+   NSString *path = nil;
+   const char *utf8;
+#if TARGET_OS_OSX
+   NSPasteboard *board = [NSPasteboard generalPasteboard];
+   NSArray *files = [board propertyListForType:NSFilenamesPboardType];
+   if ([files isKindOfClass:[NSArray class]] && [files count] == 1)
+      path = [files objectAtIndex:0];
+   else
+   {
+      NSString *value = [board stringForType:@"public.file-url"];
+      NSURL *url = value ? [NSURL URLWithString:value] : nil;
+      if ([url isFileURL])
+         path = [url path];
+   }
+#elif TARGET_OS_IPHONE && !TARGET_OS_TV
+   NSURL *url = [[UIPasteboard generalPasteboard] URL];
+   if ([url isFileURL])
+      path = [url path];
+#endif
+   utf8 = [path isKindOfClass:[NSString class]] ? [path UTF8String] : NULL;
+   return utf8 ? strdup(utf8) : NULL;
+}
+
+#if TARGET_OS_OSX || (TARGET_OS_IPHONE && !TARGET_OS_TV)
+/* Keep native file lists separate from single-file consumers such as Paste Path. */
+char *frontend_clipboard_get_files(void)
+{
+   NSArray *files = nil;
+#if TARGET_OS_OSX
+   NSPasteboard *board = [NSPasteboard generalPasteboard];
+#endif
+#if __has_feature(objc_arc)
+   __attribute__((objc_precise_lifetime))
+#endif
+   NSString *joined;
+   const char *utf8;
+#if TARGET_OS_OSX
+   if (!board)
+      return NULL;
+   files = [board propertyListForType:NSFilenamesPboardType];
+   if (![files isKindOfClass:[NSArray class]] || ![files count])
+#endif
+   {
+      NSArray *items = nil;
+      NSMutableArray *paths = [NSMutableArray array];
+#if TARGET_OS_OSX
+#if MAC_OS_X_VERSION_MAX_ALLOWED >= 1060
+      if ([board respondsToSelector:@selector(pasteboardItems)])
+         items = [board pasteboardItems];
+#endif
+      if (![items count])
+         items = [NSArray arrayWithObject:board];
+#else
+      items = [[UIPasteboard generalPasteboard] URLs];
+      if (![items count])
+         return NULL;
+#endif
+      for (id item in items)
+      {
+#if TARGET_OS_OSX
+         NSString *value = [item stringForType:@"public.file-url"];
+         NSURL *url = value ? [NSURL URLWithString:value] : nil;
+#else
+         NSURL *url = item;
+#endif
+         NSString *host = [url host];
+         if (![url isFileURL] || ![url path] ||
+               ([host length] && [host caseInsensitiveCompare:@"localhost"] != NSOrderedSame))
+            return NULL;
+         [paths addObject:[url path]];
+      }
+      files = paths;
+   }
+   for (id path in files)
+      if (![path isKindOfClass:[NSString class]] || ![path hasPrefix:@"/"] ||
+            [path rangeOfString:@"\n"].location != NSNotFound ||
+            [path rangeOfString:@"\r"].location != NSNotFound)
+         return NULL;
+
+   joined = [files componentsJoinedByString:@"\n"];
+   utf8 = [joined UTF8String];
+   if (!utf8 || strlen(utf8) != [joined lengthOfBytesUsingEncoding:NSUTF8StringEncoding])
+      return NULL;
+   return strdup(utf8);
+}
+#endif
+
+#if TARGET_OS_OSX
+#import <AppKit/NSBitmapImageRep.h>
+#endif
+#ifdef HAVE_CLIPBOARD_PNG_WRITE
+bool frontend_clipboard_set_image(const struct texture_image *image)
+{
+   size_t size;
+   uint8_t *png = frontend_clipboard_encode_image(image, &size);
+   if (!png)
+      return false;
+   NSData *data = [NSData dataWithBytesNoCopy:png length:size freeWhenDone:YES];
+   NSPasteboard *board = [NSPasteboard generalPasteboard];
+   if (!data)
+      return false;
+   [board declareTypes:[NSArray arrayWithObject:@"public.png"] owner:nil];
+   return [board setData:data forType:@"public.png"];
+}
+#endif
+bool frontend_clipboard_get_image(struct clipboard_image *image)
+{
+#if TARGET_OS_OSX || (TARGET_OS_IPHONE && !TARGET_OS_TV)
+   CGImageRef source;
+   CGColorSpaceRef space;
+   CGContextRef ctx;
+   size_t w, h;
+#if TARGET_OS_OSX
+   NSData *data = [[NSPasteboard generalPasteboard] dataForType:@"public.png"];
+#if __has_feature(objc_arc)
+   __attribute__((objc_precise_lifetime))
+#endif
+   NSBitmapImageRep *rep;
+   if (!data)
+      data = [[NSPasteboard generalPasteboard] dataForType:NSTIFFPboardType];
+   rep = data ? [NSBitmapImageRep imageRepWithData:data] : nil;
+   source = [rep CGImage];
+#else
+#if __has_feature(objc_arc)
+   __attribute__((objc_precise_lifetime))
+#endif
+   UIImage *value = [[UIPasteboard generalPasteboard] image];
+   source = [value CGImage];
+#endif
+   if (!source)
+      return false;
+   CGImageRetain(source);
+   w = CGImageGetWidth(source);
+   h = CGImageGetHeight(source);
+   if (!w || !h || w > CLIPBOARD_MAX_PIXELS / h ||
+         !(image->pixels = (uint32_t*)calloc(w * h, 4)))
+   {
+      CGImageRelease(source);
+      return false;
+   }
+   space = CGColorSpaceCreateDeviceRGB();
+   ctx = space ? CGBitmapContextCreate(image->pixels, w, h, 8, 4 * w, space,
+         kCGBitmapByteOrder32Host | kCGImageAlphaNoneSkipFirst) : NULL;
+   if (space)
+      CGColorSpaceRelease(space);
+   if (ctx)
+   {
+      CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), source);
+      CGContextRelease(ctx);
+      image->width = (unsigned)w;
+      image->height = (unsigned)h;
+   }
+   else
+   {
+      free(image->pixels);
+      image->pixels = NULL;
+   }
+   CGImageRelease(source);
+   return image->pixels != NULL;
+#else
+   return false;
+#endif
+}

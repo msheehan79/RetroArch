@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <formats/audio.h>
+#include "../../../formats/audio_ogg.h"
 static unsigned failures;
 static int16_t pcm[2048];
 static float float_pcm[2048];
@@ -84,8 +85,90 @@ static void empty(enum audio_type_enum type,const uint8_t *setup,size_t setup_si
  CHECK(!audio_transfer_start(ctx,type));
  audio_transfer_free(ctx,type);
 }
+/* A 255-byte run, optional unrelated page, then two laces. */
+static void ogg_packet(int filtered)
+{
+   uint8_t input[400] = {0};
+   struct audio_ogg_scratch scratch = {NULL, 0};
+   const uint8_t *data = NULL;
+   uint32_t serial = 7, len = 0;
+   size_t page = 0, body = 0, next = 283;
+   unsigned seg = 0;
+#define NEXT_PACKET() audio_transfer_ogg_packet(input, sizeof(input), \
+      filtered ? &serial : NULL, &page, &seg, &body, &scratch, 512, &data, &len)
+   memcpy(input, "OggS", 4);
+   input[14] = 7;
+   input[26] = 1;
+   input[27] = 255;
+   memset(input + 28, 42, 255);
+   if (filtered)
+   {
+      memcpy(input + next, "OggS", 4);
+      input[next + 14] = 8;
+      next += 27;
+   }
+   memcpy(input + next, "OggS", 4);
+   input[next + 5] = 1;
+   input[next + 14] = 7;
+   input[next + 26] = 2;
+   input[next + 28] = 1;
+   input[next + 29] = 99;
+   CHECK(NEXT_PACKET() == 1 && data == input + 28 && len == 255 && !scratch.bytes);
+   CHECK(NEXT_PACKET() == 1 && data == input + next + 29 && len == 1 && !scratch.bytes);
+   page = 0;
+   input[next + 27] = 1;
+   CHECK(NEXT_PACKET() == 1 && scratch.bytes && data == scratch.bytes && len == 256);
+   CHECK(data && !memcmp(data, input + 28, 255) && data[255] == 99);
+   page = seg = 0;
+   input[next + 27] = 0;
+   CHECK(NEXT_PACKET() == 1 && data == input + 28 && len == 255);
+   page = seg = 0;
+   input[next + 5] = 0;
+   CHECK(NEXT_PACKET() == -1);
+   free(scratch.bytes);
+#undef NEXT_PACKET
+}
+
+static void ogg_growth(void)
+{
+   uint8_t input[3 * 283] = {0};
+   struct audio_ogg_scratch scratch = {NULL, 0};
+   const uint8_t *data = NULL;
+   size_t page = 0, body = 0, i;
+   unsigned seg = 0;
+   uint32_t len = 0;
+   for (i = 0; i < 3; i++)
+   {
+      uint8_t *p = input + 283 * i;
+      memcpy(p, "OggS", 4);
+      p[5] = i != 0;
+      p[26] = 1;
+      p[27] = i == 2 ? 3 : 255;
+      memset(p + 28, (int)i + 1, p[27]);
+   }
+#define READ_OGG(limit, dst) audio_transfer_ogg_packet(input, sizeof(input), \
+      NULL, &page, &seg, &body, &scratch, limit, dst, &len)
+   CHECK(READ_OGG(61500, NULL) == 1 && len == 513 && !scratch.bytes);
+   CHECK(page == 2 * 283 + 31 && !seg);
+   page = 0;
+   CHECK(READ_OGG(512, NULL) == -1 && !scratch.bytes);
+   page = 0;
+   CHECK(READ_OGG(61500, &data) == 1 && len == 513 && scratch.capacity == 1024);
+   if (data)
+      for (i = 0; i < len; i++)
+         CHECK(data[i] == 1 + i / 255);
+   page = 0;
+   input[283 + 27] = 1;
+   CHECK(READ_OGG(61500, &data) == 1 && len == 256 && scratch.capacity == 1024);
+   free(scratch.bytes);
+#undef READ_OGG
+}
+
 int main(void)
 {
+ ogg_growth();
+ ogg_packet(0);
+ ogg_packet(1);
  empty(AUDIO_TYPE_AAC,aac_48,sizeof(aac_48),48000,1,aac_packet,sizeof(aac_packet));
  empty(AUDIO_TYPE_AAC,aac_44,sizeof(aac_44),44100,2,NULL,0);
  empty(AUDIO_TYPE_OPUS,opus_head,sizeof(opus_head),48000,2,opus_packet,sizeof(opus_packet));

@@ -349,6 +349,22 @@ int main(int argc, char **argv)
    if (!entry) { main_exit(NULL); return 1; }
    MENU_ENTRY_INITIALIZE((*entry));
    settings = config_get_ptr();
+#ifdef HAVE_GFX_WIDGETS
+   {
+      unsigned dims = VIDEO_SCALE_PACK(1280, 720);
+      float saved = settings->floats.menu_scale_factor;
+      bool automatic = settings->bools.menu_widget_scale_auto;
+      float base;
+      settings->bools.menu_widget_scale_auto = true;
+      settings->floats.menu_scale_factor = 1.0f;
+      base = gfx_display_get_dpi_scale(disp_get_ptr(), settings, dims, true, false);
+      settings->floats.menu_scale_factor = 2.0f;
+      MEDIA_CHECK("automatic widget scale ignores menu multiplier",
+            gfx_display_get_dpi_scale(disp_get_ptr(), settings, dims, true, true) == base);
+      settings->floats.menu_scale_factor = saved;
+      settings->bools.menu_widget_scale_auto = automatic;
+   }
+#endif
    settings->bools.menu_rgui_inline_thumbnails = false;
    if (getenv("MEDIA_TEST_ARCHIVE_IMAGES"))
    {
@@ -522,7 +538,26 @@ int main(int argc, char **argv)
       MEDIA_CHECK("menu toggle dismisses internal view", command_event(CMD_EVENT_MENU_TOGGLE, NULL));
       MEDIA_CHECK("menu toggle reveals the browser", !media_folder_shown(rgui)
             && (menu_st->flags & MENU_ST_FLAG_ALIVE));
-      MEDIA_CHECK("ordinary menu retains toggle behavior", !menu_driver_dismiss_fullscreen());
+      if (rgui->media.settings_open)
+      {
+         /* What is shown has shaders to offer: the toggle opened them,
+          * and takes them away again for what was shown. */
+         unsigned frame;
+         MEDIA_CHECK("menu toggle returns from the shader options",
+               menu_driver_dismiss_fullscreen());
+         for (frame = 0; frame < 120 && !media_folder_shown(rgui); frame++)
+         {
+            task_queue_check();
+            menu_driver_iterate(menu_st, disp_get_ptr(), anim_get_ptr(),
+                  config_get_ptr(), MENU_ACTION_NOOP, cpu_features_get_time_usec());
+            media_render(menu_st);
+         }
+         MEDIA_CHECK("the view is back once its shader options are left",
+               media_folder_shown(rgui) && !rgui->media.settings_open
+               && (menu_st->flags & MENU_ST_FLAG_ALIVE));
+      }
+      else
+         MEDIA_CHECK("ordinary menu retains toggle behavior", !menu_driver_dismiss_fullscreen());
       MEDIA_CHECK("cancellation and stale startup acknowledgements stay isolated",
             media_startup_cancellation_check(menu_st, argv[1], startup_token));
       goto cleanup;

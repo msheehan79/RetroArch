@@ -100,16 +100,22 @@ bool gfx_animation_kill_widget_by_tag(uintptr_t *tag)
    return true;
 }
 
+static bool decline_animation;
+
 bool gfx_animation_push_widget(gfx_animation_ctx_entry_t *entry)
 {
+   if (decline_animation)
+      return false;
    assert(pending_count < 8);
    pending[pending_count++] = *entry;
    animation_calls++;
    return true;
 }
 
+/* As gfx_widgets_msg_queue_push() sends it: the title with its length */
 static void push(gfx_widgets_task_cmd_t *cmd)
 {
+   cmd->title_len = cmd->title ? (uint16_t)strlen(cmd->title) : 0;
    gfx_widgets_task_cmd_apply(&dispwidget_st, cmd);
 }
 
@@ -156,30 +162,29 @@ int main(void)
    cmd.duration = 60;
    cmd.category = MESSAGE_QUEUE_CATEGORY_INFO;
 
-   /* Neither widget allocation failure nor duplicate failure makes a
-    * widget or consumes the update's text. */
-   for (i = 1; i <= 2; i++)
-   {
-      cmd.title = checked_strdup("initial");
-      text = cmd.title;
-      fail_after = i;
-      push(&cmd);
-      assert(cmd.title == text);
-      assert(!take_widget());
-      release_cmd(&cmd);
-      assert(live_allocations == 0);
-   }
+   /* Widget allocation failure leaves the command in charge of its text. */
+   cmd.title = checked_strdup("initial");
+   text = cmd.title;
+   fail_after = 1;
+   push(&cmd);
+   assert(cmd.title == text);
+   assert(!take_widget());
+   release_cmd(&cmd);
+   assert(live_allocations == 0);
 
+   /* Only the widget itself needs storage after the snapshot. */
    cmd.title = checked_strdup("initial");
    text = cmd.title;
    before = duplicate_calls;
+   fail_after = 2;
    push(&cmd);
-   assert(duplicate_calls == before + 1);
+   assert(duplicate_calls == before && fail_after == 1);
+   fail_after = 0;
    assert(!cmd.title);
    widget = take_widget();
    assert(widget && widget->task_key == cmd.key);
    assert(widget->msg == text);
-   assert(strcmp(widget->msg_new, "initial") == 0);
+   assert(!widget->msg_new);
 
    cmd.title = checked_strdup("initial");
    text = cmd.title;
@@ -192,6 +197,29 @@ int main(void)
    memset(&pending[0], 0, sizeof(pending[0]));
    pending[0].tag = (uintptr_t)widget;
    pending_count = 1;
+
+   /* Returning to the visible title cancels only the title slide. */
+   cmd.title = checked_strdup("temporary");
+   push(&cmd);
+   assert(widget->msg_new && pending_count == 2);
+   widget->msg_transition_animation = 3.0f;
+   before = animation_calls;
+   cmd.title = checked_strdup("initial");
+   push(&cmd);
+   assert(!widget->msg_new && !strcmp(widget->msg, "initial"));
+   assert(widget->msg_transition_animation == 0.0f);
+   assert(animation_calls == before && pending_count == 1);
+   assert(pending[0].tag == (uintptr_t)widget);
+   release_cmd(&cmd);
+
+   /* Without a scheduled callback the new text must be visible now. */
+   decline_animation = true;
+   cmd.title = checked_strdup("immediate");
+   text = cmd.title;
+   push(&cmd);
+   assert(!cmd.title && widget->msg == text && !widget->msg_new);
+   assert(pending_count == 1 && pending[0].tag == (uintptr_t)widget);
+   decline_animation = false;
 
    /* Changed titles and animation completion need no new allocation. */
    for (i = 0; i < 2; i++)
@@ -251,10 +279,12 @@ int main(void)
    cmd.title = checked_strdup("title");
    cmd.error = checked_strdup("error");
    text = cmd.error;
+   before = duplicate_calls;
    push(&cmd);
    widget = take_widget();
    assert(widget && widget->msg == text);
    assert(!cmd.error && cmd.title);
+   assert(!widget->msg_new && duplicate_calls == before);
    assert(widget->flags & DISPWIDG_FLAG_TASK_ERROR);
    release_cmd(&cmd);
    release_widget(widget);

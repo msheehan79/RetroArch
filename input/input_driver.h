@@ -823,8 +823,6 @@ typedef struct
    float overlay_eightway_dpad_slopes[2];
    float overlay_eightway_abxy_slopes[2];
 
-   /* touch pointer indexes from previous poll */
-   int old_touch_index_lut[OVERLAY_MAX_TOUCH];
    /* Bit n: LED n + 1 is lit, for the overlay LED driver. */
    uint32_t overlay_leds_lit;
 #endif
@@ -1527,7 +1525,9 @@ enum input_pointer_buttons
    INPUT_POINTER_WHEEL_UP    = (1 << 5),
    INPUT_POINTER_WHEEL_DOWN  = (1 << 6),
    INPUT_POINTER_HWHEEL_UP   = (1 << 7),
-   INPUT_POINTER_HWHEEL_DOWN = (1 << 8)
+   INPUT_POINTER_HWHEEL_DOWN = (1 << 8),
+   /* A complete stationary click between polls, for menu gestures only. */
+   INPUT_POINTER_MENU_CLICK  = (1 << 9)
 };
 
 typedef struct input_pointer_frame
@@ -1704,12 +1704,11 @@ typedef struct input_pointer_view
 
 const input_pointer_view_t *input_driver_pointer_view(void);
 
-/* What each connected controller holds down, a word a slot, into
- * @held[MAX_INPUT_DEVICES], and where its axes are, into
- * @axes[MAX_INPUT_DEVICES], read where this poll left it; returns the
- * slots that have a controller (input_driver.c) */
-uint32_t input_driver_pads_held(uint32_t *held,
-      int16_t (*axes)[INPUT_PAD_VIEW_AXES]);
+/* NULL for an unnamed slot. Otherwise writes the folded buttons and hats
+ * to @held and returns INPUT_PAD_VIEW_AXES signed axes, borrowed from
+ * this poll or written to @scratch. Consume before the next pad read. */
+const int16_t *input_driver_pad_held(unsigned slot, uint32_t *held,
+      int16_t scratch[INPUT_PAD_VIEW_AXES]);
 
 /* A controller as the controller has it, for the capture of a bind:
  * each array that is given is filled - @buttons with whether each is
@@ -2016,7 +2015,9 @@ void input_config_set_mouse_display_name(unsigned port, const char *name);
 void input_config_clear_mouse_info(void);
 void input_config_set_mouse_device(unsigned idx, const char *device,
       uint16_t vid, uint16_t pid, bool hidden);
-const char *input_config_get_mouse_device(unsigned idx);
+/* Borrow MAX_INPUT_DEVICES records for a main-thread menu scan.
+ * The driver may replace their contents when the device list changes. */
+const input_mouse_info_t *input_config_get_mouse_info(void);
 /* Whether Mouse Index offers this index. Where the input driver
  * lists its mice, the ones on the desk are offered - not an index
  * with no mouse, and not one the driver says to leave out (a keyboard
@@ -2026,7 +2027,6 @@ const char *input_config_get_mouse_device(unsigned idx);
 bool input_config_mouse_offered(unsigned idx);
 uint16_t input_config_get_mouse_vid(unsigned idx);
 uint16_t input_config_get_mouse_pid(unsigned idx);
-bool input_config_get_mouse_hidden(unsigned idx);
 
 /* The keyboards the input driver can tell apart, for the menu
  * (Information > Input Information). A driver that lists its
@@ -2401,26 +2401,15 @@ void input_keyboard_line_append(
 void input_keyboard_line_clear(input_driver_state_t *input_st);
 void input_keyboard_line_free(input_driver_state_t *input_st);
 
+#if defined(HAVE_COCOATOUCH) || defined(ANDROID)
+bool input_keyboard_line_init_native(struct input_keyboard_line *line,
+      const char *initial_text);
+#endif
+
 #ifdef ANDROID
-/**
- * android_keyboard_start:
- * @buffer_ptr               : Pointer to the keyboard line buffer.
- * @size_ptr                 : Pointer to the keyboard line size.
- * @ptr_ptr                  : Pointer to the keyboard line cursor.
- * @label                    : Hint shown on the keyboard, or NULL.
- * @cb                       : Line complete callback function.
- * @userdata                 : Userdata passed to the callback.
- *
- * Raises the native Android (IME) keyboard for menu text entry, made to
- * mirror the iOS ios_keyboard_* hooks. Swaps the custom on-screen keyboard
- * for the system soft keyboard, enabling paste and password managers.
- * Implemented in input/drivers/android_input.c.
- *
- * Returns: true if the keyboard was shown.
- **/
-bool android_keyboard_start(char **buffer_ptr, size_t *size_ptr,
-      size_t *ptr_ptr, const char *label,
-      input_keyboard_line_complete_t cb, void *userdata);
+/* Raise the system IME for a newly opened line if available. */
+bool android_keyboard_start(struct input_keyboard_line *line,
+      const char *label, const char *initial_text);
 bool android_keyboard_active(void);
 void android_keyboard_end(void);
 #endif
@@ -2705,6 +2694,9 @@ extern input_driver_t input_sdl2;
 extern input_driver_t input_sdl3;
 extern input_driver_t input_sdl_dingux;
 extern input_driver_t input_dinput;
+#if defined(HAVE_DINPUT) && defined(HAVE_THREADS) && !defined(_XBOX)
+void dinput_warmup(void *unused);
+#endif
 extern input_driver_t input_win32;
 extern input_driver_t input_x;
 extern input_driver_t input_ps4;
@@ -2788,6 +2780,10 @@ void input_binds_kept_invalidate(void);
 /* Entries: a hotkey or a command reached by buttons of the RetroPad
  * and a key held together, read from the configuration's input_combo_N
  * (see input_driver.c). Up to sixteen. */
+#define INPUT_ENTRY_ROWS 16
+/* Configuration names in menu order, combinations first, then macros. */
+extern const char input_entry_keys[2][INPUT_ENTRY_ROWS][sizeof("input_combo_16")];
+
 void input_entries_clear(void);
 unsigned input_entries_count(void);
 bool input_entry_add(unsigned number, const char *spec);
@@ -2920,6 +2916,10 @@ enum msg_hash_enums input_config_bind_label(unsigned id);
 void input_config_bind_from_def(struct retro_keybind *bind,
       const struct retro_keybind_def *def);
 
+/* Writable row access, profile resets and label edits for this user
+ * and physical pad. Pass MAX_USERS for a keyboard without a profile. */
+unsigned input_config_bind_edits(unsigned user, unsigned pad);
+
 /* A bind to be written, now: counted as a change, and the row it is
  * in becomes the user's or the port's own if it was a shared one (see
  * input_config_binds in input_driver.c). Never NULL. Write through
@@ -2958,6 +2958,10 @@ const struct input_bind_label *input_config_bind_names(
       unsigned user, unsigned id);
 const struct input_bind_label *input_autoconf_bind_names(
       unsigned port, unsigned id);
+/* The profile's borrowed name for the physical button or signed axis,
+ * including controls outside the RetroPad's sixteen. */
+const char *input_autoconf_physical_label(unsigned port,
+      const struct retro_keybind *bind);
 /* A bind is given names. Each name @got has - a string from malloc() -
  * replaces the bind's and belongs to the input from here; a name it
  * has not leaves the bind's as it was. @got is left empty. */

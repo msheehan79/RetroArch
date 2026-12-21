@@ -34,6 +34,16 @@ extern void (*gt_draw_hook)(void *dispctx, void *draw, void *data,
 #define TURN_VW 400
 #define TURN_VH 200
 
+static math_matrix_4x4 turn_mvp;
+static unsigned turn_lookups, turn_borrows;
+static void *turn_get_mvp(void *data)
+{
+   (void)data;
+   turn_lookups++;
+   return &turn_mvp;
+}
+
+static float turn_colors[2][16];
 static int   turn_draws;
 static bool  turn_has_vertex;
 static float turn_vertex[8];
@@ -46,7 +56,11 @@ static void turn_hook(void *dispctx, void *draw, void *data,
 {
    const gfx_display_ctx_draw_t *d = (const gfx_display_ctx_draw_t*)draw;
    (void)dispctx; (void)data; (void)video_dims;
+   if (turn_draws < 2)
+      memcpy(turn_colors[turn_draws], d->coords->color, sizeof(turn_colors[0]));
    turn_draws++;
+   if (d->matrix_data == &turn_mvp)
+      turn_borrows++;
    turn_pos        = d->pos;
    turn_dims       = d->dims;
    turn_has_vertex = d->coords->vertex && d->coords->tex_coord
@@ -153,6 +167,40 @@ int gt_thumbnail_turn_test(void)
       }
    }
 
+   /* Ordinary cover art keeps its pixel aspect. A media preview with
+    * an explicit display aspect carries it through the draw snapshot. */
+   for (turns = 0; turns < 2; turns++)
+   {
+      float w, h;
+      unsigned expected = turns ? VIDEO_SCALE_PACK(100, 50)
+            : VIDEO_SCALE_PACK(50, 100);
+      gfx_thumbnail_init_blank(&th);
+      th.texture = 1;
+      th.dims = VIDEO_SCALE_PACK(30, 60);
+      th.alpha = 1.0f;
+      retro_atomic_store_release_int(&th.display_aspect, turns ? 2 * 65536 : 0);
+      retro_atomic_store_release_int(&th.status, GFX_THUMBNAIL_STATUS_AVAILABLE);
+      turn_draws = 0;
+      gfx_thumbnail_draw(NULL, VIDEO_SCALE_PACK(TURN_VW, TURN_VH), &th,
+            100.0f, 0.0f, VIDEO_SCALE_PACK(100, 100),
+            GFX_THUMBNAIL_ALIGN_CENTRE, 1.0f, 1.0f, NULL);
+      gfx_thumbnail_get_draw_dimensions(&th, VIDEO_SCALE_PACK(100, 100),
+            0.5f, &w, &h);
+      if (w != VIDEO_SCALE_W(expected) * 0.5f ||
+          h != VIDEO_SCALE_H(expected) * 0.5f)
+      {
+         printf("[FAIL] aspect %u: scaled layout differs from draw\n", turns);
+         bad = 1;
+      }
+      if (turn_draws != 1 || turn_dims != expected)
+      {
+         printf("[FAIL] aspect %u: drawn %ux%u, expected %ux%u\n", turns,
+               VIDEO_SCALE_W(turn_dims), VIDEO_SCALE_H(turn_dims),
+               VIDEO_SCALE_W(expected), VIDEO_SCALE_H(expected));
+         bad = 1;
+      }
+   }
+
    /* A display that reads four fixed vertices draws it unturned */
    ctx.handles_vertex_strip = false;
    gfx_thumbnail_init_blank(&th);
@@ -169,6 +217,61 @@ int gt_thumbnail_turn_test(void)
    {
       printf("[FAIL] turn: a display without strips was handed one\n");
       bad = 1;
+   }
+
+   {
+      gfx_thumbnail_shadow_t shadow;
+      memset(&shadow, 0, sizeof(shadow));
+      shadow.type = GFX_THUMBNAIL_SHADOW_DROP;
+      shadow.alpha = 0.5f;
+      ctx.handles_transform = false;
+      ctx.get_default_mvp = turn_get_mvp;
+      turn_lookups = turn_borrows = 0;
+      turn_draws = 0;
+      gfx_thumbnail_draw(NULL, VIDEO_SCALE_PACK(TURN_VW, TURN_VH), &th,
+            100.0f, 0.0f, VIDEO_SCALE_PACK(100, 100),
+            GFX_THUMBNAIL_ALIGN_CENTRE, 1.0f, 1.0f, &shadow);
+      if (turn_draws != 2 || turn_lookups != 1 || turn_borrows != 2)
+      {
+         printf("[FAIL] thumbnail and shadow must borrow the same MVP\n");
+         bad = 1;
+      }
+      ctx.handles_vertex_strip = true;
+      turn_draws = 0;
+      gfx_thumbnail_draw(NULL, VIDEO_SCALE_PACK(TURN_VW, TURN_VH), &th,
+            100.0f, 0.0f, VIDEO_SCALE_PACK(100, 100),
+            GFX_THUMBNAIL_ALIGN_CENTRE, 1.0f, 1.0f, NULL);
+      if (turn_draws != 1 || turn_lookups != 1 || turn_borrows != 2)
+      {
+         printf("[FAIL] turned strip requested a matrix\n");
+         bad = 1;
+      }
+   }
+
+   /* Snapshot both tints during their draws. A fade must not inherit
+    * black from the shadow or affect the next opaque thumbnail. */
+   for (turns = 0; turns < 2; turns++)
+   {
+      unsigned i;
+      gfx_thumbnail_shadow_t shadow;
+      float alpha = turns ? 1.0f : 0.5f;
+      memset(&shadow, 0, sizeof(shadow));
+      shadow.type = GFX_THUMBNAIL_SHADOW_OUTLINE;
+      shadow.outline.width = 1;
+      shadow.alpha = 0.5f;
+      turn_draws = 0;
+      gfx_thumbnail_draw(NULL, VIDEO_SCALE_PACK(TURN_VW, TURN_VH), &th,
+            100.0f, 0.0f, VIDEO_SCALE_PACK(100, 100),
+            GFX_THUMBNAIL_ALIGN_CENTRE, alpha, 1.0f, &shadow);
+      for (i = 0; i < 16; i++)
+         if (turn_draws != 2 ||
+             turn_colors[0][i] != (i % 4 == 3 ? alpha * 0.5f : 0.0f) ||
+             turn_colors[1][i] != (i % 4 == 3 ? alpha : 1.0f))
+         {
+            printf("[FAIL] thumbnail or shadow tint at channel %u\n", i);
+            bad = 1;
+            break;
+         }
    }
 
    gt_draw_hook = NULL;

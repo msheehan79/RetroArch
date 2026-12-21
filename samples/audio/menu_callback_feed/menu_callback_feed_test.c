@@ -30,16 +30,28 @@ static size_t   dev_fill;
 static unsigned dev_writes, dev_would_block;
 static unsigned failures;
 static size_t   recorded_frames;
+static unsigned recorded_chunks;
+static size_t   last_recorded_chunk;
 
 static bool test_record(void *data, const struct record_audio_data *audio)
 {
+   const int16_t *samples = (const int16_t*)audio->data;
+   size_t i, count = audio->frames * recording_state_get_ptr()->channels;
    (void)data;
+   for (i = 0; i < count; i++)
+      if (samples[i] != 0)
+      {
+         failures++;
+         return false;
+      }
    recorded_frames += audio->frames;
+   recorded_chunks++;
+   last_recorded_chunk = audio->frames;
    return true;
 }
 
 static const record_driver_t test_recorder = {
-   NULL, NULL, NULL, test_record, NULL, "test"
+   NULL, NULL, NULL, test_record, NULL, "test", NULL
 };
 
 static void *test_init(const char *device, unsigned rate, unsigned latency,
@@ -155,8 +167,8 @@ int main(void)
    audio_driver_publish_runloop();
    record_st->data     = &recorded_frames;
    record_st->driver   = &test_recorder;
-   record_st->channels = 2;
-   record_st->layout   = AUDIO_LAYOUT_STEREO;
+   record_st->channels = 8;
+   record_st->layout   = AUDIO_LAYOUT_7POINT1;
 
    printf("menu silence at display rate behind a callback core:\n");
 
@@ -170,6 +182,23 @@ int main(void)
          dev_writes == writes && dev_would_block == 0);
    expect("the recording still gets the 20 ms that passed",
          recorded_frames >= 44100 / 50 - 1);
+
+   /* 23,220 us at 44.1 kHz yields 1024 input frames. Give the
+    * device room for exactly the first 512 after the half-buffer reserve. */
+   {
+      size_t frame_bytes = audio_driver_dev_frame_bytes(st);
+      size_t room_frames = (size_t)ceil(512 * st->src_ratio_curr);
+      dev_fill = dev_capacity - st->buffer_size / 2 - room_frames * frame_bytes;
+      writes = dev_writes;
+      recorded_frames = recorded_chunks = 0;
+      menu_frame(23220);
+      expect("the recorder gets two complete chunks at an exact boundary",
+            recorded_frames == 1024 && recorded_chunks == 2 && last_recorded_chunk == 512);
+      expect("the capped device takes the first chunk without blocking",
+            dev_writes > writes && dev_would_block == 0
+            && dev_fill <= dev_capacity / 2 + ms_bytes(1));
+      dev_fill = dev_capacity;
+   }
 
    drain(ms_bytes(LATENCY_MS / 4));
    writes = dev_writes;
@@ -197,6 +226,15 @@ int main(void)
 
    record_st->data   = NULL;
    record_st->driver = NULL;
+   dev_fill = dev_capacity;
+   writes = dev_writes;
+   menu_frame(100000);
+   expect("a full device takes no menu silence with recording off",
+         dev_writes == writes && dev_would_block == 0);
+   drain(dev_capacity);
+   menu_frame(100000);
+   expect("with recording off the device still gets its capped feed",
+         dev_writes > writes && dev_fill <= dev_capacity / 2 + ms_bytes(1));
    audio_driver_deinit();
 
    if (failures)

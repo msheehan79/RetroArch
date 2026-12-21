@@ -97,10 +97,25 @@ static int drive(rchd_t *chd, int opening, const image_t *self,
       from = (req.source == RCHD_SOURCE_PARENT) ? parent : self;
       if (!from || req.offset + req.length > from->size)
          return RCHD_ERROR_DATA;
-      err = (by_offset && !opening)
-         ? rchd_feed_at(chd, req.offset, req.source,
-               from->data + req.offset, req.length)
-         : rchd_feed(chd, from->data + req.offset, req.length);
+      if (by_offset && !opening)
+      {
+         /* Fill the outstanding span in short pieces, including
+          * requests forwarded to the parent decoder. */
+         size_t available, take;
+         uint8_t *dst = rchd_feed_buffer(chd, &available);
+         if (!dst || available != req.length)
+            return RCHD_ERROR_STATE;
+         take = available > 37 ? 37 : available;
+         memcpy(dst, from->data + req.offset, take);
+         err = rchd_feed_at(chd, req.offset, req.source, dst, take);
+         if (err == RCHD_OK && take == available)
+         {
+            CHECK(!rchd_feed_buffer(chd, &available) && !available,
+                  "committed span is no longer writable");
+         }
+      }
+      else
+         err = rchd_feed(chd, from->data + req.offset, req.length);
       if (err != RCHD_OK)
          return err;
    }
@@ -484,11 +499,183 @@ static void test_v5_refused(void)
    free(im.data);
 }
 
+/* The coded map is followed immediately by two metadata entries.
+ * Each byte from the map onward should be requested exactly once. */
+static void test_open_ranges(image_t *im, size_t map, int borrow)
+{
+   uint8_t entries[16 + 5 + 16 + 6] = {0};
+   uint8_t scratch[256];
+   rchd_t *chd = rchd_new();
+   rchd_request_t req;
+   size_t next = 0, end = im->size;
+   int err;
+
+   CHECK(chd != NULL, "range reader");
+   if (!chd) return;
+   memcpy(entries, "TEST", 4);
+   entries[7] = 5;
+   be32(entries + 12, (uint32_t)(end + 21));
+   memcpy(entries + 16, "first", 5);
+   memcpy(entries + 21, "TEST", 4);
+   entries[28] = 6;
+   memcpy(entries + 37, "second", 6);
+   be32(im->data + 52, (uint32_t)end);
+   CHECK(sink(im, end, entries, sizeof(entries)), "append metadata");
+   while ((err = rchd_open_step(chd, &req)) == RCHD_PENDING)
+   {
+      size_t n = req.length;
+      CHECK(req.offset == next, "no repeated header");
+      if (req.offset != next || !n || req.offset + n > im->size || n > sizeof(scratch))
+         break;
+      if (borrow == 2 && req.offset == map + 16 && n > 1)
+      {
+         n = 1;
+         CHECK(rchd_feed_borrow(chd, req.offset, req.source, im->data + req.offset, n)
+               == RCHD_OK, "stage partial map borrow");
+      }
+      else if (borrow == 1 || (borrow == 2 && req.offset <= map))
+      {
+         memcpy(scratch, im->data + req.offset, n);
+         CHECK(rchd_feed_borrow(chd, req.offset, req.source, scratch, n)
+               == RCHD_OK, "borrow open range");
+      }
+      else
+      {
+         size_t available;
+         uint8_t *dst = rchd_feed_buffer(chd, &available);
+         CHECK(dst && available == n, "direct open range");
+         if (!dst || available != n) break;
+         if (n > 3) n = 3;
+         memcpy(dst, im->data + req.offset, n);
+         CHECK(rchd_feed(chd, dst, n) == RCHD_OK, "short open fill");
+      }
+      next += n;
+      if (next == 124) next = map;
+   }
+   memset(scratch, 0xcc, sizeof(scratch));
+   CHECK(err == RCHD_OK && next == im->size, "complete open range");
+   CHECK(rchd_metadata_count(chd) == 2, "both entries retained");
+   if (err == RCHD_OK && rchd_metadata_count(chd) == 2)
+   {
+      const rchd_metadata_t *first = rchd_metadata(chd, 0);
+      const rchd_metadata_t *second = rchd_metadata(chd, 1);
+      CHECK(first->length == 5 && !memcmp(first->data, "first", 5), "first payload");
+      CHECK(second->length == 6 && !memcmp(second->data, "second", 6), "second payload");
+   }
+   rchd_free(chd);
+   im->size = end;
+   be32(im->data + 52, 0);
+}
+
+/* Cross full and partial CRC batches with independently readable
+ * stored hunks in a coded map. */
+static void test_map_batches(unsigned count, uint32_t expected_crc)
+{
+   static const uint32_t codecs[4] = { RCHD_CODEC_ZLIB, 0, 0, 0 };
+   static uint8_t hunk[HD_HUNK], got[HD_HUNK];
+   image_t im = { NULL, 0 };
+   rchd_writer_t *w = rchd_write_new_coded(count * HD_HUNK, HD_HUNK,
+         512, codecs, sink, &im);
+   rchd_t *chd;
+   unsigned n;
+   CHECK(w != NULL, "coded writer");
+   if (!w) return;
+   for (n = 0; n < count; n++)
+   {
+      hd_hunk(hunk, n);
+      CHECK(rchd_write_hunk(w, hunk, HD_HUNK) == RCHD_OK, "stored hunk");
+   }
+   CHECK(rchd_write_finish(w) == RCHD_OK, "finish coded map");
+   rchd_write_free(w);
+   /* Whole-file CRCs recorded before switching to batched checksums. */
+   CHECK(encoding_crc32(0, im.data, im.size) == expected_crc, "coded image CRC");
+   chd = open_image(&im);
+   CHECK(chd != NULL, "open coded map");
+   if (chd)
+   {
+      for (n = 0; n < count; n++)
+      {
+         hd_hunk(hunk, n);
+         CHECK(read_hunk(chd, n, got, &im, NULL, 0) == RCHD_OK
+               && !memcmp(hunk, got, HD_HUNK), "coded map hunk");
+      }
+      rchd_free(chd);
+   }
+   test_open_ranges(&im, 124 + count * HD_HUNK, 0);
+   test_open_ranges(&im, 124 + count * HD_HUNK, 1);
+   test_open_ranges(&im, 124 + count * HD_HUNK, 2);
+   /* Stored hunks start at byte 124. Flip the first map CRC byte. */
+   if (im.size > 124 + count * HD_HUNK + 10)
+   {
+      im.data[124 + count * HD_HUNK + 10] ^= 1;
+      chd = rchd_new();
+      CHECK(chd && drive(chd, 1, &im, NULL, 0) == RCHD_ERROR_CRC,
+            "reject changed map CRC");
+      rchd_free(chd);
+   }
+   free(im.data);
+}
+
+typedef struct map_sink
+{
+   image_t im;
+   unsigned chunks;
+   int interrupt;
+} map_sink_t;
+
+static int map_sink(void *ctx, uint64_t offset, const void *data, size_t len)
+{
+   map_sink_t *out = (map_sink_t*)ctx;
+   /* The raw file header and coded map header precede the chunks. */
+   if (out->interrupt && len != 124 && len != 16)
+   {
+      CHECK(len <= 7, "map chunk fits hunk");
+      if (++out->chunks == 2)
+         return 0;
+   }
+   return sink(&out->im, offset, data, len);
+}
+
+/* Small hunks force map writes across code and field boundaries. */
+static void test_map_chunks(unsigned coded)
+{
+   static const uint32_t codecs[4] = { RCHD_CODEC_ZLIB, 0, 0, 0 };
+   static const uint8_t bytes[7] = {1, 2, 3, 4, 5, 6, 7};
+   map_sink_t out = { { NULL, 0 }, 0, 0 };
+   rchd_writer_t *w = coded
+         ? rchd_write_new_coded(41 * 7, 7, 1, codecs, map_sink, &out)
+         : rchd_write_new(41 * 7, 7, 1, map_sink, &out);
+   unsigned i;
+   CHECK(w != NULL, "small hunk writer");
+   if (!w) return;
+   for (i = 0; i < 41; i++)
+   {
+      int err = coded && (i % 3)
+            ? rchd_write_hunk_coded(w, 0, bytes, 1 + i % 6, (uint16_t)i)
+            : rchd_write_hunk(w, bytes, 7);
+      CHECK(err == RCHD_OK, "small hunk");
+   }
+   out.interrupt = 1;
+   CHECK(rchd_write_finish(w) == RCHD_ERROR_STATE, "map sink failure");
+   CHECK(out.chunks == 2, "stop at failed map chunk");
+   out.interrupt = 0;
+   CHECK(rchd_write_finish(w) == RCHD_OK, "retry map finish");
+   CHECK(encoding_crc32(0, out.im.data, out.im.size)
+         == (coded ? 0x6f358a98u : 0xacacb3c5u), "original map writer output");
+   rchd_write_free(w);
+   free(out.im.data);
+}
+
 int main(void)
 {
    image_t parent_im;
    rchd_t *parent;
 
+   test_map_chunks(0);
+   test_map_chunks(1);
+   test_map_batches(31, 0x5f422730u);
+   test_map_batches(32, 0xcea97cdfu);
+   test_map_batches(65, 0x396d5663u);
    image_set(&parent_im, mame_hd_parent, sizeof(mame_hd_parent));
    parent = open_image(&parent_im);
    CHECK(parent != NULL, "parent opens");

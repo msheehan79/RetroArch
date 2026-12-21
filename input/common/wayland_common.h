@@ -17,6 +17,7 @@
 #define _WAYLAND_COMMON_H
 
 #include <stdint.h>
+#include "../../frontend/clipboard.h"
 #include <time.h>
 #include <boolean.h>
 #include <retro_inline.h>
@@ -135,6 +136,7 @@ static INLINE void wayland_seat_release(struct wl_seat *s)
 #include "../../gfx/common/wayland/content-type-v1.h"
 #include "../../gfx/common/wayland/cursor-shape-v1.h"
 #include "../../gfx/common/wayland/fractional-scale-v1.h"
+#include "../../gfx/common/wayland/xdg-output-unstable-v1.h"
 #include "../../gfx/common/wayland/idle-inhibit-unstable-v1.h"
 #include "../../gfx/common/wayland/pointer-constraints-unstable-v1.h"
 #include "../../gfx/common/wayland/relative-pointer-unstable-v1.h"
@@ -175,13 +177,6 @@ struct string_list;
 #include <libdecor.h>
 #endif
 
-typedef struct
-{
-   int16_t x;
-   int16_t y;
-   bool active;
-} wayland_touch_data_t;
-
 typedef struct touch_pos
 {
    /* The surface it went down on: a screen's own window's, or NULL */
@@ -202,7 +197,12 @@ typedef struct output_info
    uint32_t global_id;
    /* The mode the output is running, packed. */
    unsigned dims;
+   /* Logical size from xdg_output, packed; 0 if unavailable. */
+   unsigned logical_dims;
+   struct zxdg_output_v1 *xdg_output;
    unsigned scale;
+   /* Turned 90 or 270: the mode's width is the logical height */
+   bool rotated;
    /* wl_output v4's name, as gfx_ctx_wl_connector_code() has it */
    unsigned connector;
    char *make;
@@ -247,7 +247,6 @@ typedef struct input_ctx_wayland_data
 
    int fd;
 
-   wayland_touch_data_t touches[MAX_TOUCHES]; /* int16_t alignment */
    /* Wayland uses Linux keysyms. */
    uint8_t key_state[UDEV_MAX_KEYS];
 
@@ -290,7 +289,13 @@ typedef struct data_offer_ctx
 {
   struct wl_data_offer *offer;
   struct wl_data_device *data_device;
+  struct wl_surface *surface;
+  wl_fixed_t x, y;
+  const char *text_mime;  /* Preferred plain text format offered by the source. */
+  const char *accepted_mime;
   bool is_file_mime_type;
+  const char *image_mime;
+  bool is_gnome_files;
   bool dropped;
   enum wl_data_device_manager_dnd_action supported_actions;
 } data_offer_ctx;
@@ -328,6 +333,8 @@ typedef struct gfx_ctx_wayland_data
    struct wl_compositor *compositor;
    struct wp_viewporter *viewporter;
    struct wp_fractional_scale_manager_v1 *fractional_scale_manager;
+   struct zxdg_output_manager_v1 *xdg_output_manager;
+   uint32_t xdg_output_manager_id;
    struct wl_surface *surface;
    struct xdg_surface *xdg_surface;
    struct wp_viewport *viewport;
@@ -365,6 +372,12 @@ typedef struct gfx_ctx_wayland_data
 #endif
 #endif
    data_offer_ctx *current_drag_offer;
+   data_offer_ctx *clipboard_offer;
+   struct wl_data_source *clipboard_source;
+   const char *clipboard_text;
+   void *clipboard_owner;
+   frontend_clipboard_release_t clipboard_release;
+   uint32_t clipboard_serial;
 #ifdef HAVE_LIBDECOR_H
    struct libdecor *libdecor_context;
    struct libdecor_frame *libdecor_frame;
@@ -437,6 +450,8 @@ typedef struct gfx_ctx_wayland_data
    bool configured;
    bool suspended;
    bool ignore_configuration;
+   /* See wl_configure_names_splash() */
+   bool splash_recorded;
    driver_configure_handler_t driver_configure_handler;
    /* State from xdg_toplevel.configure, held until the compositor's
     * xdg_surface.configure marks it current (xdg-shell latching). */
@@ -540,6 +555,7 @@ extern const struct wl_registry_listener registry_listener;
 
 extern const struct wl_buffer_listener shm_buffer_listener;
 
+void wayland_clipboard_destroy(gfx_ctx_wayland_data_t *wl);
 extern const struct wl_data_device_listener data_device_listener;
 
 extern const struct wl_data_offer_listener data_offer_listener;

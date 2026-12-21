@@ -145,6 +145,14 @@ enum video_texture_update video_driver_texture_update(uintptr_t id,
 }
 
 bool video_driver_texture_can_update(void) { return true; }
+static unsigned st_batches;
+
+uintptr_t video_thread_run_blocking(custom_command_method_t func, void *data)
+{
+   st_batches++;
+   return func(data);
+}
+
 bool video_driver_thread_wrapper_active(void) { return st_async != 0; }
 bool task_is_on_main_thread(void) { return true; }
 unsigned video_driver_get_disp_flags(void) { return 0; }
@@ -333,9 +341,8 @@ bool image_texture_load_buffer_request(struct texture_image *img,
       const image_texture_request_t *req,
       bool (*should_abort)(void *ud), void *ud)
 {
-   (void)img; (void)type; (void)s; (void)len; (void)req;
-   (void)should_abort; (void)ud;
-   return false;
+   return type == IMAGE_TYPE_PNG && s && len == 1
+      && image_texture_load_request(img, "16", req, should_abort, ud);
 }
 
 void image_texture_narrow_10bit(struct texture_image *img)
@@ -477,9 +484,19 @@ static void st_compressed_stills(void)
 
 /* The path of slot @i in the set lane: "<8 + i>.png", but slot 3's
  * file does not exist and slot 5 has no still */
+static void st_set_work(void *data)
+{
+   unsigned *calls = (unsigned*)data;
+   CHECK(st_batches == 0, "work ran after uploads started");
+   (*calls)++;
+}
+
 static void st_set_path(unsigned i, void *ud, char *buf, size_t len)
 {
    (void)ud;
+   /* Leave a previously populated path buffer untouched on reuse. */
+   if (i == 64)
+      return;
    if (i == 3)
       snprintf(buf, len, "missing.png");
    else
@@ -997,6 +1014,23 @@ int main(void)
    st_canvas_lease();
    st_still_recovery();
 
+   /* The immediate caller owns the descriptor and pixels on both paths. */
+   {
+      uint32_t pixels[4] = {0};
+      struct texture_image img = {0};
+      gfx_surface_t *s = gfx_surface_new_still(TEXTURE_FILTER_LINEAR);
+      img.width = img.height = 2;
+      img.pixels = pixels;
+      CHECK(gfx_surface_submit_image_now_borrowed(s, &img)
+            && s->handle && !s->inflight && img.pixels == pixels,
+            "immediate upload did not finish with caller-owned pixels");
+      st_load_fail = 1;
+      CHECK(!gfx_surface_submit_image_now_borrowed(s, &img)
+            && !s->inflight && img.pixels == pixels,
+            "failed immediate upload took the caller's image");
+      gfx_surface_free(s);
+   }
+
    /* 1. threaded: a same-size image updates the texture up in place
     *    once landed, another size replaces it, and one given while
     *    the first is in flight goes up after it */
@@ -1132,26 +1166,34 @@ int main(void)
     *    up in slot order; a file that is not there and a slot that is
     *    not there are skipped */
    {
-      enum { SET_N = 70 };
+      /* Windows splits each full 32-icon group into two uploads.
+       * Caller work replaces the first split. */
+#if defined(_WIN32) && !defined(_XBOX)
+      enum { SET_N = 70, BATCHES = 5, WORK_BATCHES = 4 };
+#else
+      enum { SET_N = 70, BATCHES = 3, WORK_BATCHES = 3 };
+#endif
       gfx_surface_t *slots[SET_N];
-      unsigned i, up, loads = st_loads;
+      unsigned i, up, calls = 0, loads = st_loads;
       memset(slots, 0, sizeof(slots));
       slots[5] = (gfx_surface_t*)NULL;
       st_decode_threads = 0;
       st_flush_threads  = 0;
       up = gfx_surface_submit_named(slots, SET_N, TEXTURE_FILTER_NEAREST,
             st_set_path, NULL, true);
-      CHECK(up == SET_N - 1, "%u of %u files went up, wanted all but the missing one",
+      CHECK(up == SET_N - 2, "%u of %u files went up, wanted all but the missing and unnamed slots",
             up, SET_N);
       CHECK(slots[5] != NULL, "a slot with no still was not given one");
+      CHECK(slots[64] && !slots[64]->handle && !slots[64]->dims,
+            "unnamed slot reused a prior batch path");
       CHECK(slots[3] && slots[3]->handle == 0 && slots[3]->dims == 0,
             "the missing file's slot got an image");
       st_flush();
-      CHECK(st_loads - loads == SET_N - 1, "%d textures loaded for the set",
+      CHECK(st_loads - loads == SET_N - 2, "%d textures loaded for the set",
             st_loads - loads);
       for (i = 0; i < SET_N; i++)
       {
-         if (i == 3)
+         if (i == 3 || i == 64)
             continue;
          CHECK(slots[i] && VIDEO_SCALE_W(slots[i]->dims) == 8 + i,
                "slot %u holds a %u-wide image, wanted %u", i,
@@ -1183,7 +1225,89 @@ int main(void)
       }
       for (i = 0; i < SET_N; i++)
          gfx_surface_free(slots[i]);
+      memset(slots, 0, sizeof(slots));
+      st_batches = 0;
+      up = gfx_surface_submit_named_now(slots, SET_N, TEXTURE_FILTER_NEAREST,
+            st_set_path, NULL, true);
+      CHECK(up == SET_N - 2, "unexpected immediate upload count %u", up);
+      CHECK(st_batches == BATCHES, "unexpected upload batch count %u", st_batches);
+      up = gfx_surface_submit_named_now(slots, SET_N, TEXTURE_FILTER_NEAREST,
+            st_set_path, NULL, true);
+      CHECK(up == SET_N - 2 && st_batches == BATCHES,
+            "replacements must retain normal retirement");
+      for (i = 0; i < SET_N; i++)
+      {
+         CHECK((GFX_SURFACE_HANDLE(slots[i]) != 0) == (i != 3 && i != 64),
+               "unexpected first-frame handle for slot %u", i);
+         gfx_surface_free(slots[i]);
+      }
+      memset(slots, 0, sizeof(slots));
+      st_batches = 0;
+      up = gfx_surface_submit_named_now_with_work(slots, 0,
+            TEXTURE_FILTER_NEAREST, st_set_path, NULL, true, st_set_work, &calls);
+      CHECK(!up && calls == 1, "empty set skipped caller work");
+      up = gfx_surface_submit_named_now_with_work(slots, SET_N,
+            TEXTURE_FILTER_NEAREST, st_set_path, NULL, true, st_set_work, &calls);
+      CHECK(st_batches == WORK_BATCHES, "unexpected batch count with caller work");
+      CHECK(up == SET_N - 2 && calls == 2, "unexpected caller work or upload count");
+      for (i = 0; i < SET_N; i++)
+         gfx_surface_free(slots[i]);
+      memset(slots, 0, sizeof(slots));
+      st_batches = 0;
+      loads = st_loads;
+      up = gfx_surface_submit_named_with_work(slots, SET_N,
+            TEXTURE_FILTER_NEAREST, st_set_path, NULL, true, st_set_work, &calls);
+      CHECK(up == SET_N - 2 && calls == 3, "unexpected deferred work or upload count");
+      CHECK(!st_batches && st_loads == loads, "caller work forced immediate uploads");
+      CHECK(slots[0]->inflight && slots[0]->payload == slots[0]->img.pixels
+            && slots[0]->payload_free == free,
+            "pending icon did not take its pixel allocation directly");
+      st_flush();
+      CHECK(st_loads - loads == SET_N - 2, "missing deferred uploads after work");
+      for (i = 0; i < SET_N; i++)
+         gfx_surface_free(slots[i]);
       CHECK(st_live == 0, "%d live after the set went", st_live);
+   }
+
+   /* A temporary descriptor may go away immediately. A replacement
+    * arriving before completion must still have its own descriptor. */
+   {
+      gfx_surface_t *s = gfx_surface_new_still(TEXTURE_FILTER_NEAREST);
+      struct texture_image *first = st_image(8);
+      struct texture_image *next  = st_image(16);
+      void *pixels = first->pixels;
+      CHECK(gfx_surface_take_image(s, first) && !first->pixels
+            && s->payload == pixels, "first pixel buffer did not move");
+      free(first);
+      CHECK(gfx_surface_take_image(s, next) && !next->pixels
+            && s->next_img && s->next_img->width == 16,
+            "queued replacement did not retain its descriptor");
+      free(next);
+      st_flush();
+      st_flush();
+      CHECK(!s->inflight && !s->payload && VIDEO_SCALE_W(s->dims) == 16,
+            "queued replacement did not complete");
+      gfx_surface_free(s);
+      CHECK(!st_live, "taken images leaked a texture");
+   }
+
+   /* Single decodes keep only the pixels past the submit call. */
+   {
+      gfx_surface_t *s = gfx_surface_new_still(TEXTURE_FILTER_NEAREST);
+      CHECK(!gfx_surface_submit_file(s, "0", true) && !s->payload,
+            "failed decode retained a payload");
+      CHECK(gfx_surface_submit_file(s, "8", true) && s->inflight
+            && s->payload == s->img.pixels && s->payload_free == free,
+            "file submission did not transfer pixels");
+      st_flush();
+      CHECK(gfx_surface_submit_buffer(s, IMAGE_TYPE_PNG, "x", 1, true)
+            && s->inflight && s->payload == s->img.pixels
+            && s->payload_free == free, "buffer did not transfer pixels");
+      st_flush();
+      CHECK(!s->payload && VIDEO_SCALE_W(s->dims) == 16,
+            "buffer upload did not complete");
+      gfx_surface_free(s);
+      CHECK(!st_live, "single uploads leaked a texture");
    }
 
    /* 8. direct: the image goes up at once */
@@ -1203,6 +1327,13 @@ int main(void)
                && VIDEO_SCALE_W(s->dims) == 16 && st_live == 1,
                "a taken image did not go up");
          image_texture_free(img);
+         free(img);
+      }
+      {
+         struct texture_image *img = st_image(16);
+         st_load_fail = 1;
+         CHECK(!gfx_surface_take_image(s, img) && !img->pixels && st_live == 1,
+               "failed load left ownership with the caller");
          free(img);
       }
       gfx_surface_free(s);

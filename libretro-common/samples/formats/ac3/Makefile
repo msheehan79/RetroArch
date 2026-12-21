@@ -31,14 +31,16 @@ OBJS := $(call sample_objs,$(SOURCES_C:.c=.o))
 
 all: $(TARGET) $(TARGET2) $(TARGET3) $(TARGET4)
 
+$(TARGET2) $(TARGET3): ecpl_fixture.h
+
 $(TARGET4): rac3_encode_test.c $(LIBRETRO_COMM_DIR)/formats/ac3/rac3_frame.c $(LIBRETRO_COMM_DIR)/formats/ac3/rac3_decode.c $(LIBRETRO_COMM_DIR)/formats/ac3/rac3_encode.c
 	$(CC) $(INCDIRS) $(CFLAGS) $(flags) -O2 -o$@ rac3_encode_test.c $(LIBRETRO_COMM_DIR)/formats/ac3/rac3_frame.c $(LIBRETRO_COMM_DIR)/formats/ac3/rac3_decode.c $(LIBRETRO_COMM_DIR)/formats/ac3/rac3_encode.c $(LDFLAGS)
 
 $(TARGET3): rac3_decode_test.c $(LIBRETRO_COMM_DIR)/formats/ac3/rac3_frame.c $(LIBRETRO_COMM_DIR)/formats/ac3/rac3_decode.c
 	$(CC) $(INCDIRS) $(CFLAGS) $(flags) -O2 -o$@ rac3_decode_test.c $(LIBRETRO_COMM_DIR)/formats/ac3/rac3_frame.c $(LIBRETRO_COMM_DIR)/formats/ac3/rac3_decode.c $(LDFLAGS)
 
-$(TARGET2): rac3_tables_test.c $(LIBRETRO_COMM_DIR)/formats/ac3/rac3_tables.h
-	$(CC) $(INCDIRS) $(CFLAGS) $(flags) -Wno-unused-variable -Wno-unused-const-variable -o$@ rac3_tables_test.c $(LDFLAGS)
+$(TARGET2): rac3_tables_test.c $(LIBRETRO_COMM_DIR)/formats/ac3/rac3_tables.h $(LIBRETRO_COMM_DIR)/formats/ac3/rac3_decode.c $(LIBRETRO_COMM_DIR)/formats/ac3/rac3_frame.c
+	$(CC) $(INCDIRS) $(CFLAGS) $(flags) -Wno-unused-variable -Wno-unused-const-variable -o$@ rac3_tables_test.c $(LIBRETRO_COMM_DIR)/formats/ac3/rac3_frame.c $(LDFLAGS)
 
 %.o: %.c
 	$(CC) $(INCDIRS) $(CFLAGS) $(flags) -c -o$@ $<

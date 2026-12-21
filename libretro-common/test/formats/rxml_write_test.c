@@ -91,7 +91,10 @@ static void test_layout(void)
 {
    const char *out;
    size_t len = 0;
-   rxml_writer_t *w = rxml_writer_new("\t");
+   size_t before = allocation_count;
+   char indent[] = "\t";
+   rxml_writer_t *w = rxml_writer_new(indent);
+   indent[0] = ' ';
    rxml_write_declaration(w);
    rxml_write_open(w, "title_list");
    rxml_write_open(w, "title");
@@ -103,6 +106,7 @@ static void test_layout(void)
    rxml_write_close(w);
    rxml_write_close(w);
    out = rxml_writer_data(w, &len);
+   CHECK(allocation_count == before + 1);
    CHECK(out && !strcmp(out,
          "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
          "<title_list>\n"
@@ -113,6 +117,15 @@ static void test_layout(void)
          "\t<empty />\n"
          "</title_list>\n"));
    CHECK(out && len == strlen(out));
+   rxml_writer_free(w);
+
+   /* An empty indent still requests line breaks. */
+   w = rxml_writer_new("");
+   rxml_write_open(w, "a");
+   rxml_write_element(w, "b", NULL);
+   rxml_write_close(w);
+   out = rxml_writer_data(w, NULL);
+   CHECK(out && !strcmp(out, "<a>\n<b />\n</a>\n"));
    rxml_writer_free(w);
 
    w = rxml_writer_new(NULL);
@@ -288,6 +301,10 @@ static void test_oom(void)
       {
          rxml_write_declaration(w);
          rxml_write_open(w, "root");
+         for (i = 0; i < 17; i++)
+            rxml_write_open(w, "nested");
+         for (i = 0; i < 17; i++)
+            rxml_write_close(w);
          for (i = 0; i < 40; i++)
          {
             rxml_write_open(w, "item");
@@ -304,6 +321,59 @@ static void test_oom(void)
    failure_at = 0;
 }
 
+/* Private counters let us check impossible-sized requests without huge
+ * allocations. Real documents keep len < cap and depth <= frames_cap. */
+static void test_size_limits(void)
+{
+   rxml_writer_t w;
+   struct rxml_writer_frame frame;
+   char buffer[32];
+   size_t before = allocation_count;
+   memset(&w, 0, sizeof(w));
+   memset(buffer, 'x', sizeof(buffer));
+   w.buf = buffer;
+   w.len = 4;
+   w.cap = sizeof(buffer);
+   rxml_w_put(&w, NULL, (size_t)-1 - 3);
+   CHECK(w.error && w.len == 4 && allocation_count == before);
+   CHECK(buffer[4] == 'x');
+   rxml_w_put(&w, "y", 1);
+   CHECK(w.len == 4 && allocation_count == before);
+
+   memset(&w, 0, sizeof(w));
+   w.frames_cap = (size_t)-1 / 2 + 1;
+   w.depth = w.frames_cap;
+   rxml_write_open(&w, "a");
+   CHECK(w.error && allocation_count == before);
+
+   memset(&w, 0, sizeof(w));
+   w.frames_cap = (size_t)-1 / sizeof(frame) / 2 + 1;
+   w.depth = w.frames_cap;
+   rxml_write_open(&w, "a");
+   CHECK(w.error && allocation_count == before);
+
+   /* Closing a name borrows its bytes from the output. Reservation must
+    * reject both name+terminator and total-size overflow before the copy. */
+   memset(&w, 0, sizeof(w));
+   memset(&frame, 0, sizeof(frame));
+   w.buf = buffer;
+   w.cap = sizeof(buffer);
+   w.len = 4;
+   w.frames = &frame;
+   w.depth = 1;
+   frame.name_len = (size_t)-1;
+   rxml_write_close(&w);
+   CHECK(w.error && w.len == 6 && w.depth == 1);
+   CHECK(allocation_count == before);
+
+   w.error = 0;
+   w.len = 4;
+   frame.name_len = (size_t)-1 - 6;
+   rxml_write_close(&w);
+   CHECK(w.error && w.len == 6 && w.depth == 1);
+   CHECK(allocation_count == before);
+}
+
 int main(void)
 {
    test_layout();
@@ -312,6 +382,7 @@ int main(void)
    test_deep();
    test_misuse();
    test_oom();
+   test_size_limits();
    if (failures)
    {
       fprintf(stderr, "rxml_write_test: %d failed\n", failures);

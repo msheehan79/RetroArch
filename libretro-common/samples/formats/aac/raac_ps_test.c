@@ -177,7 +177,6 @@ static const uint8_t stream[] = {
 };
 
 #define FRAMES 12
-#define SPLIT  6
 
 static int fails;
 
@@ -207,6 +206,35 @@ static size_t decode(raac_t *dec, unsigned first, unsigned last, int16_t *out)
    return n;
 }
 
+static int decode_unaligned(raac_t *dec, unsigned shift, int16_t *out)
+{
+   static uint8_t shifted[sizeof(stream) + 1];
+   size_t pos = 0, offset = 0;
+   while (pos < sizeof(stream))
+   {
+      raac_adts_t h;
+      size_t i, bytes;
+      const uint8_t *payload;
+      int frames;
+      if (raac_adts_parse(stream + pos, sizeof(stream) - pos, &h) < 0)
+         return -1;
+      payload = stream + pos + h.header_size;
+      bytes = h.frame_size - h.header_size;
+      memset(shifted, 0, bytes + 1);
+      for (i = 0; i < bytes; i++)
+      {
+         shifted[i] |= payload[i] >> shift;
+         shifted[i + 1] |= (uint8_t)(payload[i] << (8 - shift));
+      }
+      frames = raac_decode_bits(dec, shifted, bytes + 1, shift, bytes * 8);
+      if (frames != 2048) return -1;
+      raac_copy_s16(dec, 0, (size_t)frames, out + offset * 2);
+      offset += (size_t)frames;
+      pos += h.frame_size;
+   }
+   return (int)offset;
+}
+
 int main(void)
 {
    static int16_t a[FRAMES * RAAC_MAX_FRAME * 2];
@@ -216,6 +244,7 @@ int main(void)
    size_t      n, n1, n2, i, from;
    double      sll = 0, srr = 0, slr = 0;
    void       *state;
+   unsigned shift, split;
 
    if (raac_adts_parse(stream, sizeof(stream), &h) < 0
          || !(dec = raac_open(h.asc, sizeof(h.asc))))
@@ -228,6 +257,12 @@ int main(void)
 
    n = decode(dec, 0, FRAMES, a);
    CHECK(n == FRAMES * 2048, "every frame decodes");
+   for (shift = 1; shift < 8; shift++)
+   {
+      raac_reset(dec);
+      CHECK(decode_unaligned(dec, shift, b) == (int)n && !memcmp(a, b, n * 4),
+            "unaligned borrowed SBR/PS access units match exactly");
+   }
 
    /* the second half: the two tones, not one signal twice */
    from = n / 2;
@@ -245,19 +280,22 @@ int main(void)
    CHECK(decode(dec, 0, FRAMES, b) == n && !memcmp(a, b, n * 4),
          "the same again after raac_reset");
 
-   raac_reset(dec);
-   n1    = decode(dec, 0, SPLIT, b);
+   /* Exercise every phase of the five-slot all-pass ring. */
    state = malloc(raac_state_size(dec));
-   raac_save_state(dec, state);
-   dec2  = raac_open(h.asc, sizeof(h.asc));
-   CHECK(dec2 && raac_load_state(dec2, state, raac_state_size(dec)) == 0,
-         "savestate loads");
-   n2 = dec2 ? decode(dec2, SPLIT, FRAMES, b + n1 * 2) : 0;
-   CHECK(n1 + n2 == n && !memcmp(a, b, n * 4),
-         "the same from a savestate taken partway");
-
+   for (split = 1; split < FRAMES; split++)
+   {
+      raac_reset(dec);
+      n1 = decode(dec, 0, split, b);
+      raac_save_state(dec, state);
+      dec2 = raac_open(h.asc, sizeof(h.asc));
+      CHECK(dec2 && raac_load_state(dec2, state, raac_state_size(dec)) == 0,
+            "savestate loads");
+      n2 = dec2 ? decode(dec2, split, FRAMES, b + n1 * 2) : 0;
+      CHECK(n1 + n2 == n && !memcmp(a, b, n * 4),
+            "the same from a savestate taken partway");
+      raac_close(dec2);
+   }
    free(state);
-   raac_close(dec2);
    raac_close(dec);
    printf("raac_ps_test: %s (%d failures)\n", fails ? "FAIL" : "PASS", fails);
    return fails ? 1 : 0;

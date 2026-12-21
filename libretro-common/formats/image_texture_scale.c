@@ -19,6 +19,13 @@
  * OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+/*
+ * What it implements: integer-factor point upscaling, capped
+ * downscaling and a streaming box-filter row sink for 8/10-bit textures.
+ *
+ * What it does not implement: image decoding or arbitrary filter selection.
+ */
+
 #include <stdint.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -444,9 +451,7 @@ struct image_box_rows
    struct scaler_stream st;
    uint32_t *box;     /* bw x bh, the box stage's output (exact, buffered) */
    uint32_t *out;     /* dw x dh, the image the stream makes */
-   uint32_t *row;     /* bw: a box row on its way to the stream, or a
-                       * source row put into words */
-   uint32_t *sum;     /* bw lane sums of the block being gathered */
+   uint32_t *work;    /* source words, or sums compacted to a stream row */
    unsigned  w, h;    /* the source */
    unsigned  f, shift;
    unsigned  bw, bh;  /* after the box */
@@ -477,9 +482,12 @@ image_box_rows_t *image_box_rows_new(unsigned w, unsigned h, unsigned cap)
    b->bh = bh;
    b->dw = dw;
    b->dh = dh;
-   if (f > 1 && !(b->sum = (uint32_t*)malloc((size_t)bw * 4
-               * sizeof(uint32_t))))
-      goto fail;
+   if (f > 1)
+   {
+      size_t bytes = f <= 16 ? sizeof(uint64_t) : 4 * sizeof(uint32_t);
+      if (!(b->work = (uint32_t*)malloc((size_t)bw * bytes)))
+         goto fail;
+   }
 
    if (f > 1 && bw == dw && bh == dh)
    {
@@ -502,9 +510,7 @@ image_box_rows_t *image_box_rows_new(unsigned w, unsigned h, unsigned cap)
    {
       b->mode = BOX_ROWS_UNDECIDED;
       scaler_stream_init(&b->st);
-      if (     !(b->out = (uint32_t*)malloc((size_t)dw * dh
-                  * sizeof(uint32_t)))
-            || !(b->row = (uint32_t*)malloc((size_t)bw * sizeof(uint32_t))))
+      if (!(b->out = (uint32_t*)malloc((size_t)dw * dh * sizeof(uint32_t))))
          goto fail;
       return b;
    }
@@ -521,21 +527,17 @@ fail:
    return NULL;
 }
 
-/* A row of 4-byte pixels in memory order as pixel words: lane k is
- * bits 8k, as the decoders' surfaces hold them.  On a little-endian
- * host an aligned row already is that, and is used where it lies. */
-static const uint32_t *box_rows_words(image_box_rows_t *b,
-      const uint8_t *px, unsigned n)
+/* Store memory-order bytes as words, with lane k at bit 8k. */
+static void box_rows_store(uint32_t *dst, const uint8_t *px, unsigned n)
 {
-   unsigned x;
 #ifndef MSB_FIRST
-   if (!((uintptr_t)px & 3))
-      return (const uint32_t*)px;
-#endif
+   memcpy(dst, px, (size_t)n * sizeof(*dst));
+#else
+   unsigned x;
    for (x = 0; x < n; x++, px += 4)
-      b->row[x] = (uint32_t)px[0]         | ((uint32_t)px[1] <<  8)
-                | ((uint32_t)px[2] << 16) | ((uint32_t)px[3] << 24);
-   return b->row;
+      dst[x] = (uint32_t)px[0]         | ((uint32_t)px[1] <<  8)
+             | ((uint32_t)px[2] << 16) | ((uint32_t)px[3] << 24);
+#endif
 }
 
 /* A box row made: into the stream, or kept */
@@ -595,19 +597,28 @@ void image_box_rows_put(image_box_rows_t *b, unsigned y, const uint8_t *px)
 
    if (f == 1)
    {
+      uint32_t *dst;
       if (b->mode == BOX_ROWS_STREAM)
-         box_rows_emit(b, box_rows_words(b, px, bw));
-      else
       {
-         uint32_t *drow = b->box + (size_t)y * bw;
 #ifndef MSB_FIRST
-         memcpy(drow, px, (size_t)bw * sizeof(uint32_t));
-#else
-         memcpy(drow, box_rows_words(b, px, bw),
-               (size_t)bw * sizeof(uint32_t));
+         /* Check each row: a decoder's pitch need not preserve alignment. */
+         if (!((uintptr_t)px & 3))
+         {
+            box_rows_emit(b, (const uint32_t*)px);
+            return;
+         }
 #endif
-         box_rows_emit(b, drow);
+         if (!b->work && !(b->work = (uint32_t*)malloc((size_t)bw * sizeof(uint32_t))))
+         {
+            b->failed = true;
+            return;
+         }
+         dst = b->work;
       }
+      else
+         dst = b->box + (size_t)y * bw;
+      box_rows_store(dst, px, bw);
+      box_rows_emit(b, dst);
       return;
    }
 
@@ -617,7 +628,7 @@ void image_box_rows_put(image_box_rows_t *b, unsigned y, const uint8_t *px)
        * 65536), so the four lanes ride in one word: bytes 0 and 2 of
        * the pixel in the low half, 1 and 3 in the high, two adds a
        * pixel. */
-      uint64_t *sum = (uint64_t*)b->sum;
+      uint64_t *sum = (uint64_t*)b->work;
       if (!b->rows)
          memset(sum, 0, (size_t)bw * sizeof(uint64_t));
       for (x = 0; x < bw; x++)
@@ -635,11 +646,14 @@ void image_box_rows_put(image_box_rows_t *b, unsigned y, const uint8_t *px)
       }
       if (++b->rows == f)
       {
-         uint32_t *drow = b->mode == BOX_ROWS_STREAM ? b->row
+         uint32_t *drow = b->mode == BOX_ROWS_STREAM ? b->work
                         : b->box + (size_t)(y / f) * bw;
          for (x = 0; x < bw; x++)
          {
-            uint64_t v = sum[x];
+            /* Each four-byte result overwrites only sums already read.
+             * Load via memcpy since the output words alias packed sums. */
+            uint64_t v;
+            memcpy(&v, sum + x, sizeof(v));
             drow[x] =  (uint32_t)(( v        & 0xFFFFu) >> shift)
                   |   ((uint32_t)(((v >> 32) & 0xFFFFu) >> shift) <<  8)
                   |   ((uint32_t)(((v >> 16) & 0xFFFFu) >> shift) << 16)
@@ -652,7 +666,7 @@ void image_box_rows_put(image_box_rows_t *b, unsigned y, const uint8_t *px)
    }
 
    {
-      uint32_t *sum = b->sum;
+      uint32_t *sum = b->work;
       if (!b->rows)
          memset(sum, 0, (size_t)bw * 4 * sizeof(uint32_t));
       for (x = 0; x < bw; x++)
@@ -674,7 +688,7 @@ void image_box_rows_put(image_box_rows_t *b, unsigned y, const uint8_t *px)
       }
       if (++b->rows == f)
       {
-         uint32_t *drow = b->mode == BOX_ROWS_STREAM ? b->row
+         uint32_t *drow = b->mode == BOX_ROWS_STREAM ? b->work
                         : b->box + (size_t)(y / f) * bw;
          for (x = 0; x < bw; x++)
             drow[x] =  (sum[x * 4 + 0] >> shift)
@@ -729,8 +743,7 @@ void image_box_rows_free(image_box_rows_t *b)
    scaler_ctx_gen_reset(&b->sc);
    free(b->box);
    free(b->out);
-   free(b->row);
-   free(b->sum);
+   free(b->work);
    free(b);
 }
 

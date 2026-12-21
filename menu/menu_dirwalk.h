@@ -87,8 +87,42 @@ enum menu_dirwalk_sort
 {
    MENU_DIRWALK_SORT_NONE = 0,
    MENU_DIRWALK_SORT_DIR_FIRST,    /* dir_list_sort(list, true) */
-   MENU_DIRWALK_SORT_IGNORE_EXT    /* dir_list_sort_ignore_ext(list, true) */
+   MENU_DIRWALK_SORT_IGNORE_EXT,   /* dir_list_sort_ignore_ext(list, true) */
+   MENU_DIRWALK_SORT_NAME_DESC,
+   MENU_DIRWALK_SORT_DATE,
+   MENU_DIRWALK_SORT_DATE_DESC,
+   MENU_DIRWALK_SORT_SIZE,
+   MENU_DIRWALK_SORT_SIZE_DESC,
+   MENU_DIRWALK_SORT_TYPE,
+   MENU_DIRWALK_SORT_TYPE_DESC
 };
+
+/* Sorted basenames. Only the sort records are temporary. The
+ * destination takes the name store on DONE and frees the rows array.
+ * Pass the string store of a cleared menu list for reuse. */
+struct file_list_strings;
+struct menu_dirwalk_names
+{
+   struct string_list_elem *rows;
+   size_t size;
+   size_t capacity;
+   struct file_list_strings *strings;
+   /* Rows sort by basename (data). When an action needs the whole
+    * path, userdata points to the start of the same string. */
+   const char *prefix;
+   size_t prefix_len;
+   bool playlists;
+   bool horizontal;
+};
+
+enum menu_dirwalk_status menu_dirwalk_request_names(const char *dir,
+      const char *ext, bool include_dirs, bool include_hidden, unsigned tag,
+      struct file_list_strings **strings, struct menu_dirwalk_names *out);
+
+/* Horizontal tabs are built synchronously, independently of any
+ * pending menu request. The caller supplies a cleared list's store. */
+bool menu_dirwalk_horizontal_playlists(const char *dir, bool include_hidden,
+      struct file_list_strings **strings, struct menu_dirwalk_names *out);
 
 /**
  * menu_dirwalk_request:
@@ -111,7 +145,10 @@ enum menu_dirwalk_sort
  * the walk completed returns MENU_DIRWALK_DONE exactly once and
  * consumes the result.  A request with any other identity cancels
  * whatever was pending first.
- * FILEBROWSER_PROGRESSIVE permits a PREVIEW while a threaded task
+ * FILEBROWSER_PROGRESSIVE returns basenames for direct row adoption
+ * on both DONE and PREVIEW. Decode file types with dir_list_name_type()
+ * and size/date keys with dir_list_name_stat() before adopting the name.
+ * It permits a PREVIEW while a threaded task
  * continues; the same batch can be borrowed again on refresh.
  * Its strings belong to that task: consume them before
  * task_queue_check() or cancel, and do not free the borrowed list.

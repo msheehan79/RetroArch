@@ -79,6 +79,28 @@ public final class SafTest
             "a create answered with an existing file never deletes it");
    }
 
+   static void replaceSave()
+   {
+      final FakeProvider p = provider();
+      final ContentResolver c = new ContentResolver(p);
+      p.mkdir("primary:Tree/saves");
+      p.file("primary:Tree/saves/game", 1);
+      p.file("primary:Tree/saves/game.old", 2);
+      p.file("primary:Tree/saves/game.old2", 3);
+      check(VfsImplementationSaf.renameSafFile(c, TREE, "/saves/game.old", "/saves/game")
+            && VfsImplementationSaf.statSaf(c, TREE, "/saves/game", true) == (2 << 1)
+            && p.children("primary:Tree/saves").size() == 1,
+            "restoring .old clears a stale .old2 without deleting the source");
+
+      p.file("primary:Tree/saves/temp.old", 4);
+      p.mkdir("primary:Tree/saves/game.old2");
+      final int before = p.transactions;
+      check(VfsImplementationSaf.renameSafFile(c, TREE, "/saves/temp.old", "/saves/game")
+            && p.transactions - before == 4
+            && VfsImplementationSaf.statSaf(c, TREE, "/saves/game", true) == (4 << 1),
+            "an unrelated .old source uses the ordinary four-call replacement");
+   }
+
    static void pathsStayInsideTheTree()
    {
       final FakeProvider p = provider();
@@ -93,6 +115,10 @@ public final class SafTest
       check(VfsImplementationSaf.statSaf(c, TREE, "sdcard", false) == 1, "a path is not resolved against the device's own filesystem (sdcard)");
       check(VfsImplementationSaf.statSaf(c, TREE, "/a/./b/../c//d.srm", true) == (3 << 1), "'.', '..' and empty components resolve as strings");
       check(VfsImplementationSaf.statSaf(c, TREE, "/../../a/c/", false) == 1, "'..' never climbs above the root of the tree");
+      p.file("primary:Tree/a/c/..save", 5);
+      check(VfsImplementationSaf.statSaf(c, TREE, "a/c/../../a//c/..save", true) == (5 << 1),
+            "relative paths can return to root and retain dot-prefixed names");
+      check(VfsImplementationSaf.statSaf(c, TREE, "/a/c/..", false) == 1, "final parent component resolves");
    }
 
    static void statInOneQuery()
@@ -155,6 +181,25 @@ public final class SafTest
       return n;
    }
 
+   static void readdirGrowth()
+   {
+      final FakeProvider p = provider();
+      final String longName = new String(new char[200]).replace('\0', '\u754c');
+      p.file("primary:Tree/a", 1);
+      p.file("primary:Tree/" + longName, 2);
+      p.file("primary:Tree/" + longName + "b", 3);
+      final VfsImplementationSaf.SafDirectory d = new VfsImplementationSaf.SafDirectory(
+            new ContentResolver(p), TREE, "/");
+      final byte[] first = d.readdirBatch(1);
+      final byte[] next = d.readdirBatch(3);
+      final java.util.List<String> names = new java.util.ArrayList<String>();
+      final java.util.List<Boolean> dirs = new java.util.ArrayList<Boolean>();
+      decodeBatch(first, names, dirs);
+      decodeBatch(next, names, dirs);
+      check(names.equals(java.util.Arrays.asList("a", longName, longName + "b")),
+            "growth at and within a batch preserves names and earlier results");
+   }
+
    static void readdirBatches()
    {
       final FakeProvider p = provider();
@@ -204,9 +249,11 @@ public final class SafTest
       openCreates();
       openRenamedByProvider();
       deleteKeepsExisting();
+      replaceSave();
       pathsStayInsideTheTree();
       statInOneQuery();
       openExistingIsOneCall();
+      readdirGrowth();
       readdirBatches();
 
       if (failures != 0)

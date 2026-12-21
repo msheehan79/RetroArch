@@ -10,6 +10,8 @@ p.add_argument('--cold-reset',action='store_true',help='reinitialize video while
 p.add_argument('--audio-latency',type=int)
 p.add_argument('--shader-preset', help='invert preset for the red-image shader regression')
 p.add_argument('--shader-reload', help='blue preset applied through the external shader manager')
+p.add_argument('--shader-movie', action='store_true', help='the shaded fixture is an orange movie, not the red picture')
+p.add_argument('--shader-deferred', action='store_true', help='build the reloaded preset over frames, as the default configuration does')
 p.add_argument('--audio-sync',choices=['true','false'])
 p.add_argument('--validation',action='store_true',help='enable Vulkan validation and fail on any VUID')
 p.add_argument('--video-decoder',type=int,choices=range(8),help='verify a saved hardware decoder selection (0=Off, 1=Auto, 2=Vulkan, 3=D3D11VA, 4=VideoToolbox, 5=VA-API, 6=MediaCodec, 7=NVDEC)')
@@ -65,6 +67,13 @@ with tempfile.TemporaryDirectory(prefix='rgui-media-') as temp:
    target=Path(temp)/('track'+str(number)+fixture.suffix)
    try:os.link(fixture,target)
    except OSError:shutil.copyfile(fixture,target)
+  if (a.driver=='materialui' and a.video_driver=='null' and os.environ.get('MEDIA_TEST_MUSIC_ART')
+      and not os.environ.get('MEDIA_TEST_MUSIC_ART_BROWSER')):
+   # Sort after the existing tracks so Previous/Next still exercise the album.
+   import wave
+   with wave.open(str(Path(temp)/'uncovered.wav'),'wb') as wav:
+    wav.setparams((2,2,48000,0,'NONE','not compressed'))
+    wav.writeframes(bytes(48000*4*10))
   music_previous=Path(temp)/('track1'+fixture.suffix)
   music_next=Path(temp)/('track10'+fixture.suffix)
   fixture=Path(temp)/('track2'+fixture.suffix)
@@ -94,7 +103,7 @@ with tempfile.TemporaryDirectory(prefix='rgui-media-') as temp:
                 libretro_info_path=temp, core_info_cache_enable='false')
  values.update(video_driver=a.video_driver,video_threaded='true' if a.threaded else 'false',video_vsync='false',pause_nonactive='false',video_hw_decode='1')
  if a.video_decoder is not None:values['video_hw_decode']=str(a.video_decoder)
- if a.shader_preset:values.update(video_shader_enable='true',video_shader_delay='0',video_shader_deferred_loading='false',video_hdr_enable='false',log_verbosity='true')
+ if a.shader_preset:values.update(video_shader_enable='true',video_shader_delay='0',video_shader_deferred_loading='true' if a.shader_deferred else 'false',video_hdr_enable='false',log_verbosity='true',video_shader_dir=temp,rgui_config_directory=temp)
  if a.continuous:values['media_player_continuous']='true'
  if a.history_image:values.update(history_list_enable='true',menu_content_show_images='true',content_image_history_directory=temp)
  if a.require_cadence:values.update(media_player_crt_switch='true',crt_switch_resolution='1' if os.environ.get('MEDIA_TEST_CRT_ENGINE') else '0',crt_switch_resolution_super='0')
@@ -122,9 +131,24 @@ with tempfile.TemporaryDirectory(prefix='rgui-media-') as temp:
  native_cmd=cmd
  if os.name=='nt' and os.environ.get('GDB')=='1':cmd=['gdb','--batch','-return-child-result','-ex','run','-ex','thread apply all bt','--args']+cmd
  env=os.environ.copy();env['MEDIA_TEST_VIDEO_DRIVER']=a.video_driver
+ if a.driver=='materialui' and a.video_driver=='null' and fixture.suffix.lower()=='.mp4':
+  icons=Path(temp)/'icon-test'
+  icons.mkdir()
+  for name in ('Zulu','Alpha','Middle.Dot','Arcade_favorites','content_history','content_favorites'):
+   (icons/(name+'.lpl')).touch()
+  # A separate artwork directory lets the same playlist recover after a miss.
+  import base64
+  (icons/'art').mkdir()
+  # Rebuilding from this directory moves Alpha from index zero to one.
+  for name in ('Aardvark','Alpha'):
+   (icons/'art'/(name+'.lpl')).touch()
+  (icons/'art'/'Alpha.png').write_bytes(base64.b64decode(
+   'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADklEQVR4nGP4z8DwHwQBEPgD/U6VwW8AAAAASUVORK5CYII='))
+  env['MEDIA_TEST_PLAYLIST_ICONS']=str(icons)
  if music_previous:
   env['MEDIA_TEST_MUSIC_PREVIOUS']=str(music_previous)
   env['MEDIA_TEST_MUSIC_NEXT']=str(music_next)
+ if a.shader_movie:env['MEDIA_TEST_SHADER_MOVIE']='1'
  if a.shader_preset:
   env['MEDIA_TEST_SHADER_PRESET']=str(Path(a.shader_preset).resolve())
   env['MEDIA_TEST_SHADER_RELOAD']=str(Path(a.shader_reload).resolve())

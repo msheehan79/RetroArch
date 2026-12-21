@@ -155,7 +155,14 @@ typedef struct thread_packet
       {
          const struct texture_image *data;
          const uintptr_t *textures;
+         /* The alpha block the main thread grew for this page, which
+          * the video thread takes over when it hands the page on;
+          * NULL when the current one is big enough. */
+         struct video_thread_alpha *alpha;
          unsigned num;
+         /* Queued: nobody waits for the answer, which goes to
+          * overlay_answer (video_thread_overlay_answer()). */
+         bool queued;
       } image;
 
       struct
@@ -447,6 +454,16 @@ struct video_thread_menu_texture
    bool rgb32;
 };
 
+/* Overlay alpha modulation for up to cap images, one block: the values
+ * as float bits in atomic ints, then the video thread's record of what
+ * it last handed the driver for each. */
+typedef struct video_thread_alpha
+{
+   retro_atomic_int_t *mod;
+   int *applied;
+   unsigned cap;
+} video_thread_alpha_t;
+
 typedef struct thread_video
 {
    /* Asynchronous texture uploads, see video_thread_async_post(). */
@@ -692,20 +709,21 @@ typedef struct thread_video
    slock_t *lock;
 #endif
 #ifdef HAVE_GFX_WIDGETS
-   /* Main thread: the panels' text for the next frame pushed,
-    * staged by video_thread_status_text() */
-   char status_text[NAME_MAX_LENGTH];
-   size_t status_text_len;
+   /* One buffer for the producer and one per frame slot. A queued
+    * slot owns its buffer until the producer can reclaim the slot. */
+   char status_text[3][NAME_MAX_LENGTH];
+   uint16_t status_text_idx;
+   uint16_t status_text_len;
 #endif
 #ifdef HAVE_VIDEO_FILTER
-   /* Main thread: the next frame pushed is raw, for this thread to
+   /* The next frame from each caller is raw, for the worker to
     * filter; its bytes per pixel. Staged by video_thread_defer_filter() */
-   unsigned filter_next;
+   unsigned filter_next[2]; /* Producer push, worker replay. */
 #endif
-   /* Main thread: the next frame pushed is in a source pixel format the
+   /* The next frame from each caller is in a source pixel format the
     * driver does not take, for this thread to convert. One of
     * enum video_thread_convert. Staged by video_thread_defer_convert() */
-   unsigned convert_next;
+   unsigned convert_next[2]; /* Producer push, worker replay. */
    /* work: the video thread parks here between passes and is notified
     * by whoever gives it something to do - a frame published, a
     * command sent, an upload posted, a deferred packet queued, a repeat
@@ -729,24 +747,34 @@ typedef struct thread_video
 
    void *driver_data;
 
-   /* Overlay alpha modulation, lock-free. The values are float bits
-    * in atomic ints: the main thread's set_alpha (fire-and-forget by
-    * design) stores a value relaxed and then store-releases
-    * alpha_update; the video thread's per-frame apply clears the
-    * flag with an acquire exchange BEFORE reading the values, so a
-    * set that lands mid-apply re-raises the flag and is applied
-    * whole next frame - the exchange-first order is what makes an
-    * update impossible to lose. The array pointer and alpha_mods
-    * are written only inside the CMD_OVERLAY_LOAD handler, with the
-    * main thread blocked in that command's reply wait and the video
-    * thread out of its frame call, so plain reads of both are safe
-    * everywhere. */
-   retro_atomic_int_t *alpha_mod;
-   /* Video thread only: the float bits last handed to the driver for
-    * each image, alpha_mods of them, so an apply passes on only what
-    * changed. NULL when it could not be had, and every image is set
-    * at every apply. */
-   int *alpha_applied;
+   /* Overlay alpha modulation, lock-free. The main thread's set_alpha
+    * (fire-and-forget by design) stores a value relaxed into
+    * alpha_main and then store-releases alpha_update; the video
+    * thread's per-frame apply clears the flag with an acquire exchange
+    * BEFORE reading the values from alpha, so a set that lands
+    * mid-apply re-raises the flag and is applied whole next frame.
+    * The two are one block but for a page that needs more images than
+    * it has: the main thread grows alpha_main then, and the page's
+    * load hands the new block over, the video thread freeing the old.
+    * No apply runs while a page is queued (overlay_pending), so a
+    * value set for the next page never reaches the current one. */
+   video_thread_alpha_t *alpha;        /* video thread */
+   video_thread_alpha_t *alpha_main;   /* main thread */
+   /* Pages queued for the driver and not yet handed on, and whether
+    * the last one handed on was taken. A queued page - its handles, or
+    * its image structs - is copied to overlay_stage, two of them used
+    * in turn: a third page while two are queued is sent and waited
+    * for. Main thread, but for the reads of the copy the video thread
+    * makes. A queued load()'s pixels stay the caller's to keep alive
+    * until none is pending. */
+   retro_atomic_int_t overlay_pending;
+   retro_atomic_int_t overlay_answer;
+   void *overlay_stage[2];
+   size_t overlay_stage_cap[2];
+   unsigned overlay_sent;
+   /* Video thread: the images of the page the driver holds; geometry
+    * for any other index is not passed on. */
+   unsigned overlay_count;
 
    /* The menu texture: the main thread fills the next frame in the
     * triple buffer's back slot and publishes it, the video thread takes
@@ -868,6 +896,9 @@ typedef struct thread_video
          retro_atomic_int_t busy;
          bool cached;
       } mem[VIDEO_THREAD_FRAME_MEM];
+      /* Skipped stock loan: signed pool index + 1, or an idle/consumed
+       * state. A negative index reserves the buffer for the worker. */
+      retro_atomic_int_t stock_loan;
       int spare_mem;    /* the spare's mem[] index, -1 for none */
       /* The repeated frame the push last copied, and the buffer it went
        * to: a repeat of it shares that buffer instead. mem -1 for none.
@@ -932,7 +963,8 @@ typedef struct thread_video
 #ifdef HAVE_GFX_WIDGETS
          /* The on-screen panels' text for the widgets, which this
           * thread draws; zero length leaves what they show */
-         char status_text[NAME_MAX_LENGTH];
+         uint16_t status_text_idx;
+         uint16_t status_text_len;
          /* The widget paths this frame was handed, copied for the same
           * reason the status text is: they are the main thread's, and
           * it may write them again while this frame is drawn. */
@@ -941,7 +973,6 @@ typedef struct thread_video
          /* And the two the menu's frame() watches for a change */
          char menu_rgui_theme_preset[PATH_MAX_LENGTH];
          char menu_dynamic_wallpapers_dir[PATH_MAX_LENGTH];
-         size_t status_text_len;
 #endif
 #ifdef HAVE_VIDEO_FILTER
          /* A raw core frame for this thread to run the software filter
@@ -962,6 +993,8 @@ typedef struct thread_video
           * runloop_state, both of which the main thread mutates, so it
           * must not be called from the worker. */
          video_frame_info_t video_info;
+         video_views_redraw_t views;
+         bool refused_pixels;
          /* Textures the frontend released before this frame was handed
           * over: every frame that could still name one is drawn by the
           * time this one is, so the video thread frees them once it
@@ -1213,6 +1246,25 @@ bool video_thread_texture_can_update(void);
 /* Whether the caller is the video thread; false while no wrapper is
  * up. */
 bool video_thread_is_video_thread(void);
+const video_views_redraw_t *video_thread_retained_views(unsigned *dims);
+bool video_thread_cached_replay_consumed(unsigned replay);
+enum video_thread_stock_replay
+{
+   VIDEO_THREAD_STOCK_UPLOAD,
+   VIDEO_THREAD_STOCK_IN_FLIGHT,
+   VIDEO_THREAD_STOCK_REPEAT
+};
+enum video_thread_stock_replay video_thread_stock_claim(unsigned replay);
+void video_thread_stock_offer(const void *data, unsigned dims, size_t pitch,
+      unsigned replay);
+const void *video_thread_stock_take(unsigned dims, size_t pitch, unsigned replay);
+void video_thread_stock_release(bool consumed);
+
+/* What became of the overlay pages handed to the wrapper's
+ * load_textures, which queues a page and does not wait: -1 while one
+ * is still queued, else whether the last one was taken (1) or not
+ * (0). 1 while no wrapper is up. Never waits. Main thread. */
+int video_thread_overlay_answer(void);
 
 /* Deliver completed asynchronous uploads to their done() callbacks.
  * Main thread; video_thread_frame() calls it, callers that upload
@@ -1331,7 +1383,7 @@ bool video_thread_record_gpu_in_flight(void *data, const void *recorder);
 #ifdef HAVE_GFX_WIDGETS
 /* Main thread: stages the on-screen panels' text to travel with the
  * next frame pushed, for the widgets the worker draws. */
-void video_thread_status_text(const char *s);
+void video_thread_status_text(const char *s, size_t len);
 #endif
 
 #ifdef HAVE_VIDEO_FILTER

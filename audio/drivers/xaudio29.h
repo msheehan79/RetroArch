@@ -74,18 +74,6 @@
 
 #include <basetyps.h>
 
-#if defined(__cplusplus__) && defined(__WINRT__)
-
-#if(_WIN32_WINNT >= _WIN32_WINNT_WIN10)
- /* XAudio 2.9 */
-interface __declspec(uuid("2B02E3CF-2E0B-4ec3-BE45-1B2A3FE7210D")) IXAudio2;
-#else
-/* XAudio 2.8 */
-interface __declspec(uuid("60d8dac8-5aa1-4e8e-b597-2f5e2883d484")) IXAudio2;
-#endif
-
-#else
-
 /* Modified for C support */
 #define DEFINE_GUID_X(n, l, w1, w2, b1, b2, b3, b4, b5, b6, b7, b8) \
    static const GUID n = { l, w1, w2, { b1, b2, b3, b4, b5, b6, b7, b8 } }
@@ -98,8 +86,6 @@ interface __declspec(uuid("60d8dac8-5aa1-4e8e-b597-2f5e2883d484")) IXAudio2;
 DEFINE_IID_X(IXAudio2, 2B02E3CF, 2E0B, 4ec3, BE, 45, 1B, 2A, 3F, E7, 21, 0D);
 #else
 DEFINE_IID_X(IXAudio2, 60d8dac8, 5aa1, 4e8e, b5, 97, 2f, 5e, 28, 83, d4, 84);
-#endif
-
 #endif
 
 /* Ignore the rest of this header if only the GUID definitions were requested */
@@ -189,11 +175,7 @@ DEFINE_IID_X(IXAudio2, 60d8dac8, 5aa1, 4e8e, b5, 97, 2f, 5e, 28, 83, d4, 84);
  *
  **************************************************************************/
 
-#ifdef __cplusplus
-#define FWD_DECLARE(x) interface x
-#else
 #define FWD_DECLARE(x) typedef interface x x
-#endif
 
 FWD_DECLARE(IXAudio2);
 FWD_DECLARE(IXAudio2Voice);
@@ -206,16 +188,11 @@ FWD_DECLARE(IXAudio2VoiceCallback);
 /* In C the forward typedefs above already name each interface, so the
  * interfaces below are declared without DECLARE_INTERFACE's own typedef
  * of the interface name. */
-#ifdef __cplusplus
-#define XA2_DECLARE_INTERFACE(iface)        DECLARE_INTERFACE(iface)
-#define XA2_DECLARE_INTERFACE_(iface, base) DECLARE_INTERFACE_(iface, base)
-#else
 #define XA2_DECLARE_INTERFACE(iface) \
    interface iface { CONST_VTBL struct iface##Vtbl *lpVtbl; }; \
    typedef CONST_VTBL struct iface##Vtbl iface##Vtbl; \
    CONST_VTBL struct iface##Vtbl
 #define XA2_DECLARE_INTERFACE_(iface, base) XA2_DECLARE_INTERFACE(iface)
-#endif
 
 /**************************************************************************
  *
@@ -424,11 +401,7 @@ typedef struct XAUDIO2_DEBUG_CONFIGURATION
  **************************************************************************/
 
 /* Use default arguments if compiling as C++ */
-#ifdef __cplusplus
-#define X2DEFAULT(x) =x
-#else
 #define X2DEFAULT(x)
-#endif
 
 #undef INTERFACE
 #define INTERFACE IXAudio2
@@ -620,8 +593,6 @@ XA2_DECLARE_INTERFACE(IXAudio2VoiceCallback)
  *
  **************************************************************************/
 
-#ifndef __cplusplus
-
 /* IXAudio2 */
 #define IXAudio2_QueryInterface(This,riid,ppvInterface) ((This)->lpVtbl->QueryInterface(This,riid,ppvInterface))
 #define IXAudio2_AddRef(This) ((This)->lpVtbl->AddRef(This))
@@ -730,8 +701,6 @@ XA2_DECLARE_INTERFACE(IXAudio2VoiceCallback)
 #define IXAudio2MasteringVoice_DestroyVoice IXAudio2Voice_DestroyVoice
 #define IXAudio2MasteringVoice_GetChannelMask(This,pChannelMask) ((This)->lpVtbl->GetChannelMask(This,pChannelMask))
 
-#endif /* #ifndef __cplusplus */
-
 /**************************************************************************
  *
  * XAudio2Create: Top-level function that creates an XAudio2 instance.
@@ -750,19 +719,8 @@ XA2_DECLARE_INTERFACE(IXAudio2VoiceCallback)
  *
  **************************************************************************/
 
-#ifdef __cplusplus__
-
-/* We're an xaudio2 client */
-#define XAUDIO2_STDAPI extern "C" __declspec(dllimport) HRESULT __stdcall
-
-#else
-
-/* Modified for C support */
-
 /* We're an xaudio2 client */
 #define XAUDIO2_STDAPI __declspec(dllimport) HRESULT __stdcall
-
-#endif
 
 #if (NTDDI_VERSION >= NTDDI_WIN10_RS5) && WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
 XAUDIO2_STDAPI XAudio2CreateWithVersionInfo(_Outptr_ IXAudio2** ppXAudio2,

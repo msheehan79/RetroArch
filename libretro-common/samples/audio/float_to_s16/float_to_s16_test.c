@@ -1,6 +1,6 @@
 /* convert_float_to_s16 against the scalar rule it documents: x * 32768,
  * NaN -> 0, round half away from zero, saturate to the s16 range. Every
- * tier this CPU has (SSE2, AVX2, AVX-512) runs pinned in turn, on the
+ * tier this CPU has (SSE2, AVX, AVX2, AVX-512) runs pinned in turn, on the
  * edges above all - exact .5 points after scaling, full scale and past
  * it, infinities, NaNs of either sign, denormals - and at every length
  * up to 100, so each vector body, the AVX-512 masked tail and the scalar
@@ -19,7 +19,7 @@
 
 #include <audio/conversion/float_to_s16.h>
 
-#ifdef FLOAT_TO_S16_TEST_HOOKS
+#if defined(FLOAT_TO_S16_TEST_HOOKS) && defined(__SSE2__)
 extern int float_to_s16_tier_cap;
 #endif
 
@@ -66,6 +66,19 @@ static void check(const float *in, size_t n, size_t out_off,
                tier, what, (unsigned)n, (unsigned)i, in[i],
                (unsigned)bits, out[i], want);
    }
+   /* Exercise both saturation steps with positive and negative bases. */
+   for (i = 0; i < n; i++)
+      out[i] = (i & 1) ? 25000 : -25000;
+   convert_float_to_s16_add(out, in, n);
+   for (i = 0; i < n; i++)
+   {
+      int32_t sum = ((i & 1) ? 25000 : -25000) + reference(in[i]);
+      int16_t want = sum > INT16_MAX ? INT16_MAX :
+            (sum < INT16_MIN ? INT16_MIN : (int16_t)sum);
+      if (out[i] != want && bad++ < 4)
+         printf("FAIL tier %d %s add [%u]: got %d want %d\n",
+               tier, what, (unsigned)i, out[i], want);
+   }
    if (out[n] != 0x5A5A)
    {
       printf("FAIL tier %d %s n=%u: wrote past the end\n", tier, what,
@@ -110,9 +123,9 @@ int main(void)
          : (float)((int32_t)seed) / 2147483648.0f * 1.25f;    /* audio */
    }
 
-   for (tier = 0; tier <= 2; tier++)
+   for (tier = 0; tier <= 3; tier++)
    {
-#ifdef FLOAT_TO_S16_TEST_HOOKS
+#if defined(FLOAT_TO_S16_TEST_HOOKS) && defined(__SSE2__)
       float_to_s16_tier_cap = tier;
 #else
       if (tier)

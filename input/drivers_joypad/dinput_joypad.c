@@ -95,7 +95,6 @@ void dinput_pad_release(struct dinput_joypad_data *pad)
    }
 
    free(pad->joy_name);
-   free(pad->joy_friendly_name);
    memset(pad, 0, sizeof(*pad));
 }
 
@@ -140,7 +139,8 @@ static void dinput_enum_job_unref(struct dinput_enum_job *job)
 
    if (retro_atomic_fetch_sub_int(&job->refs, 1) != 1)
       return;
-   for (i = 0; i < MAX_USERS; i++)
+   /* An abandoned walk still owns the pads it accepted. */
+   for (i = 0; i < job->cnt; i++)
       dinput_pad_release(&job->pads[i]);
    if (job->ctx)
       IDirectInput8_Release(job->ctx);
@@ -158,13 +158,12 @@ void dinput_enum_job_poll(void)
    g_dinput_enum_job      = NULL;
    g_dinput_enum_inflight = false;
 
-   /* g_pads[] is empty: init() zeroed it and nothing else fills it.
-    * Move the pads over whole; the job gives up ownership. */
-   memcpy(g_pads, job->pads, sizeof(g_pads));
-   for (i = 0; i < MAX_USERS; i++)
+   /* Both drivers zero g_pads at init. Move only the accepted pads,
+    * then drop the job's ownership before either thread can free it. */
+   memcpy(g_pads, job->pads, job->cnt * sizeof(*g_pads));
+   for (i = 0; i < job->cnt; i++)
       dinput_pad_rebind_rumble(&g_pads[i]);
    g_joypad_cnt = job->cnt;
-   memset(job->pads, 0, sizeof(job->pads));
    job->cnt     = 0;
 
    job->done(job);
@@ -522,44 +521,41 @@ static void dinput_joypad_poll(void)
    }
 }
 
-/* ---------------------------------------------------------------------------
- * dinput_joypad_tchar_to_str
- *
- * Helper: safely converts a TCHAR string to a heap-allocated char* that
- * is valid in both ANSI and Unicode builds.
- *
- * Under ANSI builds (TCHAR == char) this is equivalent to strdup().
- * Under Unicode builds (TCHAR == wchar_t) the original code cast the
- * wide pointer directly to char*, silently producing garbage.  We use
- * WideCharToMultiByte() instead.
- *
- * Returns NULL on allocation failure; the caller must free() the result.
- * --------------------------------------------------------------------------*/
-static char *dinput_joypad_tchar_to_str(const TCHAR *src)
+void dinput_pad_copy_names(struct dinput_joypad_data *pad,
+      const DIDEVICEINSTANCE *inst)
 {
+   /* Both names are bounded by the fixed arrays in DIDEVICEINSTANCE.
+    * Include each terminator when placing them in the same allocation. */
+   char *names;
 #ifdef UNICODE
-   int   len;
-   char *out;
-
-   if (!src)
-      return NULL;
-
-   /* Query required buffer size (includes NUL terminator). */
-   len = WideCharToMultiByte(CP_UTF8, 0, src, -1, NULL, 0, NULL, NULL);
-   if (len <= 0)
-      return NULL;
-
-   out = (char*)malloc((size_t)len);
-   if (!out)
-      return NULL;
-
-   WideCharToMultiByte(CP_UTF8, 0, src, -1, out, len, NULL, NULL);
-   return out;
+   int product_len = WideCharToMultiByte(CP_UTF8, 0, inst->tszProductName,
+         -1, NULL, 0, NULL, NULL);
+   int instance_len = WideCharToMultiByte(CP_UTF8, 0, inst->tszInstanceName,
+         -1, NULL, 0, NULL, NULL);
+   if (!product_len || !instance_len)
+      return;
 #else
-   if (!src)
-      return NULL;
-   return strdup(src);
+   size_t product_len  = strlen(inst->tszProductName) + 1;
+   size_t instance_len = strlen(inst->tszInstanceName) + 1;
 #endif
+
+   if (!(names = (char*)malloc(product_len + instance_len)))
+      return;
+#ifdef UNICODE
+   if (   !WideCharToMultiByte(CP_UTF8, 0, inst->tszProductName,
+               -1, names, product_len, NULL, NULL)
+       || !WideCharToMultiByte(CP_UTF8, 0, inst->tszInstanceName,
+               -1, names + product_len, instance_len, NULL, NULL))
+   {
+      free(names);
+      return;
+   }
+#else
+   memcpy(names, inst->tszProductName, product_len);
+   memcpy(names + product_len, inst->tszInstanceName, instance_len);
+#endif
+   pad->joy_name          = names;
+   pad->joy_friendly_name = names + product_len;
 }
 
 static BOOL CALLBACK enum_joypad_cb(const DIDEVICEINSTANCE *inst, void *p)
@@ -583,13 +579,6 @@ static BOOL CALLBACK enum_joypad_cb(const DIDEVICEINSTANCE *inst, void *p)
                job->ctx, &inst->guidInstance, &dev, NULL)))
 #endif
       return DIENUM_CONTINUE;
-
-   /* Bug fixed: use the safe TCHAR helper instead of a raw cast that
-    * would produce garbage under Unicode builds. */
-   pad->joy_name          =
-      dinput_joypad_tchar_to_str(inst->tszProductName);
-   pad->joy_friendly_name =
-      dinput_joypad_tchar_to_str(inst->tszInstanceName);
 
    /* VID is in the low 16 bits of guidProduct.Data1,
     * PID is in the high 16 bits. */
@@ -620,14 +609,14 @@ static BOOL CALLBACK enum_joypad_cb(const DIDEVICEINSTANCE *inst, void *p)
 
    dinput_create_rumble_effects(pad, dev);
 
+   /* Only accepted pads outlive the enumeration callback. */
+   dinput_pad_copy_names(pad, inst);
    pad->joypad = dev;
    job->cnt++;
    return DIENUM_CONTINUE;
 
 cfg_failed:
    IDirectInputDevice8_Release(dev);
-   free(pad->joy_name);
-   free(pad->joy_friendly_name);
    memset(pad, 0, sizeof(*pad));
    return DIENUM_CONTINUE;
 }

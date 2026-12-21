@@ -38,17 +38,22 @@ static void check_order(const char *what, audio_driver_t *drv,
       ealsa_mock_caps_t *c, uint32_t asked,
       unsigned expect_ch, uint32_t expect_layout, const float *expect)
 {
-   float    in[8], out[8];
+   /* Cross the 64-frame period boundary with one-frame transfers. */
+   enum { frames = 65 };
+   float    in[frames * 8], out[frames * 8];
+   size_t   bytes = frames * expect_ch * sizeof(float);
    unsigned new_rate = 0, k;
    void    *h;
    printf("   %s\n", what);
+   c->max_write_frames = 1;
    ealsa_mock_reset(c);
    want_layout = asked;
-   h = drv->init("0,0", 48000, 64, &new_rate);
+   h = drv->init("0,0", 48000, 4, &new_rate);
    want_layout = AUDIO_LAYOUT_STEREO;
    CHECK(h != NULL, "init failed");
    if (!h)
       return;
+   CHECK(ealsa_mock_period() == 64, "expected a 64-frame period");
    CHECK(ealsa_mock_channels() == expect_ch, "%u channels opened, %u expected",
          ealsa_mock_channels(), expect_ch);
    CHECK(drv->layout(h) == expect_layout, "the driver reports 0x%x, 0x%x expected",
@@ -56,15 +61,17 @@ static void check_order(const char *what, audio_driver_t *drv,
    CHECK(drv->buffer_size(h) == (size_t)ealsa_mock_buffer() * expect_ch * sizeof(float),
          "buffer_size %u is not %u channels of %u frames",
          (unsigned)drv->buffer_size(h), expect_ch, ealsa_mock_buffer());
-   for (k = 0; k < expect_ch; k++)
+   for (k = 0; k < frames * expect_ch; k++)
       in[k] = (float)(k + 1);
-   CHECK(drv->write(h, in, expect_ch * sizeof(float)) == (ssize_t)(expect_ch * sizeof(float)),
-         "the frame was not taken whole");
-   CHECK(ealsa_mock_first_bytes(out, expect_ch * sizeof(float)) == expect_ch * sizeof(float),
-         "the device has no frame");
-   for (k = 0; k < expect_ch; k++)
-      CHECK(out[k] == expect[k], "device channel %u carries slot %g, %g expected",
-            k, out[k] - 1.0f, expect[k] - 1.0f);
+   CHECK(drv->write(h, in, bytes) == (ssize_t)(bytes),
+         "one-frame transfers stopped early");
+   CHECK(ealsa_mock_first_bytes(out, bytes) == bytes,
+         "the device did not receive all frames");
+   for (k = 0; k < frames * expect_ch; k++)
+   {
+      float wanted = expect[k % expect_ch] + (k / expect_ch) * expect_ch;
+      CHECK(out[k] == wanted, "device sample %u is %g, expected %g", k, out[k], wanted);
+   }
    CHECK(ealsa_mock_open_fds() == 1, "%d descriptor(s) open; the control was not closed",
          ealsa_mock_open_fds());
    drv->free(h);
@@ -90,6 +97,22 @@ int main(void)
    size_t i;
 
    printf("embedded alsa:\n");
+
+   {
+      static const struct { unsigned rate, latency; int timeout; } cases[] = {
+         { 192000, 1, 2 }, { 48000, 64, 32 }, { 48000, 256, 100 }
+      };
+      for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+      {
+         caps_default(&c);
+         ealsa_mock_reset(&c);
+         h = drv->init("0,0", cases[i].rate, cases[i].latency, &new_rate);
+         CHECK(h && ((ealsa_t*)h)->ready_timeout_ms == cases[i].timeout,
+               "expected %d ms readiness timeout at %u Hz", cases[i].timeout, cases[i].rate);
+         if (h)
+            drv->free(h);
+      }
+   }
 
    printf("   a cooperative card: the asked-for rate, float, stereo\n");
    caps_default(&c);
@@ -338,18 +361,54 @@ int main(void)
                (unsigned)(ealsa_mock_written() - before));
       }
 
+      {
+         unsigned mode;
+         ealsa_mock_drain(ealsa_mock_queued());
+         for (mode = 0; mode < 2; mode++)
+         {
+            size_t before = ealsa_mock_written();
+            drv->set_nonblock_state(h, mode != 0);
+            ealsa_mock_interrupt_writes(3);
+            CHECK(drv->write(h, frame, chunk) == (ssize_t)chunk,
+                  "interrupted writes failed to complete");
+            CHECK(ealsa_mock_written() - before == chunk / frame_bytes,
+                  "interrupted writes duplicated or lost frames");
+            ealsa_mock_interrupt_writes(16);
+            CHECK(drv->write(h, frame, chunk) == 0,
+                  "persistent interruptions did not return a short write");
+         }
+         ealsa_mock_interrupt_writes(0);
+      }
+
       printf("   an underrun is prepared and the frames go out\n");
       {
          int before = ealsa_mock_prepares();
          size_t got;
          ealsa_mock_drain(ealsa_mock_queued());   /* it played everything */
-         ealsa_mock_inject_xrun();
+         ealsa_mock_inject_xruns(1, 0);
          got = ealsa_mock_written();
          drv->write(h, frame, chunk);
          printf("      prepares %d -> %d, %u frames written after\n",
                before, ealsa_mock_prepares(), (unsigned)(ealsa_mock_written() - got));
          CHECK(ealsa_mock_prepares() > before, "the device was not prepared after the underrun");
          CHECK(ealsa_mock_written() > got, "nothing reached the device after the underrun");
+      }
+
+      {
+         int before = ealsa_mock_prepares();
+         ealsa_mock_inject_xruns(16, 1);
+         CHECK(drv->write(h, frame, chunk) == (ssize_t)frame_bytes,
+               "repeated underruns lost the accepted frame");
+         CHECK(ealsa_mock_prepares() - before == 8,
+               "expected eight prepares without progress");
+         ealsa_mock_inject_xruns(1, 1);
+         ealsa_mock_fail_next_prepare();
+         CHECK(drv->write(h, frame, chunk) == (ssize_t)frame_bytes,
+               "failed recovery lost the accepted frame");
+         ealsa_mock_inject_xruns(1, 0);
+         ealsa_mock_fail_next_prepare();
+         CHECK(drv->write(h, frame, chunk) < 0,
+               "failed recovery before any transfer did not report an error");
       }
 
       printf("   stop pauses, start resumes\n");
@@ -459,6 +518,37 @@ int main(void)
       CHECK(ealsa_mock_polls() - before > 3,
             "the write stopped at the first of three signals (%u poll(s))",
             ealsa_mock_polls() - before);
+
+      /* Only one frame fits. Repeated writable notifications for the
+       * now-full device must hand the accepted prefix back to the caller. */
+      ealsa_mock_freeze(0);
+      ealsa_mock_drain(1);
+      ealsa_mock_inject_poll(POLLOUT, 32);
+      before = ealsa_mock_polls();
+      w = drv->write(h, frame, chunk);
+      CHECK(w == (ssize_t)(2 * sizeof(float)), "stale readiness: %ld bytes", (long)w);
+      CHECK(ealsa_mock_polls() - before == 8,
+            "stale readiness: %u consecutive waits", ealsa_mock_polls() - before);
+
+      {
+         static const int errors[] = { -EIO, POLLNVAL, POLLHUP | POLLOUT };
+         unsigned j;
+         for (j = 0; j < sizeof(errors) / sizeof(errors[0]); j++)
+         {
+            ealsa_mock_inject_poll(errors[j], 8);
+            before = ealsa_mock_polls();
+            CHECK(drv->wait_writable(h, chunk) == 0, "fatal poll reported space");
+            CHECK(ealsa_mock_polls() - before == 1, "readiness retried a fatal poll");
+
+            ealsa_mock_inject_poll(errors[j], 2);
+            before = ealsa_mock_polls();
+            CHECK(drv->write(h, frame, chunk) < 0, "fatal poll without progress returned success");
+            ealsa_mock_drain(1);
+            CHECK(drv->write(h, frame, chunk) == (ssize_t)(2 * sizeof(float)),
+                  "fatal poll lost the accepted frame");
+            CHECK(ealsa_mock_polls() - before == 2, "retried a fatal poll");
+         }
+      }
 
       /* The first write on a started device reports what it took, or
        * the caller sends the opening chunk twice. */

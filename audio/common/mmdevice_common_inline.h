@@ -41,7 +41,7 @@
  * conditionally and the pointer cleared regardless, which is a
  * feature silently switched off rather than a crash, and the
  * compiler's -Wmultistatement-macros is the only thing that says so. */
-#ifdef __cplusplus
+#if defined(__cplusplus) && !defined(CINTERFACE)
 #define RELEASE(x) \
    do { \
       if (x) \
@@ -57,12 +57,9 @@
    } while (0)
 #endif
 
-#define WM_AUDIO_DEVICE_STATE_CHANGED (WM_USER + 1)
-#define WM_AUDIO_DEFAULT_CHANGED      (WM_USER + 2)
-
 extern DWORD IMMNotificationThreadId;
 
-#ifdef __cplusplus
+#if defined(__cplusplus) && !defined(CINTERFACE)
 typedef struct IMMNotificationClientVtbl {
     BEGIN_INTERFACE
 
@@ -111,6 +108,7 @@ typedef struct IMMNotificationClientVtbl {
 typedef struct MyNotificationClient {
     IMMNotificationClientVtbl *lpVtbl;
     retro_atomic_int_t refCount;
+    HANDLE changed;
 } MyNotificationClient;
 #endif
 
@@ -172,7 +170,7 @@ static const GUID mmdevice_IID_IAudioClock =
 static const GUID mmdevice_IID_IAudioClock2 =
    { 0x6f49ff73, 0x6727, 0x49ac, { 0xa0, 0x08, 0xd9, 0x8c, 0xf5, 0xe7, 0x00, 0x48 } };
 
-#ifdef __cplusplus
+#if defined(__cplusplus) && !defined(CINTERFACE)
 #define _IMMDeviceCollection_Item(This,nDevice,ppdevice) (This)->Item(nDevice,ppdevice)
 #define _IAudioClient_Start(This)	( (This)->Start() )
 #define _IAudioClient_Stop(This)	( (This)->Stop() )
@@ -222,6 +220,11 @@ static const GUID mmdevice_IID_IAudioClock2 =
 #define _IAudioCaptureClient_GetNextPacketSize(This,pNumFramesInNextPacket)	\
    ( (This) -> GetNextPacketSize(pNumFramesInNextPacket) )
 #else
+#ifdef __cplusplus
+#define MMDEVICE_REF(value) (value)
+#else
+#define MMDEVICE_REF(value) (&(value))
+#endif
 #define _IMMDeviceCollection_Item(This,nDevice,ppdevice) (This)->lpVtbl->Item(This,nDevice,ppdevice)
 #define _IAudioClient_Start(This)	( (This)->lpVtbl -> Start(This) )
 #define _IAudioClient_Stop(This)	( (This)->lpVtbl -> Stop(This) )
@@ -231,10 +234,10 @@ static const GUID mmdevice_IID_IAudioClock2 =
    ( (This)->lpVtbl -> GetBuffer(This,NumFramesRequested,ppData) )
 #define _IAudioRenderClient_ReleaseBuffer(This,NumFramesWritten,dwFlags)	\
    ( (This)->lpVtbl -> ReleaseBuffer(This,NumFramesWritten,dwFlags) )
-#define _IAudioClient_GetService(This,riid,ppv)	( (This)->lpVtbl -> GetService(This,&(riid),ppv) )
+#define _IAudioClient_GetService(This,riid,ppv)	( (This)->lpVtbl -> GetService(This,MMDEVICE_REF(riid),ppv) )
 #define _IAudioClock_GetFrequency(This,p)	( (This)->lpVtbl -> GetFrequency(This,p) )
 #define _IAudioClock_GetPosition(This,p,q)	( (This)->lpVtbl -> GetPosition(This,p,q) )
-#define _IAudioClock_QueryInterface(This,riid,ppv)	( (This)->lpVtbl -> QueryInterface(This,&(riid),ppv) )
+#define _IAudioClock_QueryInterface(This,riid,ppv)	( (This)->lpVtbl -> QueryInterface(This,MMDEVICE_REF(riid),ppv) )
 #define _IAudioClock2_GetDevicePosition(This,p,q)	( (This)->lpVtbl -> GetDevicePosition(This,p,q) )
 #define _IAudioClient_SetEventHandle(This,eventHandle)	( (This)->lpVtbl -> SetEventHandle(This,eventHandle) )
 #define _IAudioClient_GetBufferSize(This,pNumBufferFrames) ( (This)->lpVtbl -> GetBufferSize(This,pNumBufferFrames) )
@@ -255,14 +258,14 @@ static const GUID mmdevice_IID_IAudioClock2 =
 #define _IAudioClient_IsFormatSupported(This,ShareMode,pFormat,ppClosestMatch) \
    ( (This)->lpVtbl->IsFormatSupported(This,ShareMode,pFormat,ppClosestMatch))
 #define _IAudioClient_GetMixFormat(This,ppDeviceFormat) ( (This)->lpVtbl->GetMixFormat(This,ppDeviceFormat) )
-#define _IMMDevice_Activate(This,iid,dwClsCtx,pActivationParams,ppv) ((This)->lpVtbl->Activate(This,&(iid),dwClsCtx,pActivationParams,ppv))
+#define _IMMDevice_Activate(This,iid,dwClsCtx,pActivationParams,ppv) ((This)->lpVtbl->Activate(This,MMDEVICE_REF(iid),dwClsCtx,pActivationParams,ppv))
 #define _IMMDeviceEnumerator_EnumAudioEndpoints(This,dataFlow,dwStateMask,ppDevices) (This)->lpVtbl->EnumAudioEndpoints(This,dataFlow,dwStateMask,ppDevices)
 #define _IMMDeviceEnumerator_GetDefaultAudioEndpoint(This,dataFlow,role,ppEndpoint) (This)->lpVtbl->GetDefaultAudioEndpoint(This,dataFlow,role,ppEndpoint)
 #define _IMMDeviceEnumerator_RegisterEndpointNotificationCallback(This,client) (This)->lpVtbl->RegisterEndpointNotificationCallback(This,client)
 #define _IMMDeviceEnumerator_UnregisterEndpointNotificationCallback(This,client) (This)->lpVtbl->UnregisterEndpointNotificationCallback(This,client)
 #define _IMMDevice_OpenPropertyStore(This,stgmAccess,ppProperties) (This)->lpVtbl->OpenPropertyStore(This,stgmAccess,ppProperties)
 #define _IMMDevice_GetId(This,ppstrId) (This)->lpVtbl->GetId(This,ppstrId)
-#define _IPropertyStore_GetValue(This,key,pv) ( (This)->lpVtbl -> GetValue(This,&(key),pv) )
+#define _IPropertyStore_GetValue(This,key,pv) ( (This)->lpVtbl -> GetValue(This,MMDEVICE_REF(key),pv) )
 #define _IMMDeviceCollection_GetCount(This,cProps) ( (This)->lpVtbl -> GetCount(This,cProps) )
 #define _IAudioCaptureClient_GetBuffer(This,ppData,pNumFramesToRead,pdwFlags,pu64DevicePosition,pu64QPCPosition)	\
    ( (This)->lpVtbl -> GetBuffer(This,ppData,pNumFramesToRead,pdwFlags,pu64DevicePosition,pu64QPCPosition) )

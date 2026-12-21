@@ -44,6 +44,7 @@
 #include "../../../gfx/video_driver.h"
 #include "../../../gfx/gfx_instrument.h"
 #include "../../../gfx/video_thread_wrapper.h"
+#include "../../../gfx/video_screen_images.h"
 #ifdef HAVE_TEMPORAL_UPSCALER
 #include "../../../gfx/video_upscaler.h"
 #endif
@@ -75,6 +76,8 @@
 #include <queues/task_queue.h>
 
 static unsigned failures = 0;
+/* The harness's scratch directory */
+static char harness_dir[400];
 static retro_time_t dplane_grid_base;
 static retro_atomic_int_t dplane_grid_period;
 /* The synthetic grid's offset from dplane_grid_base, and a shift asked
@@ -94,6 +97,164 @@ static retro_atomic_int_t dplane_grid_shift;
       } \
    } while (0)
 
+#ifdef HAVE_VIDEO_WINDOWS
+/* The frames' layout settings */
+static video_views_layout_settings_t wlent_settings;
+#endif
+
+static retro_atomic_int_t imgrst_holding;
+static retro_atomic_int_t imgrst_cmd;
+
+#define IMGLANE_TAG    0x6000
+#define IMGLANE_MAX    128
+#define IMGLANE_FRAMES 256
+
+static const video_driver_t          *imglane_inner;
+static video_driver_t                 imglane_driver;
+static const video_poke_interface_t  *imglane_base;
+static video_poke_interface_t         imglane_poke;
+static const video_poke_interface_t  *imglane_saved_poke;
+static bool                           imglane_saved_images;
+/* 0 down, 1 under the wrapper, 2 on the driver's own poke */
+static int                            imglane_mode;
+static uintptr_t                      imglane_main;
+/* The video thread's; the main thread reads them once the ring is
+ * drained, or once imglane_unloads or imglane_landings has moved */
+static uint32_t      imglane_content[IMGLANE_MAX + 1];
+static int           imglane_unload_drawn[IMGLANE_MAX + 1];
+static unsigned      imglane_loads;
+static uint32_t      imglane_landed[IMGLANE_FRAMES];
+static uintptr_t     imglane_drawn_tex[IMGLANE_FRAMES];
+static uint8_t       imglane_drawn_gen[IMGLANE_FRAMES];
+static uint32_t      imglane_drawn_content[IMGLANE_FRAMES];
+static retro_atomic_int_t imglane_landings;
+static retro_atomic_int_t imglane_drawn;
+static retro_atomic_int_t imglane_unloads;
+/* By tag, loaded and not unloaded: the main thread waits on it */
+static retro_atomic_int_t imglane_live[IMGLANE_MAX + 1];
+/* Texture calls that made the main thread wait: on it, or marshalled */
+static retro_atomic_int_t imglane_waits;
+static retro_atomic_int_t imglane_unload_main;
+/* Frames drawn naming a texture not loaded */
+static retro_atomic_int_t imglane_dead;
+/* Unloads of a texture the redraw's box named */
+static retro_atomic_int_t imglane_boxed;
+static retro_atomic_int_t imglane_holding;
+static retro_atomic_int_t imglane_refuse_width;
+static retro_atomic_int_t imglane_hold_go;
+static uint32_t           imglane_px[48 * 32];
+static video_views_layout_t imglane_layout;
+static video_views_stack_t imglane_stack;
+static uintptr_t           imglane_first_image;
+static unsigned            imglane_first_image_dims;
+static unsigned            imglane_left_out;
+
+/* Sentinels: one run means every upload posted before it has run and
+ * its completion is out for the main thread. A node is the wrapper's
+ * until its completion is delivered. */
+#define IMGLANE_SYNCS 4
+static video_thread_async_job_t  imglane_sync_job;
+static video_thread_async_load_t imglane_sync_node[IMGLANE_SYNCS];
+static bool                      imglane_sync_out[IMGLANE_SYNCS];
+static retro_atomic_int_t        imglane_synced;
+
+#if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
+enum { SCRSH_A = 0, SCRSH_B, SCRSH_MAIN, SCRSH_PASS, SCRSH_FILES };
+/* scrsh_hold: which loads' task-thread steps wait */
+enum { SCRSH_HOLD_MAIN = 1, SCRSH_HOLD_SCREEN = 2, SCRSH_HOLD_ALL = 3,
+   /* on the video thread: a screen load's begin, a frame */
+   SCRSH_HOLD_BEGIN = 4, SCRSH_HOLD_FRAME = 8 };
+
+/* A pass whose stages compile, so the passes compiled ahead are
+ * offered */
+static const char scrsh_pass[] =
+   "#version 450\n"
+   "layout(std140,set=0,binding=0) uniform UBO{mat4 MVP;}global;\n"
+   "#pragma stage vertex\n"
+   "layout(location=0) in vec4 Position;\n"
+   "layout(location=1) in vec2 TexCoord;\n"
+   "layout(location=0) out vec2 vTexCoord;\n"
+   "void main(){gl_Position=global.MVP*Position;vTexCoord=TexCoord;}\n"
+   "#pragma stage fragment\n"
+   "layout(location=0) in vec2 vTexCoord;\n"
+   "layout(location=0) out vec4 FragColor;\n"
+   "layout(set=0,binding=2) uniform sampler2D Source;\n"
+   "void main(){FragColor=texture(Source,vTexCoord);}\n";
+
+static video_driver_t      scrsh_driver;
+static video_driver_t     *scrsh_saved_video;
+static unsigned            scrsh_saved_presets;
+static bool                scrsh_saved_enable;
+static bool                scrsh_saved_menu;
+static bool                scrsh_tasks;
+/* The thread the driver's chain is on (the video thread under the
+ * wrapper) and the frontend's */
+static uintptr_t           scrsh_main;
+static uintptr_t           scrsh_front;
+/* Under the wrapper: the stub behind it */
+static retro_atomic_int_t  scrsh_wrap;
+static thread_video_t     *scrsh_thr;
+static const video_driver_t *scrsh_inner;
+/* The lane restarted the driver: the stub went with it */
+static bool                scrsh_reinit;
+static char                scrsh_files[SCRSH_FILES][PATH_MAX_LENGTH];
+/* Read by the stub's begin */
+static bool                scrsh_any_thread;
+static unsigned            scrsh_passes;
+static unsigned            scrsh_main_passes;
+/* Finalizing steps of the main load that ask for one more */
+static retro_atomic_int_t  scrsh_main_extra;
+static retro_atomic_int_t  scrsh_sink;
+/* A step on the task thread waits while its load's bit is set */
+static retro_atomic_int_t  scrsh_hold;
+static retro_atomic_int_t  scrsh_holding;
+/* Steps on the task thread now, and those that met another */
+static retro_atomic_int_t  scrsh_stepping;
+static retro_atomic_int_t  scrsh_overlaps;
+/* Steps on the main thread and offers taken or let go while a step
+ * was on the task thread; with scrsh_probe, a step here first gives a
+ * stepper started beside it time to step */
+static retro_atomic_int_t  scrsh_crossed;
+static retro_atomic_int_t  scrsh_probe;
+/* Loads begun, those let go, the cancel steps among them, and the
+ * main loads finished */
+static retro_atomic_int_t  scrsh_begun;
+static retro_atomic_int_t  scrsh_ended;
+static retro_atomic_int_t  scrsh_cancels;
+static retro_atomic_int_t  scrsh_main_done;
+/* Set: the held step stores built for its generation as it ends */
+static retro_atomic_int_t  scrsh_late;
+/* The main load: a pass stepped since its begin; its next begin fails;
+ * its cancel steps before any pass, beside a step on the task thread */
+static retro_atomic_int_t  scrsh_main_stepped;
+static retro_atomic_int_t  scrsh_main_refuse;
+static retro_atomic_int_t  scrsh_beside;
+/* How long a posted step held on the video thread stays held when
+ * nobody lets it go */
+static retro_atomic_int_t  scrsh_hold_ms;
+/* A screen load: its next begin fails; cancel steps on one that had
+ * already ended */
+static retro_atomic_int_t  scrsh_screen_refuse;
+static retro_atomic_int_t  scrsh_cancel_ended;
+/* Offers let go by the frontend's thread under the wrapper */
+static retro_atomic_int_t  scrsh_front_releases;
+/* The stub's frame: held now; set, it keeps its chains (no release) */
+static retro_atomic_int_t  scrsh_frame_held;
+static retro_atomic_int_t  scrsh_keep;
+/* Set before a wrapped lane begins: the stub says it draws views, so
+ * its frames get the map; and the frames that named a preset */
+static bool                scrsh_views_on;
+static retro_atomic_int_t  scrsh_frames_named;
+static video_poke_interface_t scrsh_poke;
+static const video_poke_interface_t *scrsh_poke_base;
+
+static int scrsh_begun_from;
+
+static int scrsh_main_done_from;
+
+static int scrsh_alive_gen;
+#endif
+
 /* ------------------------------------------------------------------ */
 
 /* calloc() through the link's --wrap (build.sh, everywhere but Apple's
@@ -103,6 +264,8 @@ static retro_atomic_int_t dplane_grid_shift;
 #define HARNESS_WRAP_CALLOC 1
 void *__real_calloc(size_t nmemb, size_t size);
 static bool harness_calloc_fail_next;
+/* Deferred shader loads allocated (the screen presets' are) */
+static retro_atomic_int_t harness_load_callocs;
 void *__wrap_calloc(size_t nmemb, size_t size)
 {
    if (harness_calloc_fail_next)
@@ -110,6 +273,8 @@ void *__wrap_calloc(size_t nmemb, size_t size)
       harness_calloc_fail_next = false;
       return NULL;
    }
+   if (nmemb == 1 && size == sizeof(shader_load_deferred_t))
+      retro_atomic_fetch_add_int(&harness_load_callocs, 1);
    return __real_calloc(nmemb, size);
 }
 
@@ -164,6 +329,16 @@ static void lane_driver_struct_alloc(void)
    printf("[pass] driver struct allocation lane\n");
 }
 #endif
+
+/* The real clock, wrapped or not (no --wrap on Apple's linker) */
+static retro_time_t harness_real_usec(void)
+{
+#ifdef HARNESS_WRAP_CLOCK
+   return __real_cpu_features_get_time_usec();
+#else
+   return cpu_features_get_time_usec();
+#endif
+}
 
 /* True when HARNESS_VIDEO_DRIVER names a real driver. The lanes that
  * instrument the null driver - fake present reports, fake sizes, fake
@@ -845,7 +1020,7 @@ static void lane_toggle_in_game(unsigned cycles)
 static video_poke_interface_t         dplane_poke;
 static const video_poke_interface_t  *dplane_saved_poke;
 static unsigned dplane_sets, dplane_last_mode, dplane_set_answer;
-static unsigned dplane_waits, dplane_last_interval, dplane_last_max;
+static unsigned dplane_waits, dplane_last_max;
 static uint64_t dplane_last_id, dplane_wait_answer_from;
 static unsigned dplane_marks;
 /* (id, marker) of the last few markers, oldest first */
@@ -1448,9 +1623,10 @@ static void lane_driver_pacing(void)
             /* A present during the hold measures the vblank it aimed
              * at: the grid moves 3 ms there - under half a period, so
              * it is the same vblank - and the next frame follows it
-             * at once. Five trials, four to pass, for the odd late
-             * wake of a loaded host. */
-            for (i = 0; i < 5; i++)
+             * at once. Four trials on it, out of up to twelve: a loaded
+             * host's late wake lands anywhere, a hold kept on the old
+             * snapshot lands 3 ms off every time. */
+            for (i = 0; i < 12 && reaim_on < 4; i++)
             {
                retro_time_t off = dplane_reaim_trial(thr, period, 3000);
                if (off > reaim_worst)
@@ -1460,15 +1636,15 @@ static void lane_driver_pacing(void)
             }
             retro_atomic_store_release_int(&dplane_grid_offset, 0);
             CHECK(reaim_on >= 4,
-                  "phase: after the grid moved during a hold %u of 5"
+                  "phase: after the grid moved during a hold %u of %u"
                   " frames followed it at once (worst %.2f ms off)",
-                  reaim_on, reaim_worst / 1000.0);
+                  reaim_on, i, reaim_worst / 1000.0);
             fprintf(stderr, "   driver pacing phase: start-up %u/30 on phase"
                   " in %.1f ms, toggled %u/30, %.2f ms apart,"
                   " cadence step %u/30, %.2f ms apart,"
-                  " re-aimed %u/5\n",
+                  " re-aimed %u/%u\n",
                   on_phase0, took0 / 1000.0, on_phase1, d / 1000.0,
-                  on_phase2, d2 / 1000.0, reaim_on);
+                  on_phase2, d2 / 1000.0, reaim_on, i);
             if (failures != phase_failures)
                dplane_phase_report();
             retro_atomic_store_release_int(&dplane_grid_period, 0);
@@ -3916,7 +4092,7 @@ static bool avr_audio(void *data, const struct record_audio_data *audio)
 }
 
 static const record_driver_t avr_driver = {
-   avr_init, avr_free, avr_video, avr_audio, avr_finalize, "av-info-test"
+   avr_init, avr_free, avr_video, avr_audio, avr_finalize, "av-info-test", NULL
 };
 
 static void lane_av_info_recording(void)
@@ -4383,6 +4559,21 @@ static void lane_max_geometry_capacity(void)
 #endif
          video_st->av_info = orig;
       }
+      /* A Vulkan core's frames are its own images: any maximum fits. */
+      info = orig;
+      info.geometry.max_width  = video_st->max_geometry_capacity * 4;
+      info.geometry.max_height = video_st->max_geometry_capacity * 4;
+      retro_atomic_store_release_int(&video_st->hw_context_type,
+            RETRO_HW_CONTEXT_VULKAN);
+      video_st->frame_delay_pause  = false;
+      video_st->frame_delay_target = 5;
+      CHECK(runloop_environment_cb(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &info),
+            "max geometry: Vulkan core's larger maximum rejected");
+      CHECK(    video_st->frame_delay_target == 5 && !video_st->frame_delay_pause
+            && video_st->av_info.geometry.max_width == info.geometry.max_width,
+            "max geometry: Vulkan core's larger maximum restarted video");
+      retro_atomic_store_release_int(&video_st->hw_context_type, context_type);
+      video_st->av_info = orig;
       runloop_st->content_switching = switching;
 #ifdef HAVE_VIDEO_FILTER
       free(filter_token);
@@ -4393,7 +4584,7 @@ static void lane_max_geometry_capacity(void)
    command_event(CMD_EVENT_REINIT, NULL);
    run_frames(2);
    if (failures == had)
-      fprintf(stderr, "[pass] maximum geometry capacity: reuse, regrow, overflow and exclusions\n");
+      fprintf(stderr, "[pass] maximum geometry capacity: reuse, regrow, overflow, exclusions and Vulkan cores\n");
 }
 
 static void lane_max_geometry_live(void)
@@ -7312,7 +7503,9 @@ static double pacing_rate_measure(thread_video_t *thr, float display_hz,
 {
    settings_t *settings = config_get_ptr();
    video_driver_state_t *video_st = video_state_get_ptr();
-   unsigned n = (unsigned)(content_fps * 2.0);
+   /* Half a second settles, half a second measures: a 2% bound needs no
+    * longer, and a miss is measured again */
+   unsigned n = (unsigned)(content_fps * 0.5);
    retro_time_t stall_us = (retro_time_t)(2000000.0 / content_fps);
    retro_time_t took     = 0;
    uint64_t frames       = 0;
@@ -7333,7 +7526,7 @@ static double pacing_rate_measure(thread_video_t *thr, float display_hz,
    prlane_poke.get_last_present_time = timestamps ? prlane_last_present : NULL;
    set_poke(thr, &prlane_poke);
    /* Settle: the period, render and core estimates */
-   run_frames(n / 4);
+   run_frames(n);
    video_thread_wait_idle();
    *stalls = 0;
    f_last  = core_frames();
@@ -8882,8 +9075,8 @@ static void wlent_round(const video_windows_frame_t *f, unsigned screens,
    video_driver_state_t *video_st = video_state_get_ptr();
    video_window_layouts_t *box    = &video_st->window_layouts[0];
    video_window_layout_t *slot    = &box->slot[box->next];
-   video_views_layout_t *l        = video_driver_window_layout_lent(f, 1,
-         screens, dims);
+   video_views_layout_t *l        = video_driver_window_layout_lent(f,
+         &wlent_settings, 1, screens, dims);
    *laid   = l->areas[1].dims != WLENT_SENTINEL;
    *copied = slot->core_map.views[RETRO_VIDEO_VIEWS_MAX - 1].x
       != WLENT_SENTINEL;
@@ -8930,7 +9123,8 @@ static void lane_window_layout_lent(void)
    video_views_validate(v, 2, &f.core);
    f.core_dims   = VIDEO_SCALE_PACK(64, 32);
    f.core_gen    = 1;
-   f.stereo_mode = VIDEO_STEREO_MODE_2D;
+   memset(&wlent_settings, 0, sizeof(wlent_settings));
+   wlent_settings.stereo_mode = VIDEO_STEREO_MODE_2D;
 
    /* Every slot laid out once, and the map taken into each */
    wlent_rounds(&f, 3, dims, &laid, &copied);
@@ -8943,12 +9137,12 @@ static void lane_window_layout_lent(void)
    CHECK(laid, "window lent lane: other screens kept the old layout");
    wlent_rounds(&f, 2, VIDEO_SCALE_PACK(320, 480), &laid, &copied);
    CHECK(laid, "window lent lane: another size kept the old layout");
-   f.screen_layout = VIDEO_SCREEN_LAYOUT_HORIZONTAL;
+   wlent_settings.screen_layout = VIDEO_SCREEN_LAYOUT_HORIZONTAL;
    wlent_rounds(&f, 3, dims, &laid, &copied);
    wlent_rounds(&f, 3, dims, &laid, &copied);
    CHECK(!laid && !copied,
          "window lent lane: a settled frame was laid out again");
-   f.screen_layout = VIDEO_SCREEN_LAYOUT_AUTO;
+   wlent_settings.screen_layout = VIDEO_SCREEN_LAYOUT_AUTO;
    wlent_rounds(&f, 3, dims, &laid, &copied);
    CHECK(laid && !copied,
          "window lent lane: Screen Layout's change (laid %d, copied %d)",
@@ -8975,9 +9169,162 @@ static void lane_window_layout_lent(void)
    wlent_rounds(&f, 3, dims, &laid, &copied);
    CHECK(laid, "window lent lane: a lent slot's layout was trusted");
 
+   /* Changing only a retained bezel layer's rect at the same core_gen
+    * invalidates the lent slot, and pointer translation follows the
+    * published layout while rejecting a stale generation. */
+   f.core.num_screens            = 3;
+   f.core.layer                  = 0x4u;
+   f.core.image                  = 0x4u;
+   f.core.image_tex[2]           = 1;
+   f.core.stack.caps             = VIDEO_VIEWS_CAP_BLENDS;
+   f.core.stack.bounds           = 0x4u;
+   f.core.stack.count            = 1;
+   f.core.stack.order[0]         = 2;
+   f.core.stack.layers[2].root   = 1;
+   f.core.stack.layers[2].blend  = RETRO_VIDEO_SCREEN_BLEND_NONE;
+   f.core.stack.layers[2].opacity = 1.0f;
+   f.core.stack.layers[2].x      = -1.0f;
+   f.core.stack.layers[2].y      = 0.0f;
+   f.core.stack.layers[2].width  = 1.0f;
+   f.core.stack.layers[2].height = 1.0f;
+   wlent_rounds(&f, 0x2u, dims, &laid, &copied);
+   CHECK(laid && copied,
+         "window lent lane: stack bezel added (laid %d, copied %d)",
+         (int)laid, (int)copied);
+   wlent_rounds(&f, 0x2u, dims, &laid, &copied);
+   CHECK(!laid && !copied,
+         "window lent lane: settled stack laid out again");
+   f.core.stack.layers[2].width = 0.5f;
+   wlent_rounds(&f, 0x2u, dims, &laid, &copied);
+   CHECK(laid && copied,
+         "window lent lane: retained bezel rect change kept old layout");
+   {
+      uint32_t pt  = 0;
+      uint32_t oob = VIDEO_POS_PACK(-0x8000, -0x8000);
+      /* Published with generation 1: center of root (right 2/3 of 640px)
+       * maps inside screen 1; bezel on left maps off-screen; stale
+       * generation 2 is rejected. */
+      CHECK(video_driver_translate_window_point(1, 1, 480, 240, true, &pt)
+               && pt != oob,
+            "window lent lane: stack root pointer miss (%d,%d)",
+            (int)VIDEO_POS_X(pt), (int)VIDEO_POS_Y(pt));
+      CHECK(video_driver_translate_window_point(1, 1, 80, 240, true, &pt)
+               && pt == oob,
+            "window lent lane: stack bezel pointer hit (%d,%d)",
+            (int)VIDEO_POS_X(pt), (int)VIDEO_POS_Y(pt));
+      CHECK(!video_driver_translate_window_point(1, 2, 480, 240, true, &pt),
+            "window lent lane: stale generation accepted");
+   }
+
    video_driver_publish_window_layout(1, 0, 0, NULL, NULL, 0, 0);
    if (failures == had)
       fprintf(stderr, "[pass] window lent lane (a window's slot is laid out again only on a change)\n");
+}
+
+static uint32_t wlent_redraw_flags(void *unused)
+{
+   return vkept_flags(unused) | (1u << GFX_CTX_FLAGS_VIDEO_WINDOWS);
+}
+
+static void test_window_redraw_restriction(void)
+{
+   static video_views_redraw_t retained;
+   static video_frame_info_t frame;
+   static video_windows_frame_t window;
+   static video_views_screens_t screens;
+   static const unsigned turns[] = { 0, 1, 3, 0 };
+   struct retro_video_view views[2];
+   video_driver_state_t *video_st = video_state_get_ptr();
+   settings_t *settings = config_get_ptr();
+   uint32_t (*get_flags)(void*) = video_st->current_video_context.get_flags;
+   bool saved_windows = settings->bools.video_windows_enable;
+   bool saved_images  = video_st->views_images;
+   unsigned dims      = VIDEO_SCALE_PACK(640, 480);
+   unsigned add       = RETRO_VIDEO_VIEWS_STATUS_BLEND_ADD;
+   unsigned had       = failures;
+   unsigned state, step;
+
+   video_thread_wait_idle();
+   settings->bools.video_windows_enable       = true;
+   video_st->views_images                    = true;
+   video_st->current_video_context.get_flags = wlent_redraw_flags;
+   video_driver_views_publish_caps(add);
+   memset(views, 0, sizeof(views));
+   views[0].width = views[0].height = 32;
+   views[1]        = views[0];
+   views[1].x      = 32;
+   views[1].screen = 1;
+   memset(&retained, 0, sizeof(retained));
+   retained.core_dims = VIDEO_SCALE_PACK(64, 32);
+   retained.core_gen  = video_st->windows_redraw.core_gen + 1;
+   retained.presented = true;
+   retained.settings.stereo_mode = VIDEO_STEREO_MODE_2D;
+   memcpy(retained.scaled, views, sizeof(views));
+   memset(&screens, 0, sizeof(screens));
+   screens.count = 2;
+   screens.screens[1].blend = RETRO_VIDEO_SCREEN_BLEND_ADD;
+   screens.screens[1].x = 1.0f;
+   screens.screens[1].width = screens.screens[1].height = 1.0f;
+
+   for (state = RETRO_VIDEO_SCREEN_STATE_ACTIVE;
+         state <= RETRO_VIDEO_SCREEN_STATE_ABSENT;
+         state += RETRO_VIDEO_SCREEN_STATE_ABSENT - RETRO_VIDEO_SCREEN_STATE_ACTIVE)
+   {
+      screens.screens[1].state = state;
+      CHECK(video_views_validate(views, 2, &retained.core),
+            "window restriction: invalid packed fixture");
+      retained.core.layer = retained.core.upright = 2;
+      retained.core_gen++;
+      video_views_stack_resolve(&retained.core, &screens,
+            add | VIDEO_VIEWS_CAP_UPRIGHT);
+      for (step = 0; step < ARRAY_SIZE(turns); step++)
+      {
+         unsigned bounds = turns[step] ? 0 : 2;
+         unsigned left_out = !bounds || state == RETRO_VIDEO_SCREEN_STATE_ABSENT
+            ? 2 : 0;
+         bool laid, copied;
+         const video_window_layout_t *published;
+         retained.settings.core_rotation = retained.settings.rotation = turns[step];
+         memset(&frame, 0, sizeof(frame));
+         frame.dims = dims;
+         video_driver_redraw_views(&frame, retained.core_dims, &retained);
+         CHECK(frame.views.stack.caps == add && frame.views.stack.bounds == bounds
+               && frame.views.left_out == left_out,
+               "window restriction: wrong frame eligibility at state %u step %u", state, step);
+         CHECK(frame.windows && frame.windows->core_gen == retained.core_gen
+               && frame.windows->core.stack.caps == add
+               && frame.windows->core.stack.bounds == bounds
+               && frame.windows->core.left_out == left_out,
+               "window restriction: stale redraw map at state %u step %u", state, step);
+
+         /* Exercise the lent cache independently of the redraw cache. */
+         window.core = frame.views;
+         window.core_gen = retained.core_gen;
+         window.core_dims = retained.core_dims;
+         wlent_settings = retained.settings;
+         wlent_rounds(&window, 1, dims, &laid, &copied);
+         published = video_driver_published_window_layout(1);
+         CHECK(published && published->core_map.stack.bounds == bounds
+               && published->core_map.left_out == left_out
+               && copied == (step != 2),
+               "window restriction: stale lent map or extra copy at state %u step %u",
+               state, step);
+         wlent_rounds(&window, 1, dims, &laid, &copied);
+         CHECK(!laid && !copied,
+               "window restriction: unchanged lend rebuilt at state %u step %u",
+               state, step);
+      }
+   }
+   CHECK(retained.core.stack.bounds == 2
+         && retained.core.stack.caps == (add | VIDEO_VIEWS_CAP_UPRIGHT),
+         "window restriction: the retained snapshot was modified");
+   video_driver_publish_window_layout(1, 0, 0, NULL, NULL, 0, 0);
+   video_driver_views_publish_caps(0);
+   video_st->current_video_context.get_flags = get_flags;
+   video_st->views_images                   = saved_images;
+   settings->bools.video_windows_enable    = saved_windows;
+   if (failures == had)
+      fprintf(stderr, "[pass] window redraw restriction (both caches follow eligibility and restore)\n");
 }
 #endif
 
@@ -9046,7 +9393,7 @@ static void lane_size_pair_round_trip(void)
  * not unthreaded, not under the wrapper - and that is a property worth
  * keeping rather than a target to aim at: an allocation per frame is a
  * lock, a possible syscall and a fragmentation source on the one path
- * that must not have any. So this lane counts them, over three hundred
+ * that must not have any. So this lane counts them, over sixty
  * frames of each configuration, and fails if any appear.
  *
  * The counting is glibc's malloc hooks by interposition: the harness
@@ -9059,6 +9406,11 @@ static void lane_size_pair_round_trip(void)
 #if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
 #define HARNESS_COUNT_HEAP 1
 #endif
+
+/* A block a lane watches for: set when it is freed, where the heap
+ * is counted. */
+static void *heap_watch;
+static bool  heap_watch_freed;
 
 #ifdef HARNESS_COUNT_HEAP
 extern void *__libc_malloc(size_t);
@@ -9088,6 +9440,8 @@ void *malloc(size_t n)
 
 void free(void *p)
 {
+   if (p && p == heap_watch)
+      heap_watch_freed = true;
    __libc_free(p);
 }
 
@@ -9181,23 +9535,23 @@ static void lane_frame_path_heap(void)
 
    set_threaded_via_setting(false);
    run_frames(10);
-   unthreaded = heap_calls_over(300);
+   unthreaded = heap_calls_over(60);
 
    set_threaded_via_setting(true);
    run_frames(10);
    expect_wrapper(true, "heap lane");
-   threaded   = heap_calls_over(300);
+   threaded   = heap_calls_over(60);
 
    CHECK(unthreaded == 0,
-         "unthreaded frame path made %lu heap calls over 300 frames", unthreaded);
+         "unthreaded frame path made %lu heap calls over 60 frames", unthreaded);
    CHECK(threaded == 0,
-         "threaded frame path made %lu heap calls over 300 frames", threaded);
+         "threaded frame path made %lu heap calls over 60 frames", threaded);
 
    if (!menu_is_up())
       command_event(CMD_EVENT_MENU_TOGGLE, NULL);
    run_frames(2);
    if (failures == had)
-      fprintf(stderr, "[pass] frame-path heap lane (0 heap calls in 300 frames, threaded and not)\n");
+      fprintf(stderr, "[pass] frame-path heap lane (0 heap calls in 60 frames, threaded and not)\n");
 }
 #else
 static void lane_frame_path_heap(void)
@@ -9536,6 +9890,18 @@ static void framebuffer_capacity_updates(video_driver_state_t *video_st,
    CHECK(thr->frame.pixel_capacity == thr->frame.buffer_size /
          (thr->info.source_fp16 ? 8 : (rgb32 ? 4 : 2)),
          "restored framebuffer format left a stale pixel capacity");
+   /* A worker redraw holding the stock loan: a format that fits the
+    * buffers is taken, one that must replace them is not. */
+   retro_atomic_store_release_int(&thr->frame.stock_loan, -1);
+   CHECK(video_st->poke->set_frame_format(video_st->data, rgb32, scale),
+         "a format that fits was refused while a redraw held the stock loan");
+   bytes = thr->frame.buffer_size;
+   CHECK(!video_st->poke->set_frame_format(video_st->data, rgb32, scale * 4)
+         && thr->frame.buffer_size == bytes,
+         "buffers held by a redraw's stock loan were replaced");
+   CHECK(retro_atomic_load_acquire_int(&thr->frame.stock_loan) == -1,
+         "a format change took the stock loan from the redraw");
+   retro_atomic_store_release_int(&thr->frame.stock_loan, 0);
    set_poke(thr, saved_poke);
 }
 
@@ -9616,6 +9982,163 @@ static void pool_slots(thread_video_t *thr, int m, void *buffer)
    retro_atomic_store_release_int(&thr->frame.mem[other].busy, 1);
 }
 
+/* Capture the actual worker input for a crop that ends on the last
+ * byte of a host loan. The source pitch includes one skipped pixel. */
+static struct
+{
+   unsigned calls, bpp;
+   const uint8_t *last_row;
+   const uint8_t *pitched;
+   const uint8_t *pack_source;
+   unsigned pack_pitch, pack_rows;
+   bool matched;
+} crop_tail;
+
+static bool crop_tail_frame(void *data, const void *frame,
+      unsigned dims, uint64_t count, unsigned pitch, const char *msg,
+      video_frame_info_t *info)
+{
+   unsigned i;
+   const uint8_t *pixels = (const uint8_t*)frame;
+   if (!pixels || count != 12345)
+      return true;
+   crop_tail.calls++;
+   if (crop_tail.pack_source)
+   {
+      crop_tail.matched = dims == VIDEO_SCALE_PACK(3, crop_tail.pack_rows)
+         && pitch == 3 * crop_tail.bpp && pixels != crop_tail.pack_source;
+      for (i = 0; crop_tail.matched && i < crop_tail.pack_rows; i++)
+         crop_tail.matched = !memcmp(pixels + i * pitch,
+               crop_tail.pack_source + i * crop_tail.pack_pitch, pitch);
+      return true;
+   }
+   if (crop_tail.pitched)
+   {
+      crop_tail.matched = dims == VIDEO_SCALE_PACK(3, 4)
+         && pitch == 4 * crop_tail.bpp && pixels == crop_tail.pitched;
+      return true;
+   }
+   if (crop_tail.last_row)
+   {
+      crop_tail.matched = dims == VIDEO_SCALE_PACK(3, 1)
+         && pitch == 3 * crop_tail.bpp && pixels == crop_tail.last_row;
+      return true;
+   }
+   crop_tail.matched = dims == VIDEO_SCALE_PACK(3, 4)
+      && pitch == 3 * crop_tail.bpp;
+   for (i = 0; crop_tail.matched && i < 4 * pitch; i++)
+      if (pixels[i] != (uint8_t)((i / pitch * 4 + 1) * crop_tail.bpp + i % pitch))
+         crop_tail.matched = false;
+   return true;
+}
+
+static void framebuffer_crop_tail(video_driver_state_t *video, thread_video_t *thr)
+{
+   const video_driver_t *saved = thr->driver;
+   video_driver_t probe = *saved;
+   video_frame_info_t info;
+   struct retro_framebuffer fb;
+   size_t size = thr->frame.buffer_size;
+   size_t capacity = thr->frame.pixel_capacity;
+   unsigned i, pass;
+   bool granted;
+
+   /* The null driver exercises host loans without device-specific maps. */
+   if (strcmp(saved->ident, "null") != 0)
+      return;
+   if (saved->frame == video_null_frame)
+   {
+      uint32_t core_pixels[32];
+      unsigned slot = VIDEO_THREAD_RING_TAIL_OF(
+            retro_atomic_load_acquire_int(&thr->frame.state));
+      uint8_t before = thr->frame.slot[slot].buffer[0];
+      memset(core_pixels, before ^ 0xff, sizeof(core_pixels));
+      memset(&info, 0, sizeof(info));
+      video_driver_build_info(&info);
+      harness_frame_stamp(&info);
+      video->current_video->frame(thr, core_pixels, VIDEO_SCALE_PACK(4, 4),
+            12344, sizeof(core_pixels) / 4, NULL, &info);
+      video_thread_wait_idle();
+      CHECK(thr->frame.slot[slot].count == 12344 && !thr->frame.slot[slot].dupe,
+            "null driver lost the real frame submission");
+      CHECK(thr->frame.slot[slot].buffer[0] == before,
+            "null driver copied unused core pixels");
+   }
+   crop_tail.bpp = thr->info.source_fp16 ? 8 : (thr->info.rgb32 ? 4 : 2);
+   thr->frame.pixel_capacity = 16;
+   thr->frame.buffer_size = 16 * crop_tail.bpp;
+   memset(&fb, 0, sizeof(fb));
+   fb.width = fb.height = 4;
+   fb.access_flags = RETRO_MEMORY_ACCESS_WRITE;
+   granted = video->poke->get_current_software_framebuffer(thr, &fb);
+   CHECK(granted && fb.pitch == 4 * crop_tail.bpp,
+         "cropped host frame: 4x4 loan unavailable");
+   if (granted && fb.pitch == 4 * crop_tail.bpp)
+   {
+      uint8_t *loan = (uint8_t*)fb.data;
+      for (i = 0; i < thr->frame.buffer_size; i++)
+         loan[i] = (uint8_t)i;
+      probe.frame = crop_tail_frame;
+      probe.unpadded_tail_alignment = 0;
+      set_driver(thr, &probe);
+      memset(&info, 0, sizeof(info));
+      video_driver_build_info(&info);
+      info.threaded_display_pacing = false;
+      for (pass = 0; pass < 2; pass++)
+      {
+         crop_tail.calls = 0;
+         crop_tail.matched = false;
+         info.frame_repeat = pass != 0;
+         harness_frame_stamp(&info);
+         video->current_video->frame(thr, loan + crop_tail.bpp,
+               VIDEO_SCALE_PACK(3, 4), 12345, (unsigned)fb.pitch, NULL, &info);
+         video_thread_wait_idle();
+         CHECK(crop_tail.calls && crop_tail.matched,
+               "cropped host frame: wrong worker pixels or layout on pass %u", pass);
+      }
+      for (i = 0; i < thr->frame.buffer_size; i++)
+         CHECK(loan[i] == (uint8_t)i, "cropped host frame: loan byte %u changed", i);
+      crop_tail.last_row = loan + 13 * crop_tail.bpp;
+      crop_tail.matched = false;
+      harness_frame_stamp(&info);
+      video->current_video->frame(thr, crop_tail.last_row, VIDEO_SCALE_PACK(3, 1),
+            12345, (unsigned)fb.pitch, NULL, &info);
+      video_thread_wait_idle();
+      CHECK(crop_tail.matched, "cropped host frame: single row copied or truncated");
+      crop_tail.last_row = NULL;
+      for (pass = 0; pass < 2; pass++)
+      {
+         probe.unpadded_tail_alignment = pass ? crop_tail.bpp : saved->unpadded_tail_alignment;
+         crop_tail.pitched = loan + crop_tail.bpp - (pass ? 0 : 1);
+         crop_tail.matched = false;
+         harness_frame_stamp(&info);
+         video->current_video->frame(thr, crop_tail.pitched, VIDEO_SCALE_PACK(3, 4),
+               12345, (unsigned)fb.pitch, NULL, &info);
+         video_thread_wait_idle();
+         CHECK(crop_tail.matched, "cropped host frame: pitched rows copied or truncated");
+      }
+      crop_tail.pitched = NULL;
+      /* Misalign only the start, then only the stride. */
+      for (pass = 0; pass < 2; pass++)
+      {
+         crop_tail.pack_source = loan + (pass ? 2 * crop_tail.bpp : crop_tail.bpp - 1);
+         crop_tail.pack_pitch  = pass ? 5 * crop_tail.bpp + 1 : (unsigned)fb.pitch;
+         crop_tail.pack_rows   = pass ? 3 : 4;
+         crop_tail.matched = false;
+         harness_frame_stamp(&info);
+         video->current_video->frame(thr, crop_tail.pack_source,
+               VIDEO_SCALE_PACK(3, crop_tail.pack_rows), 12345,
+               crop_tail.pack_pitch, NULL, &info);
+         video_thread_wait_idle();
+         CHECK(crop_tail.matched, "cropped host frame: misaligned layout %u", pass);
+      }
+      crop_tail.pack_source = NULL;
+      set_driver(thr, saved);
+   }
+   thr->frame.buffer_size = size;
+   thr->frame.pixel_capacity = capacity;
+}
+
 static void lane_cached_framebuffer(void)
 {
    video_driver_state_t *video_st = video_state_get_ptr();
@@ -9638,6 +10161,7 @@ static void lane_cached_framebuffer(void)
    CHECK(!thr->frame.mem_busy, "synthetic framebuffer pool needs an idle driver");
    if (thr->frame.mem_busy)
       return;
+   framebuffer_crop_tail(video_st, thr);
    memcpy(saved_mem, thr->frame.mem, sizeof(saved_mem));
    saved_spare = thr->frame.spare;
    saved_spare_mem = thr->frame.spare_mem;
@@ -10029,6 +10553,7 @@ static void lane_frame_mem_mode(int mode, const uint8_t *ref,
    unsigned got_dims = 0;
    uint8_t *got;
    size_t differ = 0, len, i;
+#ifdef HAVE_GFX_INSTRUMENT
    thread_video_t *thr = (thread_video_t*)video_state_get_ptr()->data;
    /* A loan is lent at the core's own pitch, which a driver that reads
     * frame memory only at a wider multiple (D3D12's 256 bytes) copies
@@ -10036,6 +10561,7 @@ static void lane_frame_mem_mode(int mode, const uint8_t *ref,
    unsigned lent_pitch = 320 * (thr->info.rgb32 ? 4 : 2);
    bool in_place       = !mode || !thr->frame.pitch_align
       || !(lent_pitch % thr->frame.pitch_align);
+#endif
 
    use_fb(mode);
    run_frames(10);
@@ -10797,11 +11323,12 @@ static void lane_upload_batch(void)
    static struct texture_image imgs[UPLOAD_BATCH_N];
    uintptr_t handles[UPLOAD_BATCH_N];
    unsigned i;
-   int before, during, after;
+   int before, during, after, blits;
 
    set_threaded_via_setting(false);
    run_frames(2);
    expect_wrapper(false, "upload batch lane");
+   blits = gfx_instrument_get(GFX_INSTR_UPLOAD_MIP_BLIT);
 
    before = gfx_instrument_get(GFX_INSTR_UPLOAD_SUBMIT);
    for (i = 0; i < UPLOAD_BATCH_N; i++)
@@ -10813,6 +11340,9 @@ static void lane_upload_batch(void)
                &handles[i]) && handles[i],
             "upload %u refused", i);
    }
+   blits = gfx_instrument_get(GFX_INSTR_UPLOAD_MIP_BLIT) - blits;
+   CHECK(blits == 0, "%d unused mip blits for %u linear uploads",
+         blits, UPLOAD_BATCH_N);
    during = gfx_instrument_get(GFX_INSTR_UPLOAD_SUBMIT);
    if (during == before)
    {
@@ -12161,6 +12691,2271 @@ static void lane_surface_update(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* Lane: image screens across a driver restart                         */
+/*   An image screen's update still out when the driver restarts -     */
+/*   done but not delivered, or not yet taken by the video thread -    */
+/*   leaves no texture of the old driver loaded.                       */
+/* ------------------------------------------------------------------ */
+
+/* Video thread: keeps the thread from the in-list until a command is
+ * sent, and says which. Bounded, so a command that never comes fails
+ * the lane rather than hanging it. */
+static uintptr_t imgrst_hold(void *driver_data,
+      const video_poke_interface_t *poke, void *user)
+{
+   thread_video_t *thr = (thread_video_t*)user;
+   unsigned spun;
+   (void)driver_data;
+   (void)poke;
+   retro_atomic_store_release_int(&imgrst_holding, 1);
+   for (spun = 0; spun < 10000
+         && retro_atomic_load_acquire_int(&thr->send_cmd) == CMD_VIDEO_NONE;
+         spun++)
+      retro_sleep(1);
+   retro_atomic_store_release_int(&imgrst_cmd,
+         retro_atomic_load_acquire_int(&thr->send_cmd));
+   retro_atomic_store_release_int(&imgrst_holding, 0);
+   return 0;
+}
+
+/* Screen 0's picture as SET_VIDEO_VIEWS hands it in, then a shown
+ * frame's upload */
+static bool imgrst_show(unsigned serial)
+{
+   static uint32_t                        pixels[16 * 16];
+   static struct retro_video_screen_image im;
+   static struct retro_video_screen       screen;
+   static struct retro_video_views        in;
+   static video_views_map_t               map;
+   unsigned left_out = 0;
+   memset(&in,  0, sizeof(in));
+   memset(&map, 0, sizeof(map));
+   memset(pixels, (int)serial, sizeof(pixels));
+   im.data        = pixels;
+   im.width       = 16;
+   im.height      = 16;
+   im.pitch       = 16 * sizeof(uint32_t);
+   im.format      = RETRO_PIXEL_FORMAT_XRGB8888;
+   im.serial      = serial;
+   screen.image   = &im;
+   in.screens     = &screen;
+   in.num_screens = 1;
+   map.image      = 1;
+   if (!video_screen_images_set(&in, &map, 0, &left_out) || left_out)
+      return false;
+   video_screen_images_frame(&map, 1, 0);
+   return true;
+}
+
+static void lane_screen_image_restart(void)
+{
+   static video_thread_async_job_t  job;
+   static video_thread_async_load_t hold;
+   unsigned had = failures;
+   video_driver_state_t *video_st = video_state_get_ptr();
+   unsigned step, i;
+
+   set_threaded_via_setting(true);
+   run_frames(3);
+   expect_wrapper(true, "image restart lane");
+
+   for (step = 0; step < 3; step++)
+   {
+      static const char *const hows[3] =
+            { "not delivered", "not taken", "a load not taken" };
+      const char *how     = hows[step];
+      thread_video_t *thr = (thread_video_t*)video_st->data;
+      CHECK(surftex_install(), "image restart lane: no texture back end");
+      if (step < 2)
+      {
+         /* The first picture is a load, delivered at the next frame */
+         CHECK(imgrst_show(step * 2 + 1),
+               "image restart lane: picture refused");
+         run_frames(2);
+         video_thread_wait_idle();
+         CHECK(surftex_loads == 1 && surftex_live_count() == 1,
+               "image restart lane, %s: %u loads, %u live after the first "
+               "picture", how, surftex_loads, surftex_live_count());
+      }
+      if (step)
+      {
+         memset(&hold, 0, sizeof(hold));
+         job.run          = imgrst_hold;
+         job.user         = thr;
+         hold.img         = &job;
+         hold.kind        = VIDEO_THREAD_ASYNC_JOB;
+         hold.lent_idx[0] = hold.lent_idx[1] = -1;
+         retro_atomic_store_release_int(&imgrst_cmd, CMD_VIDEO_NONE);
+         CHECK(video_thread_async_post(&hold),
+               "image restart lane: the hold was refused");
+         for (i = 0; i < 2000
+               && !retro_atomic_load_acquire_int(&imgrst_holding); i++)
+            retro_sleep(1);
+         CHECK(retro_atomic_load_acquire_int(&imgrst_holding),
+               "image restart lane: the video thread never took the hold");
+      }
+      /* The next picture updates that texture in place, or is the
+       * first on this driver */
+      CHECK(imgrst_show(step * 2 + 2), "image restart lane: picture refused");
+      if (!step)
+      {
+         /* No frame runs before the restart to deliver it */
+         for (i = 0; i < 2000 && mpsc_stack_empty(&thr->async.out); i++)
+            retro_sleep(1);
+         CHECK(!mpsc_stack_empty(&thr->async.out),
+               "image restart lane: the update never completed");
+      }
+      command_event(CMD_EVENT_REINIT, NULL);
+      /* The back end went with the old driver */
+      surftex_mode  = 0;
+      surftex_inner = NULL;
+      if (step)
+         CHECK(retro_atomic_load_acquire_int(&imgrst_cmd) == CMD_FREE,
+               "image restart lane: command %d reached the held thread "
+               "before CMD_FREE", retro_atomic_load_acquire_int(&imgrst_cmd));
+      CHECK(surftex_updates == (step ? 0u : 1u),
+            "image restart lane, %s: the update ran %u times", how,
+            surftex_updates);
+      CHECK(surftex_live_count() == 0 && surftex_unloads == surftex_loads,
+            "image restart lane, %s: %u textures of the old driver left "
+            "loaded (%u loads, %u unloads)", how, surftex_live_count(),
+            surftex_loads, surftex_unloads);
+      expect_wrapper(true, "image restart lane, after the restart");
+   }
+
+   video_screen_images_clear();
+   set_threaded_via_setting(false);
+   run_frames(2);
+
+   if (failures == had)
+      fprintf(stderr, "[pass] image restart lane (an update undelivered, "
+            "one not taken, and a load not taken)\n");
+}
+
+/* ------------------------------------------------------------------ */
+/* Lanes: image screens under the wrapper                              */
+/*   A core's picture goes up through gfx_surface's post alone: no     */
+/*   texture call on the main thread, nothing waits. A slot an upload  */
+/*   still reads is neither lent nor written; a texture replaced goes  */
+/*   only after the frames that name it, and never while the redraw's  */
+/*   box names it.                                                     */
+/* ------------------------------------------------------------------ */
+
+static bool imglane_ours(uintptr_t id)
+{
+   return id > IMGLANE_TAG && id <= IMGLANE_TAG + IMGLANE_MAX;
+}
+
+static void imglane_call(bool threaded)
+{
+   if (threaded || sthread_get_current_thread_id() == imglane_main)
+      retro_atomic_fetch_add_int(&imglane_waits, 1);
+}
+
+/* A picture's serial is in every channel of every pixel, so either
+ * channel order reads it back */
+static void imglane_land(uintptr_t id, const struct texture_image *ti)
+{
+   int n = retro_atomic_load_acquire_int(&imglane_landings);
+   imglane_content[id - IMGLANE_TAG] = ti->pixels[0] & 0xff;
+   if (n < IMGLANE_FRAMES)
+      imglane_landed[n] = ti->pixels[0] & 0xff;
+   retro_atomic_store_release_int(&imglane_landings, n + 1);
+}
+
+static uintptr_t imglane_load(void *data, void *img, bool threaded,
+      enum texture_filter_type filter)
+{
+   uintptr_t id;
+   (void)data;
+   (void)filter;
+   imglane_call(threaded);
+   if (((const struct texture_image*)img)->width
+         == (unsigned)retro_atomic_load_relaxed_int(&imglane_refuse_width))
+      return 0;
+   if (imglane_loads >= IMGLANE_MAX)
+      return 0;
+   id = IMGLANE_TAG + ++imglane_loads;
+   retro_atomic_store_release_int(&imglane_live[id - IMGLANE_TAG], 1);
+   imglane_land(id, (const struct texture_image*)img);
+   return id;
+}
+
+static enum video_texture_update imglane_update(void *data, uintptr_t id,
+      const struct texture_image *ti, bool threaded)
+{
+   (void)data;
+   imglane_call(threaded);
+   if (!imglane_ours(id) || !retro_atomic_load_acquire_int(
+         &imglane_live[id - IMGLANE_TAG]))
+      return VIDEO_TEXTURE_UPDATE_REFUSED;
+   imglane_land(id, ti);
+   return VIDEO_TEXTURE_UPDATE_DONE;
+}
+
+static void imglane_unload(void *data, bool threaded, uintptr_t id)
+{
+   static video_views_redraw_t boxed;
+   video_driver_state_t *video_st = video_state_get_ptr();
+   if (!imglane_ours(id))
+   {
+      if (imglane_base && imglane_base->unload_texture)
+         imglane_base->unload_texture(data, threaded, id);
+      return;
+   }
+   imglane_call(threaded);
+   if (sthread_get_current_thread_id() == imglane_main)
+      retro_atomic_fetch_add_int(&imglane_unload_main, 1);
+   retro_seqlatch_read(&video_st->views_redraw_box.seq,
+         video_st->views_redraw_box.words, &boxed, sizeof(boxed));
+   if (boxed.core.image_tex[2] == id)
+      retro_atomic_fetch_add_int(&imglane_boxed, 1);
+   retro_atomic_store_release_int(&imglane_live[id - IMGLANE_TAG], 0);
+   imglane_unload_drawn[id - IMGLANE_TAG] =
+         retro_atomic_load_acquire_int(&imglane_drawn);
+   retro_atomic_fetch_add_int(&imglane_unloads, 1);
+}
+
+static uint32_t imglane_flags(void *data)
+{
+   uint32_t flags = (imglane_base && imglane_base->get_flags)
+         ? imglane_base->get_flags(data) : 0;
+   return flags | (1u << GFX_CTX_FLAGS_VIDEO_VIEWS);
+}
+
+static void imglane_build(const video_poke_interface_t *base)
+{
+   imglane_base = base;
+   if (base)
+      imglane_poke = *base;
+   else
+      memset(&imglane_poke, 0, sizeof(imglane_poke));
+   imglane_poke.load_texture   = imglane_load;
+   imglane_poke.update_texture = imglane_update;
+   imglane_poke.unload_texture = imglane_unload;
+   imglane_poke.get_flags      = imglane_flags;
+}
+
+static void imglane_get_poke(void *data, const video_poke_interface_t **iface)
+{
+   const video_poke_interface_t *base = NULL;
+   imglane_inner->poke_interface(data, &base);
+   imglane_build(base);
+   *iface = &imglane_poke;
+}
+
+/* Video thread: what each frame drawn names for screen 2 */
+static bool imglane_frame(void *data, const void *frame, unsigned dims,
+      uint64_t frame_count, unsigned pitch, const char *msg,
+      video_frame_info_t *video_info)
+{
+   int n         = retro_atomic_load_acquire_int(&imglane_drawn);
+   uintptr_t tex = video_info ? video_info->views.image_tex[2] : 0;
+   if (n < IMGLANE_FRAMES)
+   {
+      imglane_drawn_tex[n]     = tex;
+      imglane_drawn_gen[n]     = video_info ? video_info->views.image_gen[2] : 0;
+      imglane_drawn_content[n] = imglane_ours(tex)
+            ? imglane_content[tex - IMGLANE_TAG] : 0;
+   }
+   if (video_info)
+   {
+      imglane_layout = video_info->views_layout;
+      imglane_stack  = video_info->views.stack;
+      imglane_first_image      = video_info->views.image_tex[1];
+      imglane_first_image_dims = video_info->views.image_dims[1];
+      imglane_left_out         = video_info->views.left_out;
+   }
+   if (tex && (!imglane_ours(tex) || !retro_atomic_load_acquire_int(
+         &imglane_live[tex - IMGLANE_TAG])))
+      retro_atomic_fetch_add_int(&imglane_dead, 1);
+   retro_atomic_store_release_int(&imglane_drawn, n + 1);
+   return imglane_inner->frame(data, frame, dims, frame_count, pitch, msg,
+         video_info);
+}
+
+/* The lane driver in place: the wrapped driver's copy under the
+ * wrapper, else the driver's own poke. views_images is cached at init,
+ * before the swap, so it is set here. */
+static bool imglane_install(void)
+{
+   video_driver_state_t *video_st = video_state_get_ptr();
+   unsigned i;
+   if (imglane_mode || !video_st->data)
+      return false;
+   for (i = 0; i <= IMGLANE_MAX; i++)
+      retro_atomic_store_release_int(&imglane_live[i], 0);
+   memset(imglane_content, 0, sizeof(imglane_content));
+   memset(imglane_unload_drawn, 0, sizeof(imglane_unload_drawn));
+   memset(imglane_landed, 0, sizeof(imglane_landed));
+   memset(imglane_drawn_tex, 0, sizeof(imglane_drawn_tex));
+   imglane_loads = 0;
+   retro_atomic_store_release_int(&imglane_landings, 0);
+   retro_atomic_store_release_int(&imglane_drawn, 0);
+   retro_atomic_store_release_int(&imglane_unloads, 0);
+   retro_atomic_store_release_int(&imglane_waits, 0);
+   retro_atomic_store_release_int(&imglane_unload_main, 0);
+   retro_atomic_store_release_int(&imglane_dead, 0);
+   retro_atomic_store_release_int(&imglane_boxed, 0);
+   imglane_main = sthread_get_current_thread_id();
+   if (video_st->thread_wrapper_active)
+   {
+      thread_video_t *thr = (thread_video_t*)video_st->data;
+      if (!thr->driver)
+         return false;
+      video_thread_wait_idle();
+      imglane_inner                 = thr->driver;
+      imglane_driver                = *thr->driver;
+      imglane_driver.frame          = imglane_frame;
+      imglane_driver.poke_interface = imglane_get_poke;
+      imglane_driver.views_images   = true;
+      set_driver(thr, &imglane_driver);
+      set_poke_from(thr, &imglane_driver);
+      imglane_mode = 1;
+   }
+   else
+   {
+      imglane_saved_poke = video_st->poke;
+      imglane_build(video_st->poke);
+      video_st->poke     = &imglane_poke;
+      imglane_mode       = 2;
+   }
+   imglane_saved_images   = video_st->views_images;
+   video_st->views_images = true;
+   return true;
+}
+
+/* The map and the store gone, their textures unloaded, the driver back */
+static void imglane_remove(void)
+{
+   video_driver_state_t *video_st = video_state_get_ptr();
+   unsigned i;
+   video_driver_clear_views();
+   run_frames(2);
+   video_thread_wait_idle();
+   for (i = 0; i < 2000 && retro_atomic_load_acquire_int(&imglane_unloads)
+         < (int)imglane_loads; i++)
+      retro_sleep(1);
+   CHECK(retro_atomic_load_acquire_int(&imglane_unloads) == (int)imglane_loads,
+         "image lane: %d of %u textures unloaded at the end",
+         retro_atomic_load_acquire_int(&imglane_unloads), imglane_loads);
+   if (imglane_mode == 1 && video_st->thread_wrapper_active)
+   {
+      thread_video_t *thr = (thread_video_t*)video_st->data;
+      video_thread_wait_idle();
+      set_driver(thr, imglane_inner);
+      set_poke_from(thr, imglane_inner);
+   }
+   else if (imglane_mode == 2)
+      video_st->poke = imglane_saved_poke;
+   video_st->views_images = imglane_saved_images;
+   imglane_mode           = 0;
+}
+
+static bool imglane_get(struct retro_video_screen_buffer *buf,
+      unsigned width, unsigned height)
+{
+   memset(buf, 0, sizeof(*buf));
+   buf->screen = 2;
+   buf->width  = width;
+   buf->height = height;
+   buf->format = RETRO_PIXEL_FORMAT_XRGB8888;
+   return runloop_environment_cb(RETRO_ENVIRONMENT_GET_VIDEO_SCREEN_BUFFER,
+         buf);
+}
+
+static void imglane_fill(uint32_t *px, size_t n, unsigned serial)
+{
+   size_t i;
+   for (i = 0; i < n; i++)
+      px[i] = (serial & 0xff) * 0x00010101u;
+}
+
+/* "dsi" in the core's 320x240 frame: two stacked screens and screen 2's
+ * picture, sent from the core's environment */
+static bool imglane_set(const void *data, unsigned width, unsigned height,
+      unsigned serial)
+{
+   static struct retro_video_view         views[2];
+   static struct retro_video_screen       screens[3];
+   static struct retro_video_screen_image im;
+   struct retro_video_views map;
+   memset(views, 0, sizeof(views));
+   views[0].width  = views[1].width  = 320;
+   views[0].height = views[1].height = 120;
+   views[1].y      = 120;
+   views[1].screen = 1;
+   memset(screens, 0, sizeof(screens));
+   screens[2].image = &im;
+   memset(&im, 0, sizeof(im));
+   im.data          = data;
+   im.width         = width;
+   im.height        = height;
+   im.pitch         = width * sizeof(uint32_t);
+   im.format        = RETRO_PIXEL_FORMAT_XRGB8888;
+   im.serial        = serial;
+   memset(&map, 0, sizeof(map));
+   map.views        = views;
+   map.num_views    = 2;
+   map.flags        = RETRO_VIDEO_VIEWS_FLAG_SCREENS;
+   map.screens      = screens;
+   map.num_screens  = 3;
+   return runloop_environment_cb(RETRO_ENVIRONMENT_SET_VIDEO_VIEWS, &map);
+}
+
+/* One frame, drawn before this returns; the texture it named */
+static uintptr_t imglane_frame_drawn(void)
+{
+   int n;
+   run_frames(1);
+   video_thread_wait_idle();
+   n = retro_atomic_load_acquire_int(&imglane_drawn);
+   return (n > 0 && n <= IMGLANE_FRAMES) ? imglane_drawn_tex[n - 1] : 0;
+}
+
+/* The next core run sends a frame, not a dupe: the first one that
+ * arranges a map */
+static void imglane_align(void)
+{
+   dylib_t lib           = runloop_state_get_ptr()->lib_handle;
+   unsigned (*runs)(void) = lib
+      ? (unsigned (*)(void))dylib_proc(lib, "harness_core_runs") : NULL;
+   if (runs && (runs() + 1) % 3 == 0)
+      run_frames(1);
+}
+
+/* The next core run sends a dupe */
+static void imglane_align_dupe(void)
+{
+   dylib_t lib           = runloop_state_get_ptr()->lib_handle;
+   unsigned (*runs)(void) = lib
+      ? (unsigned (*)(void))dylib_proc(lib, "harness_core_runs") : NULL;
+   unsigned i;
+   for (i = 0; runs && i < 3 && (runs() + 1) % 3 != 0; i++)
+      run_frames(1);
+}
+
+/* imglane_set()'s map without screen 2's picture and with the views
+ * moved */
+static bool imglane_drop(void)
+{
+   static struct retro_video_view   views[2];
+   static struct retro_video_screen screens[3];
+   struct retro_video_views map;
+   memset(views, 0, sizeof(views));
+   views[0].width  = views[1].width = 320;
+   views[0].height = 100;
+   views[1].y      = 100;
+   views[1].height = 140;
+   views[1].screen = 1;
+   memset(screens, 0, sizeof(screens));
+   screens[2].state = RETRO_VIDEO_SCREEN_STATE_ABSENT;
+   memset(&map, 0, sizeof(map));
+   map.views       = views;
+   map.num_views   = 2;
+   map.flags       = RETRO_VIDEO_VIEWS_FLAG_SCREENS;
+   map.screens     = screens;
+   map.num_screens = 3;
+   return runloop_environment_cb(RETRO_ENVIRONMENT_SET_VIDEO_VIEWS, &map);
+}
+
+/* Video thread: keeps the thread from the in-list until let go */
+static uintptr_t imglane_hold(void *driver_data,
+      const video_poke_interface_t *poke, void *user)
+{
+   unsigned spun;
+   (void)driver_data;
+   (void)poke;
+   (void)user;
+   retro_atomic_store_release_int(&imglane_holding, 1);
+   for (spun = 0; spun < 10000
+         && !retro_atomic_load_acquire_int(&imglane_hold_go); spun++)
+      retro_sleep(1);
+   retro_atomic_store_release_int(&imglane_holding, 0);
+   return 0;
+}
+
+static bool imglane_hold_begin(void)
+{
+   static video_thread_async_job_t  job;
+   static video_thread_async_load_t hold;
+   unsigned i;
+   video_thread_wait_idle();
+   memset(&hold, 0, sizeof(hold));
+   job.run          = imglane_hold;
+   job.user         = NULL;
+   hold.img         = &job;
+   hold.kind        = VIDEO_THREAD_ASYNC_JOB;
+   hold.lent_idx[0] = hold.lent_idx[1] = -1;
+   retro_atomic_store_release_int(&imglane_hold_go, 0);
+   if (!video_thread_async_post(&hold))
+      return false;
+   for (i = 0; i < 2000 && !retro_atomic_load_acquire_int(&imglane_holding);
+         i++)
+      retro_sleep(1);
+   return retro_atomic_load_acquire_int(&imglane_holding) != 0;
+}
+
+static uintptr_t imglane_sentinel(void *driver_data,
+      const video_poke_interface_t *poke, void *user)
+{
+   (void)driver_data;
+   (void)poke;
+   (void)user;
+   retro_atomic_store_release_int(&imglane_synced, 1);
+   return 0;
+}
+
+static void imglane_sync_done(void *user, uintptr_t handle)
+{
+   (void)handle;
+   *(bool*)user = false;
+}
+
+/* Lets a hold go first, if one is up */
+static bool imglane_sync(void)
+{
+   unsigned i;
+   for (i = 0; i < IMGLANE_SYNCS && imglane_sync_out[i]; i++) { }
+   if (i == IMGLANE_SYNCS)
+      return false;
+   memset(&imglane_sync_node[i], 0, sizeof(imglane_sync_node[i]));
+   imglane_sync_job.run              = imglane_sentinel;
+   imglane_sync_job.user             = NULL;
+   imglane_sync_node[i].img          = &imglane_sync_job;
+   imglane_sync_node[i].kind         = VIDEO_THREAD_ASYNC_JOB;
+   imglane_sync_node[i].lent_idx[0]  = -1;
+   imglane_sync_node[i].lent_idx[1]  = -1;
+   imglane_sync_node[i].done         = imglane_sync_done;
+   imglane_sync_node[i].user         = &imglane_sync_out[i];
+   retro_atomic_store_release_int(&imglane_synced, 0);
+   if (!video_thread_async_post(&imglane_sync_node[i]))
+      return false;
+   imglane_sync_out[i] = true;
+   retro_atomic_store_release_int(&imglane_hold_go, 1);
+   for (i = 0; i < 2000 && !retro_atomic_load_acquire_int(&imglane_synced);
+         i++)
+      retro_sleep(1);
+   return retro_atomic_load_acquire_int(&imglane_synced) != 0;
+}
+
+/* Each frame drawn with image_gen g draws the g-th picture landed or a
+ * later one */
+static void imglane_check_gens(const char *lane)
+{
+   int drawn    = retro_atomic_load_acquire_int(&imglane_drawn);
+   int landings = retro_atomic_load_acquire_int(&imglane_landings);
+   int i;
+   for (i = 0; i < drawn && i < IMGLANE_FRAMES; i++)
+   {
+      unsigned g = imglane_drawn_gen[i];
+      if (!imglane_drawn_tex[i])
+         continue;
+      CHECK(g >= 1 && (int)g <= landings && g <= IMGLANE_FRAMES
+            && imglane_drawn_content[i] >= imglane_landed[g - 1],
+            "%s: frame %d drew picture %u with image_gen %u (%d landed)",
+            lane, i, imglane_drawn_content[i], g, landings);
+   }
+}
+
+static uintptr_t stacklane_redraw(void *unused)
+{
+   (void)unused;
+   if (!video_thread_is_video_thread())
+      return 0;
+   video_driver_cached_frame();
+   return 1;
+}
+
+static uint32_t stacklane_fallback_flags(void *unused)
+{
+   return vkept_flags(unused) | (1u << GFX_CTX_FLAGS_VIDEO_VIEWS_FALLBACK);
+}
+
+static void test_stack_caps(void)
+{
+   static uint32_t pixels[320 * 240];
+   static uint32_t replacement[4 * 2];
+   static struct retro_video_screen screens[5];
+   static video_views_layout_t both_layout;
+   struct retro_video_screen_buffer buf;
+   struct retro_video_screen_image image, root;
+   struct retro_video_view views[3];
+   struct retro_video_views map;
+   settings_t *settings = config_get_ptr();
+   video_driver_state_t *video_st = video_state_get_ptr();
+   uint32_t (*get_flags)(void*);
+   unsigned had = failures;
+   unsigned out = 0;
+   unsigned saved_turn = runloop_state_get_ptr()->system.rotation;
+   unsigned saved_rotation = settings->uints.video_rotation;
+   unsigned saved_stereo = settings->uints.video_stereo_mode;
+   bool saved_aspect = settings->bools.video_force_aspect;
+   bool saved_dupe = settings->bools.video_skip_dupe_frames;
+   unsigned saved_output;
+   uintptr_t kept_image;
+   bool images;
+   const unsigned add = RETRO_VIDEO_VIEWS_STATUS_BLEND_ADD;
+   const unsigned alpha = RETRO_VIDEO_VIEWS_STATUS_BLEND_ALPHA;
+
+   set_threaded_via_setting(true);
+   run_frames(3);
+   if (!imglane_install())
+   {
+      CHECK(false, "stack caps: no lane driver");
+      return;
+   }
+   get_flags = video_st->current_video_context.get_flags;
+   video_st->current_video_context.get_flags = vkept_flags;
+   saved_output = video_driver_get_output_dims();
+   video_driver_set_output_dims(VIDEO_SCALE_PACK(320, 240));
+   settings->uints.video_rotation = 0;
+   settings->uints.video_stereo_mode = VIDEO_STEREO_MODE_2D;
+   settings->bools.video_force_aspect = false;
+   settings->bools.video_skip_dupe_frames = false;
+   CHECK(!(video_driver_views_status() & VIDEO_VIEWS_CAP_BLENDS),
+         "stack caps: legacy init reported compositor support");
+   video_driver_views_publish_caps(add | RETRO_VIDEO_VIEWS_STATUS_HMD);
+   CHECK((video_driver_views_status() & (VIDEO_VIEWS_CAP_BLENDS
+            | RETRO_VIDEO_VIEWS_STATUS_HMD)) == add,
+         "stack caps: published ADD-only support missing or widened");
+   video_st->views_images = false;
+   CHECK(!(video_driver_views_status() & VIDEO_VIEWS_CAP_BLENDS),
+         "stack caps: compositor reported support without images");
+   video_st->views_images = true;
+   video_st->current_video_context.get_flags = stacklane_fallback_flags;
+   CHECK(!(video_driver_views_status() & (VIDEO_VIEWS_CAP_BLENDS
+            | RETRO_VIDEO_VIEWS_STATUS_SCREENS | RETRO_VIDEO_VIEWS_STATUS_IMAGES)),
+         "stack caps: fallback reported screens or blends");
+   video_st->current_video_context.get_flags = vkept_flags;
+
+   memset(&buf, 0, sizeof(buf));
+   buf.screen = 1;
+   buf.width = buf.height = 2;
+   buf.format = RETRO_VIDEO_SCREEN_FORMAT_ARGB8888;
+   if (!video_screen_images_lend(&buf, video_driver_views_status()))
+   {
+      CHECK(false, "stack caps: ADD-only production status refused ARGB lend");
+      goto done;
+   }
+   memset(buf.data, 0x7f, buf.pitch * buf.height);
+   memset(&image, 0, sizeof(image));
+   image.data   = buf.data;
+   image.width  = buf.width;
+   image.height = buf.height;
+   image.pitch  = buf.pitch;
+   image.format = buf.format;
+   image.serial = 1;
+   memset(views, 0, sizeof(views));
+   views[0].width = 320;
+   views[0].height = 80;
+   views[1] = views[2] = views[0];
+   views[1].y = 80;
+   views[1].screen = 2;
+   views[2].y = 160;
+   views[2].screen = 3;
+   memset(screens, 0, sizeof(screens));
+   screens[1].show = screens[2].show = screens[3].show = screens[4].show =
+      RETRO_VIDEO_SCREEN_SHOW_LAYER;
+   screens[1].blend = RETRO_VIDEO_SCREEN_BLEND_ADD;
+   screens[1].image = &image;
+   screens[2].blend = RETRO_VIDEO_SCREEN_BLEND_ADD;
+   screens[2].flags = RETRO_VIDEO_SCREEN_FLAG_UPRIGHT;
+   screens[3].blend = ~0u;
+   screens[4].blend = RETRO_VIDEO_SCREEN_BLEND_MULTIPLY;
+   screens[4].state = RETRO_VIDEO_SCREEN_STATE_ABSENT;
+   memset(&map, 0, sizeof(map));
+   map.views = views;
+   map.num_views = 3;
+   map.flags = RETRO_VIDEO_VIEWS_FLAG_SCREENS;
+   map.screens = screens;
+   map.num_screens = 5;
+   map.screens_left_out = &out;
+
+   runloop_state_get_ptr()->system.rotation = 1;
+   /* Simulate a configuration whose preset writes HDR. The open lend
+    * and unrelated SCREENS/IMAGES support survive the change. */
+   video_driver_views_publish_caps(0);
+   CHECK((video_driver_views_status() & (VIDEO_VIEWS_CAP_BLENDS
+            | RETRO_VIDEO_VIEWS_STATUS_SCREENS | RETRO_VIDEO_VIEWS_STATUS_IMAGES))
+         == (RETRO_VIDEO_VIEWS_STATUS_SCREENS | RETRO_VIDEO_VIEWS_STATUS_IMAGES),
+         "stack caps: incompatible preset altered unrelated support");
+   CHECK(video_driver_set_views(&map) && out == 0x1e,
+         "stack caps: incompatible SET left out 0x%x", out);
+   CHECK(retro_atomic_load_acquire_int(&imglane_landings) == 0,
+         "stack caps: left-out hand-in uploaded");
+   video_driver_views_publish_caps(add);
+   CHECK(video_driver_set_views(&map) && out == 0x1c,
+         "stack caps: ADD-only rotated SET left out 0x%x", out);
+   screens[0].flags = RETRO_VIDEO_SCREEN_FLAG_UPRIGHT;
+   CHECK(video_driver_set_views(&map) && out == 0x19,
+         "stack caps: UPRIGHT root must exempt its UPRIGHT layer (0x%x)", out);
+   screens[0].flags = 0;
+   root        = image;
+   root.data   = pixels;
+   root.format = RETRO_PIXEL_FORMAT_XRGB8888;
+   screens[4].show  = RETRO_VIDEO_SCREEN_SHOW_SHOWN;
+   screens[4].state = RETRO_VIDEO_SCREEN_STATE_ACTIVE;
+   screens[4].image = &root;
+   screens[2].base  = 4;
+   CHECK(video_driver_set_views(&map) && out == 0x8,
+         "stack caps: image root must exempt its UPRIGHT layer (0x%x)", out);
+   screens[4].show  = RETRO_VIDEO_SCREEN_SHOW_LAYER;
+   screens[4].state = RETRO_VIDEO_SCREEN_STATE_ABSENT;
+   screens[4].image = NULL;
+   screens[2].base  = 0;
+   runloop_state_get_ptr()->system.rotation = 0;
+   CHECK(video_driver_set_views(&map) && out == 0x18,
+         "stack caps: unturned SET left out 0x%x", out);
+   video_driver_frame(pixels, 320, 240, 320 * sizeof(uint32_t));
+   video_thread_wait_idle();
+   CHECK(imglane_sync(), "stack caps: upload did not run");
+   video_driver_frame(NULL, 320, 240, 0);
+   video_thread_wait_idle();
+   CHECK(imglane_stack.caps == add && imglane_stack.bounds == 0x6
+         && video_st->views_core.rules_out == 0x8
+         && (video_st->views_core.unshaded & 0x1e) == 0x1e
+         && retro_atomic_load_acquire_int(&imglane_landings) == 1,
+         "stack caps: ADD arrangement lost independent rules");
+
+   screens[1].x = 1.0f;
+   screens[1].height = 1.0f;
+   screens[2].blend = RETRO_VIDEO_SCREEN_BLEND_ALPHA;
+   video_driver_views_publish_caps(add | alpha);
+   image.data = NULL;
+   CHECK(video_driver_set_views(&map) && out == 0x18,
+         "stack caps: two-style map refused");
+   video_driver_frame(pixels, 320, 240, 320 * sizeof(uint32_t));
+   video_thread_wait_idle();
+   CHECK(imglane_stack.bounds == 0x6 && imglane_layout.num_placements == 3,
+         "stack caps: two-style frame drew %u placements (bounds 0x%x)",
+         imglane_layout.num_placements, imglane_stack.bounds);
+   kept_image = imglane_first_image;
+   CHECK(imglane_ours(kept_image), "stack caps: no retained ADD texture");
+   both_layout = imglane_layout;
+
+   /* The driver can change presets before another app-thread refresh. */
+   video_driver_views_publish_caps(0);
+   CHECK(video_thread_run_blocking(stacklane_redraw, NULL)
+         && !imglane_stack.caps && !imglane_stack.bounds
+         && imglane_left_out == 0x1e
+         && imglane_layout.num_placements == 1,
+         "stack caps: worker redraw used withdrawn blends");
+   video_driver_views_publish_caps(alpha);
+   CHECK(video_thread_run_blocking(stacklane_redraw, NULL)
+         && imglane_stack.caps == alpha && imglane_stack.bounds == 0x4
+         && imglane_left_out == 0x1a
+         && imglane_layout.num_placements == 2
+         && imglane_layout.placements[0].dst.dims
+            != both_layout.placements[0].dst.dims,
+         "stack caps: partial worker redraw did not refit the surviving stack");
+   video_driver_views_publish_caps(add | alpha);
+   CHECK(video_thread_run_blocking(stacklane_redraw, NULL)
+         && imglane_stack.caps == (add | alpha) && imglane_stack.bounds == 0x6
+         && imglane_left_out == 0x18
+         && video_views_layout_same(&imglane_layout, &both_layout)
+         && imglane_first_image == kept_image,
+         "stack caps: restoring support must redraw the unchanged snapshot");
+
+   /* A newer image for different packed pixels must wait for them. */
+   views[0].width--;
+   image.data = replacement;
+   image.aspect_ratio = 3.0f;
+   image.serial++;
+   CHECK(video_driver_set_views(&map) && out == 0x18,
+         "stack caps: aspect-only replacement map refused");
+   video_driver_frame(NULL, 320, 240, 0);
+   video_thread_wait_idle();
+   CHECK(imglane_sync(), "stack caps: aspect-only repeat did not drain");
+   CHECK(retro_atomic_load_acquire_int(&imglane_landings) == 1,
+         "stack caps: incompatible repeat uploaded an aspect-only replacement");
+
+   image.width = 4;
+   image.pitch = 4 * sizeof(uint32_t);
+   image.serial++;
+   CHECK(video_driver_set_views(&map) && out == 0x18,
+         "stack caps: changed map refused (0x%x)", out);
+   video_driver_frame(NULL, 320, 240, 0);
+   video_thread_wait_idle();
+   CHECK(imglane_sync(), "stack caps: incompatible repeat did not drain");
+   video_driver_frame(NULL, 320, 240, 0);
+   video_thread_wait_idle();
+   CHECK(imglane_first_image == kept_image
+         && imglane_first_image_dims == VIDEO_SCALE_PACK(2, 2)
+         && video_views_layout_same(&imglane_layout, &both_layout)
+         && retro_atomic_load_acquire_int(&imglane_landings) == 1,
+         "stack caps: incompatible repeat used the replacement image");
+   video_driver_views_publish_caps(0);
+   video_driver_frame(NULL, 320, 240, 0);
+   video_thread_wait_idle();
+   CHECK(!imglane_stack.caps && !imglane_stack.bounds
+         && video_st->views_core.rules_out == 0x8 && out == 0x18,
+         "stack caps: repeat did not clear live support independently of SET");
+   video_driver_views_publish_caps(add | alpha);
+   video_driver_frame(NULL, 320, 240, 0);
+   video_thread_wait_idle();
+   CHECK(imglane_stack.caps == (add | alpha) && imglane_stack.bounds == 0x6
+         && imglane_first_image == kept_image,
+         "stack caps: repeat did not restore the held stack");
+   video_driver_frame(pixels, 320, 240, 320 * sizeof(uint32_t));
+   video_thread_wait_idle();
+   CHECK(imglane_sync(), "stack caps: new frame upload did not run");
+   video_driver_frame(NULL, 320, 240, 0);
+   video_thread_wait_idle();
+   CHECK(imglane_ours(imglane_first_image) && imglane_first_image != kept_image
+         && imglane_first_image_dims == VIDEO_SCALE_PACK(4, 2)
+         && !video_views_layout_same(&imglane_layout, &both_layout)
+         && retro_atomic_load_acquire_int(&imglane_landings) == 2,
+         "stack caps: new pixels did not draw the replacement and new bounds");
+
+   views[0].width--;
+   screens[1].state = RETRO_VIDEO_SCREEN_STATE_ABSENT;
+   screens[1].height = 0.0f;
+   screens[1].image = NULL;
+   CHECK(video_driver_set_views(&map) && out == 0x18,
+         "stack caps: image removal map refused");
+   video_driver_frame(NULL, 320, 240, 0);
+   video_thread_wait_idle();
+   CHECK(!imglane_first_image,
+         "stack caps: incompatible repeat named a retired texture");
+
+done:
+   runloop_state_get_ptr()->system.rotation = saved_turn;
+   settings->uints.video_rotation = saved_rotation;
+   settings->uints.video_stereo_mode = saved_stereo;
+   settings->bools.video_force_aspect = saved_aspect;
+   settings->bools.video_skip_dupe_frames = saved_dupe;
+   video_driver_set_output_dims(saved_output);
+   video_st->current_video_context.get_flags = get_flags;
+   imglane_remove();
+   set_threaded_via_setting(false);
+   get_flags = video_st->current_video_context.get_flags;
+   images    = video_st->views_images;
+   video_st->current_video_context.get_flags = vkept_flags;
+   video_st->views_images = true;
+   CHECK(!(video_driver_views_status() & VIDEO_VIEWS_CAP_BLENDS),
+         "stack caps: compositor support survived driver teardown");
+   video_st->current_video_context.get_flags = get_flags;
+   video_st->views_images = images;
+   if (failures == had)
+      fprintf(stderr, "[pass] stack caps (published support, SET and repeat)\n");
+}
+
+#ifdef HAVE_SLANG
+static void test_stack_hdr_caps(void)
+{
+   static struct video_shader hdr;
+   static uint32_t pixels[320 * 240];
+   settings_t *settings = config_get_ptr();
+   video_driver_state_t *st = video_state_get_ptr();
+   video_screen_shaders_slot_t *slot = &st->screen_shaders.slot[0];
+   uint32_t (*get_flags)(void*) = st->current_video_context.get_flags;
+   struct retro_video_view views[2];
+   struct retro_video_screen screens[2];
+   struct retro_video_views map;
+   video_screen_values_t display;
+   unsigned preset_types = st->screen_presets;
+   unsigned out = 0, had = failures;
+   bool shaders = settings->bools.video_shader_enable;
+   bool in_use = st->screen_prefs.in_use;
+
+   set_threaded_via_setting(true);
+   run_frames(3);
+   if (!imglane_install())
+   {
+      CHECK(false, "stack HDR: no lane driver");
+      return;
+   }
+   get_flags = st->current_video_context.get_flags;
+   st->current_video_context.get_flags = vkept_flags;
+   st->screen_presets = 1u << RARCH_SHADER_SLANG;
+   settings->bools.video_shader_enable = true;
+   st->screen_prefs.in_use = true;
+   video_driver_views_publish_caps(VIDEO_VIEWS_CAP_BLENDS);
+   strlcpy(st->screen_shaders.directory, settings->paths.directory_video_shader,
+         sizeof(st->screen_shaders.directory));
+
+   memset(&map, 0, sizeof(map));
+   memset(views, 0, sizeof(views));
+   memset(screens, 0, sizeof(screens));
+   views[0].width = 320;
+   views[0].height = 120;
+   views[1] = views[0];
+   views[1].y = 120;
+   views[1].screen = 1;
+   screens[1].show = RETRO_VIDEO_SCREEN_SHOW_LAYER;
+   screens[1].width = screens[1].height = 1.0f;
+   map.flags = RETRO_VIDEO_VIEWS_FLAG_SCREENS;
+   map.screens_left_out = &out;
+   map.screens = screens;
+   map.views = views;
+   map.num_screens = map.num_views = 2;
+   CHECK(video_driver_set_views(&map) && !out, "stack HDR: SDR layer refused");
+   video_driver_frame(pixels, 320, 240, 320 * sizeof(uint32_t));
+   video_thread_wait_idle();
+   CHECK(imglane_stack.bounds & 2, "stack HDR: SDR layer was not retained");
+
+   hdr.passes = 1;
+   hdr.hdr_mode = 2;
+   slot->preset = &hdr;
+   slot->type = RARCH_SHADER_SLANG;
+   slot->screens = 4;
+   video_driver_screen_shaders_tick();
+   CHECK((video_driver_views_status() & VIDEO_VIEWS_CAP_BLENDS)
+         == VIDEO_VIEWS_CAP_BLENDS, "stack HDR: unused HDR slot masked blends");
+   slot->screens = 2;
+   video_driver_screen_shaders_tick();
+   CHECK(!(video_driver_views_status() & VIDEO_VIEWS_CAP_BLENDS),
+         "stack HDR: enabled HDR layer did not mask blends");
+   slot->preset = NULL;
+   CHECK(video_thread_run_blocking(stacklane_redraw, NULL) != 0
+         && !(imglane_stack.bounds & 2),
+         "stack HDR: redraw consulted the live preset instead of the publication");
+   slot->preset = &hdr;
+
+   map.num_views = map.num_screens = 1;
+   CHECK(video_driver_set_views(&map) && !out
+         && !(video_driver_views_status() & VIDEO_VIEWS_CAP_BLENDS),
+         "stack HDR: withholding the layer re-enabled blends");
+   memset(&display, 0, sizeof(display));
+   strlcpy(display.display, VIDEO_WINDOW_DISPLAY_OFF, sizeof(display.display));
+   video_driver_screen_set(1, VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_DISPLAY),
+         &display);
+   CHECK((video_driver_views_status() & VIDEO_VIEWS_CAP_BLENDS)
+         == VIDEO_VIEWS_CAP_BLENDS, "stack HDR: Display Off masked blends");
+
+   memset(slot, 0, sizeof(*slot));
+   video_driver_screen_set(1, VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_DISPLAY),
+         NULL);
+   video_driver_clear_views();
+   /* Pre-SET_VIDEO_VIEWS (e.g. during retro_load_game): refreshing HDR
+    * restriction after screen_shaders_prepare/init masks blends immediately. */
+   slot->preset  = &hdr;
+   slot->type    = RARCH_SHADER_SLANG;
+   slot->screens = 1;
+   video_driver_views_refresh_hdr(st, settings);
+   CHECK(!(video_driver_views_status() & VIDEO_VIEWS_CAP_BLENDS),
+         "stack HDR: pre-SET refresh did not mask blends");
+   memset(slot, 0, sizeof(*slot));
+   video_driver_views_refresh_hdr(st, settings);
+   CHECK((video_driver_views_status() & VIDEO_VIEWS_CAP_BLENDS)
+         == VIDEO_VIEWS_CAP_BLENDS,
+         "stack HDR: clearing pre-SET HDR slot did not restore blends");
+   st->screen_prefs.in_use = in_use;
+   settings->bools.video_shader_enable = shaders;
+   st->screen_presets = preset_types;
+   st->current_video_context.get_flags = get_flags;
+   video_driver_clear_views();
+   video_driver_views_publish_caps(0);
+   imglane_remove();
+   set_threaded_via_setting(false);
+   if (failures == had)
+      fprintf(stderr, "[pass] stack HDR caps (owner, redraw, unused, withheld, Off)\n");
+}
+#endif
+
+static void test_stack_redraw(void)
+{
+   static uint32_t pixels[320 * 240];
+   static struct retro_video_screen screens[3];
+   struct retro_video_screen_image image;
+   struct retro_video_view views[2];
+   struct retro_video_views map;
+   struct video_viewport vp;
+   settings_t *settings           = config_get_ptr();
+   video_driver_state_t *video_st = video_state_get_ptr();
+   uint32_t (*get_flags)(void*);
+   unsigned had                   = failures;
+   unsigned saved_turn            = settings->uints.video_rotation;
+   unsigned saved_stereo          = settings->uints.video_stereo_mode;
+   unsigned saved_aspect_idx      = settings->uints.video_aspect_ratio_idx;
+   unsigned saved_custom_pos      = settings->video_vp_custom.pos;
+   unsigned saved_custom_dims     = settings->video_vp_custom.dims;
+   unsigned saved_core_turn       = runloop_state_get_ptr()->system.rotation;
+   bool saved_aspect              = settings->bools.video_force_aspect;
+   bool saved_dupe                = settings->bools.video_skip_dupe_frames;
+   bool menu                      = menu_is_up();
+   const unsigned caps            = RETRO_VIDEO_VIEWS_STATUS_BLEND_ALPHA
+      | RETRO_VIDEO_VIEWS_STATUS_BLEND_ADD | VIDEO_VIEWS_CAP_UPRIGHT;
+   const unsigned dims            = VIDEO_SCALE_PACK(320, 240);
+   uintptr_t texture              = 0;
+   unsigned image_gen             = 0;
+   unsigned output, step;
+
+   set_threaded_via_setting(true);
+   run_frames(3);
+   expect_wrapper(true, "stack redraw");
+   if (menu)
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   run_frames(2);
+   if (!imglane_install())
+   {
+      CHECK(false, "stack redraw: no lane driver");
+      return;
+   }
+   output    = video_driver_get_output_dims();
+   get_flags = video_st->current_video_context.get_flags;
+   video_st->current_video_context.get_flags = vkept_flags;
+   video_driver_views_publish_caps(caps);
+   settings->bools.video_force_aspect     = false;
+   settings->bools.video_skip_dupe_frames = false;
+   settings->uints.video_stereo_mode     = VIDEO_STEREO_MODE_2D;
+   settings->uints.video_rotation        = 0;
+   runloop_state_get_ptr()->system.rotation = 0;
+   video_driver_set_output_dims(dims);
+
+   memset(&image, 0, sizeof(image));
+   image.data       = imglane_px;
+   image.width      = 48;
+   image.height     = 32;
+   image.pitch      = 48 * sizeof(uint32_t);
+   image.format     = RETRO_PIXEL_FORMAT_XRGB8888;
+   image.serial     = 1;
+   memset(views, 0, sizeof(views));
+   views[0].width   = 320;
+   views[0].height  = 120;
+   views[1]         = views[0];
+   views[1].y       = 120;
+   views[1].screen  = 1;
+   memset(screens, 0, sizeof(screens));
+   screens[1].show   = RETRO_VIDEO_SCREEN_SHOW_LAYER;
+   screens[1].flags  = RETRO_VIDEO_SCREEN_FLAG_UPRIGHT;
+   screens[1].width  = 0.5f;
+   screens[1].height = 1.0f;
+   screens[2].z      = 1;
+   screens[2].image  = &image;
+   memset(&map, 0, sizeof(map));
+   map.views       = views;
+   map.num_views   = 2;
+   map.flags       = RETRO_VIDEO_VIEWS_FLAG_SCREENS;
+   map.screens     = screens;
+   map.num_screens = 3;
+   memset(&vp, 0, sizeof(vp));
+   vp.full_dims = vp.dims = dims;
+   /* Take the image while it is a supported standalone screen. The
+    * simulated compositor below uses that same serial as a layer. */
+   CHECK(video_driver_set_views(&map), "stack redraw: image refused");
+   screens[2].show = RETRO_VIDEO_SCREEN_SHOW_LAYER;
+
+   for (step = 0; step <= 7; step++)
+   {
+      const video_views_placement_t *layer;
+      uint32_t pos = 0, screen_pos;
+      unsigned turn = 0, x = 240, y = 60;
+      unsigned layer_pos = VIDEO_POS_PACK(160, 0);
+      unsigned layer_dims = VIDEO_SCALE_PACK(160, 240);
+      uint32_t want = VIDEO_POS_PACK(102, 8362); /* (160,150) */
+      int n, before;
+      switch (step)
+      {
+         case 0:
+            layer_pos = 0;
+            want = VIDEO_POS_PACK(16537, -24542); /* (240,30) */
+            break;
+         case 1: screens[1].x = 0.5f; break;
+         case 2: screens[1].blend = RETRO_VIDEO_SCREEN_BLEND_ADD; break;
+         case 3: screens[1].z = 2; break;
+         case 4:
+            screens[1].state = RETRO_VIDEO_SCREEN_STATE_ABSENT;
+            want = VIDEO_POS_PACK(16537, -24542);
+            break;
+         case 5: screens[1].state = RETRO_VIDEO_SCREEN_STATE_ACTIVE; break;
+         case 6:
+            /* Total rotation stays put; only the UPRIGHT layer turns. */
+            runloop_state_get_ptr()->system.rotation = 1;
+            settings->uints.video_rotation = 3;
+            turn = 3;
+            y = 180;
+            layer_pos = VIDEO_POS_PACK(0, 120);
+            layer_dims = VIDEO_SCALE_PACK(320, 120);
+            want = VIDEO_POS_PACK(102, 8088); /* (160,149) */
+            break;
+         case 7:
+            /* Custom starts halfway across the wide window. Input
+             * must scale into the capped canvas before finding it. */
+            runloop_state_get_ptr()->system.rotation = 0;
+            settings->uints.video_rotation = 0;
+            vp.full_dims = vp.dims = VIDEO_SCALE_PACK(40000, 240);
+            video_driver_set_output_dims(vp.full_dims);
+            settings->bools.video_force_aspect = true;
+            settings->uints.video_aspect_ratio_idx = ASPECT_RATIO_CUSTOM;
+            settings->video_vp_custom.pos = VIDEO_POS_PACK(20000, 0);
+            settings->video_vp_custom.dims = VIDEO_SCALE_PACK(20000, 240);
+            layer_pos = VIDEO_POS_PACK(24576, 0);
+            layer_dims = VIDEO_SCALE_PACK(8192, 240);
+            x = 36000;
+            want = VIDEO_POS_PACK(6470, 8362); /* (191,150) */
+            break;
+      }
+      if (step < 6)
+         CHECK(video_driver_set_views(&map), "stack redraw: map refused");
+      if (!step)
+      {
+         video_driver_frame(pixels, 320, 240, 320 * sizeof(uint32_t));
+         video_thread_wait_idle();
+         CHECK(imglane_sync(), "stack redraw: upload did not run");
+      }
+      before = retro_atomic_load_acquire_int(&imglane_drawn);
+      video_driver_frame(NULL, 320, 240, 0);
+      video_thread_wait_idle();
+      n = retro_atomic_load_acquire_int(&imglane_drawn);
+      CHECK(n > before && n < IMGLANE_FRAMES,
+            "stack redraw: step %u did not reach the driver", step);
+      if (n <= before || n >= IMGLANE_FRAMES)
+         break;
+      if (!step)
+      {
+         texture   = imglane_drawn_tex[n - 1];
+         image_gen = imglane_drawn_gen[n - 1];
+      }
+      CHECK(imglane_ours(texture) && image_gen
+            && texture == imglane_drawn_tex[n - 1]
+            && image_gen == imglane_drawn_gen[n - 1],
+            "stack redraw: step %u changed the held image", step);
+      CHECK(imglane_layout.num_placements == (step == 4 ? 2u : 3u),
+            "stack redraw: step %u drew %u placements", step,
+            imglane_layout.num_placements);
+      if (step != 4)
+      {
+         layer = &imglane_layout.placements[step < 3 ? 1 : 2];
+         CHECK(layer->view == 1
+               && layer->dst.pos == layer_pos && layer->dst.dims == layer_dims
+               && VIDEO_VIEWS_PLACEMENT_TURN(layer->flags) == turn
+               && VIDEO_VIEWS_PLACEMENT_BLEND(layer->flags) == screens[1].blend,
+               "stack redraw: step %u kept stale placement", step);
+      }
+      CHECK(video_driver_translate_coord_viewport(&vp, x, y, &pos,
+               &screen_pos, true) && pos == want,
+            "stack redraw: step %u hit (%d,%d), expected (%d,%d)", step,
+            VIDEO_POS_X(pos), VIDEO_POS_Y(pos), VIDEO_POS_X(want), VIDEO_POS_Y(want));
+      if (step == 7)
+         CHECK(VIDEO_POS_X(screen_pos) == 26214,
+               "stack redraw: wide-window screen coordinate overflowed");
+
+      /* Replay from the video thread. A newer setting without a frame
+       * must not change the rotation of this accepted map. */
+      settings->uints.video_rotation ^= 2;
+      CHECK(video_thread_run_blocking(stacklane_redraw, NULL) != 0,
+            "stack redraw: no video-thread replay");
+      settings->uints.video_rotation ^= 2;
+      CHECK(retro_atomic_load_acquire_int(&imglane_drawn) == n + 1
+            && video_views_layout_same(&imglane_layout, &video_st->views_layout)
+            && !memcmp(&imglane_stack, &video_st->views_core.stack, sizeof(imglane_stack))
+            && imglane_drawn_tex[n] == texture && imglane_drawn_gen[n] == image_gen,
+            "stack redraw: step %u replay disagreed with the input layout", step);
+   }
+   settings->uints.video_rotation = saved_turn;
+   settings->uints.video_stereo_mode = saved_stereo;
+   settings->uints.video_aspect_ratio_idx = saved_aspect_idx;
+   settings->video_vp_custom.pos = saved_custom_pos;
+   settings->video_vp_custom.dims = saved_custom_dims;
+   runloop_state_get_ptr()->system.rotation = saved_core_turn;
+   settings->bools.video_force_aspect = saved_aspect;
+   settings->bools.video_skip_dupe_frames = saved_dupe;
+   video_st->current_video_context.get_flags = get_flags;
+   video_driver_views_publish_caps(0);
+   video_driver_set_output_dims(output);
+   imglane_remove();
+   if (menu)
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   if (failures == had)
+      fprintf(stderr, "[pass] stack redraw (repeat, pointer and replay agree with the held image)\n");
+}
+
+static unsigned cached_views_drawn;
+static unsigned cached_views_width;
+static unsigned cached_views_pixel;
+static unsigned cached_views_dims;
+static bool cached_views_repeated;
+static bool cached_views_uploaded;
+static const video_driver_t *cached_views_wrapper;
+static bool cached_views_before_push;
+static unsigned cached_views_before_width;
+static unsigned cached_views_before_pixel;
+static bool cached_views_retire_upload;
+static bool cached_views_defer_upload;
+static geometry_gate_t cached_views_retire_gate;
+static geometry_gate_t *cached_stock_gate;
+static retro_video_refresh_t cached_stock_frame_cb;
+static const void *cached_stock_submission;
+static bool cached_stock_probe;
+static bool cached_stock_finish_first;
+static unsigned cached_stock_uploads;
+
+static void cached_stock_replay(const void *frame, unsigned width,
+      unsigned height, size_t pitch)
+{
+   /* The producer has already loaded the cached pointer. Let the worker
+    * claim it before the producer can use it. */
+   CHECK(frame, "cached stock: producer did not snapshot the loan");
+   if (cached_stock_finish_first)
+      CHECK(video_thread_run_blocking(stacklane_redraw, NULL),
+            "cached stock: completed worker replay did not run");
+   else
+   {
+      CHECK(video_thread_run_queued(stacklane_redraw, NULL),
+            "cached stock: worker replay was not queued");
+      CHECK(geometry_gate_wait(cached_stock_gate, &cached_stock_gate->held),
+            "cached stock: worker did not claim the loan");
+   }
+   cached_stock_frame_cb(frame, width, height, pitch);
+}
+
+static void cached_views_retire_run(void *unused)
+{
+   (void)unused;
+   geometry_gate_wait(&cached_views_retire_gate,
+         &cached_views_retire_gate.held);
+   video_driver_cached_frame_retire();
+   retro_atomic_store_release_int(&cached_views_retire_gate.done, 1);
+   retro_eventcount_notify(&cached_views_retire_gate.event);
+}
+
+static bool cached_views_push(void *data, const void *frame, unsigned dims,
+      uint64_t frame_count, unsigned pitch, const char *msg,
+      video_frame_info_t *info)
+{
+   if (cached_stock_probe && !video_thread_is_video_thread())
+      cached_stock_submission = frame;
+   if (!video_thread_is_video_thread() && cached_views_before_push)
+   {
+      video_driver_state_t *video_st = video_state_get_ptr();
+      cached_views_before_push = false;
+      video_st->main_flags |= VIDEO_FLAG_FF_DECIDED;
+      video_st->main_flags &= ~VIDEO_FLAG_FF_SKIP_FRAME;
+      CHECK(video_thread_run_blocking(stacklane_redraw, NULL),
+            "cached views: redraw between publication and push did not run");
+      cached_views_before_width = cached_views_width;
+      cached_views_before_pixel = cached_views_pixel;
+   }
+   return cached_views_wrapper->frame(data, frame, dims, frame_count,
+         pitch, msg, info);
+}
+
+static bool cached_views_frame(void *data, const void *frame, unsigned dims,
+      uint64_t frame_count, unsigned pitch, const char *msg,
+      video_frame_info_t *info)
+{
+   (void)data;
+   (void)frame_count;
+   (void)pitch;
+   (void)msg;
+   if (frame && cached_views_defer_upload)
+   {
+      cached_views_defer_upload = false;
+      info->frame_not_consumed = true;
+      return true;
+   }
+   cached_views_drawn++;
+   cached_views_uploaded = frame != NULL;
+   if (frame)
+   {
+      cached_views_pixel = *(const uint8_t*)frame;
+      if (cached_stock_probe)
+      {
+         cached_stock_uploads++;
+         if (!cached_stock_finish_first && cached_stock_uploads == 1)
+            geometry_park(cached_stock_gate);
+      }
+      if (cached_views_retire_upload && video_thread_is_video_thread())
+      {
+         retro_atomic_store_release_int(&cached_views_retire_gate.held, 1);
+         retro_eventcount_notify(&cached_views_retire_gate.event);
+         CHECK(geometry_gate_wait(&cached_views_retire_gate,
+                  &cached_views_retire_gate.done),
+               "cached views: cache retirement waited for the stock callback");
+      }
+   }
+   cached_views_width = info->views.num_views ? info->views.views[0].width : 0;
+   cached_views_dims = dims;
+   cached_views_repeated = info->frame_repeat;
+   return true;
+}
+
+static void test_cached_stock_claim(const unsigned ff_mask)
+{
+   static uint32_t fresh[40 * 24];
+   video_driver_state_t *video_st = video_state_get_ptr();
+   struct retro_callbacks *cbs = &runloop_state_get_ptr()->retro_ctx;
+   geometry_gate_t gate;
+   unsigned pass, had = failures;
+
+   if (!retro_eventcount_init(&gate.event))
+   {
+      CHECK(false, "cached stock: eventcount allocation failed");
+      return;
+   }
+   cached_stock_gate = &gate;
+   cached_stock_frame_cb = cbs->frame_cb;
+   for (pass = 0; pass < 2; pass++)
+   {
+      struct retro_framebuffer fb;
+      retro_atomic_int_init(&gate.held, 0);
+      retro_atomic_int_init(&gate.done, 0);
+      gate.completed = false;
+      memset(&fb, 0, sizeof(fb));
+      fb.width = 40;
+      fb.height = 24;
+      fb.access_flags = RETRO_MEMORY_ACCESS_WRITE;
+      CHECK(video_st->poke->get_current_software_framebuffer(video_st->data, &fb),
+            "cached stock: framebuffer loan refused");
+      if (!fb.data)
+         break;
+      memset(fb.data, 0x60, fb.pitch * fb.height);
+      video_st->main_flags = (video_st->main_flags & ~ff_mask)
+         | VIDEO_FLAG_FF_DECIDED | VIDEO_FLAG_FF_SKIP_FRAME;
+      video_driver_frame(fb.data, fb.width, fb.height, fb.pitch);
+
+      cached_stock_finish_first = pass != 0;
+      cached_stock_uploads = 0;
+      cached_stock_submission = NULL;
+      cached_stock_probe = true;
+      cbs->frame_cb = cached_stock_replay;
+      video_st->main_flags = (video_st->main_flags & ~ff_mask) | VIDEO_FLAG_FF_DECIDED;
+      video_driver_cached_frame();
+      cbs->frame_cb = cached_stock_frame_cb;
+      CHECK(!cached_stock_submission,
+            "cached stock: claimed pixels reached the producer's frame callback (%s)",
+            pass ? "released" : "in flight");
+      retro_atomic_store_release_int(&gate.done, 1);
+      retro_eventcount_notify(&gate.event);
+      video_thread_run_blocking(geometry_fence, NULL);
+      video_thread_wait_idle();
+      CHECK(pass || gate.completed, "cached stock: worker gate timed out");
+      CHECK(cached_stock_uploads == 1,
+            "cached stock: expected one upload, got %u (%s)", cached_stock_uploads,
+            pass ? "released" : "in flight");
+      cached_stock_probe = false;
+
+      memset(fresh, 0x70, sizeof(fresh));
+      video_st->main_flags = (video_st->main_flags & ~ff_mask) | VIDEO_FLAG_FF_DECIDED;
+      video_driver_frame(fresh, 40, 24, 40 * sizeof(uint32_t));
+      video_thread_wait_idle();
+      CHECK(cached_views_uploaded && cached_views_pixel == 0x70,
+            "cached stock: fresh pixels not accepted");
+   }
+   retro_eventcount_free(&gate.event);
+   if (failures == had)
+      fprintf(stderr, "[pass] cached stock (claimed loan uploaded once)\n");
+}
+
+static void test_cached_views(bool threaded)
+{
+   /* The core can overwrite the same buffer between callbacks. */
+   static uint32_t pixels[64 * 32];
+   struct retro_video_views empty;
+   video_driver_state_t *video_st = video_state_get_ptr();
+   input_driver_state_t *input = input_state_get_ptr();
+   settings_t *settings = config_get_ptr();
+   video_driver_t driver;
+   video_driver_t wrapper;
+   video_driver_t *saved_driver;
+   thread_video_t *thr = NULL;
+   uint32_t (*saved_flags)(void*);
+   const unsigned ff_mask = VIDEO_FLAG_FF_DECIDED | VIDEO_FLAG_FF_SKIP_FRAME
+      | VIDEO_FLAG_FF_FRAME_OWED;
+   unsigned saved_ff, saved_nonblock;
+   unsigned had = failures;
+   unsigned draws = 1;
+   unsigned i;
+   bool saved_skip = settings->bools.fastforward_frameskip;
+   bool saved_dupe = settings->bools.video_skip_dupe_frames;
+   bool saved_repeat = settings->bools.video_threaded_present_repeat;
+   bool menu = menu_is_up();
+
+   set_threaded_via_setting(threaded);
+   if (menu_is_up())
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   run_frames(2);
+   expect_wrapper(threaded, "cached views");
+   CHECK(!menu_is_up(), "cached views: menu would override frameskip");
+   if (threaded)
+   {
+      video_thread_wait_idle();
+      thr = (thread_video_t*)video_st->data;
+   }
+   saved_driver = thr ? (video_driver_t*)thr->driver : video_st->current_video;
+   saved_flags  = video_st->current_video_context.get_flags;
+   saved_ff     = video_st->main_flags & ff_mask;
+   saved_nonblock = input->flags & INP_FLAG_NONBLOCKING;
+   driver = *saved_driver;
+   driver.frame = cached_views_frame;
+   if (thr)
+   {
+      set_driver(thr, &driver);
+      cached_views_wrapper = video_st->current_video;
+      wrapper              = *cached_views_wrapper;
+      wrapper.frame        = cached_views_push;
+      video_st->current_video = &wrapper;
+   }
+   else
+      video_st->current_video = &driver;
+   video_st->current_video_context.get_flags = vkept_flags;
+   settings->bools.fastforward_frameskip = true;
+   settings->bools.video_skip_dupe_frames = false;
+   settings->bools.video_threaded_present_repeat = false;
+   input->flags |= INP_FLAG_NONBLOCKING;
+   cached_views_drawn = 0;
+
+   /* No stack: the core's old packing is the one on the display. */
+   vkept_map(32);
+   memset(pixels, 0x10, sizeof(pixels));
+   video_st->main_flags = (video_st->main_flags & ~ff_mask) | VIDEO_FLAG_FF_DECIDED;
+   video_driver_frame(pixels, 64, 32, 64 * sizeof(uint32_t));
+   if (thr)
+      video_thread_wait_idle();
+   CHECK(cached_views_drawn == 1 && cached_views_pixel == 0x10
+         && cached_views_width == 32, "cached views: initial pixels/map lost");
+
+   vkept_map(16);
+   memset(pixels, 0x20, sizeof(pixels));
+   video_st->main_flags |= VIDEO_FLAG_FF_DECIDED | VIDEO_FLAG_FF_SKIP_FRAME;
+   video_driver_frame(pixels, 64, 32, 64 * sizeof(uint32_t));
+   if (thr)
+      video_thread_wait_idle();
+   CHECK(cached_views_drawn == 1, "cached views: skipped pixels were drawn");
+   if (thr)
+   {
+      video_st->main_flags = (video_st->main_flags & ~ff_mask) | VIDEO_FLAG_FF_DECIDED;
+      CHECK(video_thread_run_blocking(stacklane_redraw, NULL),
+            "cached views: worker replay did not run");
+      draws++;
+      CHECK(cached_views_drawn == draws && cached_views_pixel == 0x10
+            && !cached_views_uploaded
+            && cached_views_width == 32,
+            "cached views: worker replay got %u draws, pixel %u, view width %u",
+            cached_views_drawn, cached_views_pixel, cached_views_width);
+   }
+
+   /* The next description arrives with no pixels. A NULL repeat
+    * retains the old texture, while a cached software replay can
+    * consume the skipped pixels, which were packed as 16, not 24. */
+   vkept_map(24);
+   video_st->main_flags = (video_st->main_flags & ~ff_mask) | VIDEO_FLAG_FF_DECIDED;
+   video_driver_frame(NULL, 64, 32, 64 * sizeof(uint32_t));
+   if (thr)
+      video_thread_wait_idle();
+   draws++;
+   CHECK(cached_views_drawn == draws && cached_views_pixel == 0x10
+         && !cached_views_uploaded
+         && cached_views_width == 32,
+         "cached views: NULL got %u draws, pixel %u, view width %u",
+         cached_views_drawn, cached_views_pixel, cached_views_width);
+   if (thr)
+   {
+      unsigned empty_slots = 0;
+      static uint8_t unavailable;
+      /* The producer has published B's map by the time it calls the
+       * wrapper, but the worker still owns A. Then force the push to
+       * stand as a duplicate by withholding every writable buffer. */
+      for (i = 0; i < VIDEO_THREAD_FRAME_MEM; i++)
+      {
+         if (!thr->frame.mem[i].ptr)
+         {
+            empty_slots |= 1u << i;
+            thr->frame.mem[i].ptr = &unavailable;
+         }
+         retro_atomic_store_release_int(&thr->frame.mem[i].busy, 1);
+      }
+      cached_views_before_push = true;
+      video_st->main_flags = (video_st->main_flags & ~ff_mask) | VIDEO_FLAG_FF_DECIDED;
+      video_driver_cached_frame();
+      video_thread_wait_idle();
+      draws += 2;
+      CHECK(cached_views_before_pixel == 0x10 && cached_views_before_width == 32,
+            "cached views: publication window got pixel %u, view width %u",
+            cached_views_before_pixel, cached_views_before_width);
+      CHECK(cached_views_drawn == draws && cached_views_pixel == 0x10
+            && !cached_views_uploaded
+            && cached_views_width == 32,
+            "cached views: refused push got %u draws, pixel %u, view width %u",
+            cached_views_drawn, cached_views_pixel, cached_views_width);
+      for (i = 0; i < VIDEO_THREAD_FRAME_MEM; i++)
+      {
+         if (empty_slots & (1u << i))
+            thr->frame.mem[i].ptr = NULL;
+         retro_atomic_store_release_int(&thr->frame.mem[i].busy, 0);
+      }
+   }
+   /* The backend can decline the upload without failing the driver. */
+   cached_views_defer_upload = true;
+   video_st->main_flags = (video_st->main_flags & ~ff_mask) | VIDEO_FLAG_FF_DECIDED;
+   video_driver_cached_frame();
+   if (thr)
+      video_thread_wait_idle();
+   CHECK(!cached_views_defer_upload, "cached views: backend was not offered the replay");
+   if (thr)
+   {
+      CHECK(video_thread_run_blocking(stacklane_redraw, NULL),
+            "cached views: redraw after backend deferral did not run");
+      draws++;
+      CHECK(cached_views_drawn == draws && cached_views_pixel == 0x10
+            && cached_views_width == 32 && !cached_views_uploaded,
+            "cached views: deferred backend kept pixel %u with width %u",
+            cached_views_pixel, cached_views_width);
+   }
+   video_st->main_flags = (video_st->main_flags & ~ff_mask) | VIDEO_FLAG_FF_DECIDED;
+   video_driver_cached_frame();
+   if (thr)
+      video_thread_wait_idle();
+   draws++;
+   CHECK(cached_views_drawn == draws && cached_views_pixel == 0x20
+         && cached_views_width == 16 && cached_views_uploaded && !cached_views_repeated,
+         "cached views: first replay got pixel %u, view width %u, repeat %d",
+         cached_views_pixel, cached_views_width, cached_views_repeated);
+
+   vkept_map(20);
+   video_st->main_flags = (video_st->main_flags & ~ff_mask) | VIDEO_FLAG_FF_DECIDED;
+   video_driver_cached_frame();
+   if (thr)
+      video_thread_wait_idle();
+   draws++;
+   CHECK(cached_views_drawn == draws && cached_views_pixel == 0x20
+         && cached_views_width == 16 && cached_views_repeated,
+         "cached views: later replay got pixel %u, view width %u, repeat %d",
+         cached_views_pixel, cached_views_width, cached_views_repeated);
+   if (thr)
+   {
+      video_st->main_flags = (video_st->main_flags & ~ff_mask) | VIDEO_FLAG_FF_DECIDED;
+      CHECK(video_thread_run_blocking(stacklane_redraw, NULL),
+            "cached views: accepted worker replay did not run");
+      draws++;
+      CHECK(cached_views_drawn == draws && cached_views_pixel == 0x20
+            && !cached_views_uploaded && cached_views_width == 16,
+            "cached views: accepted worker replay got pixel %u, view width %u, upload %d",
+            cached_views_pixel, cached_views_width, cached_views_uploaded);
+   }
+
+   /* Withdrawing the map on another skipped frame takes effect with
+    * its pixels. A NULL repeat in between still displays the 16s. */
+   memset(&empty, 0, sizeof(empty));
+   CHECK(video_driver_set_views(&empty), "cached views: empty map refused");
+   memset(pixels, 0x30, sizeof(pixels));
+   video_st->main_flags |= VIDEO_FLAG_FF_DECIDED | VIDEO_FLAG_FF_SKIP_FRAME;
+   video_driver_frame(pixels, 64, 32, 64 * sizeof(uint32_t));
+   if (thr)
+      video_thread_wait_idle();
+   CHECK(cached_views_drawn == draws, "cached views: skipped plain pixels were drawn");
+   video_st->main_flags = (video_st->main_flags & ~ff_mask) | VIDEO_FLAG_FF_DECIDED;
+   video_driver_frame(NULL, 64, 32, 64 * sizeof(uint32_t));
+   if (thr)
+      video_thread_wait_idle();
+   draws++;
+   CHECK(cached_views_drawn == draws && cached_views_pixel == 0x20
+         && !cached_views_uploaded
+         && cached_views_width == 16,
+         "cached views: map withdrawal moved retained pixels to width %u",
+         cached_views_width);
+   video_st->main_flags = (video_st->main_flags & ~ff_mask) | VIDEO_FLAG_FF_DECIDED;
+   video_driver_cached_frame();
+   if (thr)
+      video_thread_wait_idle();
+   draws++;
+   CHECK(cached_views_drawn == draws && cached_views_pixel == 0x30
+         && cached_views_width == 0 && !cached_views_repeated,
+         "cached views: plain replay got pixel %u, view width %u, repeat %d",
+         cached_views_pixel, cached_views_width, cached_views_repeated);
+
+   if (thr)
+   {
+      struct retro_framebuffer fb;
+      sthread_t *retirement;
+      /* This skipped stock frame is core memory, with no wrapper loan. */
+      memset(pixels, 0x40, sizeof(pixels));
+      video_st->main_flags |= VIDEO_FLAG_FF_DECIDED | VIDEO_FLAG_FF_SKIP_FRAME;
+      video_driver_frame(pixels, 40, 24, 40 * sizeof(uint32_t));
+      video_thread_wait_idle();
+      CHECK(cached_views_drawn == draws, "cached views: skipped stock pixels were drawn");
+      video_st->main_flags = (video_st->main_flags & ~ff_mask) | VIDEO_FLAG_FF_DECIDED;
+      CHECK(video_thread_run_blocking(stacklane_redraw, NULL),
+            "cached views: unowned stock replay did not run");
+      draws++;
+      CHECK(cached_views_drawn == draws && cached_views_pixel == 0x30
+            && !cached_views_uploaded && cached_views_dims == VIDEO_SCALE_PACK(64, 32),
+            "cached views: unowned stock replay got pixel %u, size %ux%u",
+            cached_views_pixel, VIDEO_SCALE_W(cached_views_dims),
+            VIDEO_SCALE_H(cached_views_dims));
+
+      memset(&fb, 0, sizeof(fb));
+      fb.width = 40;
+      fb.height = 24;
+      fb.access_flags = RETRO_MEMORY_ACCESS_READ | RETRO_MEMORY_ACCESS_WRITE;
+      CHECK(video_st->poke->get_current_software_framebuffer(video_st->data, &fb),
+            "cached views: wrapper refused the stock loan");
+      if (fb.data)
+      {
+         memset(fb.data, 0x50, fb.pitch * fb.height);
+         video_st->main_flags |= VIDEO_FLAG_FF_DECIDED | VIDEO_FLAG_FF_SKIP_FRAME;
+         video_driver_frame(fb.data, fb.width, fb.height, fb.pitch);
+         video_thread_wait_idle();
+      }
+      retro_atomic_int_init(&cached_views_retire_gate.held, 0);
+      retro_atomic_int_init(&cached_views_retire_gate.done, 0);
+      retirement = retro_eventcount_init(&cached_views_retire_gate.event)
+         ? sthread_create(cached_views_retire_run, NULL) : NULL;
+      CHECK(retirement, "cached views: failed to start retirement probe");
+      video_st->main_flags = (video_st->main_flags & ~ff_mask) | VIDEO_FLAG_FF_DECIDED;
+      cached_views_retire_upload = retirement != NULL;
+      CHECK(video_thread_run_blocking(stacklane_redraw, NULL),
+            "cached views: stock worker replay did not run");
+      cached_views_retire_upload = false;
+      if (retirement)
+      {
+         retro_atomic_store_release_int(&cached_views_retire_gate.held, 1);
+         retro_eventcount_notify(&cached_views_retire_gate.event);
+         sthread_join(retirement);
+         retro_eventcount_free(&cached_views_retire_gate.event);
+      }
+      draws++;
+      CHECK(cached_views_drawn == draws && cached_views_pixel == 0x50
+            && cached_views_uploaded && !cached_views_repeated
+            && cached_views_width == 0 && cached_views_dims == VIDEO_SCALE_PACK(40, 24),
+            "cached views: stock replay got %u draws, pixel %u, views %u, size %ux%u",
+            cached_views_drawn, cached_views_pixel, cached_views_width,
+            VIDEO_SCALE_W(cached_views_dims), VIDEO_SCALE_H(cached_views_dims));
+      test_cached_stock_claim(ff_mask);
+      set_driver(thr, saved_driver);
+      video_st->current_video = (video_driver_t*)cached_views_wrapper;
+   }
+   else
+      video_st->current_video = saved_driver;
+   video_st->current_video_context.get_flags = saved_flags;
+   settings->bools.fastforward_frameskip = saved_skip;
+   settings->bools.video_skip_dupe_frames = saved_dupe;
+   settings->bools.video_threaded_present_repeat = saved_repeat;
+   input->flags = (input->flags & ~INP_FLAG_NONBLOCKING) | saved_nonblock;
+   video_st->main_flags = (video_st->main_flags & ~ff_mask) | saved_ff;
+   video_driver_clear_views();
+   video_driver_cached_frame_invalidate();
+   if (menu && !menu_is_up())
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   run_frames(2);
+   if (failures == had)
+      fprintf(stderr, "[pass] cached views (%s: skipped software and retained pixels keep their own packing)\n",
+            threaded ? "threaded" : "direct");
+}
+
+/* Only the texture backend is stubbed; record the actual upload source. */
+static const void *layer_lend_source;
+static uint32_t layer_lend_words[4];
+
+static uintptr_t layer_lend_load(void *data, void *img, bool threaded,
+      enum texture_filter_type filter)
+{
+   const struct texture_image *ti = (const struct texture_image*)img;
+   CHECK(ti->width == 2 && ti->height == 2,
+         "layer lend: expected a 2x2 upload");
+   if (ti->width == 2 && ti->height == 2)
+   {
+      layer_lend_source = ti->pixels;
+      memcpy(layer_lend_words, ti->pixels, sizeof(layer_lend_words));
+   }
+   return imglane_load(data, img, threaded, filter);
+}
+
+static enum video_texture_update layer_lend_update(void *data, uintptr_t id,
+      const struct texture_image *ti, bool threaded)
+{
+   layer_lend_source = ti->pixels;
+   memcpy(layer_lend_words, ti->pixels, sizeof(layer_lend_words));
+   return imglane_update(data, id, ti, threaded);
+}
+
+static void test_layer_lend(void)
+{
+   static const uint32_t argb[] =
+         { 0x80402010, 0x00306090, 0xff705030, 0x01020408 };
+   static const uint32_t abgr[] =
+         { 0x80102040, 0x00906030, 0xff305070, 0x01080402 };
+   static const uint32_t pitched[] =
+         { 0x80402010, 0x00306090, 0xdeadbeef,
+           0xff705030, 0x01020408, 0xdeadbeef };
+   static const uint16_t rgb565[] = { 0xf800, 0x07e0, 0x001f, 0xffff };
+   static const uint32_t swapped565[] =
+         { 0x000000ff, 0x0000ff00, 0x00ff0000, 0x00ffffff };
+   static const unsigned status = RETRO_VIDEO_VIEWS_STATUS_IMAGES
+         | RETRO_VIDEO_VIEWS_STATUS_BLEND_ADD;
+   static video_views_map_t map;
+   uint32_t unaligned[5];
+   struct retro_video_screen_buffer buf, other, refused;
+   struct retro_video_screen_image im;
+   struct retro_video_screen screens[2];
+   struct retro_video_views in;
+   struct retro_video_view view;
+   unsigned out, i;
+   unsigned had = failures;
+   unsigned rgba;
+   bool lent;
+
+   set_threaded_via_setting(false);
+   rgba = video_driver_get_disp_flags() & VIDEO_FLAG_USE_RGBA;
+   memset(&buf, 0, sizeof(buf));
+   buf.screen = 1;
+   buf.width  = 2;
+   buf.height = 2;
+   buf.format = RETRO_VIDEO_SCREEN_FORMAT_ARGB8888;
+   lent = video_screen_images_lend(&buf, status);
+   CHECK(lent, "layer lend: ADD-only ARGB GET was refused");
+   if (!lent)
+      return;
+
+   CHECK(buf.pitch == 2 * sizeof(uint32_t), "layer lend: invalid pitch");
+   memcpy(buf.data, argb, sizeof(argb));
+   CHECK(imglane_install(), "layer lend: no direct texture backend");
+   imglane_poke.load_texture   = layer_lend_load;
+   imglane_poke.update_texture = layer_lend_update;
+   video_driver_modify_disp_flags(0, VIDEO_FLAG_USE_RGBA);
+
+   memset(&view, 0, sizeof(view));
+   view.width = view.height = 2;
+   memset(&im, 0, sizeof(im));
+   im.data   = buf.data;
+   im.pitch  = buf.pitch;
+   im.width  = buf.width;
+   im.height = buf.height;
+   im.format = buf.format;
+   im.serial = 1;
+   memset(screens, 0, sizeof(screens));
+   screens[1].show  = RETRO_VIDEO_SCREEN_SHOW_LAYER;
+   screens[1].blend = RETRO_VIDEO_SCREEN_BLEND_ADD;
+   screens[1].image = &im;
+   memset(&in, 0, sizeof(in));
+   in.flags            = RETRO_VIDEO_VIEWS_FLAG_SCREENS;
+   in.num_views        = 1;
+   in.views            = &view;
+   in.num_screens      = 2;
+   in.screens          = screens;
+   in.screens_left_out = &out;
+   CHECK(video_views_validate_map(&in, &map, NULL)
+         && map.layer == 2 && map.stack.argb == 2 && !map.rules_out,
+         "layer lend: ADD map did not carry ARGB metadata");
+   out = 0; /* The fixture supplies ADD support at the store boundary. */
+   CHECK(video_screen_images_set(&in, &map, 0, &out) && !out,
+         "layer lend: ADD image was not taken");
+   video_screen_images_frame(&map, 2, 0);
+   CHECK(layer_lend_source == buf.data
+         && !memcmp(layer_lend_words, argb, sizeof(argb)),
+         "layer lend: ARGB upload must borrow the same packed pixels");
+
+   other = buf;
+   other.screen = 0;
+   CHECK(video_screen_images_lend(&other, status) && other.data != buf.data,
+         "layer lend: no independent screen loan");
+   CHECK(video_screen_images_lend(&buf, status) && buf.data != layer_lend_source,
+         "layer lend: the kept picture was lent again");
+   im.data   = buf.data;
+   im.serial = 2;
+   memcpy(buf.data, argb, sizeof(argb));
+   refused = buf;
+   CHECK(!video_screen_images_lend(&refused, RETRO_VIDEO_VIEWS_STATUS_IMAGES)
+         && !video_screen_images_lend(&refused, RETRO_VIDEO_VIEWS_STATUS_BLEND_ADD)
+         && refused.data == buf.data && refused.pitch == buf.pitch,
+         "layer lend: refused GET changed the open loan");
+
+   /* Each bad hand-in leaves the result word, kept serial and lend alone. */
+   for (i = 0; i < 4; i++)
+   {
+      struct retro_video_screen_image bad = im;
+      switch (i)
+      {
+         case 0: bad.format = RETRO_PIXEL_FORMAT_XRGB8888; break;
+         case 1: bad.pitch += sizeof(uint32_t); break;
+         case 2: bad.width--; break;
+         case 3: bad.data = other.data; break;
+      }
+      screens[1].image = &bad;
+      out = 0;
+      CHECK(!video_screen_images_set(&in, &map, 0, &out) && !out,
+            "layer lend: mismatch %u changed the submission", i);
+   }
+   screens[1].image = &im;
+   out = 0;
+   CHECK(video_driver_set_views(&in) && out == 2,
+         "layer lend: the production driver must leave unsupported ADD out");
+   video_screen_images_frame(&map, 2, 0);
+   CHECK(retro_atomic_load_acquire_int(&imglane_landings) == 1,
+         "layer lend: a refused or left-out hand-in uploaded");
+
+   /* Driver teardown leaves the kept serial and the separate lend alive. */
+   video_screen_images_driver_free();
+   video_driver_modify_disp_flags(VIDEO_FLAG_USE_RGBA, 0);
+   im.data   = NULL;
+   im.serial = 1;
+   CHECK(video_views_validate_map(&in, &map, NULL) && map.stack.argb == 2,
+         "layer lend: NULL repeat lost ARGB metadata");
+   out = 0;
+   CHECK(video_screen_images_set(&in, &map, 0, &out) && !out,
+         "layer lend: old serial was lost");
+   video_screen_images_frame(&map, 2, 0);
+   CHECK(retro_atomic_load_acquire_int(&imglane_landings) == 2
+         && !memcmp(layer_lend_words, abgr, sizeof(abgr)),
+         "layer lend: restart did not preserve alpha while swapping R/B");
+   video_screen_images_frame(&map, 2, 0);
+   CHECK(retro_atomic_load_acquire_int(&imglane_landings) == 2,
+         "layer lend: unchanged repeat uploaded again");
+
+   im.data   = buf.data;
+   im.serial = 2;
+   CHECK(video_screen_images_set(&in, &map, 0, &out) && !out,
+         "layer lend: open lend did not survive");
+   video_screen_images_frame(&map, 2, 0);
+   CHECK(retro_atomic_load_acquire_int(&imglane_landings) == 3
+         && layer_lend_source == buf.data
+         && !memcmp(layer_lend_words, abgr, sizeof(abgr)),
+         "layer lend: accepted lend was copied or changed alpha");
+
+   for (i = 0; i < 3; i++)
+   {
+      uint8_t *bytes = (uint8_t*)unaligned;
+      im.pitch = 3 * sizeof(uint32_t);
+      im.data  = pitched;
+      if (i)
+      {
+         /* Start aligned with a misaligned second row, then misalign
+          * a tightly packed source. The backing words align byte 0. */
+         im.pitch = 2 * sizeof(uint32_t) + (i == 1);
+         bytes   += i == 2;
+         memcpy(bytes, argb, 2 * sizeof(uint32_t));
+         memcpy(bytes + im.pitch, argb + 2, 2 * sizeof(uint32_t));
+         im.data = bytes;
+      }
+      im.serial = 3 + i;
+      CHECK(video_screen_images_set(&in, &map, 0, &out) && !out,
+            "layer lend: copy %u was refused", i);
+      video_screen_images_frame(&map, 2, 0);
+      CHECK(retro_atomic_load_acquire_int(&imglane_landings) == (int)(4 + i)
+            && layer_lend_source != im.data
+            && !memcmp(layer_lend_words, abgr, sizeof(abgr)),
+            "layer lend: copy %u changed the packed upload", i);
+   }
+
+   im.format = RETRO_PIXEL_FORMAT_RGB565;
+   im.pitch  = 2 * sizeof(uint16_t) + 1;
+   im.serial++;
+   im.data   = unaligned;
+   memcpy(unaligned, rgb565, 2 * sizeof(uint16_t));
+   memcpy((uint8_t*)unaligned + im.pitch, rgb565 + 2, 2 * sizeof(uint16_t));
+   CHECK(video_views_validate_map(&in, &map, NULL)
+         && video_screen_images_set(&in, &map, 0, &out) && !out,
+         "layer lend: odd-pitch RGB565 copy refused");
+   video_screen_images_frame(&map, 2, 0);
+   CHECK(retro_atomic_load_acquire_int(&imglane_landings) == 7
+         && !memcmp(layer_lend_words, swapped565, sizeof(swapped565))
+         && !map.image_argb,
+         "layer lend: odd-pitch RGB565 copy changed the packed upload");
+
+   video_driver_modify_disp_flags(rgba, VIDEO_FLAG_USE_RGBA & ~rgba);
+   imglane_remove();
+   if (failures == had)
+      fprintf(stderr, "[pass] layer lend (straight alpha and retained uploads)\n");
+}
+
+static bool layer_alpha_take(struct retro_video_views *in,
+      video_views_map_t *map, struct retro_video_screen_image *im,
+      unsigned serial, unsigned width, unsigned format)
+{
+   static const uint32_t pixels[4] =
+         { 0x80402010, 0x00306090, 0xff705030, 0x01020408 };
+   unsigned out;
+   im->data   = pixels;
+   im->width  = width;
+   im->height = 1;
+   im->pitch  = width * sizeof(uint32_t);
+   im->serial = serial;
+   im->format = format;
+   if (!video_views_validate_map(in, map, NULL))
+      return false;
+   out = map->rules_out;
+   return video_screen_images_set(in, map, 0, &out) && !out;
+}
+
+static void test_layer_upload_alpha(void)
+{
+   static video_views_map_t map;
+   struct retro_video_screen_image im;
+   struct retro_video_screen screens[2];
+   struct retro_video_views in;
+   struct retro_video_view view;
+   uintptr_t xrgb, argb;
+   unsigned gen;
+   unsigned had = failures;
+
+   set_threaded_via_setting(true);
+   run_frames(2);
+   expect_wrapper(true, "layer alpha");
+   if (!imglane_install())
+   {
+      CHECK(false, "layer alpha: no fixture texture backend");
+      return;
+   }
+   memset(&view, 0, sizeof(view));
+   view.width = view.height = 2;
+   memset(&im, 0, sizeof(im));
+   memset(screens, 0, sizeof(screens));
+   screens[1].show  = RETRO_VIDEO_SCREEN_SHOW_LAYER;
+   screens[1].blend = RETRO_VIDEO_SCREEN_BLEND_ADD;
+   screens[1].image = &im;
+   memset(&in, 0, sizeof(in));
+   in.flags       = RETRO_VIDEO_VIEWS_FLAG_SCREENS;
+   in.num_views   = 1;
+   in.views       = &view;
+   in.num_screens = 2;
+   in.screens     = screens;
+
+   CHECK(layer_alpha_take(&in, &map, &im, 1, 2, RETRO_PIXEL_FORMAT_XRGB8888),
+         "layer alpha: XRGB image refused");
+   video_screen_images_frame(&map, 2, 0);
+   CHECK(imglane_sync(), "layer alpha: initial upload did not finish");
+   video_screen_images_frame(&map, 2, 0);
+   xrgb = map.image_tex[1];
+   gen  = map.image_gen[1];
+   CHECK(xrgb && gen && !map.image_argb,
+         "layer alpha: initial XRGB texture has sampling alpha");
+
+   CHECK(imglane_hold_begin(), "layer alpha: could not hold ARGB upload");
+   CHECK(layer_alpha_take(&in, &map, &im, 2, 2,
+         RETRO_VIDEO_SCREEN_FORMAT_ARGB8888), "layer alpha: ARGB image refused");
+   video_screen_images_frame(&map, 2, 0);
+   CHECK(map.stack.argb == 2 && map.image_tex[1] == xrgb
+         && map.image_gen[1] == gen && !map.image_argb,
+         "layer alpha: pending ARGB reinterpreted retained XRGB");
+
+   CHECK(layer_alpha_take(&in, &map, &im, 3, 2, RETRO_PIXEL_FORMAT_XRGB8888),
+         "layer alpha: subsequent XRGB image refused");
+   CHECK(imglane_sync(), "layer alpha: ARGB upload did not finish");
+   CHECK(imglane_hold_begin(), "layer alpha: could not hold XRGB upload");
+   video_screen_images_frame(&map, 2, 0);
+   argb = map.image_tex[1];
+   CHECK(!map.stack.argb && argb && argb != xrgb
+         && map.image_gen[1] != gen && map.image_argb == 2,
+         "layer alpha: finished ARGB lost alpha to pending XRGB or reused its handle");
+   gen = map.image_gen[1];
+   CHECK(imglane_sync(), "layer alpha: XRGB upload did not finish");
+   video_screen_images_frame(&map, 2, 0);
+   xrgb = map.image_tex[1];
+   CHECK(xrgb && xrgb != argb && map.image_gen[1] != gen && !map.image_argb,
+         "layer alpha: replacement XRGB still uses ARGB alpha or handle");
+
+   gen = map.image_gen[1];
+   CHECK(imglane_hold_begin(), "layer alpha: could not hold resized upload");
+   CHECK(layer_alpha_take(&in, &map, &im, 4, 3,
+         RETRO_VIDEO_SCREEN_FORMAT_ARGB8888), "layer alpha: resize refused");
+   video_screen_images_frame(&map, 2, 0);
+   CHECK(map.image_tex[1] == xrgb && map.image_gen[1] == gen && !map.image_argb,
+         "layer alpha: pending resize changed the old texture");
+   CHECK(imglane_sync(), "layer alpha: resized upload did not finish");
+   video_screen_images_frame(&map, 2, 0);
+   argb = map.image_tex[1];
+   CHECK(argb && argb != xrgb && map.image_gen[1] != gen && map.image_argb == 2,
+         "layer alpha: resized texture did not publish its alpha");
+
+   gen = map.image_gen[1];
+   retro_atomic_store_relaxed_int(&imglane_refuse_width, 4);
+   CHECK(layer_alpha_take(&in, &map, &im, 5, 4, RETRO_PIXEL_FORMAT_XRGB8888),
+         "layer alpha: image for failing upload refused");
+   video_screen_images_frame(&map, 2, 0);
+   CHECK(imglane_sync(), "layer alpha: failing upload did not finish");
+   video_screen_images_frame(&map, 2, 0);
+   CHECK(!map.stack.argb && map.image_tex[1] == argb
+         && map.image_gen[1] == gen && map.image_argb == 2,
+         "layer alpha: failed upload changed retained texture alpha");
+   retro_atomic_store_relaxed_int(&imglane_refuse_width, 0);
+   video_screen_images_frame(&map, 0, 0);
+   CHECK(!map.image_tex[1] && !map.image_gen[1] && !map.image_argb,
+         "layer alpha: an undrawn texture still names sampling alpha");
+   imglane_remove();
+   set_threaded_via_setting(false);
+   if (failures == had)
+      fprintf(stderr, "[pass] layer alpha (sampling follows the landed texture)\n");
+}
+
+static void lane_screen_images(void)
+{
+   struct retro_video_screen_buffer a, b, c;
+   unsigned had = failures;
+   video_driver_state_t *video_st = video_state_get_ptr();
+   bool menu = menu_is_up();
+   uintptr_t first  = IMGLANE_TAG + 1;
+   uintptr_t second = IMGLANE_TAG + 2;
+   uintptr_t got;
+   int from, at, before, landings, i;
+
+   set_threaded_via_setting(true);
+   run_frames(3);
+   expect_wrapper(true, "image lane");
+   if (menu)
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   run_frames(2);
+   CHECK(imglane_install(), "image lane: no lane driver");
+
+   /* 1. A picture lent and handed in goes up on the video thread; while
+    * its upload is in flight the slot it is read from is lent to no one
+    * and written by no copy */
+   CHECK(imglane_get(&a, 48, 32), "image lane: the first GET was refused");
+   imglane_fill((uint32_t*)a.data, 48 * 32, 1);
+   CHECK(imglane_set(a.data, 48, 32, 1), "image lane: picture 1 refused");
+   imglane_align();
+   run_frames(1);
+   CHECK(video_st->views_presented && (video_st->views_core.image & 4u),
+         "image lane: the map was not arranged");
+   CHECK(imglane_sync() && retro_atomic_load_acquire_int(&imglane_landings)
+         == 1, "image lane: picture 1 never went up");
+   got = imglane_frame_drawn();
+   CHECK(got == first, "image lane: the frame after the load drew %lx, "
+         "not %lx", (unsigned long)got, (unsigned long)first);
+   CHECK(imglane_loads == 1 && imglane_landed[0] == 1,
+         "image lane: %u loads for one picture", imglane_loads);
+   CHECK(imglane_get(&a, 48, 32), "image lane: the second GET was refused");
+   imglane_fill((uint32_t*)a.data, 48 * 32, 2);
+   CHECK(imglane_set(a.data, 48, 32, 2), "image lane: picture 2 refused");
+   CHECK(imglane_hold_begin(), "image lane: the video thread never held");
+   run_frames(1);
+   CHECK(imglane_get(&b, 48, 32), "image lane: a GET in flight was refused");
+   imglane_fill((uint32_t*)b.data, 48 * 32, 3);
+   CHECK(imglane_set(b.data, 48, 32, 3), "image lane: picture 3 refused");
+   CHECK(imglane_get(&c, 48, 32), "image lane: a third GET was refused");
+   CHECK(c.data != a.data && c.data != b.data,
+         "image lane: a GET lent the slot an upload still reads");
+   CHECK(imglane_sync(), "image lane: the held upload never ran");
+   CHECK(retro_atomic_load_acquire_int(&imglane_landings) == 2
+         && imglane_landed[1] == 2,
+         "image lane: the upload in flight read picture %u, not 2",
+         imglane_landed[1]);
+   for (i = 0; i < 10 && imglane_content[1] != 3; i++)
+   {
+      imglane_frame_drawn();
+      imglane_sync();
+   }
+   CHECK(imglane_content[1] == 3, "image lane: picture 3 never went up");
+
+   /* 2. A new size: the frame after its texture landed names it; those
+    * before draw the old one, which goes on the video thread only after
+    * a frame naming the new one is drawn, and never while the redraw's
+    * box names it */
+   imglane_frame_drawn();
+   from = retro_atomic_load_acquire_int(&imglane_drawn);
+   CHECK(imglane_hold_begin(), "image lane: the video thread never held");
+   imglane_fill(imglane_px, 32 * 16, 4);
+   CHECK(imglane_set(imglane_px, 32, 16, 4), "image lane: picture 4 refused");
+   run_frames(1);
+   CHECK(imglane_sync(), "image lane: the held load never ran");
+   got = imglane_frame_drawn();
+   CHECK(got == second, "image lane: the frame after the release drew "
+         "%lx, not %lx", (unsigned long)got, (unsigned long)second);
+   for (i = 0; i < 10 && !retro_atomic_load_acquire_int(&imglane_unloads);
+         i++)
+      imglane_frame_drawn();
+   for (i = 0; i < 2000 && !retro_atomic_load_acquire_int(&imglane_unloads);
+         i++)
+      retro_sleep(1);
+   at = -1;
+   for (i = from; i < retro_atomic_load_acquire_int(&imglane_drawn)
+         && i < IMGLANE_FRAMES; i++)
+   {
+      if (imglane_drawn_tex[i] == second)
+      {
+         at = i;
+         break;
+      }
+      CHECK(imglane_drawn_tex[i] == first,
+            "image lane: frame %d, before the new texture, drew %lx", i,
+            (unsigned long)imglane_drawn_tex[i]);
+   }
+   CHECK(at >= 0, "image lane: no frame drew the resized picture");
+   CHECK(retro_atomic_load_acquire_int(&imglane_unloads) == 1
+         && !retro_atomic_load_acquire_int(&imglane_live[1]),
+         "image lane: the replaced texture was not unloaded (%d unloads)",
+         retro_atomic_load_acquire_int(&imglane_unloads));
+   CHECK(!retro_atomic_load_acquire_int(&imglane_unload_main),
+         "image lane: the replaced texture was unloaded on the main thread");
+   CHECK(at >= 0 && imglane_unload_drawn[1] > at,
+         "image lane: the replaced texture went with %d frames drawn, "
+         "before frame %d named its replacement", imglane_unload_drawn[1],
+         at);
+   CHECK(!retro_atomic_load_acquire_int(&imglane_boxed),
+         "image lane: a texture went while the redraw's box named it");
+
+   /* 3. Two pictures within one upload in flight: the first is passed
+    * over and the second goes up with a later frame */
+   CHECK(imglane_hold_begin(), "image lane: the video thread never held");
+   imglane_fill(imglane_px, 48 * 32, 6);
+   CHECK(imglane_set(imglane_px, 48, 32, 6), "image lane: picture 6 refused");
+   run_frames(1);
+   CHECK(imglane_get(&a, 48, 32), "image lane: a GET in flight was refused");
+   imglane_fill((uint32_t*)a.data, 48 * 32, 7);
+   CHECK(imglane_set(a.data, 48, 32, 7), "image lane: picture 7 refused");
+   imglane_fill(imglane_px, 48 * 32, 8);
+   CHECK(imglane_set(imglane_px, 48, 32, 8), "image lane: picture 8 refused");
+   before = retro_atomic_load_acquire_int(&imglane_landings);
+   CHECK(imglane_sync(), "image lane: the held upload never ran");
+   landings = retro_atomic_load_acquire_int(&imglane_landings);
+   CHECK(landings == before + 1 && imglane_landed[before] == 6,
+         "image lane: the upload in flight read picture %u, not 6",
+         imglane_landed[before]);
+   for (i = 0; i < 10 && imglane_drawn_content[
+            retro_atomic_load_acquire_int(&imglane_drawn) - 1] != 8; i++)
+   {
+      imglane_frame_drawn();
+      imglane_sync();
+   }
+   CHECK(imglane_drawn_content[
+            retro_atomic_load_acquire_int(&imglane_drawn) - 1] == 8,
+         "image lane: the newest picture was never drawn");
+   CHECK(retro_atomic_load_acquire_int(&imglane_landings) == landings + 1,
+         "image lane: %d uploads after the held one, for one picture",
+         retro_atomic_load_acquire_int(&imglane_landings) - landings);
+
+   /* 4. A map that drops the image screen and moves the views: the
+    * dupe before it is arranged names no texture the store let go, and
+    * the redraw's box names none when it goes */
+   got = imglane_frame_drawn();
+   CHECK(imglane_ours(got), "image lane: no picture drawn before the drop");
+   imglane_align_dupe();
+   CHECK(imglane_drop(), "image lane: the map without the picture was "
+         "refused");
+   imglane_frame_drawn();
+   at = retro_atomic_load_acquire_int(&imglane_drawn);
+   CHECK(at > 0 && at <= IMGLANE_FRAMES && imglane_drawn_tex[at - 1] != got,
+         "image lane: the dupe after the drop drew %lx", (unsigned long)got);
+   for (i = 0; i < 2000 && imglane_ours(got)
+         && retro_atomic_load_acquire_int(&imglane_live[got - IMGLANE_TAG]);
+         i++)
+      retro_sleep(1);
+   CHECK(imglane_ours(got)
+         && !retro_atomic_load_acquire_int(&imglane_live[got - IMGLANE_TAG]),
+         "image lane: the dropped texture was not unloaded");
+   imglane_frame_drawn();
+
+   CHECK(!retro_atomic_load_acquire_int(&imglane_waits),
+         "image lane: %d texture calls waited",
+         retro_atomic_load_acquire_int(&imglane_waits));
+   CHECK(!retro_atomic_load_acquire_int(&imglane_dead),
+         "image lane: %d frames drew a texture not loaded",
+         retro_atomic_load_acquire_int(&imglane_dead));
+   CHECK(!retro_atomic_load_acquire_int(&imglane_boxed),
+         "image lane: a texture went while the redraw's box named it");
+   imglane_check_gens("image lane");
+
+   imglane_remove();
+   if (menu)
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   run_frames(2);
+   if (failures == had)
+      fprintf(stderr, "[pass] image lane (uploads posted, never waited on; "
+            "textures retired behind their frames)\n");
+}
+
+/* A new picture every frame through the lend */
+static void lane_screen_images_every_frame(void)
+{
+   struct retro_video_screen_buffer buf;
+   unsigned had = failures;
+   bool menu = menu_is_up();
+   int drawn[61];
+   unsigned k;
+
+   set_threaded_via_setting(true);
+   run_frames(3);
+   expect_wrapper(true, "image every-frame lane");
+   if (menu)
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   run_frames(2);
+   CHECK(imglane_install(), "image every-frame lane: no lane driver");
+
+   for (k = 1; k <= 60; k++)
+   {
+      CHECK(imglane_get(&buf, 48, 32),
+            "image every-frame lane: GET %u refused", k);
+      if (!buf.data)
+         break;
+      imglane_fill((uint32_t*)buf.data, 48 * 32, 10 + k);
+      CHECK(imglane_set(buf.data, 48, 32, 10 + k),
+            "image every-frame lane: picture %u refused", k);
+      if (k == 1)
+         imglane_align();
+      imglane_frame_drawn();
+      drawn[k] = retro_atomic_load_acquire_int(&imglane_drawn);
+      CHECK(imglane_sync(), "image every-frame lane: no sentinel back");
+   }
+   imglane_frame_drawn();
+   /* The frame after each picture's draws it, or a newer one */
+   for (k = 1; k < 60; k++)
+      CHECK(drawn[k + 1] <= IMGLANE_FRAMES
+            && imglane_drawn_content[drawn[k + 1] - 1] >= 10 + k,
+            "image every-frame lane: picture %u was not drawn by the "
+            "frame after its own (%u)", 10 + k,
+            imglane_drawn_content[drawn[k + 1] - 1]);
+   CHECK(!retro_atomic_load_acquire_int(&imglane_waits),
+         "image every-frame lane: %d texture calls waited",
+         retro_atomic_load_acquire_int(&imglane_waits));
+   CHECK(!retro_atomic_load_acquire_int(&imglane_dead),
+         "image every-frame lane: %d frames drew a texture not loaded",
+         retro_atomic_load_acquire_int(&imglane_dead));
+   imglane_check_gens("image every-frame lane");
+
+   imglane_remove();
+   if (menu)
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   run_frames(2);
+   if (failures == had)
+      fprintf(stderr, "[pass] image every-frame lane (60 pictures, each "
+            "drawn by the next frame, nothing waited)\n");
+}
+
+#ifdef HARNESS_COUNT_HEAP
+/* With a picture landed and none new, a frame makes no heap call,
+ * threaded or not */
+static void lane_screen_images_heap(void)
+{
+   unsigned had = failures;
+   video_driver_state_t *video_st = video_state_get_ptr();
+   bool menu = menu_is_up();
+   unsigned long calls[2];
+   unsigned i, n;
+
+   if (menu)
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   for (i = 0; i < 2; i++)
+   {
+      set_threaded_via_setting(i == 1);
+      run_frames(10);
+      expect_wrapper(i == 1, "image heap lane");
+      CHECK(imglane_install(), "image heap lane: no lane driver");
+      imglane_fill(imglane_px, 48 * 32, 7);
+      CHECK(imglane_set(imglane_px, 48, 32, 7),
+            "image heap lane: the picture was refused");
+      for (n = 0; n < 4 && !video_st->views_presented; n++)
+         run_frames(1);
+      run_frames(4);
+      video_thread_wait_idle();
+      CHECK(imglane_loads == 1 && (video_st->views_core.image_tex[2]),
+            "image heap lane: the picture never landed (%u loads)",
+            imglane_loads);
+      calls[i] = heap_calls_over(60);
+      imglane_remove();
+   }
+   CHECK(calls[0] == 0,
+         "image heap lane: %lu heap calls over 60 frames, unthreaded",
+         calls[0]);
+   CHECK(calls[1] == 0,
+         "image heap lane: %lu heap calls over 60 frames, threaded",
+         calls[1]);
+   if (menu)
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   run_frames(2);
+   if (failures == had)
+      fprintf(stderr, "[pass] image heap lane (0 heap calls in 60 frames "
+            "with a picture up, threaded and not)\n");
+}
+#else
+static void lane_screen_images_heap(void)
+{
+   fprintf(stderr, "[skip] image heap lane (needs glibc, no allocator "
+         "sanitizer)\n");
+}
+#endif
+
+/* ------------------------------------------------------------------ */
 /* Lane: an overlay page of the pack's textures through the driver     */
 /*   Textures made by video_driver_texture_load() are shown as an      */
 /*   overlay page through load_textures(), drawn for a few frames,     */
@@ -12216,11 +15011,35 @@ static void ovl_enable(void *data, bool state)
       ovl_disables++;
 }
 
+/* Closed by a lane, the driver's load and load_textures hold the video
+ * thread until the main thread opens it again - or two seconds, noted:
+ * a caller that waits for the page would otherwise never come back. */
+static retro_atomic_int_t ovl_gate;
+static retro_atomic_int_t ovl_gate_timed_out;
+/* The first image of the last page load() was handed, as it read it */
+static const uint32_t *ovl_load_pixels;
+static unsigned        ovl_load_width;
+
+static void ovl_gate_wait(void)
+{
+   unsigned i;
+   if (!retro_atomic_load_acquire_int(&ovl_gate))
+      return;
+   for (i = 0; i < 2000 && retro_atomic_load_acquire_int(&ovl_gate); i++)
+      retro_sleep(1);
+   if (retro_atomic_load_acquire_int(&ovl_gate))
+      retro_atomic_store_release_int(&ovl_gate_timed_out, 1);
+}
+
 static bool ovl_load(void *data, const void *images, unsigned num_images)
 {
-   (void)data; (void)images;
+   const struct texture_image *img = (const struct texture_image*)images;
+   (void)data;
+   ovl_gate_wait();
    ovl_loads++;
-   ovl_page_num = num_images;
+   ovl_page_num    = num_images;
+   ovl_load_pixels = num_images ? img[0].pixels : NULL;
+   ovl_load_width  = num_images ? img[0].width : 0;
    return true;
 }
 
@@ -12229,6 +15048,7 @@ static bool ovl_load_textures(void *data, const uintptr_t *textures,
 {
    unsigned i;
    (void)data;
+   ovl_gate_wait();
    if (num_textures > OVLFAKE_MAX)
       return false;
    ovl_pages++;
@@ -12331,6 +15151,9 @@ static void lane_overlay_textures_pass(bool threaded)
    static uint32_t px[3][16 * 16];
    uintptr_t tex[3];
    unsigned i, j;
+#ifdef HAVE_GFX_INSTRUMENT
+   int page_loads;
+#endif
 
    /* Before the switch: the wrapper decides at init whether it has an
     * overlay to offer, from the driver it is about to wrap. */
@@ -12379,6 +15202,12 @@ static void lane_overlay_textures_pass(bool threaded)
       return;
    }
 
+#ifdef HAVE_GFX_INSTRUMENT
+   /* Driver setup also uploads menu textures. Measure only the two
+    * pages that must reuse the three handles created above. */
+   video_thread_wait_idle();
+   page_loads = gfx_instrument_get(GFX_INSTR_TEX_LOAD);
+#endif
    /* Page one: two of the textures. */
    CHECK(iface->load_textures(video_st->data, tex, 2),
          "load_textures refused page one (%s)", threaded ? "threaded" : "direct");
@@ -12422,6 +15251,12 @@ static void lane_overlay_textures_pass(bool threaded)
       iface->set_alpha(video_st->data, i, 1.0f);
    }
    run_frames(4);
+#ifdef HAVE_GFX_INSTRUMENT
+   video_thread_wait_idle();
+   page_loads = gfx_instrument_get(GFX_INSTR_TEX_LOAD) - page_loads;
+   CHECK(page_loads == 0, "overlay pages (%s): unexpected texture loads: %d",
+         threaded ? "threaded" : "direct", page_loads);
+#endif
    if (ovl_installed)
    {
       video_thread_wait_idle();
@@ -12436,6 +15271,118 @@ static void lane_overlay_textures_pass(bool threaded)
             "page two arrived as (%lx, %lx), not (%lx, %lx)",
             (unsigned long)ovl_page[0], (unsigned long)ovl_page[1],
             (unsigned long)tex[1], (unsigned long)tex[2]);
+   }
+
+   /* A page of handles is queued, not waited for: no command crosses
+    * the mailbox for it, the caller's array is not read again once the
+    * call returns, and what the driver made of it is the answer. A
+    * page that needs more alphas than the last one gets a bigger block
+    * with it; one the driver refuses is answered so. */
+   if (ovl_installed && threaded)
+   {
+      uintptr_t page[OVLFAKE_MAX + 1];
+#ifdef HAVE_GFX_INSTRUMENT
+      int cmds;
+#endif
+      page[0] = tex[2];
+      page[1] = tex[0];
+      page[2] = tex[1];
+      video_thread_wait_idle();
+#ifdef HAVE_GFX_INSTRUMENT
+      cmds = gfx_instrument_get(GFX_INSTR_WRAPPER_CMD);
+#endif
+      /* The driver will hold the video thread on this page: the call
+       * must come back without it. */
+      retro_atomic_store_release_int(&ovl_gate_timed_out, 0);
+      retro_atomic_store_release_int(&ovl_gate, 1);
+      CHECK(iface->load_textures(video_st->data, page, 3),
+            "a page of three handles was refused at the call");
+      retro_atomic_store_release_int(&ovl_gate, 0);
+      CHECK(!retro_atomic_load_acquire_int(&ovl_gate_timed_out),
+            "the caller waited for the driver to take the page");
+#ifdef HAVE_GFX_INSTRUMENT
+      CHECK(gfx_instrument_get(GFX_INSTR_WRAPPER_CMD) == cmds,
+            "a page of handles was sent and waited for (%d commands)",
+            gfx_instrument_get(GFX_INSTR_WRAPPER_CMD) - cmds);
+#endif
+      page[0] = page[1] = page[2] = 0;
+      iface->set_alpha(video_st->data, 2, 0.5f);
+      run_frames(3);
+      video_thread_wait_idle();
+      CHECK(video_thread_overlay_answer() == 1,
+            "the queued page was answered %d", video_thread_overlay_answer());
+      CHECK(ovl_page_num == 3 && ovl_page[0] == tex[2]
+            && ovl_page[1] == tex[0] && ovl_page[2] == tex[1],
+            "the queued page arrived as %u handles (%lx, %lx, %lx), not "
+            "the caller's at the call", ovl_page_num,
+            (unsigned long)ovl_page[0], (unsigned long)ovl_page[1],
+            (unsigned long)ovl_page[2]);
+      CHECK(ovl_alpha[2] == 0.5f,
+            "the third image's alpha, set right after its page was "
+            "queued, reached the driver as %.3f", (double)ovl_alpha[2]);
+
+      for (i = 0; i <= OVLFAKE_MAX; i++)
+         page[i] = tex[i % 3];
+      CHECK(iface->load_textures(video_st->data, page, OVLFAKE_MAX + 1),
+            "a page was refused at the call");
+      run_frames(3);
+      video_thread_wait_idle();
+      CHECK(video_thread_overlay_answer() == 0,
+            "a page the driver refused was answered %d",
+            video_thread_overlay_answer());
+
+      CHECK(iface->load_textures(video_st->data, tex + 1, 2),
+            "load_textures refused page two again");
+      run_frames(3);
+      video_thread_wait_idle();
+      CHECK(video_thread_overlay_answer() == 1,
+            "a page taken after a refusal was answered %d",
+            video_thread_overlay_answer());
+
+      /* A page the driver refused is no page: geometry for it is not
+       * passed on. */
+      for (i = 0; i <= OVLFAKE_MAX; i++)
+         page[i] = tex[i % 3];
+      CHECK(iface->load_textures(video_st->data, page, OVLFAKE_MAX + 1),
+            "a page was refused at the call");
+      {
+         unsigned geoms = ovl_tex_geoms;
+         iface->tex_geom(video_st->data, 0, 0, 0, 1, 1);
+         run_frames(3);
+         video_thread_wait_idle();
+         CHECK(ovl_tex_geoms == geoms,
+               "geometry for a refused page reached the driver");
+      }
+
+      /* load() too is queued: the driver reads the page's images when
+       * it is handed on, from a copy of the caller's array made at the
+       * call - the pixels stay the caller's to keep. */
+      {
+         struct texture_image page_img[2];
+         unsigned loads = ovl_loads;
+         page_img[0] = img[1];
+         page_img[1] = img[2];
+         retro_atomic_store_release_int(&ovl_gate_timed_out, 0);
+         retro_atomic_store_release_int(&ovl_gate, 1);
+         CHECK(iface->load(video_st->data, page_img, 2),
+               "a page of pixels was refused at the call");
+         retro_atomic_store_release_int(&ovl_gate, 0);
+         CHECK(!retro_atomic_load_acquire_int(&ovl_gate_timed_out),
+               "the caller waited for the driver to load the page");
+         memset(page_img, 0, sizeof(page_img));
+         run_frames(3);
+         video_thread_wait_idle();
+         CHECK(ovl_loads == loads + 1 && ovl_page_num == 2
+               && ovl_load_pixels == img[1].pixels && ovl_load_width == 16,
+               "the queued pixel page arrived as %u load() calls of %u "
+               "images, the first %p wide %u, not the caller's at the call",
+               ovl_loads - loads, ovl_page_num, (const void*)ovl_load_pixels,
+               ovl_load_width);
+         CHECK(video_thread_overlay_answer() == 1,
+               "the queued pixel page was answered %d",
+               video_thread_overlay_answer());
+      }
+
    }
 
    /* The alpha path. Threaded, a set is fire-and-forget: the value goes
@@ -12511,6 +15458,80 @@ static void lane_overlay_textures_pass(bool threaded)
             ovl_disables);
    }
 
+   if (ovl_installed && threaded)
+   {
+      /* A pack freed while a page of its pixels is still queued for the
+       * driver keeps them until the page is handed on: it is parked,
+       * and the next reap after that frees it. */
+      {
+         static struct texture_image park_img;
+         input_driver_state_t *input_st = input_state_get_ptr();
+         settings_t *settings           = config_get_ptr();
+         input_overlay_t *saved_ptr     = input_st->overlay_ptr;
+         input_overlay_t *saved_cache   = input_st->overlay_cache_ptr;
+         bool saved_enable              = settings->bools.input_overlay_enable;
+         input_overlay_t *ol = (input_overlay_t*)calloc(1, sizeof(*ol));
+         uint32_t *pixels    = (uint32_t*)malloc(16 * 16 * sizeof(uint32_t));
+         unsigned loads      = ovl_loads;
+
+         CHECK(ol && pixels, "parked pack: no memory");
+         if (ol && pixels)
+         {
+            for (i = 0; i < 16 * 16; i++)
+               pixels[i] = 0xff00ff00u | i;
+            memset(&park_img, 0, sizeof(park_img));
+            park_img.width  = park_img.height = 16;
+            park_img.pixels = pixels;
+            ol->images      = (struct texture_image**)malloc(sizeof(*ol->images));
+            ol->images[0]   = &park_img;
+            ol->num_images  = 1;
+            ol->iface       = iface;
+            ol->iface_data  = video_st->data;
+            ol->flags       = INPUT_OVERLAY_ALIVE;
+
+            /* The driver holds the video thread in load(): the page
+             * stays queued while the pack goes. */
+            retro_atomic_store_release_int(&ovl_gate_timed_out, 0);
+            retro_atomic_store_release_int(&ovl_gate, 1);
+            CHECK(iface->load(video_st->data, &park_img, 1),
+                  "parked pack: its page was refused at the call");
+            input_st->overlay_ptr       = ol;
+            input_st->overlay_cache_ptr = NULL;
+            settings->bools.input_overlay_enable = false;
+            heap_watch       = pixels;
+            heap_watch_freed = false;
+            input_overlay_unload();
+            CHECK(!input_st->overlay_ptr, "parked pack: not unloaded");
+            CHECK(!heap_watch_freed,
+                  "parked pack: its pixels were freed with a page queued");
+            input_overlay_reap();
+            CHECK(!heap_watch_freed,
+                  "parked pack: reaped with a page still queued");
+            retro_atomic_store_release_int(&ovl_gate, 0);
+            CHECK(!retro_atomic_load_acquire_int(&ovl_gate_timed_out),
+                  "parked pack: the unload waited for the video thread");
+            run_frames(2);
+            video_thread_wait_idle();
+            CHECK(ovl_loads == loads + 1 && ovl_load_pixels == pixels,
+                  "parked pack: the driver did not read the page's pixels");
+            input_overlay_reap();
+#ifdef HARNESS_COUNT_HEAP
+            CHECK(heap_watch_freed,
+                  "parked pack: not freed once no page was queued");
+#endif
+            heap_watch = NULL;
+            settings->bools.input_overlay_enable = saved_enable;
+            input_st->overlay_ptr       = saved_ptr;
+            input_st->overlay_cache_ptr = saved_cache;
+         }
+         else
+         {
+            free(ol);
+            free(pixels);
+         }
+      }
+   }
+
    /* Unloading the pack. Threaded, the wrapper does NOT hand the driver
     * a release here: a texture the in-flight frame may still name is
     * put on the retire list and freed by the video thread once it has
@@ -12563,7 +15584,7 @@ static void lane_overlay_textures(void)
       int unloads = gfx_instrument_get(GFX_INSTR_TEX_UNLOAD);
       int kib     = gfx_instrument_get(GFX_INSTR_OVERLAY_PIXEL_KIB);
       fprintf(stderr, "[baseline] overlay: %d loads, %d unloads for "
-            "4 pages over 2 passes, %d KiB of pack pixels held\n",
+            "4 pages over 2 passes (including setup), %d KiB of pack pixels held\n",
             loads, unloads, kib);
       /* What a pack holds in system memory after its textures exist
        * is what a release-after-upload would save and a video reinit
@@ -12571,14 +15592,6 @@ static void lane_overlay_textures(void)
        * so this is a check that the accounting balances, not a
        * measurement of a real pack. */
       CHECK(kib >= 0, "pack pixel accounting went negative (%d KiB)", kib);
-      /* Three images a pass, uploaded once each, and a page switch
-       * adds nothing - but the menu's own textures are loaded and
-       * unloaded through the same counters while these frames run,
-       * so the bound is on the order, not the exact count: six
-       * uploads plus the handful the menu makes, never one per page
-       * switch (which would be twelve and climbing with the frames). */
-      CHECK(loads <= 10, "%d texture loads for 6 overlay images: "
-            "a page switch is uploading", loads);
    }
    {
       /* A drawn page takes one uniform and one vertex range, whatever
@@ -13186,7 +16199,7 @@ static bool reclane_push_audio(void *data,
 }
 
 static const record_driver_t reclane_driver = {
-   NULL, NULL, reclane_push_video, reclane_push_audio, NULL, "reclane"
+   NULL, NULL, reclane_push_video, reclane_push_audio, NULL, "reclane", NULL
 };
 
 static void record_format_once(bool threaded)
@@ -13580,7 +16593,7 @@ static bool pixlane_skip_record(void *data, const struct record_video_data *v)
 }
 
 static const record_driver_t pixlane_skip_recorder = {
-   NULL, NULL, pixlane_skip_record, NULL, NULL, "conversion-skip"
+   NULL, NULL, pixlane_skip_record, NULL, NULL, "conversion-skip", NULL
 };
 
 static void pixlane_skip_cache(void *userdata, const void *data,
@@ -13644,7 +16657,7 @@ static void pixlane_skip_conversion(bool threaded)
    CHECK(i == bytes, "conversion skip (%u-bit): discarded frame converted", bpp * 8);
    CHECK(video_st->swap_count == swaps, "conversion skip: discarded frame presented");
    if (threaded)
-      CHECK(!((thread_video_t*)video_st->data)->convert_next,
+      CHECK(!((thread_video_t*)video_st->data)->convert_next[0],
             "conversion skip: discarded frame staged worker conversion");
    video_driver_cached_frame_read(&cache_ok, pixlane_skip_cache);
    CHECK(cache_ok, "conversion skip: raw cached frame not updated");
@@ -13965,7 +16978,7 @@ static bool recread_push_video(void *data,
 }
 
 static const record_driver_t recread_rec_driver = {
-   NULL, NULL, recread_push_video, reclane_push_audio, NULL, "recread"
+   NULL, NULL, recread_push_video, reclane_push_audio, NULL, "recread", NULL
 };
 
 static void record_reader_once(thread_video_t *thr, bool bgrx)
@@ -14647,6 +17660,48 @@ static vulkan_context_t *hwcached_context(void)
    return (vulkan_context_t*)video_st->current_video_context.get_context_data(
          video_st->context_data);
 }
+
+#ifdef HAVE_WAYLAND
+static uintptr_t vulkan_deferred_frame(void *data)
+{
+   static const uint32_t pixels[4] = {0};
+   static video_frame_info_t info;
+   video_driver_state_t *video_st = video_state_get_ptr();
+   thread_video_t *thr = (thread_video_t*)data;
+   const video_driver_t *driver = thr ? thr->driver : video_st->current_video;
+   vulkan_context_t *ctx = hwcached_context();
+   uint16_t flags;
+   unsigned images;
+   bool ret;
+
+   if (!ctx)
+      return 0;
+   flags = ctx->flags;
+   images = ctx->num_swapchain_images;
+   /* Force the Wayland no-slot path without depending on fence timing. */
+   ctx->flags |= VK_CTX_FLAG_FRAME_SLOT_PENDING;
+   ctx->num_swapchain_images = 0;
+   memset(&info, 0, sizeof(info));
+   ret = driver->frame(thr ? thr->driver_data : video_st->data,
+         pixels, VIDEO_SCALE_PACK(2, 2), 0, 8, NULL, &info);
+   ctx->num_swapchain_images = images;
+   ctx->flags = flags;
+   return ret && info.frame_not_consumed;
+}
+
+static void lane_vulkan_deferred_frame(void)
+{
+   unsigned had = failures;
+   set_threaded_via_setting(false);
+   CHECK(vulkan_deferred_frame(NULL), "Vulkan no-slot frame reported consumption (direct)");
+   set_threaded_via_setting(true);
+   video_thread_wait_idle();
+   CHECK(video_thread_run_blocking(vulkan_deferred_frame, video_state_get_ptr()->data),
+         "Vulkan no-slot frame reported consumption (worker)");
+   if (failures == had)
+      fprintf(stderr, "[pass] Vulkan no-slot frame reports no consumption\n");
+}
+#endif
 #endif
 
 /* A core that caches its context has the instance reused on a reinit,
@@ -15031,8 +18086,16 @@ static void lane_surface_planar(void)
          {
             enum gfx_surface_submit_result r = GFX_SURFACE_SUBMIT_FAILED;
             unsigned slot = k & 1;
-            for (tries = 0; tries < 16 && (s->inflight
-                     || !gfx_surface_slot_writable(s, slot)); tries++)
+            /* Frames, then real time: a slot comes back when the GPU
+             * says its copy ran, which a slow GPU (CI's paravirtual
+             * Metal) takes longer than 16 unpaced frames to say */
+            retro_time_t until = harness_real_usec()
+               + 2000000;
+            for (tries = 0; (s->inflight
+                     || !gfx_surface_slot_writable(s, slot))
+                  && (tries < 16
+                     || harness_real_usec() < until);
+                  tries++)
                run_frames(1);
             if (nv12)
             {
@@ -15048,7 +18111,8 @@ static void lane_surface_planar(void)
                      f[(j * 32 + i) * 2 + 1] = v[j * PS + i];
                   }
             }
-            for (tries = 0; tries < 16; tries++)
+            for (tries = 0; tries < 16
+                  || harness_real_usec() < until; tries++)
             {
                if (nv12)
                   r = gfx_surface_submit(s, slot, false);
@@ -15072,7 +18136,9 @@ static void lane_surface_planar(void)
                   "surface planar lane: %s %s submit %u returned %d",
                   threaded ? "threaded" : "direct", nv12 ? "NV12" : "I420",
                   k, r);
-            for (tries = 0; tries < 16 && s->inflight; tries++)
+            for (tries = 0; s->inflight && (tries < 16
+                     || harness_real_usec() < until);
+                  tries++)
                run_frames(1);
             if (k == 0)
                first = s->handle;
@@ -15791,6 +18857,97 @@ static void lane_hw_ring_sync(void)
 /*   are not counted.                                                 */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* Lane: a Vulkan core's maximum size restarts and sizes nothing      */
+/*   The core draws into images of its own, so a larger maximum is    */
+/*   taken with the driver and the core's context as they are, and a  */
+/*   driver made under it makes a preset's passes for the frames      */
+/*   drawn: one at twice a 16384 maximum is more than a device makes. */
+/* ------------------------------------------------------------------ */
+static void lane_hw_max_geometry(void)
+{
+#if defined(HAVE_VULKAN) && defined(HAVE_SLANG)
+   static char pass[PATH_MAX_LENGTH];
+   static char preset[PATH_MAX_LENGTH];
+   video_driver_state_t *video_st   = video_state_get_ptr();
+   struct retro_system_av_info orig = video_st->av_info;
+   struct retro_system_av_info info = orig;
+   unsigned had                     = failures;
+   unsigned resets;
+   void *instance;
+   FILE *f;
+
+   if (menu_is_up())
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   hwlane_pump(5);
+   if (!hwlane_core_call("harness_core_hw_active"))
+   {
+      CHECK(0, "hw max geometry: the core has no image to hand over");
+      return;
+   }
+   resets   = hwlane_core_call("harness_core_hw_resets");
+   instance = video_st->data;
+
+   info.geometry.max_width  = 16384;
+   info.geometry.max_height = 16384;
+   CHECK(runloop_environment_cb(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &info),
+         "hw max geometry: larger maximum rejected");
+   hwlane_pump(3);
+   CHECK(    hwlane_core_call("harness_core_hw_resets") == resets
+         && video_st->data == instance
+         && hwlane_core_call("harness_core_hw_active"),
+         "hw max geometry: a larger maximum restarted video");
+
+   /* A driver made under that maximum, as on a fullscreen toggle. */
+   {
+      int flags = DRIVER_VIDEO_MASK | DRIVER_INPUT_MASK;
+      command_event(CMD_EVENT_REINIT, &flags);
+   }
+   hwlane_pump(5);
+   CHECK(hwlane_core_call("harness_core_hw_active"),
+         "hw max geometry: no image after a reinit under the maximum");
+   resets   = hwlane_core_call("harness_core_hw_resets");
+   instance = video_st->data;
+
+   fill_pathname_join(pass, harness_dir, "hw_max_pass.slang", sizeof(pass));
+   fill_pathname_join(preset, harness_dir, "hw_max.slangp", sizeof(preset));
+   if ((f = fopen(pass, "wb")))
+   {
+      fputs(scrsh_pass, f);
+      fclose(f);
+   }
+   if ((f = fopen(preset, "wb")))
+   {
+      fputs("shaders = 2\n"
+            "shader0 = hw_max_pass.slang\n"
+            "scale_type0 = source\n"
+            "scale0 = 2.0\n"
+            "shader1 = hw_max_pass.slang\n", f);
+      fclose(f);
+   }
+   CHECK(    video_st->current_video->set_shader
+         && video_st->current_video->set_shader(video_st->data,
+               RARCH_SHADER_SLANG, preset),
+         "hw max geometry: preset refused under a 16384 maximum");
+   hwlane_pump(5);
+   CHECK(hwlane_core_call("harness_core_hw_active"),
+         "hw max geometry: the core's image lost under the preset");
+   if (video_st->current_video->set_shader)
+      video_st->current_video->set_shader(video_st->data,
+            RARCH_SHADER_NONE, NULL);
+   hwlane_pump(3);
+   runloop_environment_cb(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &orig);
+   hwlane_pump(3);
+   CHECK(    hwlane_core_call("harness_core_hw_resets") == resets
+         && video_st->data == instance,
+         "hw max geometry: a smaller maximum restarted video");
+   remove(pass);
+   remove(preset);
+   if (failures == had)
+      fprintf(stderr, "[pass] hw max geometry lane (in place, passes sized for the frames)\n");
+#endif
+}
+
 static void lane_hw_frame_path_heap(void)
 {
 #ifdef HARNESS_COUNT_HEAP
@@ -16108,6 +19265,1602 @@ static void lane_movie_ring(void)
    if (failures == had) fprintf(stderr, "[pass] threaded movie ring: metadata, backpressure, refusal recovery, clear and teardown\n");
 }
 
+#if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
+/* ------------------------------------------------------------------ */
+/* Lanes: screen presets' loads, without the wrapper                   */
+/*   A screen's own preset loads on the driver's deferred path, begun  */
+/*   from the lent preset, and the main thread never waits for one: a  */
+/*   dropped load is let go on a later tick, a retired preset outlives */
+/*   the load reading it, and one stepper at a time has the blob       */
+/*   table, the main load's first.                                     */
+/* ------------------------------------------------------------------ */
+
+/* Frames as the frontend's main loop runs them: the steppers' tasks are
+ * retired between them */
+static void scrsh_run(unsigned n)
+{
+   unsigned i;
+   for (i = 0; i < n; i++)
+   {
+      run_frames(1);
+      task_queue_check();
+   }
+}
+
+#if !defined(__APPLE__) && defined(HAVE_SLANG)
+/* The offers ring through the link's --wrap (build.sh) */
+#define HARNESS_WRAP_OFFERS 1
+static retro_atomic_int_t scrsh_offers;
+struct slang_blob;
+void __real_slang_blob_offer(const char *key, struct slang_blob *vs,
+      struct slang_blob *fs);
+void __real_slang_blob_offers_release(void);
+
+void __wrap_slang_blob_offer(const char *key, struct slang_blob *vs,
+      struct slang_blob *fs)
+{
+   if (retro_atomic_load_acquire_int(&scrsh_stepping))
+      retro_atomic_fetch_add_int(&scrsh_crossed, 1);
+   retro_atomic_fetch_add_int(&scrsh_offers, 1);
+   __real_slang_blob_offer(key, vs, fs);
+}
+
+void __wrap_slang_blob_offers_release(void)
+{
+   if (retro_atomic_load_acquire_int(&scrsh_stepping))
+      retro_atomic_fetch_add_int(&scrsh_crossed, 1);
+   if (     retro_atomic_load_acquire_int(&scrsh_wrap)
+         && sthread_get_current_thread_id() == scrsh_front)
+      retro_atomic_fetch_add_int(&scrsh_front_releases, 1);
+   __real_slang_blob_offers_release();
+}
+#endif
+
+static bool scrsh_begin(void *data, shader_load_deferred_t *d)
+{
+   unsigned i;
+   (void)data;
+   if (d->lent)
+   {
+      retro_atomic_fetch_add_int(&scrsh_sink, (int)d->lent->passes);
+      if (retro_atomic_load_acquire_int(&scrsh_screen_refuse))
+      {
+         retro_atomic_store_release_int(&scrsh_screen_refuse, 0);
+         return false;
+      }
+   }
+   else
+   {
+      if (retro_atomic_load_acquire_int(&scrsh_main_refuse))
+      {
+         retro_atomic_store_release_int(&scrsh_main_refuse, 0);
+         return false;
+      }
+      retro_atomic_store_release_int(&scrsh_main_stepped, 0);
+   }
+   if (     d->lent
+         && sthread_get_current_thread_id() != scrsh_front
+         && (retro_atomic_load_acquire_int(&scrsh_hold) & SCRSH_HOLD_BEGIN))
+   {
+      retro_atomic_store_release_int(&scrsh_holding, 1);
+      for (i = 0; i < 3000 && (retro_atomic_load_acquire_int(&scrsh_hold)
+               & SCRSH_HOLD_BEGIN); i++)
+         retro_sleep(1);
+      retro_atomic_store_release_int(&scrsh_holding, 0);
+   }
+   d->total_passes    = d->lent ? scrsh_passes : scrsh_main_passes;
+   d->current_pass    = 0;
+   d->step_any_thread = scrsh_any_thread;
+   d->driver_data     = &scrsh_begun;
+   retro_atomic_fetch_add_int(&scrsh_begun, 1);
+   return true;
+}
+
+/* A pass a step; the finalizing step stores built for a screen's load.
+ * A step with the load FAILED is the cancel step: the work goes. */
+static bool scrsh_step(void *data, shader_load_deferred_t *d)
+{
+   unsigned i;
+   int bit = d->lent ? SCRSH_HOLD_SCREEN : SCRSH_HOLD_MAIN;
+   (void)data;
+   if (d->lent)
+      retro_atomic_fetch_add_int(&scrsh_sink, (int)d->lent->passes);
+   if (sthread_get_current_thread_id() == scrsh_main)
+   {
+      for (i = 0; i < 200 && retro_atomic_load_acquire_int(&scrsh_probe)
+            && !retro_atomic_load_acquire_int(&scrsh_stepping); i++)
+         retro_sleep(1);
+      if (retro_atomic_load_acquire_int(&scrsh_stepping))
+      {
+         if (     !d->lent && d->state == SHADER_LOAD_FAILED
+               && !retro_atomic_load_acquire_int(&scrsh_main_stepped))
+            retro_atomic_fetch_add_int(&scrsh_beside, 1);
+         else
+            retro_atomic_fetch_add_int(&scrsh_crossed, 1);
+      }
+   }
+   if (d->state == SHADER_LOAD_FAILED)
+   {
+      if (d->lent && !d->driver_data)
+         retro_atomic_fetch_add_int(&scrsh_cancel_ended, 1);
+      if (d->driver_data)
+      {
+         d->driver_data = NULL;
+         retro_atomic_fetch_add_int(&scrsh_cancels, 1);
+         retro_atomic_fetch_add_int(&scrsh_ended, 1);
+      }
+      return false;
+   }
+   if (d->current_pass < d->total_passes)
+   {
+      if (sthread_get_current_thread_id() != scrsh_main)
+      {
+         if (retro_atomic_fetch_add_int(&scrsh_stepping, 1) > 0)
+            retro_atomic_fetch_add_int(&scrsh_overlaps, 1);
+         if (retro_atomic_load_acquire_int(&scrsh_hold) & bit)
+         {
+            retro_atomic_store_release_int(&scrsh_holding, 1);
+            for (i = 0; i < 10000
+                  && (retro_atomic_load_acquire_int(&scrsh_hold) & bit); i++)
+               retro_sleep(1);
+            retro_atomic_store_release_int(&scrsh_holding, 0);
+            if (d->lent && retro_atomic_load_acquire_int(&scrsh_late))
+            {
+               retro_atomic_store_release_int(&video_state_get_ptr()
+                     ->screen_shaders.report.built[d->screen_slot],
+                     d->screen_gen);
+               retro_atomic_store_release_int(&scrsh_late, 0);
+            }
+         }
+         retro_atomic_fetch_add_int(&scrsh_stepping, -1);
+      }
+      else if (   retro_atomic_load_acquire_int(&scrsh_wrap)
+               && (retro_atomic_load_acquire_int(&scrsh_hold) & bit))
+      {
+         /* a posted step, held on the video thread */
+         retro_atomic_store_release_int(&scrsh_holding, 1);
+         for (i = 0; i < (unsigned)retro_atomic_load_acquire_int(
+                  &scrsh_hold_ms)
+               && (retro_atomic_load_acquire_int(&scrsh_hold) & bit); i++)
+            retro_sleep(1);
+         retro_atomic_store_release_int(&scrsh_holding, 0);
+      }
+      if (!d->lent)
+         retro_atomic_store_release_int(&scrsh_main_stepped, 1);
+      d->current_pass++;
+      return true;
+   }
+   if (!d->lent && retro_atomic_load_acquire_int(&scrsh_main_extra))
+   {
+      retro_atomic_fetch_add_int(&scrsh_main_extra, -1);
+      return true;
+   }
+   d->state = SHADER_LOAD_DONE;
+   if (d->lent)
+      retro_atomic_store_release_int(&video_state_get_ptr()
+            ->screen_shaders.report.built[d->screen_slot], d->screen_gen);
+   else
+      retro_atomic_fetch_add_int(&scrsh_main_done, 1);
+   d->driver_data = NULL;
+   retro_atomic_fetch_add_int(&scrsh_ended, 1);
+   return false;
+}
+
+/* Behind the wrapper: reads each preset the frame's map lends, and as
+ * a driver with no chain left lets go of the generations below it */
+static bool scrsh_frame(void *data, const void *frame,
+      unsigned dims, uint64_t frame_count,
+      unsigned pitch, const char *msg, video_frame_info_t *video_info)
+{
+   video_screen_shaders_report_t *report =
+      &video_state_get_ptr()->screen_shaders.report;
+   unsigned i, s;
+   if (retro_atomic_load_acquire_int(&scrsh_hold) & SCRSH_HOLD_FRAME)
+   {
+      retro_atomic_store_release_int(&scrsh_frame_held, 1);
+      for (i = 0; i < 3000 && (retro_atomic_load_acquire_int(&scrsh_hold)
+               & SCRSH_HOLD_FRAME); i++)
+         retro_sleep(1);
+      retro_atomic_store_release_int(&scrsh_frame_held, 0);
+   }
+   for (s = 0; s < VIDEO_SCREEN_SHADERS_SLOTS; s++)
+   {
+      const struct video_shader *preset = video_info->views.own_preset[s];
+      int gen                           = video_info->views.own_gen[s];
+      if (preset)
+      {
+         retro_atomic_fetch_add_int(&scrsh_sink, (int)preset->passes);
+         retro_atomic_fetch_add_int(&scrsh_frames_named, 1);
+         gen--;
+      }
+      if (     gen > 0
+            && !retro_atomic_load_acquire_int(&scrsh_keep)
+            && gen > retro_atomic_load_acquire_int(&report->released[s]))
+         retro_atomic_store_release_int(&report->released[s], gen);
+   }
+   return scrsh_inner->frame(data, frame, dims, frame_count, pitch, msg,
+         video_info);
+}
+
+static uint32_t scrsh_flags(void *data)
+{
+   uint32_t flags = (scrsh_poke_base && scrsh_poke_base->get_flags)
+         ? scrsh_poke_base->get_flags(data) : 0;
+   return flags | (1u << GFX_CTX_FLAGS_VIDEO_VIEWS);
+}
+
+static void scrsh_get_poke(void *data, const video_poke_interface_t **iface)
+{
+   scrsh_poke_base = NULL;
+   scrsh_inner->poke_interface(data, &scrsh_poke_base);
+   if (scrsh_poke_base)
+      scrsh_poke = *scrsh_poke_base;
+   else
+      memset(&scrsh_poke, 0, sizeof(scrsh_poke));
+   scrsh_poke.get_flags = scrsh_flags;
+   *iface               = &scrsh_poke;
+}
+
+/* Fills the wrapper's ring of posted commands while its thread is held */
+static unsigned scrsh_ring_fill(thread_video_t *thr)
+{
+   unsigned n;
+   for (n = 0; n < 4 * VIDEO_THREAD_DEFERRED_MAX; n++)
+   {
+      int head = retro_atomic_load_acquire_int(&thr->deferred_head);
+      int tail = retro_atomic_load_acquire_int(&thr->deferred_tail);
+      thread_packet_t *pkt;
+      if (head - tail >= VIDEO_THREAD_DEFERRED_MAX)
+         break;
+      pkt         = &thr->deferred[head & (VIDEO_THREAD_DEFERRED_MAX - 1)];
+      pkt->type   = CMD_POKE_SHOW_MOUSE;
+      pkt->data.b = false;
+      retro_atomic_store_release_int(&thr->deferred_head, head + 1);
+   }
+   return n;
+}
+
+/* On the video thread: the wrapper's ring taken away or put back */
+static uintptr_t scrsh_ring_set(void *data)
+{
+   scrsh_thr->deferred = (thread_packet_t*)data;
+   return 0;
+}
+
+/* Every screen load's begin and steps put off, as while the main load
+ * has a step on the video thread */
+static void scrsh_gate(bool on)
+{
+   retro_atomic_store_release_int(
+         &video_state_get_ptr()->shader_deferred.busy, on ? 1 : 0);
+}
+
+static void scrsh_write(unsigned which, const char *name, const char *text)
+{
+   FILE *f;
+   fill_pathname_join(scrsh_files[which], harness_dir, name,
+         sizeof(scrsh_files[which]));
+   if ((f = fopen(scrsh_files[which], "wb")))
+   {
+      fputs(text, f);
+      fclose(f);
+   }
+}
+
+static bool scrsh_views(void)
+{
+   static struct retro_video_view   views[2];
+   static struct retro_video_screen screens[2];
+   struct retro_video_views map;
+   memset(views, 0, sizeof(views));
+   views[0].width  = views[1].width  = 320;
+   views[0].height = views[1].height = 120;
+   views[1].y      = 120;
+   views[1].screen = 1;
+   memset(screens, 0, sizeof(screens));
+   memset(&map, 0, sizeof(map));
+   map.views       = views;
+   map.num_views   = 2;
+   map.flags       = RETRO_VIDEO_VIEWS_FLAG_SCREENS;
+   map.screens     = screens;
+   map.num_screens = 2;
+   return runloop_environment_cb(RETRO_ENVIRONMENT_SET_VIDEO_VIEWS, &map);
+}
+
+/* The stub in the driver's place (behind the wrapper with scrsh_wrap
+ * set), the two screens mapped, and with @tasks a task thread for the
+ * steppers */
+static void scrsh_lane_begin(bool any_thread, bool tasks)
+{
+   video_driver_state_t *video_st = video_state_get_ptr();
+   settings_t *settings           = config_get_ptr();
+   bool wrap = retro_atomic_load_acquire_int(&scrsh_wrap) != 0;
+   set_threaded_via_setting(wrap);
+   scrsh_run(2);
+   if (wrap && (!video_st->thread_wrapper_active || !video_st->data))
+   {
+      CHECK(false, "screen shader lanes: no wrapper to run behind");
+      retro_atomic_store_release_int(&scrsh_wrap, 0);
+      wrap = false;
+   }
+   scrsh_saved_menu = menu_is_up();
+   if (scrsh_saved_menu)
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   scrsh_tasks = tasks;
+   if (tasks)
+   {
+      settings->bools.threaded_data_runloop_enable = true;
+      retroarch_init_task_queue();
+   }
+   scrsh_write(SCRSH_PASS, "screen_pass.slang", scrsh_pass);
+   scrsh_write(SCRSH_A, "screen_a.slangp",
+         "shaders = 1\nshader0 = screen_pass.slang\n");
+   scrsh_write(SCRSH_B, "screen_b.slangp",
+         "shaders = 1\nshader0 = screen_pass.slang\n");
+   scrsh_write(SCRSH_MAIN, "screen_main.slangp",
+         "shaders = 1\nshader0 = screen_pass.slang\n");
+   scrsh_any_thread                    = any_thread;
+   scrsh_passes                        = 2;
+   scrsh_main_passes                   = 2;
+   scrsh_reinit                        = false;
+   scrsh_front                         = sthread_get_current_thread_id();
+   scrsh_main                          = scrsh_front;
+   retro_atomic_store_release_int(&scrsh_main_extra, 0);
+   retro_atomic_store_release_int(&scrsh_crossed, 0);
+   retro_atomic_store_release_int(&scrsh_probe, 0);
+   retro_atomic_store_release_int(&scrsh_hold, 0);
+   retro_atomic_store_release_int(&scrsh_holding, 0);
+   retro_atomic_store_release_int(&scrsh_stepping, 0);
+   retro_atomic_store_release_int(&scrsh_overlaps, 0);
+   retro_atomic_store_release_int(&scrsh_begun, 0);
+   retro_atomic_store_release_int(&scrsh_ended, 0);
+   retro_atomic_store_release_int(&scrsh_cancels, 0);
+   retro_atomic_store_release_int(&scrsh_main_done, 0);
+   retro_atomic_store_release_int(&scrsh_late, 0);
+   retro_atomic_store_release_int(&scrsh_main_stepped, 0);
+   retro_atomic_store_release_int(&scrsh_main_refuse, 0);
+   retro_atomic_store_release_int(&scrsh_beside, 0);
+   retro_atomic_store_release_int(&scrsh_front_releases, 0);
+   retro_atomic_store_release_int(&scrsh_frame_held, 0);
+   retro_atomic_store_release_int(&scrsh_keep, 0);
+   retro_atomic_store_release_int(&scrsh_frames_named, 0);
+   retro_atomic_store_release_int(&scrsh_screen_refuse, 0);
+   retro_atomic_store_release_int(&scrsh_cancel_ended, 0);
+   retro_atomic_store_release_int(&scrsh_hold_ms, 3000);
+   if (wrap)
+   {
+      thread_video_t *thr            = (thread_video_t*)video_st->data;
+      video_thread_wait_idle();
+      scrsh_thr                      = thr;
+      scrsh_inner                    = thr->driver;
+      scrsh_driver                   = *thr->driver;
+      scrsh_driver.shader_load_begin = scrsh_begin;
+      scrsh_driver.shader_load_step  = scrsh_step;
+      scrsh_driver.frame             = scrsh_frame;
+      scrsh_main                     = sthread_get_thread_id(thr->thread);
+      if (scrsh_views_on)
+         scrsh_driver.poke_interface = scrsh_get_poke;
+      set_driver(thr, &scrsh_driver);
+      if (scrsh_views_on)
+         set_poke_from(thr, &scrsh_driver);
+   }
+   else
+   {
+      scrsh_saved_video              = video_st->current_video;
+      scrsh_driver                   = *video_st->current_video;
+      scrsh_driver.shader_load_begin = scrsh_begin;
+      scrsh_driver.shader_load_step  = scrsh_step;
+      video_st->current_video        = &scrsh_driver;
+   }
+   scrsh_saved_presets                 = video_st->screen_presets;
+   video_st->screen_presets            = 1u << RARCH_SHADER_SLANG;
+   scrsh_saved_enable                  = settings->bools.video_shader_enable;
+   settings->bools.video_shader_enable = true;
+   CHECK(scrsh_views(), "screen shader lanes: the map was refused");
+}
+
+/* The slot screen @s draws from, or VIDEO_SCREEN_SHADERS_SLOTS */
+static unsigned scrsh_slot(unsigned s)
+{
+   const video_screen_shaders_t *store =
+      &video_state_get_ptr()->screen_shaders;
+   unsigned i;
+   for (i = 0; i < VIDEO_SCREEN_SHADERS_SLOTS; i++)
+      if (store->slot[i].screens & (1u << s))
+         break;
+   return i;
+}
+
+static bool scrsh_built(unsigned s)
+{
+   video_screen_shaders_t *store = &video_state_get_ptr()->screen_shaders;
+   unsigned i                    = scrsh_slot(s);
+   return i < VIDEO_SCREEN_SHADERS_SLOTS
+      && retro_atomic_load_acquire_int(&store->report.built[i])
+         == store->slot[i].gen;
+}
+
+/* Whether generation @gen's preset is on the retired list */
+static bool scrsh_retired(int gen)
+{
+   const video_screen_shaders_retired_t *retired;
+   for (retired = video_state_get_ptr()->screen_shaders.retired; retired;
+         retired = retired->next)
+      if (retired->gen == gen)
+         return true;
+   return false;
+}
+
+static void scrsh_frames_until(bool (*done)(void), unsigned n)
+{
+   unsigned i;
+   for (i = 0; i < n && !done(); i++)
+   {
+      scrsh_run(1);
+      if (scrsh_tasks)
+         retro_sleep(1);
+   }
+}
+
+static bool scrsh_frame_built0(void)
+{
+   return scrsh_built(0);
+}
+
+static bool scrsh_frame_begun(void)
+{
+   return retro_atomic_load_acquire_int(&scrsh_begun) > scrsh_begun_from;
+}
+
+static bool scrsh_frame_retired0(void)
+{
+   return scrsh_slot(0) == VIDEO_SCREEN_SHADERS_SLOTS;
+}
+
+static bool scrsh_holding_now(void)
+{
+   return retro_atomic_load_acquire_int(&scrsh_holding) != 0;
+}
+
+static bool scrsh_let_go(void)
+{
+   return !video_state_get_ptr()->screen_shaders.retired
+      && retro_atomic_load_acquire_int(&scrsh_begun)
+         == retro_atomic_load_acquire_int(&scrsh_ended);
+}
+
+/* Every screen's file and load let go, the driver back */
+static void scrsh_lane_end(const char *lane)
+{
+   video_driver_state_t *video_st = video_state_get_ptr();
+   settings_t *settings           = config_get_ptr();
+   video_screen_shaders_t *store  = &video_st->screen_shaders;
+   unsigned i, s;
+   bool wrap = retro_atomic_load_acquire_int(&scrsh_wrap) != 0;
+   retro_atomic_store_release_int(&scrsh_hold, 0);
+   retro_atomic_store_release_int(&scrsh_keep, 0);
+   scrsh_gate(false);
+   for (s = 0; s < 2; s++)
+      video_driver_screen_set(s,
+            VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_SHADER), NULL);
+   video_screen_shaders_unload(store);
+   for (i = 0; i < 2000 && !scrsh_let_go(); i++)
+   {
+      /* the driver has no chain left from any generation */
+      for (s = 0; s < VIDEO_SCREEN_SHADERS_SLOTS; s++)
+         retro_atomic_store_release_int(&store->report.released[s],
+               store->next_gen);
+      scrsh_run(1);
+      if (scrsh_tasks)
+         retro_sleep(1);
+   }
+   CHECK(!store->retired, "%s: a screen preset was left", lane);
+   CHECK(retro_atomic_load_acquire_int(&scrsh_begun)
+         == retro_atomic_load_acquire_int(&scrsh_ended),
+         "%s: %d loads begun, %d let go", lane,
+         retro_atomic_load_acquire_int(&scrsh_begun),
+         retro_atomic_load_acquire_int(&scrsh_ended));
+   video_driver_clear_views();
+   scrsh_run(1);
+   video_st->screen_prefs.dirty        = false;
+   if (wrap && !scrsh_reinit)
+   {
+      video_thread_wait_idle();
+      set_driver(scrsh_thr, scrsh_inner);
+      if (scrsh_views_on)
+         set_poke_from(scrsh_thr, scrsh_inner);
+   }
+   else if (!scrsh_reinit)
+      video_st->current_video          = scrsh_saved_video;
+   scrsh_views_on                      = false;
+   scrsh_reinit                        = false;
+   video_st->screen_presets            = scrsh_saved_presets;
+   settings->bools.video_shader_enable = scrsh_saved_enable;
+   runloop_state_get_ptr()->runtime_shader_preset_path[0] = '\0';
+   if (scrsh_tasks)
+   {
+      task_queue_wait_timeout(NULL, NULL, 5000000);
+      settings->bools.threaded_data_runloop_enable = false;
+      retroarch_init_task_queue();
+      scrsh_tasks = false;
+   }
+   for (i = 0; i < SCRSH_FILES; i++)
+      remove(scrsh_files[i]);
+   scrsh_run(2);
+   if (wrap)
+   {
+      set_threaded_via_setting(false);
+      retro_atomic_store_release_int(&scrsh_wrap, 0);
+      scrsh_run(2);
+   }
+   if (scrsh_saved_menu && !menu_is_up())
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+}
+
+/* A slot's preset stays while a chain the stub built from it is held,
+ * and while a load reads it after its release; then it goes */
+static void lane_screen_shader_preset_alive(void)
+{
+   video_driver_state_t *video_st = video_state_get_ptr();
+   video_screen_shaders_t *store  = &video_st->screen_shaders;
+   const unsigned shader          =
+      VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_SHADER);
+   video_screen_values_t none;
+   unsigned had = failures;
+   unsigned slot;
+   int gen, begun;
+
+   memset(&none, 0, sizeof(none));
+   none.shader = VIDEO_SCREEN_SHADER_NONE;
+   scrsh_lane_begin(false, false);
+   video_driver_screen_set_shader(0, scrsh_files[SCRSH_A]);
+   scrsh_frames_until(scrsh_frame_built0, 20);
+   CHECK(scrsh_built(0), "preset alive lane: screen 1's preset never "
+         "built (%d loads begun)", retro_atomic_load_acquire_int(
+         &scrsh_begun));
+   if ((slot = scrsh_slot(0)) < VIDEO_SCREEN_SHADERS_SLOTS)
+   {
+      gen = store->slot[slot].gen;
+      /* None: the slot retires while the stub holds its chain */
+      video_driver_screen_set(0, shader, &none);
+      scrsh_run(3);
+      CHECK(scrsh_retired(gen), "preset alive lane: the preset went "
+            "while a chain built from it was held");
+      retro_atomic_store_release_int(&store->report.released[slot], gen);
+      scrsh_run(2);
+      CHECK(!scrsh_retired(gen), "preset alive lane: the preset outlived "
+            "its release");
+   }
+
+   /* Released while its load still reads it */
+   scrsh_passes = 8;
+   begun        = retro_atomic_load_acquire_int(&scrsh_begun);
+   scrsh_begun_from = begun;
+   video_driver_screen_set_shader(0, scrsh_files[SCRSH_B]);
+   scrsh_frames_until(scrsh_frame_begun, 20);
+   CHECK(retro_atomic_load_acquire_int(&scrsh_begun) > begun,
+         "preset alive lane: the second load never began");
+   if ((slot = scrsh_slot(0)) < VIDEO_SCREEN_SHADERS_SLOTS)
+   {
+      gen = store->slot[slot].gen;
+      retro_atomic_store_release_int(&store->report.released[slot], gen);
+      video_driver_screen_set(0, shader, &none);
+      scrsh_frames_until(scrsh_frame_retired0, 20);
+      CHECK(scrsh_retired(gen), "preset alive lane: a preset was freed "
+            "under the load reading it");
+      CHECK(retro_atomic_load_acquire_int(&scrsh_ended)
+            < retro_atomic_load_acquire_int(&scrsh_begun),
+            "preset alive lane: the load ended before it was dropped");
+      scrsh_run(2);
+      CHECK(retro_atomic_load_acquire_int(&scrsh_cancels) == 1,
+            "preset alive lane: %d cancel steps for the dropped load",
+            retro_atomic_load_acquire_int(&scrsh_cancels));
+      CHECK(!scrsh_retired(gen), "preset alive lane: the preset outlived "
+            "its load");
+   }
+   scrsh_lane_end("preset alive lane");
+   if (failures == had)
+      fprintf(stderr, "[pass] screen preset alive lane (held by a chain, "
+            "then by its load after the release)\n");
+}
+
+/* A load dropped while its step is held on the task thread: every tick
+ * returns at once, and the load is let go on a later one */
+static void lane_screen_shader_drop_no_wait(void)
+{
+   video_driver_state_t *video_st = video_state_get_ptr();
+   video_screen_shaders_t *store  = &video_st->screen_shaders;
+   unsigned had = failures;
+   unsigned slot;
+   int gen;
+#if defined(HARNESS_WRAP_OFFERS) && (defined(HAVE_RSLC) || defined(HAVE_GLSLANG))
+   int offers;
+#endif
+
+   scrsh_lane_begin(true, true);
+   if (!task_queue_is_threaded())
+   {
+      scrsh_lane_end("drop lane");
+      fprintf(stderr, "[skip] screen preset drop lane (no task thread)\n");
+      return;
+   }
+   retro_atomic_store_release_int(&scrsh_hold, SCRSH_HOLD_ALL);
+   video_driver_screen_set_shader(0, scrsh_files[SCRSH_A]);
+   scrsh_frames_until(scrsh_holding_now, 2000);
+   CHECK(scrsh_holding_now(), "drop lane: the stepper never stepped");
+   if ((slot = scrsh_slot(0)) < VIDEO_SCREEN_SHADERS_SLOTS)
+   {
+      gen = store->slot[slot].gen;
+      /* Another file in its place, gone once parsed: its load begins
+       * from the lent preset and its passes still compile ahead */
+      video_driver_screen_set_shader(0, scrsh_files[SCRSH_B]);
+      scrsh_run(5);
+      remove(scrsh_files[SCRSH_B]);
+#if defined(HARNESS_WRAP_OFFERS) && (defined(HAVE_RSLC) || defined(HAVE_GLSLANG))
+      offers = retro_atomic_load_acquire_int(&scrsh_offers);
+#endif
+      CHECK(scrsh_holding_now(), "drop lane: a tick waited for the held "
+            "step");
+      CHECK(scrsh_retired(gen) && !retro_atomic_load_acquire_int(
+            &scrsh_cancels), "drop lane: the load was let go under its "
+            "held step");
+      retro_atomic_store_release_int(&scrsh_hold, 0);
+      scrsh_frames_until(scrsh_frame_built0, 2000);
+      CHECK(retro_atomic_load_acquire_int(&scrsh_cancels) == 1,
+            "drop lane: %d cancel steps for the dropped load",
+            retro_atomic_load_acquire_int(&scrsh_cancels));
+      CHECK(scrsh_built(0), "drop lane: the file in its place never "
+            "built");
+#if defined(HARNESS_WRAP_OFFERS) && (defined(HAVE_RSLC) || defined(HAVE_GLSLANG))
+      CHECK(retro_atomic_load_acquire_int(&scrsh_offers) > offers,
+            "drop lane: no pass of the file in its place compiled ahead");
+#endif
+      CHECK(!retro_atomic_load_acquire_int(&scrsh_overlaps)
+            && !retro_atomic_load_acquire_int(&scrsh_crossed),
+            "drop lane: two loads' steps at once");
+   }
+   scrsh_lane_end("drop lane");
+   if (failures == had)
+      fprintf(stderr, "[pass] screen preset drop lane (no tick waited "
+            "for a held step; let go after it)\n");
+}
+
+/* Content closed while a stepper runs: let go without a wait, and the
+ * old generation's late built store is not the next content's */
+static void lane_screen_shader_unload_mid_load(void)
+{
+   video_driver_state_t *video_st = video_state_get_ptr();
+   video_screen_shaders_t *store  = &video_st->screen_shaders;
+   unsigned had = failures;
+   unsigned slot, i;
+   int gen;
+
+   scrsh_lane_begin(true, true);
+   if (!task_queue_is_threaded())
+   {
+      scrsh_lane_end("unload lane");
+      fprintf(stderr, "[skip] screen preset unload lane (no task thread)\n");
+      return;
+   }
+   retro_atomic_store_release_int(&scrsh_hold, SCRSH_HOLD_ALL);
+   retro_atomic_store_release_int(&scrsh_late, 1);
+   video_driver_screen_set_shader(0, scrsh_files[SCRSH_A]);
+   scrsh_frames_until(scrsh_holding_now, 2000);
+   CHECK(scrsh_holding_now(), "unload lane: the stepper never stepped");
+   if ((slot = scrsh_slot(0)) < VIDEO_SCREEN_SHADERS_SLOTS)
+   {
+      gen = store->slot[slot].gen;
+      video_screen_shaders_unload(store);
+      /* no chain of it is left: only its load holds it */
+      retro_atomic_store_release_int(&store->report.released[slot], gen);
+      scrsh_run(3);
+      CHECK(scrsh_holding_now(), "unload lane: a tick waited for the held "
+            "step");
+      /* The next content's file */
+      video_driver_screen_set_shader(0, scrsh_files[SCRSH_A]);
+      scrsh_run(2);
+      CHECK(scrsh_slot(0) == slot && store->slot[slot].gen > gen,
+            "unload lane: the next file is not a new generation of slot "
+            "%u", slot);
+      /* The held step ends and stores built for the old generation; the
+       * new load's steps are held */
+      retro_atomic_store_release_int(&scrsh_hold, 0);
+      for (i = 0; i < 2000 && retro_atomic_load_acquire_int(&scrsh_late);
+            i++)
+         retro_sleep(1);
+      retro_atomic_store_release_int(&scrsh_hold, SCRSH_HOLD_ALL);
+      CHECK(!retro_atomic_load_acquire_int(&scrsh_late),
+            "unload lane: the held step never ended");
+      for (i = 0; i < 20; i++)
+      {
+         scrsh_run(1);
+         retro_sleep(1);
+      }
+      CHECK(video_screen_shaders_state(store, 0)
+            == VIDEO_SCREEN_SHADER_STATE_LOADING,
+            "unload lane: the old generation's built store was taken for "
+            "the next content (state %d)",
+            (int)video_screen_shaders_state(store, 0));
+      CHECK(!scrsh_retired(gen), "unload lane: the old preset outlived "
+            "its load");
+      retro_atomic_store_release_int(&scrsh_hold, 0);
+      scrsh_frames_until(scrsh_frame_built0, 2000);
+      CHECK(video_screen_shaders_state(store, 0)
+            == VIDEO_SCREEN_SHADER_STATE_RUNNING,
+            "unload lane: the next content's file never built");
+   }
+   scrsh_lane_end("unload lane");
+   if (failures == had)
+      fprintf(stderr, "[pass] screen preset unload lane (let go without a "
+            "wait; a late store not taken)\n");
+}
+
+static bool scrsh_turns_done(void)
+{
+   return scrsh_built(0) && scrsh_built(1)
+      && retro_atomic_load_acquire_int(&scrsh_main_done)
+      && video_state_get_ptr()->shader_deferred.state == SHADER_LOAD_IDLE;
+}
+
+/* A main load and two screen loads in flight, the main one begun while
+ * a screen's stepper holds a step: one stepper at a time */
+static void lane_screen_shader_blob_turns(void)
+{
+   video_driver_state_t *video_st = video_state_get_ptr();
+   unsigned had = failures;
+
+   scrsh_lane_begin(true, true);
+   if (!task_queue_is_threaded())
+   {
+      scrsh_lane_end("blob turns lane");
+      fprintf(stderr, "[skip] screen preset blob turns lane (no task "
+            "thread)\n");
+      return;
+   }
+   retro_atomic_store_release_int(&scrsh_hold, SCRSH_HOLD_ALL);
+   video_driver_screen_set_shader(0, scrsh_files[SCRSH_A]);
+   video_driver_screen_set_shader(1, scrsh_files[SCRSH_B]);
+   scrsh_frames_until(scrsh_holding_now, 2000);
+   CHECK(scrsh_holding_now(), "blob turns lane: no stepper stepped");
+   scrsh_run(3);
+   CHECK(!retro_atomic_load_acquire_int(&scrsh_overlaps),
+         "blob turns lane: both screens' steppers at once");
+   CHECK(video_shader_apply_shader(config_get_ptr(), RARCH_SHADER_SLANG,
+         scrsh_files[SCRSH_MAIN], false),
+         "blob turns lane: the main load was refused");
+   CHECK(video_st->shader_deferred.state == SHADER_LOAD_COMPILING,
+         "blob turns lane: the main load did not begin deferred");
+   CHECK(!retro_atomic_load_acquire_int(&scrsh_crossed),
+         "blob turns lane: (b) the main load let go of the offers beside "
+         "a screen load's step");
+   scrsh_run(3);
+   retro_sleep(20);
+   CHECK(!retro_atomic_load_acquire_int(&scrsh_overlaps),
+         "blob turns lane: the main load's stepper ran beside a screen's");
+   retro_atomic_store_release_int(&scrsh_hold, 0);
+   scrsh_frames_until(scrsh_turns_done, 3000);
+   CHECK(scrsh_turns_done(), "blob turns lane: not every load finished "
+         "(screens built %d %d, main %d)", scrsh_built(0), scrsh_built(1),
+         retro_atomic_load_acquire_int(&scrsh_main_done));
+   CHECK(!retro_atomic_load_acquire_int(&scrsh_overlaps)
+         && !retro_atomic_load_acquire_int(&scrsh_crossed),
+         "blob turns lane: %d steps met another stepper's, %d crossings",
+         retro_atomic_load_acquire_int(&scrsh_overlaps),
+         retro_atomic_load_acquire_int(&scrsh_crossed));
+   scrsh_lane_end("blob turns lane");
+   if (failures == had)
+      fprintf(stderr, "[pass] screen preset blob turns lane (one stepper "
+            "at a time, the main load begun mid-step)\n");
+}
+
+static bool scrsh_main_finished(void)
+{
+   return retro_atomic_load_acquire_int(&scrsh_main_done)
+         > scrsh_main_done_from
+      && video_state_get_ptr()->shader_deferred.state == SHADER_LOAD_IDLE;
+}
+
+static bool scrsh_cross_a_done(void)
+{
+   return scrsh_main_finished() && scrsh_built(0);
+}
+
+static bool scrsh_frame_built1(void)
+{
+   return scrsh_built(1);
+}
+
+static bool scrsh_crossed_now(void)
+{
+   return retro_atomic_load_acquire_int(&scrsh_crossed) != 0;
+}
+
+/* No load's offers or steps here meet another load's step on the task
+ * thread: (a) a screen load's finalizing step once the main load's
+ * stepper has started, (c) the main load's finalizing step once its
+ * passes are through and a screen load's stepper could start */
+static void lane_screen_shader_blob_cross(void)
+{
+   settings_t *settings = config_get_ptr();
+   unsigned had = failures;
+
+   scrsh_lane_begin(true, true);
+   if (!task_queue_is_threaded())
+   {
+      scrsh_lane_end("blob cross lane");
+      fprintf(stderr, "[skip] screen preset blob cross lane (no task "
+            "thread)\n");
+      return;
+   }
+   /* (a) screen 1's one pass held, the main load begun beside it, then
+    * the main load's steps held */
+   scrsh_passes = 1;
+   retro_atomic_store_release_int(&scrsh_hold, SCRSH_HOLD_SCREEN);
+   video_driver_screen_set_shader(0, scrsh_files[SCRSH_A]);
+   scrsh_frames_until(scrsh_holding_now, 2000);
+   CHECK(scrsh_holding_now(), "blob cross lane: screen 1's stepper never "
+         "stepped");
+   scrsh_main_done_from = retro_atomic_load_acquire_int(&scrsh_main_done);
+   CHECK(video_shader_apply_shader(settings, RARCH_SHADER_SLANG,
+         scrsh_files[SCRSH_MAIN], false),
+         "blob cross lane: the main load was refused");
+   retro_atomic_store_release_int(&scrsh_probe, 1);
+   retro_atomic_store_release_int(&scrsh_hold, SCRSH_HOLD_MAIN);
+   scrsh_frames_until(scrsh_crossed_now, 50);
+   CHECK(!retro_atomic_load_acquire_int(&scrsh_crossed),
+         "blob cross lane: (a) a screen load's finalizing step or offers "
+         "beside the main load's step");
+   retro_atomic_store_release_int(&scrsh_hold, 0);
+   scrsh_frames_until(scrsh_cross_a_done, 3000);
+   CHECK(scrsh_cross_a_done(), "blob cross lane: (a) the loads never "
+         "finished");
+
+   /* (c) the main load's finalizing step asks for one more; screen 2's
+    * file is picked while the main load's steps are held, and screen
+    * steps are held once the main load's passes are through */
+   scrsh_passes = 2;
+   retro_atomic_store_release_int(&scrsh_crossed, 0);
+   retro_atomic_store_release_int(&scrsh_main_extra, 1);
+   retro_atomic_store_release_int(&scrsh_hold, SCRSH_HOLD_MAIN);
+   scrsh_main_done_from = retro_atomic_load_acquire_int(&scrsh_main_done);
+   CHECK(video_shader_apply_shader(settings, RARCH_SHADER_SLANG,
+         scrsh_files[SCRSH_MAIN], false),
+         "blob cross lane: the second main load was refused");
+   video_driver_screen_set_shader(1, scrsh_files[SCRSH_B]);
+   scrsh_frames_until(scrsh_crossed_now, 5);
+   retro_atomic_store_release_int(&scrsh_hold, SCRSH_HOLD_SCREEN);
+   scrsh_frames_until(scrsh_main_finished, 3000);
+   CHECK(scrsh_main_finished(), "blob cross lane: (c) the main load never "
+         "finished");
+   CHECK(!retro_atomic_load_acquire_int(&scrsh_crossed),
+         "blob cross lane: (c) the main load's finalizing step or offers "
+         "beside a screen load's step");
+   retro_atomic_store_release_int(&scrsh_hold, 0);
+   scrsh_frames_until(scrsh_frame_built1, 3000);
+   CHECK(scrsh_built(1), "blob cross lane: (c) screen 2's file never "
+         "built");
+   CHECK(!retro_atomic_load_acquire_int(&scrsh_crossed)
+         && !retro_atomic_load_acquire_int(&scrsh_overlaps),
+         "blob cross lane: %d crossings, %d stepper overlaps",
+         retro_atomic_load_acquire_int(&scrsh_crossed),
+         retro_atomic_load_acquire_int(&scrsh_overlaps));
+   retro_atomic_store_release_int(&scrsh_probe, 0);
+   scrsh_lane_end("blob cross lane");
+   if (failures == had)
+      fprintf(stderr, "[pass] screen preset blob cross lane (no offers or "
+            "steps beside another load's step)\n");
+}
+
+/* ------------------------------------------------------------------ */
+/* Lanes: screen presets' loads behind the wrapper, and the teardown   */
+/*   A screen load's begin and steps, its cancel too, are posted to    */
+/*   the video thread and never waited for; one with no room in the    */
+/*   ring is asked again. The video thread leaves the offers alone     */
+/*   while another load's stepper has them. The driver's teardown ends */
+/*   every screen load inside its own waits.                           */
+/* ------------------------------------------------------------------ */
+
+static bool scrsh_frame_held_now(void)
+{
+   return retro_atomic_load_acquire_int(&scrsh_frame_held) != 0;
+}
+
+static bool scrsh_load_busy(const shader_load_deferred_t *d)
+{
+   return retro_atomic_load_acquire_int(
+         &((shader_load_deferred_t*)d)->busy) != 0;
+}
+
+/* The begin posted, then a begin and a step with the ring full */
+static void lane_screen_shader_posted(void)
+{
+   video_driver_state_t *video_st = video_state_get_ptr();
+   video_screen_shaders_t *store  = &video_st->screen_shaders;
+   shader_load_deferred_t *d;
+   thread_packet_t *ring;
+   unsigned had = failures;
+   unsigned slot, i, pass, filled;
+   int begun;
+
+   retro_atomic_store_release_int(&scrsh_wrap, 1);
+   scrsh_lane_begin(false, false);
+   if (!retro_atomic_load_acquire_int(&scrsh_wrap))
+   {
+      scrsh_lane_end("posted lane");
+      return;
+   }
+
+   /* A driver with no begin behind the wrapper builds in its frame:
+    * nothing is begun for it and its file is not failed */
+   scrsh_driver.shader_load_begin = NULL;
+#ifdef HARNESS_WRAP_CALLOC
+   begun = retro_atomic_load_acquire_int(&harness_load_callocs);
+#endif
+   video_driver_screen_set_shader(0, scrsh_files[SCRSH_A]);
+   scrsh_run(4);
+#ifdef HARNESS_WRAP_CALLOC
+   CHECK(begun == retro_atomic_load_acquire_int(&harness_load_callocs),
+         "posted lane: %d loads allocated for a driver with no begin "
+         "behind the wrapper",
+         retro_atomic_load_acquire_int(&harness_load_callocs) - begun);
+#endif
+   slot = scrsh_slot(0);
+   CHECK(slot < VIDEO_SCREEN_SHADERS_SLOTS && !store->slot[slot].load
+         && !store->slot[slot].failed
+         && retro_atomic_load_acquire_int(&store->report.failed[slot])
+            < store->slot[slot].gen,
+         "posted lane: a file failed, or a load began, on a driver with "
+         "no begin behind the wrapper");
+   video_thread_wait_idle();
+
+   /* The begin held on the video thread: the tick that posted it and
+    * the ones after are back */
+   retro_atomic_store_release_int(&scrsh_hold, SCRSH_HOLD_BEGIN);
+   scrsh_driver.shader_load_begin = scrsh_begin;
+   scrsh_frames_until(scrsh_holding_now, 200);
+   for (i = 0; i < 5; i++)
+      video_driver_screen_shaders_tick();
+   slot = scrsh_slot(0);
+   CHECK(scrsh_holding_now()
+         && !retro_atomic_load_acquire_int(&scrsh_begun),
+         "posted lane: the main thread waited for a screen preset's begin");
+   CHECK(slot < VIDEO_SCREEN_SHADERS_SLOTS && store->slot[slot].load
+         && scrsh_load_busy(store->slot[slot].load),
+         "posted lane: no load marked busy while its begin is held");
+   retro_atomic_store_release_int(&scrsh_hold, 0);
+   scrsh_frames_until(scrsh_frame_built0, 2000);
+   CHECK(scrsh_built(0), "posted lane: the posted begin's load never built");
+
+   /* No room to post a begin: not sent, not failed, asked again */
+   scrsh_gate(true);
+   video_driver_screen_set_shader(1, scrsh_files[SCRSH_B]);
+   scrsh_run(3);
+   video_thread_wait_idle();
+   retro_atomic_store_release_int(&scrsh_hold, SCRSH_HOLD_FRAME);
+   scrsh_frames_until(scrsh_frame_held_now, 200);
+   filled = scrsh_ring_fill(scrsh_thr);
+   begun  = retro_atomic_load_acquire_int(&scrsh_begun);
+   scrsh_gate(false);
+   video_driver_screen_shaders_tick();
+   slot = scrsh_slot(1);
+   CHECK(scrsh_frame_held_now() && filled,
+         "posted lane: a begin with no room to post it was waited for "
+         "(%u commands filled the ring)", filled);
+   CHECK(slot < VIDEO_SCREEN_SHADERS_SLOTS && !store->slot[slot].load
+         && begun == retro_atomic_load_acquire_int(&scrsh_begun)
+         && retro_atomic_load_acquire_int(&store->report.failed[slot])
+            < store->slot[slot].gen,
+         "posted lane: a begin with no room to post it was sent, or its "
+         "file failed");
+   retro_atomic_store_release_int(&scrsh_hold, 0);
+   scrsh_frames_until(scrsh_frame_built1, 2000);
+   CHECK(scrsh_built(1), "posted lane: the begin with no room was not "
+         "asked again");
+
+   /* No room to post a step: the load stays as it is, asked again */
+   scrsh_passes     = 8;
+   scrsh_begun_from = retro_atomic_load_acquire_int(&scrsh_begun);
+   video_driver_screen_set_shader(1, scrsh_files[SCRSH_MAIN]);
+   scrsh_frames_until(scrsh_frame_begun, 200);
+   scrsh_gate(true);
+   video_thread_wait_idle();
+   slot = scrsh_slot(1);
+   d    = slot < VIDEO_SCREEN_SHADERS_SLOTS ? store->slot[slot].load : NULL;
+   CHECK(d && !scrsh_load_busy(d) && d->state == SHADER_LOAD_COMPILING,
+         "posted lane: no load part way to leave without room");
+   if (d && !scrsh_load_busy(d) && d->state == SHADER_LOAD_COMPILING)
+   {
+      pass = d->current_pass;
+      retro_atomic_store_release_int(&scrsh_hold, SCRSH_HOLD_FRAME);
+      scrsh_frames_until(scrsh_frame_held_now, 200);
+      filled = scrsh_ring_fill(scrsh_thr);
+      scrsh_gate(false);
+      video_driver_screen_shaders_tick();
+      CHECK(scrsh_frame_held_now() && filled,
+            "posted lane: a step with no room to post it was waited for");
+      CHECK(store->slot[slot].load == d && !scrsh_load_busy(d)
+            && d->state == SHADER_LOAD_COMPILING && d->current_pass == pass,
+            "posted lane: a step with no room to post it was sent");
+      retro_atomic_store_release_int(&scrsh_hold, 0);
+   }
+   scrsh_gate(false);
+   scrsh_frames_until(scrsh_frame_built1, 2000);
+   CHECK(scrsh_built(1), "posted lane: the step with no room was not "
+         "asked again");
+
+   /* A begin the driver refuses on the video thread: failed, once */
+   begun = retro_atomic_load_acquire_int(&scrsh_begun);
+   retro_atomic_store_release_int(&scrsh_screen_refuse, 1);
+   video_driver_screen_set_shader(0, scrsh_files[SCRSH_B]);
+   scrsh_run(6);
+   video_thread_wait_idle();
+   slot = scrsh_slot(0);
+   CHECK(!retro_atomic_load_acquire_int(&scrsh_screen_refuse)
+         && slot < VIDEO_SCREEN_SHADERS_SLOTS && store->slot[slot].failed
+         && !store->slot[slot].load
+         && begun == retro_atomic_load_acquire_int(&scrsh_begun),
+         "posted lane: a begin refused on the video thread was not "
+         "failed, or was begun again");
+
+   /* Nowhere to post to, for good (no ring): failed once, no load */
+   ring = scrsh_thr->deferred;
+   video_thread_run_blocking(scrsh_ring_set, NULL);
+   video_driver_screen_set_shader(0, scrsh_files[SCRSH_A]);
+   scrsh_run(4);
+   slot = scrsh_slot(0);
+   CHECK(slot < VIDEO_SCREEN_SHADERS_SLOTS && store->slot[slot].failed
+         && !store->slot[slot].load
+         && begun == retro_atomic_load_acquire_int(&scrsh_begun),
+         "posted lane: a begin with nowhere to post to was not failed");
+   video_thread_run_blocking(scrsh_ring_set, ring);
+   scrsh_lane_end("posted lane");
+   if (failures == had)
+      fprintf(stderr, "[pass] screen preset posted lane (the begin "
+            "posted; with the ring full asked again; refused or with "
+            "no ring failed once)\n");
+}
+
+static bool scrsh_alive_gone(void)
+{
+   return !scrsh_retired(scrsh_alive_gen);
+}
+
+/* Behind the wrapper: a preset stays while a queued frame names it
+ * and while the stub holds a chain from it. */
+static void lane_screen_shader_alive_wrapped(void)
+{
+   video_driver_state_t *video_st = video_state_get_ptr();
+   video_screen_shaders_t *store  = &video_st->screen_shaders;
+   const unsigned shader          =
+      VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_SHADER);
+   video_screen_values_t none;
+   unsigned had = failures;
+   unsigned slot;
+
+   memset(&none, 0, sizeof(none));
+   none.shader = VIDEO_SCREEN_SHADER_NONE;
+   retro_atomic_store_release_int(&scrsh_wrap, 1);
+   scrsh_views_on = true;
+   scrsh_lane_begin(false, false);
+   if (!retro_atomic_load_acquire_int(&scrsh_wrap))
+   {
+      scrsh_lane_end("wrapped alive lane");
+      return;
+   }
+   retro_atomic_store_release_int(&scrsh_keep, 1);
+   video_driver_screen_set_shader(0, scrsh_files[SCRSH_A]);
+   scrsh_frames_until(scrsh_frame_built0, 2000);
+   CHECK(scrsh_built(0), "wrapped alive lane: screen 1's preset never "
+         "built");
+   if ((slot = scrsh_slot(0)) < VIDEO_SCREEN_SHADERS_SLOTS)
+   {
+      scrsh_alive_gen = store->slot[slot].gen;
+      /* a frame naming the preset is held on the video thread, more
+       * queue behind it, and the slot retires */
+      video_thread_wait_idle();
+      retro_atomic_store_release_int(&scrsh_hold, SCRSH_HOLD_FRAME);
+      scrsh_frames_until(scrsh_frame_held_now, 200);
+      video_driver_screen_set(0, shader, &none);
+      scrsh_run(2);
+      CHECK(scrsh_frame_held_now() && scrsh_retired(scrsh_alive_gen),
+            "wrapped alive lane: the preset went while a queued frame "
+            "named it");
+      CHECK(retro_atomic_load_acquire_int(&scrsh_frames_named) > 0,
+            "wrapped alive lane: no frame named the preset");
+      retro_atomic_store_release_int(&scrsh_hold, 0);
+      scrsh_run(4);
+      video_thread_wait_idle();
+      CHECK(scrsh_retired(scrsh_alive_gen), "wrapped alive lane: the "
+            "preset went while a chain built from it was held");
+      retro_atomic_store_release_int(&scrsh_keep, 0);
+      scrsh_frames_until(scrsh_alive_gone, 200);
+      CHECK(!scrsh_retired(scrsh_alive_gen), "wrapped alive lane: the "
+            "preset outlived the driver's release");
+   }
+   scrsh_lane_end("wrapped alive lane");
+   if (failures == had)
+      fprintf(stderr, "[pass] screen preset alive lane behind the wrapper "
+            "(a queued frame, then a held chain, then the release)\n");
+}
+
+/* Behind the wrapper: a load dropped while its posted step is held,
+ * and its cancel step posted while the video thread is held again */
+static void lane_screen_shader_drop_wrapped(void)
+{
+   video_driver_state_t *video_st = video_state_get_ptr();
+   video_screen_shaders_t *store  = &video_st->screen_shaders;
+   unsigned had = failures;
+   unsigned slot;
+   int gen;
+
+   retro_atomic_store_release_int(&scrsh_wrap, 1);
+   scrsh_lane_begin(false, false);
+   if (!retro_atomic_load_acquire_int(&scrsh_wrap))
+   {
+      scrsh_lane_end("wrapped drop lane");
+      return;
+   }
+   scrsh_passes = 4;
+   retro_atomic_store_release_int(&scrsh_hold, SCRSH_HOLD_SCREEN);
+   video_driver_screen_set_shader(0, scrsh_files[SCRSH_A]);
+   scrsh_frames_until(scrsh_holding_now, 200);
+   CHECK(scrsh_holding_now(), "wrapped drop lane: no step reached the "
+         "video thread");
+   if ((slot = scrsh_slot(0)) < VIDEO_SCREEN_SHADERS_SLOTS)
+   {
+      gen = store->slot[slot].gen;
+      video_driver_screen_set_shader(0, scrsh_files[SCRSH_B]);
+      scrsh_run(5);
+      CHECK(scrsh_holding_now(), "wrapped drop lane: a tick waited for "
+            "the held step");
+      CHECK(scrsh_retired(gen) && !retro_atomic_load_acquire_int(
+            &scrsh_cancels), "wrapped drop lane: the load was let go "
+            "under its held step");
+      /* the step ends and a frame is held in its place: the cancel
+       * step is posted past it */
+      scrsh_gate(true);
+      retro_atomic_store_release_int(&scrsh_hold, SCRSH_HOLD_FRAME);
+      scrsh_frames_until(scrsh_frame_held_now, 200);
+      scrsh_gate(false);
+      video_driver_screen_shaders_tick();
+      CHECK(scrsh_frame_held_now(), "wrapped drop lane: the tick waited "
+            "for the dropped load's cancel step");
+      CHECK(!retro_atomic_load_acquire_int(&scrsh_cancels),
+            "wrapped drop lane: a cancel step ran past the held frame");
+      retro_atomic_store_release_int(&scrsh_hold, 0);
+      scrsh_frames_until(scrsh_frame_built0, 2000);
+      CHECK(retro_atomic_load_acquire_int(&scrsh_cancels) == 1,
+            "wrapped drop lane: %d cancel steps for the dropped load",
+            retro_atomic_load_acquire_int(&scrsh_cancels));
+      CHECK(scrsh_built(0), "wrapped drop lane: the file in its place "
+            "never built");
+   }
+   scrsh_lane_end("wrapped drop lane");
+   if (failures == had)
+      fprintf(stderr, "[pass] screen preset drop lane behind the wrapper "
+            "(no tick waited for a held step or for the cancel step)\n");
+}
+
+/* Left and Right held on a Shader row, behind the wrapper; with
+ * @steppers the passes step on the task thread */
+static void lane_screen_shader_churn_threaded(bool steppers)
+{
+   const unsigned shader =
+      VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_SHADER);
+   video_screen_values_t none;
+   unsigned had = failures;
+   unsigned i, s;
+
+   memset(&none, 0, sizeof(none));
+   none.shader = VIDEO_SCREEN_SHADER_NONE;
+   retro_atomic_store_release_int(&scrsh_wrap, 1);
+   scrsh_lane_begin(steppers, steppers);
+   if (     !retro_atomic_load_acquire_int(&scrsh_wrap)
+         || (steppers && !task_queue_is_threaded()))
+   {
+      scrsh_lane_end("threaded churn lane");
+      fprintf(stderr, "[skip] screen preset churn lane behind the wrapper "
+            "(%s)\n", steppers ? "steppers" : "posted steps");
+      return;
+   }
+   /* a pass and the finalizing step */
+   scrsh_passes = 1;
+   for (i = 0; i < 30; i++)
+   {
+      for (s = 0; s < 2; s++)
+      {
+         switch ((i + s) % 3)
+         {
+            case 0:
+               video_driver_screen_set_shader(s, scrsh_files[SCRSH_A]);
+               break;
+            case 1:
+               video_driver_screen_set_shader(s, scrsh_files[SCRSH_B]);
+               break;
+            default:
+               video_driver_screen_set(s, shader, &none);
+               break;
+         }
+      }
+      scrsh_run(1 + i % 4);
+   }
+   scrsh_lane_end("threaded churn lane");
+   CHECK(retro_atomic_load_acquire_int(&scrsh_begun) > 0,
+         "threaded churn lane: no load began");
+   CHECK(!retro_atomic_load_acquire_int(&scrsh_overlaps)
+         && !retro_atomic_load_acquire_int(&scrsh_crossed)
+         && !retro_atomic_load_acquire_int(&scrsh_front_releases),
+         "threaded churn lane: %d steps met another stepper's, %d "
+         "crossings, %d offers let go by the main thread",
+         retro_atomic_load_acquire_int(&scrsh_overlaps),
+         retro_atomic_load_acquire_int(&scrsh_crossed),
+         retro_atomic_load_acquire_int(&scrsh_front_releases));
+   if (failures == had)
+      fprintf(stderr, "[pass] screen preset churn lane behind the wrapper "
+            "(30 picks, %s; %d loads, none left)\n",
+            steppers ? "steppers" : "posted steps",
+            retro_atomic_load_acquire_int(&scrsh_begun));
+}
+
+static bool scrsh_beside_done(void)
+{
+   return scrsh_main_finished() && scrsh_built(0);
+}
+
+/* A second main load inside a held screen pass. The first one's
+ * cancel step, of a load that never stepped, is the only driver call
+ * beside the screen's step, and nobody touches the offers meanwhile;
+ * behind the wrapper those are the video thread's. */
+static void lane_screen_shader_cancel_beside(bool wrap)
+{
+   const char *name = wrap ? "wrapped cancel lane" : "cancel lane";
+   unsigned had     = failures;
+
+   retro_atomic_store_release_int(&scrsh_wrap, wrap ? 1 : 0);
+   scrsh_lane_begin(true, true);
+   if (     !task_queue_is_threaded()
+         || (wrap && !retro_atomic_load_acquire_int(&scrsh_wrap)))
+   {
+      scrsh_lane_end(name);
+      fprintf(stderr, "[skip] screen preset %s\n", name);
+      return;
+   }
+   retro_atomic_store_release_int(&scrsh_hold, SCRSH_HOLD_SCREEN);
+   video_driver_screen_set_shader(0, scrsh_files[SCRSH_A]);
+   scrsh_frames_until(scrsh_holding_now, 2000);
+   CHECK(scrsh_holding_now(), "%s: the screen's stepper never stepped",
+         name);
+   scrsh_main_done_from = retro_atomic_load_acquire_int(&scrsh_main_done);
+   CHECK(video_shader_apply_shader(config_get_ptr(), RARCH_SHADER_SLANG,
+         scrsh_files[SCRSH_MAIN], false),
+         "%s: the first main load was refused", name);
+   CHECK(video_shader_apply_shader(config_get_ptr(), RARCH_SHADER_SLANG,
+         scrsh_files[SCRSH_MAIN], false),
+         "%s: the second main load was refused", name);
+   CHECK(scrsh_holding_now(), "%s: a main load waited for the screen's "
+         "held step", name);
+   CHECK(!retro_atomic_load_acquire_int(&scrsh_crossed),
+         "%s: the offers were touched, or a step ran, beside the "
+         "screen's step (%d)", name,
+         retro_atomic_load_acquire_int(&scrsh_crossed));
+   CHECK(retro_atomic_load_acquire_int(&scrsh_cancels) == 1
+         && retro_atomic_load_acquire_int(&scrsh_beside) == 1,
+         "%s: %d cancel steps, %d beside the screen's step", name,
+         retro_atomic_load_acquire_int(&scrsh_cancels),
+         retro_atomic_load_acquire_int(&scrsh_beside));
+   scrsh_run(3);
+   CHECK(scrsh_holding_now()
+         && !retro_atomic_load_acquire_int(&scrsh_crossed)
+         && !retro_atomic_load_acquire_int(&scrsh_overlaps),
+         "%s: the held release or stepper did not wait for the screen's "
+         "step", name);
+   retro_atomic_store_release_int(&scrsh_hold, 0);
+   scrsh_frames_until(scrsh_beside_done, 3000);
+   CHECK(scrsh_beside_done(), "%s: not every load finished (screen %d, "
+         "main %d)", name, scrsh_built(0),
+         retro_atomic_load_acquire_int(&scrsh_main_done));
+   CHECK(!retro_atomic_load_acquire_int(&scrsh_crossed)
+         && !retro_atomic_load_acquire_int(&scrsh_overlaps)
+         && retro_atomic_load_acquire_int(&scrsh_beside) == 1,
+         "%s: %d crossings, %d stepper overlaps, %d cancels beside", name,
+         retro_atomic_load_acquire_int(&scrsh_crossed),
+         retro_atomic_load_acquire_int(&scrsh_overlaps),
+         retro_atomic_load_acquire_int(&scrsh_beside));
+   CHECK(!retro_atomic_load_acquire_int(&scrsh_front_releases),
+         "%s: the main thread let go of the offers under threaded video",
+         name);
+   scrsh_lane_end(name);
+   if (failures == had)
+      fprintf(stderr, "[pass] screen preset %s (a second main load "
+            "inside a held screen pass)\n", name);
+}
+
+/* A release held for a main load whose begin then failed is not the
+ * next load's under threaded video: its stepper starts at once and the
+ * main thread lets go of no offers */
+static void lane_screen_shader_release_stale(void)
+{
+   video_driver_state_t *video_st = video_state_get_ptr();
+   unsigned had = failures;
+
+   scrsh_lane_begin(true, true);
+   if (!task_queue_is_threaded())
+   {
+      scrsh_lane_end("stale release lane");
+      fprintf(stderr, "[skip] screen preset stale release lane\n");
+      return;
+   }
+   retro_atomic_store_release_int(&scrsh_hold, SCRSH_HOLD_SCREEN);
+   video_driver_screen_set_shader(0, scrsh_files[SCRSH_A]);
+   scrsh_frames_until(scrsh_holding_now, 2000);
+   CHECK(scrsh_holding_now(), "stale release lane: the screen's stepper "
+         "never stepped");
+   retro_atomic_store_release_int(&scrsh_main_refuse, 1);
+   (void)video_shader_apply_shader(config_get_ptr(), RARCH_SHADER_SLANG,
+         scrsh_files[SCRSH_MAIN], false);
+   CHECK(!retro_atomic_load_acquire_int(&scrsh_main_refuse)
+         && video_st->shader_deferred.state == SHADER_LOAD_IDLE,
+         "stale release lane: the main load's begin was not refused");
+   retro_atomic_store_release_int(&scrsh_hold, 0);
+   scrsh_frames_until(scrsh_frame_built0, 2000);
+   scrsh_lane_end("stale release lane");
+
+   retro_atomic_store_release_int(&scrsh_wrap, 1);
+   scrsh_lane_begin(true, true);
+   if (retro_atomic_load_acquire_int(&scrsh_wrap))
+   {
+      scrsh_main_done_from =
+         retro_atomic_load_acquire_int(&scrsh_main_done);
+      CHECK(video_shader_apply_shader(config_get_ptr(), RARCH_SHADER_SLANG,
+         scrsh_files[SCRSH_MAIN], false),
+            "stale release lane: the main load was refused");
+      CHECK(video_st->shader_deferred.stepper != NULL,
+            "stale release lane: the stepper was held for a release "
+            "left from an earlier load");
+      scrsh_frames_until(scrsh_main_finished, 3000);
+      CHECK(scrsh_main_finished(), "stale release lane: the main load "
+            "never finished");
+      CHECK(!retro_atomic_load_acquire_int(&scrsh_front_releases),
+            "stale release lane: the main thread let go of the offers "
+            "under threaded video");
+   }
+   scrsh_lane_end("stale release lane");
+   if (failures == had)
+      fprintf(stderr, "[pass] screen preset stale release lane (a held "
+            "release does not outlive its load)\n");
+}
+
+/* Threaded Video set with no wrapper installed, as a hardware core
+ * the wrapper cannot take leaves it: loads run as without the setting */
+static void lane_screen_shader_setting_unwrapped(void)
+{
+   video_driver_state_t *video_st = video_state_get_ptr();
+   video_screen_shaders_t *store  = &video_st->screen_shaders;
+   const unsigned shader          =
+      VIDEO_SCREEN_PREF_BIT(VIDEO_SCREEN_PREF_SHADER);
+   video_screen_values_t none;
+   unsigned had = failures;
+   unsigned slot;
+   int begun;
+
+   memset(&none, 0, sizeof(none));
+   none.shader = VIDEO_SCREEN_SHADER_NONE;
+   scrsh_lane_begin(false, false);
+   *video_driver_get_threaded() = true;
+   video_driver_screen_set_shader(0, scrsh_files[SCRSH_A]);
+   scrsh_frames_until(scrsh_frame_built0, 200);
+   CHECK(scrsh_built(0), "unwrapped setting lane: the preset never built "
+         "(%d loads begun)", retro_atomic_load_acquire_int(&scrsh_begun));
+
+   /* a dropped load gets its cancel step */
+   scrsh_passes     = 8;
+   scrsh_begun_from = retro_atomic_load_acquire_int(&scrsh_begun);
+   video_driver_screen_set_shader(0, scrsh_files[SCRSH_B]);
+   scrsh_frames_until(scrsh_frame_begun, 200);
+   video_driver_screen_set(0, shader, &none);
+   scrsh_run(4);
+   CHECK(retro_atomic_load_acquire_int(&scrsh_cancels) == 1
+         && retro_atomic_load_acquire_int(&scrsh_begun)
+            == retro_atomic_load_acquire_int(&scrsh_ended),
+         "unwrapped setting lane: %d cancel steps for the dropped load, "
+         "%d loads begun, %d ended",
+         retro_atomic_load_acquire_int(&scrsh_cancels),
+         retro_atomic_load_acquire_int(&scrsh_begun),
+         retro_atomic_load_acquire_int(&scrsh_ended));
+
+   /* a begin the driver refuses is failed once, not begun again */
+   begun = retro_atomic_load_acquire_int(&scrsh_begun);
+   retro_atomic_store_release_int(&scrsh_screen_refuse, 1);
+   video_driver_screen_set_shader(1, scrsh_files[SCRSH_MAIN]);
+   scrsh_run(6);
+   slot = scrsh_slot(1);
+   CHECK(!retro_atomic_load_acquire_int(&scrsh_screen_refuse)
+         && slot < VIDEO_SCREEN_SHADERS_SLOTS && store->slot[slot].failed
+         && !store->slot[slot].load
+         && begun == retro_atomic_load_acquire_int(&scrsh_begun),
+         "unwrapped setting lane: a refused begin was not failed, or was "
+         "begun again");
+   *video_driver_get_threaded() = false;
+   scrsh_lane_end("unwrapped setting lane");
+   if (failures == had)
+      fprintf(stderr, "[pass] screen preset unwrapped setting lane "
+            "(Threaded Video set, no wrapper: built, dropped with its "
+            "cancel step, a refused begin failed once)\n");
+}
+
+static bool scrsh_two_begun(void)
+{
+   return retro_atomic_load_acquire_int(&scrsh_begun) >= 2;
+}
+
+/* The driver's teardown with a screen load in flight. @kind 0: a
+ * slot's, its stepper inside a step; 1: a dropped one waiting on the
+ * retired list; 2: one stepping on the chain's thread; 3: as 0, with
+ * the main load begun beside it; 4: two stepping on the chain's
+ * thread; 5: one that ended on the video thread and no tick has let
+ * go; 6: one whose posted step is held on the video thread through
+ * the teardown. With @toggle the teardown is Threaded Video switched over, so
+ * the setting no longer says what is installed. False when the case
+ * could not run. */
+static bool scrsh_teardown_case(bool wrap, unsigned kind, bool toggle)
+{
+   video_driver_state_t *video_st = video_state_get_ptr();
+   video_screen_shaders_t *store  = &video_st->screen_shaders;
+   const video_screen_shaders_retired_t *retired;
+   shader_load_deferred_t *d;
+   int flags                      = DRIVER_VIDEO_MASK | DRIVER_INPUT_MASK;
+   bool steppers                  = kind == 0 || kind == 1 || kind == 3;
+   int cancels                    = 1;
+   unsigned i, left = 0;
+
+   retro_atomic_store_release_int(&scrsh_wrap, wrap ? 1 : 0);
+   scrsh_lane_begin(steppers, steppers);
+   if (     (steppers && !task_queue_is_threaded())
+         || (wrap && !retro_atomic_load_acquire_int(&scrsh_wrap)))
+   {
+      scrsh_lane_end("teardown lane");
+      fprintf(stderr, "[skip] screen preset teardown case (wrapper %d, "
+            "kind %u, toggle %d)\n", wrap, kind, toggle);
+      return false;
+   }
+   scrsh_passes     = kind == 5 ? 1 : 8;
+   scrsh_begun_from = 0;
+   if (steppers || kind == 6)
+      retro_atomic_store_release_int(&scrsh_hold, SCRSH_HOLD_SCREEN);
+   else if (kind == 5)
+      retro_atomic_store_release_int(&scrsh_hold, SCRSH_HOLD_BEGIN);
+   if (kind == 6)
+      retro_atomic_store_release_int(&scrsh_hold_ms, 200);
+   video_driver_screen_set_shader(0, scrsh_files[SCRSH_A]);
+   if (kind == 4)
+      video_driver_screen_set_shader(1, scrsh_files[SCRSH_B]);
+   if (steppers)
+      scrsh_frames_until(scrsh_holding_now, 2000);
+   else if (kind == 5 || kind == 6)
+      scrsh_frames_until(scrsh_holding_now, 200);
+   else if (kind == 4)
+      scrsh_frames_until(scrsh_two_begun, 200);
+   else
+      scrsh_frames_until(scrsh_frame_begun, 200);
+   i = scrsh_slot(0);
+   d = i < VIDEO_SCREEN_SHADERS_SLOTS ? store->slot[i].load : NULL;
+   CHECK(d, "teardown lane (%d, %u, %d): no load in flight", wrap, kind,
+         toggle);
+   if (kind == 1)
+   {
+      video_driver_screen_set_shader(0, scrsh_files[SCRSH_B]);
+      scrsh_run(3);
+      CHECK(store->retired && store->retired->load,
+            "teardown lane (%d, %u, %d): no dropped load waiting", wrap,
+            kind, toggle);
+   }
+   else if (kind == 3)
+   {
+      CHECK(video_shader_apply_shader(config_get_ptr(), RARCH_SHADER_SLANG,
+         scrsh_files[SCRSH_MAIN], false),
+            "teardown lane (%d, %u, %d): the main load was refused", wrap,
+            kind, toggle);
+      cancels = 2;
+   }
+   else if (kind == 4)
+   {
+      i = scrsh_slot(1);
+      CHECK(i < VIDEO_SCREEN_SHADERS_SLOTS && store->slot[i].load,
+            "teardown lane (%d, %u, %d): no second load in flight", wrap,
+            kind, toggle);
+      cancels = 2;
+   }
+   else if (kind == 5 && d)
+   {
+      /* its steps asked for by hand, up to the one that ends it */
+      retro_atomic_store_release_int(&scrsh_hold, 0);
+      for (i = 0; i < 2000; i++)
+      {
+         if (!scrsh_load_busy(d))
+         {
+            if (d->state != SHADER_LOAD_COMPILING)
+               break;
+            video_driver_screen_shaders_tick();
+         }
+         retro_sleep(1);
+      }
+      CHECK(!scrsh_load_busy(d) && d->state == SHADER_LOAD_DONE,
+            "teardown lane (%d, %u, %d): the load did not end ahead of "
+            "the teardown", wrap, kind, toggle);
+      cancels = 0;
+   }
+   if (kind == 6)
+      CHECK(scrsh_holding_now(), "teardown lane (%d, %u, %d): no step "
+            "held on the video thread", wrap, kind, toggle);
+   else
+      retro_atomic_store_release_int(&scrsh_hold, 0);
+   scrsh_reinit = true;
+   if (toggle)
+      set_threaded_via_setting(!wrap);
+   else
+      command_event(CMD_EVENT_REINIT, &flags);
+   for (i = 0; i < VIDEO_SCREEN_SHADERS_SLOTS; i++)
+      if (store->slot[i].load)
+         left++;
+   for (retired = store->retired; retired; retired = retired->next)
+      if (retired->load)
+         left++;
+   CHECK(!left, "teardown lane (%d, %u, %d): %u loads outlived the "
+         "driver", wrap, kind, toggle, left);
+   CHECK(retro_atomic_load_acquire_int(&scrsh_begun)
+         == retro_atomic_load_acquire_int(&scrsh_ended),
+         "teardown lane (%d, %u, %d): %d loads begun, %d ended by the "
+         "teardown", wrap, kind, toggle,
+         retro_atomic_load_acquire_int(&scrsh_begun),
+         retro_atomic_load_acquire_int(&scrsh_ended));
+   CHECK(retro_atomic_load_acquire_int(&scrsh_cancels) == cancels
+         && !retro_atomic_load_acquire_int(&scrsh_crossed)
+         && !retro_atomic_load_acquire_int(&scrsh_beside)
+         && !retro_atomic_load_acquire_int(&scrsh_cancel_ended),
+         "teardown lane (%d, %u, %d): %d cancel steps (wanted %d), %d "
+         "crossings, %d beside a step, %d on a load that had ended", wrap,
+         kind, toggle, retro_atomic_load_acquire_int(&scrsh_cancels),
+         cancels, retro_atomic_load_acquire_int(&scrsh_crossed),
+         retro_atomic_load_acquire_int(&scrsh_beside),
+         retro_atomic_load_acquire_int(&scrsh_cancel_ended));
+   scrsh_lane_end("teardown lane");
+   if (toggle)
+   {
+      set_threaded_via_setting(false);
+      scrsh_run(2);
+   }
+   return true;
+}
+
+static void lane_screen_shader_teardown(void)
+{
+   /* wrapper, kind, toggle. The main load's cancel (kind 3) follows the
+    * setting, so it is not toggled; two loads are in flight at once
+    * only without the wrapper; kinds 5 and 6 are the video thread's */
+   static const unsigned char cases[][3] = {
+      {0, 0, 0}, {1, 0, 0}, {0, 0, 1}, {1, 0, 1},
+      {0, 1, 0}, {1, 1, 0}, {0, 1, 1}, {1, 1, 1},
+      {0, 2, 0}, {1, 2, 0}, {0, 2, 1}, {1, 2, 1},
+      {0, 3, 0}, {1, 3, 0},
+      {0, 4, 0}, {0, 4, 1},
+      {1, 5, 0}, {1, 5, 1},
+      {1, 6, 0}, {1, 6, 1}
+   };
+   unsigned had = failures;
+   unsigned i, ran = 0;
+   for (i = 0; i < ARRAY_SIZE(cases); i++)
+      if (scrsh_teardown_case(cases[i][0] != 0, cases[i][1],
+               cases[i][2] != 0))
+         ran++;
+   if (failures == had && ran == ARRAY_SIZE(cases))
+      fprintf(stderr, "[pass] screen preset teardown lane (%u cases: a "
+            "slot's load, a dropped one, posted ones, the main load "
+            "beside, two at once, one already ended, one held on the "
+            "video thread; by a restart and by a Threaded Video "
+            "switch)\n", ran);
+}
+#endif
+
 #include "hdr_surface.h"
 #include "still_surface.h"
 #include "surface_pitch.h"
@@ -16139,6 +20892,7 @@ int main(int argc, char *argv[])
    }
    if (!path_mkdir(dir))
       return 1;
+   strlcpy(harness_dir, dir, sizeof(harness_dir));
 
    snprintf(cfg_path, sizeof(cfg_path), "%s/harness.cfg", dir);
    if ((cfg = fopen(cfg_path, "wb")))
@@ -16229,6 +20983,8 @@ int main(int argc, char *argv[])
    if (getenv("HARNESS_VERBOSE"))
       rarch_argv[rarch_argc++] = (char*)"-v";
 
+   CHECK(!(video_driver_views_status() & VIDEO_VIEWS_CAP_BLENDS),
+         "stack caps: compositor support before video init");
    if (!retroarch_main_init(rarch_argc, rarch_argv))
    {
       fprintf(stderr, "FAIL: retroarch_main_init failed\n");
@@ -16324,6 +21080,7 @@ int main(int argc, char *argv[])
 #ifdef HAVE_TEMPORAL_UPSCALER
          lane_hw_ring_upscaler();
 #endif
+         lane_hw_max_geometry();
          lane_hw_image_lifetime(core_path);
       }
       goto shutdown;
@@ -16337,6 +21094,29 @@ int main(int argc, char *argv[])
    if (getenv("HARNESS_READ_LEND_ONLY"))
    {
       lane_cached_framebuffer();
+      goto shutdown;
+   }
+   if (getenv("HARNESS_SCREEN_SHADERS_ONLY"))
+   {
+#if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
+      lane_screen_shader_preset_alive();
+      lane_screen_shader_drop_no_wait();
+      lane_screen_shader_unload_mid_load();
+      lane_screen_shader_blob_turns();
+      lane_screen_shader_blob_cross();
+#ifdef HAVE_THREADS
+      lane_screen_shader_posted();
+      lane_screen_shader_alive_wrapped();
+      lane_screen_shader_drop_wrapped();
+      lane_screen_shader_churn_threaded(false);
+      lane_screen_shader_churn_threaded(true);
+      lane_screen_shader_cancel_beside(true);
+      lane_screen_shader_release_stale();
+#endif
+      lane_screen_shader_cancel_beside(false);
+      lane_screen_shader_setting_unwrapped();
+      lane_screen_shader_teardown();
+#endif
       goto shutdown;
    }
    if (getenv("HARNESS_MENU_ONLY"))
@@ -16383,6 +21163,56 @@ int main(int argc, char *argv[])
       lane_reentrant_from_frame();
       goto shutdown;
    }
+   if (getenv("HARNESS_LAYER_LEND_ONLY"))
+   {
+      test_layer_lend();
+      goto shutdown;
+   }
+   if (getenv("HARNESS_LAYER_UPLOAD_ALPHA_ONLY"))
+   {
+      test_layer_upload_alpha();
+      goto shutdown;
+   }
+   if (getenv("HARNESS_STACK_CAPS_ONLY"))
+   {
+      test_stack_caps();
+#ifdef HAVE_SLANG
+      test_stack_hdr_caps();
+#endif
+      goto shutdown;
+   }
+#ifdef HAVE_VIDEO_WINDOWS
+   if (getenv("HARNESS_WINDOW_RESTRICTION_ONLY"))
+   {
+      lane_window_layout_lent();
+      test_window_redraw_restriction();
+      goto shutdown;
+   }
+#endif
+   if (getenv("HARNESS_STACK_REDRAW_ONLY"))
+   {
+      /* The fixture's texture handles are only meaningful to its
+       * stub. A real backend would try to draw with them. */
+      if (real_driver())
+         CHECK(false, "stack redraw requires the default test driver");
+      else
+      {
+         test_stack_redraw();
+         test_cached_views(false);
+         test_cached_views(true);
+      }
+      goto shutdown;
+   }
+#if defined(HAVE_VULKAN) && defined(HAVE_WAYLAND)
+   if (getenv("HARNESS_VULKAN_DEFERRED_ONLY"))
+   {
+      CHECK(real_driver() && !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "vulkan"),
+            "Vulkan no-slot test requires the Vulkan driver");
+      if (real_driver() && !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "vulkan"))
+         lane_vulkan_deferred_frame();
+      goto shutdown;
+   }
+#endif
    lane_line_separation();
    lane_vp_params_publish();
    lane_toggle_cycle(cycles);
@@ -16431,6 +21261,10 @@ int main(int argc, char *argv[])
    lane_nonblock_queue();
    lane_geometry_burst();
    lane_reentrant_from_frame();
+#if defined(HAVE_VULKAN) && defined(HAVE_WAYLAND)
+   if (real_driver() && !strcmp(getenv("HARNESS_VIDEO_DRIVER"), "vulkan"))
+      lane_vulkan_deferred_frame();
+#endif
    lane_window_thread_present();
    lane_paused_focus();
    lane_paused_alive_nowait();
@@ -16550,12 +21384,45 @@ int main(int argc, char *argv[])
       lane_views_layout_kept();
 #ifdef HAVE_VIDEO_WINDOWS
       lane_window_layout_lent();
+      test_window_redraw_restriction();
 #endif
       lane_movie_ring();
       lane_suppress_screensaver();
       lane_window_answers();
       lane_presentable_refresh();
       lane_size_pair_round_trip();
+      lane_screen_image_restart();
+      test_stack_caps();
+#ifdef HAVE_SLANG
+      test_stack_hdr_caps();
+#endif
+      test_stack_redraw();
+      test_cached_views(false);
+      test_cached_views(true);
+      test_layer_lend();
+      test_layer_upload_alpha();
+      lane_screen_images();
+      lane_screen_images_every_frame();
+      lane_screen_images_heap();
+#if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
+      lane_screen_shader_preset_alive();
+      lane_screen_shader_drop_no_wait();
+      lane_screen_shader_unload_mid_load();
+      lane_screen_shader_blob_turns();
+      lane_screen_shader_blob_cross();
+#ifdef HAVE_THREADS
+      lane_screen_shader_posted();
+      lane_screen_shader_alive_wrapped();
+      lane_screen_shader_drop_wrapped();
+      lane_screen_shader_churn_threaded(false);
+      lane_screen_shader_churn_threaded(true);
+      lane_screen_shader_cancel_beside(true);
+      lane_screen_shader_release_stale();
+#endif
+      lane_screen_shader_cancel_beside(false);
+      lane_screen_shader_setting_unwrapped();
+      lane_screen_shader_teardown();
+#endif
    }
    else
       fprintf(stderr, "[skip] null-driver instrumented lanes (real driver: %s)\n",

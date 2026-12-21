@@ -190,8 +190,10 @@ struct rarch_key_map
 
 struct input_key_map
 {
-   const char *str;
-   enum retro_key key;
+   /* Keep names inline to avoid a pointer relocation per key.
+    * Longest names: "print_screen" and "rightbracket". */
+   char str[14];
+   uint16_t key;
 };
 
 /**
@@ -213,16 +215,8 @@ void input_keymaps_init_keyboard_lut(const struct rarch_key_map *map);
  **/
 enum retro_key input_keymaps_translate_keysym_to_rk(unsigned sym);
 
-/**
- * input_keymaps_translate_rk_to_str:
- * @key                   : Retro key identifier.
- * @s                     : Buffer.
- * @len                   : Size of @s.
- *
- * Translates a retro key identifier to a human-readable
- * identifier string.
- **/
-void input_keymaps_translate_rk_to_str(enum retro_key key, char *s, size_t len);
+/* Static configuration name, "nul" for an unbound key, or "" if unmapped. */
+const char *input_keymaps_get_key_name(enum retro_key key);
 
 /**
  * input_translate_rk_to_ascii:

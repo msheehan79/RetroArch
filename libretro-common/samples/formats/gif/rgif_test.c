@@ -328,6 +328,37 @@ static void check_gif(rgif_t *g, const struct gif_desc *d, const char *what)
       CHECK(ok, what);
    }
 
+   /* Poison each discarded prefix, including partial codes and the
+    * boundaries where the dictionary grows or resets. */
+   {
+      uint8_t *bytes = (uint8_t*)calloc(o.n, 1);
+      void *pixels = NULL;
+      size_t at = 0, released = 0;
+      int rc = IMAGE_PROCESS_WAIT;
+      uint32_t one = 1;
+      rgif_set_buf_ptr(g, bytes, o.n);
+      while (at < o.n && rc == IMAGE_PROCESS_WAIT)
+      {
+         size_t n = o.n - at, off;
+         if (n > 37) n = 37;
+         memcpy(bytes + at, o.p + at, n);
+         at += n;
+         rgif_set_avail(g, at);
+         rc = rgif_process_image(g, &pixels, o.n, &w, &h, true);
+         if (rc != IMAGE_PROCESS_WAIT) break;
+         off = rgif_consumed(g);
+         CHECK(off >= released && off <= at && !pixels, what);
+         if (off < released || off > at) break;
+         memset(bytes + released, 0xa5, off - released);
+         released = off;
+      }
+      CHECK(rc == IMAGE_PROCESS_END && pixels && w == d->w && h == d->h, what);
+      if (pixels && *(uint8_t*)&one)
+         CHECK(!memcmp(pixels, e, (size_t)d->w * d->h * 4), what);
+      free(pixels);
+      free(bytes);
+   }
+
    /* cut short: what came before the cut, without reading past it */
    if (o.n > 40)
    {
@@ -432,10 +463,16 @@ static void texture(rgif_t *g)
       unsigned order = le ? (rgba ? RGIF_RGBA : RGIF_BGRA)
                           : (rgba ? RGIF_ABGR : RGIF_ARGB);
       rgif_set_buf_ptr(g, o.p, o.n);
+      {
+         size_t i;
+         for (i = 0; i < o.n - 1; i++)
+         {
+            rgif_set_avail(g, i);
+            CHECK(rgif_process_image(g, &px, o.n, &w, &h, rgba != 0)
+                  == IMAGE_PROCESS_WAIT && !px, "wait for first image terminator");
+         }
+      }
       rgif_set_avail(g, o.n - 1);
-      CHECK(rgif_process_image(g, &px, o.n, &w, &h, rgba != 0)
-            == IMAGE_PROCESS_WAIT && !px, "a file not all in: wait");
-      rgif_set_avail(g, o.n);
       CHECK(rgif_process_image(g, &px, o.n, &w, &h, rgba != 0)
             == IMAGE_PROCESS_END && px && w == 13 && h == 9,
             "the texture");
@@ -452,6 +489,355 @@ static void texture(rgif_t *g)
    free(o.p);
    free(idx);
    free(ref);
+}
+
+static void anim_image(struct out *o, unsigned frame, unsigned interlace)
+{
+   static const uint8_t indices[][6] = {
+      {1,1,1,1,1,1}, {2,2}, {3,3}, {1,1}, {0,3,0,3}
+   };
+   static const unsigned disposal[] = {1,3,2,0,1};
+   struct gif_desc d;
+   struct out image = {0};
+   size_t start;
+   memset(&d, 0, sizeof(d));
+   d.w = 3; d.h = 2; d.ih = 2; d.bits = 2;
+   d.iw = frame == 0 ? 3 : (frame == 4 ? 2 : 1);
+   d.x = frame == 2 ? 2 : (frame == 3 ? 1 : 0);
+   d.local = frame == 1;
+   d.transparent = frame == 4 ? 0 : -1;
+   d.interlace = interlace;
+   d.idx = indices[frame];
+   write_gif(&image, &d);
+   start = 13 + (d.local ? 0 : 12) + 7 + (d.transparent >= 0 ? 8 : 0);
+   put(o, "\x21\xf9\x04", 3);
+   put8(o, disposal[frame] * 4 + (d.transparent >= 0));
+   put16(o, frame + 1);
+   put8(o, 0); put8(o, 0);
+   put(o, image.p + start, image.n - start - 1);
+   free(image.p);
+}
+
+struct probe_window
+{
+   const uint8_t *source;
+   uint8_t *data;
+   size_t frontier, limit;
+};
+
+/* Expose exactly one requested field and overwrite its predecessor. */
+static size_t probe_read(void *user, size_t at, size_t need)
+{
+   struct probe_window *p = (struct probe_window*)user;
+   CHECK(at == p->frontier && need > at, "GIF forward-only probe");
+   if (need > p->limit) return 0;
+   memset(p->data + 25, 0xa5, at - 25);
+   memcpy(p->data + at, p->source + at, need - at);
+   p->frontier = need;
+   return need;
+}
+
+static void probe_animation(const struct out *o, size_t first_end)
+{
+   struct probe_window p;
+   rgif_anim_t *s;
+   int duration, loops;
+   p.source = o->p;
+   p.data = (uint8_t*)malloc(o->n);
+   if (!p.data) exit(1);
+   memcpy(p.data, o->p, 25);
+   p.frontier = 25;
+   p.limit = o->n;
+   s = rgif_anim_open_window(p.data, o->n, 25, probe_read, &p);
+   /* GCE, descriptor, local table and code size, no second payload. */
+   CHECK(s && p.frontier == first_end + 8 + 10 + 12 + 1,
+         "GIF probe stops at second header");
+   if (s)
+   {
+      rgif_anim_get_info(s, NULL, NULL, NULL, &loops);
+      CHECK(loops == 3, "GIF probe retains loop metadata");
+      memcpy(p.data, o->p, o->n);
+      rgif_anim_set_avail(s, o->n);
+      CHECK(rgif_anim_next(s, &duration) && duration == 10,
+            "GIF playback after probe rewind");
+      rgif_anim_close(s);
+   }
+   p.frontier = 25;
+   p.limit = first_end - 1;
+   s = rgif_anim_open_window(p.data, o->n, 25, probe_read, &p);
+   CHECK(!s, "GIF probe read failure");
+   rgif_anim_close(s);
+   p.frontier = 25;
+   p.limit = first_end + 1;
+   /* Use the original first image with a trailer in place of frame two. */
+   {
+      uint8_t *still = (uint8_t*)malloc(p.limit);
+      if (!still) exit(1);
+      memcpy(still, o->p, first_end);
+      still[first_end] = 0x3b;
+      p.source = still;
+      s = rgif_anim_open_window(p.data, p.limit, 25, probe_read, &p);
+      CHECK(!s && p.frontier == p.limit, "GIF probe rejects a still");
+      rgif_anim_close(s);
+      free(still);
+   }
+   free(p.data);
+}
+
+static void animation_extensions(struct out *o, unsigned interlace)
+{
+   struct out seq = {0}, image = {0};
+   rgif_anim_t *s;
+   size_t start, after_control, avail, retired, split, descriptor;
+   int duration, loops;
+   uint32_t saved[6] = {0};
+   const uint32_t *shown;
+   put(&seq, o->p, o->n);
+   anim_image(&seq, 0, interlace);
+   anim_image(&seq, 1, interlace);
+   start = seq.n;
+   anim_image(&image, 2, interlace);
+   put(&seq, image.p, 8);
+   after_control = seq.n;
+   put(&seq, "\x21\xfe\x03" "abc" "\x04" "defg" "\0", 12);
+   split = after_control + 6;
+   put(&seq, "\x21\xff\x0bNETSCAPE2.0\x03\x01\x06\0\0", 19);
+   descriptor = seq.n;
+   put(&seq, image.p + 8, image.n - 8);
+   put8(&seq, 0x3b);
+   s = rgif_anim_open_avail(seq.p, seq.n, start, NULL);
+   CHECK(s != NULL, "GIF extension stream");
+   if (s)
+   {
+      CHECK(rgif_anim_next(s, &duration), "GIF extension first frame");
+      shown = rgif_anim_next(s, &duration);
+      CHECK(shown != NULL, "GIF extension second frame");
+      if (shown) memcpy(saved, shown, sizeof(saved));
+      rgif_anim_set_avail(s, split);
+      CHECK(!rgif_anim_next(s, &duration) && rgif_anim_consumed(s) == split,
+            "GIF releases complete comment sub-blocks");
+      rgif_anim_rewind(s);
+      CHECK(rgif_anim_next(s, &duration) && duration == 10, "GIF extension rewind");
+      shown = rgif_anim_next(s, &duration);
+      retired = start;
+      for (avail = start; avail < seq.n - 1; avail++)
+      {
+         size_t lo, hi;
+         rgif_anim_set_avail(s, avail);
+         rgif_anim_next_span(s, &lo, &hi);
+         CHECK(lo == retired && hi > lo && (avail >= descriptor || hi > avail),
+               "GIF extension span resumes");
+         CHECK(!rgif_anim_next(s, &duration) && duration == -1, "GIF extension wait");
+         CHECK(shown && !memcmp(saved, shown, sizeof(saved)), "GIF extension stable canvas");
+         retired = rgif_anim_consumed(s);
+         CHECK(retired <= avail, "GIF extension readable frontier");
+         if (avail == split) CHECK(retired == split, "GIF comment progress");
+         memset(seq.p, 0xa5, retired);
+      }
+      rgif_anim_set_avail(s, seq.n);
+      CHECK(rgif_anim_next(s, &duration) && duration == 30, "GIF retained delay");
+      rgif_anim_get_info(s, NULL, NULL, NULL, &loops);
+      CHECK(loops == 7, "GIF resumed loop application");
+      rgif_anim_close(s);
+   }
+   free(image.p);
+   free(seq.p);
+}
+
+static void animation(void)
+{
+   unsigned interlace, order, mode, f, x, y;
+   uint8_t global[12], local[12];
+   table(global, 4, 1); table(local, 4, 2);
+   for (interlace = 0; interlace < 2; interlace++)
+   {
+      struct out o = {0};
+      put(&o, "GIF89a", 6); put16(&o, 3); put16(&o, 2);
+      put8(&o, 0x81); put8(&o, 0); put8(&o, 0);
+      put(&o, global, 12);
+      put(&o, "\x21\xff\x0bNETSCAPE2.0\x03\x01\x02\0\0", 19);
+      animation_extensions(&o, interlace);
+      /* Restore a nonzero-offset strip twice, then grow the saved
+       * region. Change channel order while the strip is pending. */
+      {
+         struct out seq = {0};
+         rgif_anim_t *stream;
+         const uint32_t *frame;
+         uint32_t expected;
+         int duration;
+         put(&seq, o.p, o.n);
+         anim_image(&seq, 0, interlace);
+         for (f = 0; f < 3; f++)
+         {
+            size_t at = seq.n;
+            anim_image(&seq, f == 2 ? 4 : 1, interlace);
+            if (f < 2) seq.p[at + 9] = 1; /* image left after the GCE */
+            seq.p[at + 3] = 12 | (seq.p[at + 3] & 1);
+         }
+         anim_image(&seq, 2, interlace);
+         put8(&seq, 0x3B);
+         stream = rgif_anim_open_avail(seq.p, seq.n, seq.n, NULL);
+         CHECK(stream != NULL, "GIF restore sequence");
+         if (stream)
+         {
+            CHECK(rgif_anim_next(stream, &duration), "GIF baseline");
+            CHECK(rgif_anim_next(stream, &duration), "GIF strip");
+            CHECK(rgif_anim_set_argb(stream, true), "GIF pending order");
+            CHECK(rgif_anim_next(stream, &duration), "GIF repeated strip");
+            frame = rgif_anim_next(stream, &duration);
+            CHECK(frame && frame[1] != frame[0], "GIF wider overlay");
+            frame = rgif_anim_next(stream, &duration);
+            expected = 0xFF000000u | ((uint32_t)global[3] << 16)
+                  | ((uint32_t)global[4] << 8) | global[5];
+            CHECK(frame && frame[1] == expected && frame[4] == expected,
+                  "GIF packed saved rows restored");
+            rgif_anim_close(stream);
+         }
+         free(seq.p);
+      }
+      anim_image(&o, 0, interlace);
+      {
+         size_t first_end = o.n;
+         for (f = 1; f < 5; f++) anim_image(&o, f, interlace);
+         put8(&o, 0x3B);
+         probe_animation(&o, first_end);
+      }
+      for (order = 0; order < 2; order++)
+         for (mode = 0; mode < 3; mode++)
+         {
+            size_t avail = mode == 0 ? o.n : 0, step = mode == 1 ? 1 : 7;
+            rgif_anim_t *stream = NULL;
+            unsigned w = 0, h = 0;
+            int more = 0, frames = -1, loops = -1, duration = 0;
+            uint32_t saved[6];
+            const uint32_t *shown = NULL;
+            size_t advances = 0;
+            uint8_t *input = (uint8_t*)malloc(o.n);
+            if (!input) exit(1);
+            memcpy(input, o.p, o.n);
+            while (!stream)
+            {
+               stream = rgif_anim_open_avail(input, o.n, avail, &more);
+               if (!stream && (!more || avail == o.n)) break;
+               if (!stream) avail = avail + step < o.n ? avail + step : o.n;
+            }
+            CHECK(stream != NULL, "animated GIF progressive open");
+            if (!stream) { free(input); continue; }
+            rgif_anim_get_info(stream, &w, &h, &frames, &loops);
+            CHECK(w == 3 && h == 2 && frames == 0 && loops == 3, "GIF axes and repeats");
+            CHECK(rgif_anim_set_argb(stream, order), "GIF output order");
+            for (f = 0; f < 5; f++)
+            {
+               const uint32_t *frame;
+               for (;;)
+               {
+                  size_t before = rgif_anim_consumed(stream);
+                  frame = rgif_anim_next(stream, &duration);
+                  if (frame || duration != -1) break;
+                  CHECK(rgif_anim_waiting(stream), "GIF waiting for bytes");
+                  CHECK(before <= rgif_anim_consumed(stream)
+                        && rgif_anim_consumed(stream) <= avail, "GIF retired prefix");
+                  if (shown)
+                     CHECK(!memcmp(saved, shown, sizeof(saved)), "GIF stable across waits");
+                  if (before < rgif_anim_consumed(stream))
+                  {
+                     advances++;
+                     memset(input, 0xa5, rgif_anim_consumed(stream));
+                     rgif_anim_set_avail(stream, before);
+                     CHECK(!rgif_anim_next(stream, &duration) && duration == -1,
+                           "GIF lowered frontier while suspended");
+                  }
+                  if (avail == o.n) break;
+                  avail = avail + step < o.n ? avail + step : o.n;
+                  rgif_anim_set_avail(stream, avail);
+               }
+               CHECK(frame && duration == (int)(f + 1) * 10, "GIF frame delay");
+               if (!frame) break;
+               shown = frame;
+               memcpy(saved, frame, sizeof(saved));
+               for (y = 0; y < 2; y++)
+                  for (x = 0; x < 3; x++)
+                  {
+                     const uint8_t *colour = global + 3;
+                     uint8_t expected[4];
+                     uint32_t word;
+                     if (f == 1 && x == 0) colour = local + 6;
+                     if (f == 2 && x == 2) colour = global + 9;
+                     if (f >= 3 && x == 2) colour = global;
+                     if (f == 4 && x == 1) colour = global + 9;
+                     if (order)
+                     {
+                        word = 0xFF000000u | ((uint32_t)colour[0] << 16)
+                              | ((uint32_t)colour[1] << 8) | colour[2];
+                        memcpy(expected, &word, 4);
+                     }
+                     else
+                     {
+                        memcpy(expected, colour, 3); expected[3] = 255;
+                     }
+                     CHECK(!memcmp((const uint8_t*)frame + (y * 3 + x) * 4,
+                              expected, 4), "GIF composition and disposal");
+                  }
+            }
+            rgif_anim_set_avail(stream, o.n);
+            CHECK(!rgif_anim_next(stream, &duration) && duration == 0, "GIF pass EOF");
+            rgif_anim_get_info(stream, NULL, NULL, &frames, NULL);
+            CHECK(frames == 5, "GIF frame count after scan");
+            CHECK(mode != 1 || advances > 4, "GIF releases LZW bytes mid-frame");
+            memcpy(input, o.p, o.n);
+            rgif_anim_rewind(stream);
+            CHECK(rgif_anim_next(stream, &duration) && duration == 10, "GIF rewind");
+            if (mode == 1)
+            {
+               size_t lo, hi;
+               rgif_anim_next_span(stream, &lo, &hi);
+               CHECK(hi > lo, "GIF second frame span");
+               rgif_anim_set_avail(stream, hi - 1);
+               CHECK(!rgif_anim_next(stream, &duration) && rgif_anim_waiting(stream),
+                     "GIF suspended before terminator");
+               CHECK(rgif_anim_set_argb(stream, !order), "GIF suspended order change");
+               rgif_anim_rewind(stream);
+               CHECK(!rgif_anim_waiting(stream)
+                     && rgif_anim_consumed(stream) == rgif_anim_media_floor(stream),
+                     "GIF suspended rewind");
+               rgif_anim_set_avail(stream, o.n);
+               CHECK(rgif_anim_next(stream, &duration) && duration == 10,
+                     "GIF restart after suspended rewind");
+               CHECK(rgif_anim_next(stream, &duration) && duration == 20,
+                     "GIF local palette after suspended rewind");
+            }
+            rgif_anim_close(stream);
+            free(input);
+         }
+      /* Every shorter logical file remains bounded, including frame interiors. */
+      for (x = 0; x < o.n; x++)
+      {
+         rgif_anim_t *stream = rgif_anim_open_avail(o.p, x, x, NULL);
+         if (stream)
+         {
+            int duration, guard = 0;
+            while (rgif_anim_next(stream, &duration) && ++guard < 10) { }
+            CHECK(guard < 10, "truncated animation terminates");
+            rgif_anim_close(stream);
+         }
+      }
+      for (x = 25; x < o.n; x++)
+      {
+         uint8_t saved = o.p[x];
+         rgif_anim_t *stream;
+         o.p[x] ^= 255;
+         stream = rgif_anim_open_avail(o.p, o.n, o.n, NULL);
+         if (stream)
+         {
+            int duration, guard = 0;
+            while (rgif_anim_next(stream, &duration) && ++guard < 256) { }
+            CHECK(guard < 256, "corrupt animation terminates");
+            rgif_anim_close(stream);
+         }
+         o.p[x] = saved;
+      }
+      free(o.p);
+   }
 }
 
 int main(void)
@@ -518,6 +904,7 @@ int main(void)
 
    broken(g);
    texture(g);
+   animation();
    rgif_free(g);
 
    printf("rgif_test: %s (%d failures)\n", fails ? "FAIL" : "PASS", fails);

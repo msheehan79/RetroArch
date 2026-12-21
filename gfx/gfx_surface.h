@@ -346,6 +346,11 @@ gfx_surface_t *gfx_surface_still(gfx_surface_t **slot,
  * and release() will tell; true otherwise means the texture is up.
  * False when the image is unusable and was freed. Main thread. */
 bool gfx_surface_submit_image(gfx_surface_t *s, struct texture_image *img);
+/* Consume the image and finish the upload before returning. Requires an idle surface. */
+bool gfx_surface_submit_image_now(gfx_surface_t *s, struct texture_image *img);
+/* Upload before returning. The caller retains the image, including on failure.
+ * Fitting it to the driver may change its pixel format in place. */
+bool gfx_surface_submit_image_now_borrowed(gfx_surface_t *s, struct texture_image *img);
 
 /* gfx_surface_submit_image for an image the caller keeps: the pixels
  * move to the surface and @img is left without them, for the caller
@@ -377,6 +382,10 @@ bool gfx_surface_submit_buffer(gfx_surface_t *s,
 bool gfx_surface_submit_file(gfx_surface_t *s, const char *path,
       bool supports_rgba);
 
+/* Decode and upload one first-frame asset to an idle slot. */
+bool gfx_surface_submit_file_now(gfx_surface_t *slot, const char *path,
+      bool supports_rgba);
+
 /* Decode the image files at @paths, @n of them, across the cores at
  * once, then upload each as gfx_surface_submit_image does, to the
  * still of the same index in @slots (a NULL slot takes nothing). A
@@ -392,10 +401,27 @@ typedef void (*gfx_surface_path_t)(unsigned i, void *ud, char *buf,
 
 /* gfx_surface_submit_files for a set of slots whose stills are made on
  * first use with @filter and whose files @path names one by one: an
- * icon set at a context reset. Returns how many went up. */
+ * icon set at a context reset. Paths are requested in slot order,
+ * one batch at a time, with uploads between batches. Returns how
+ * many went up. */
 unsigned gfx_surface_submit_named(gfx_surface_t **slots, unsigned n,
       enum texture_filter_type filter, gfx_surface_path_t path, void *ud,
       bool supports_rgba);
+
+/* Finish uploads to idle slots before returning, for first-frame icons. */
+unsigned gfx_surface_submit_named_now(gfx_surface_t **slots, unsigned n,
+      enum texture_filter_type filter, gfx_surface_path_t path, void *ud,
+      bool supports_rgba);
+
+/* Run work(arg) once on the caller before uploads, even on an empty
+ * set or allocation failure. Workers can decode the first batch
+ * concurrently. The callback must leave these slots alone. */
+unsigned gfx_surface_submit_named_with_work(gfx_surface_t **slots,
+      unsigned n, enum texture_filter_type filter, gfx_surface_path_t path,
+      void *ud, bool supports_rgba, void (*work)(void*), void *arg);
+unsigned gfx_surface_submit_named_now_with_work(gfx_surface_t **slots,
+      unsigned n, enum texture_filter_type filter, gfx_surface_path_t path,
+      void *ud, bool supports_rgba, void (*work)(void*), void *arg);
 
 /* Decode the image file at @path on the task queue, then upload it
  * as gfx_surface_submit_image does. A newer path given before the
@@ -593,6 +619,7 @@ typedef struct gfx_surface_player
     * as its planes into downscale_yuv[] and made the drawn size - into
     * pixels through downscale_out_planes, or into planes for a driver
     * that takes them (downscale_src_dims the frame's size, 0 otherwise). */
+   bool resize_pending;
    unsigned downscale_cap;
    unsigned downscale_src_dims;
    uint8_t *downscale_yuv[2];

@@ -1,5 +1,5 @@
-/* The macOS/iOS HID driver (input/drivers_hid/iohidmanager_hid.c) for a
- * pad no handler reads, built on the host against stand-ins for IOKit
+/* The macOS/iOS HID driver (input/drivers_hid/iohidmanager_hid.c),
+ * built on the host against stand-ins for IOKit
  * (iokit_sdk/) with the real pad connections behind it. Its element
  * callback is handed button, axis and hat values as IOKit would hand
  * them, and the pad is held to:
@@ -17,6 +17,11 @@
 #include "../joypad_bridge_checked/bridge_view.h"
 
 /* ---- IOKit's objects, as the stand-in header leaves them opaque ---- */
+static unsigned test_element_scans, test_report_callbacks, test_value_callbacks;
+static CFIndex test_element_count;
+static bool test_duplicate_usages;
+static struct __CFArray { int unused; } test_elements;
+struct __CFNumber { int32_t value; };
 struct __IOHIDElement
 {
    IOHIDElementType type;
@@ -34,7 +39,12 @@ IOHIDElementRef IOHIDValueGetElement(IOHIDValueRef v) { return v->element; }
 CFIndex IOHIDValueGetIntegerValue(IOHIDValueRef v) { return v->v; }
 IOHIDElementType IOHIDElementGetType(IOHIDElementRef e) { return e->type; }
 uint32_t IOHIDElementGetUsagePage(IOHIDElementRef e) { return e->page; }
-uint32_t IOHIDElementGetUsage(IOHIDElementRef e) { return e->usage; }
+static unsigned test_usage_reads;
+uint32_t IOHIDElementGetUsage(IOHIDElementRef e)
+{
+   test_usage_reads++;
+   return e->usage;
+}
 IOHIDElementCookie IOHIDElementGetCookie(IOHIDElementRef e) { return e->cookie; }
 CFIndex IOHIDElementGetLogicalMin(IOHIDElementRef e) { return e->lmin; }
 CFIndex IOHIDElementGetLogicalMax(IOHIDElementRef e) { return e->lmax; }
@@ -50,24 +60,45 @@ const CFDictionaryKeyCallBacks kCFTypeDictionaryKeyCallBacks;
 const CFDictionaryValueCallBacks kCFTypeDictionaryValueCallBacks;
 const CFArrayCallBacks kCFTypeArrayCallBacks;
 void CFRelease(CFTypeRef p) { (void)p; }
-CFTypeID CFGetTypeID(CFTypeRef p) { (void)p; return 0; }
+CFTypeID CFGetTypeID(CFTypeRef p) { (void)p; return 1; }
 CFTypeID CFNumberGetTypeID(void) { return 1; }
 CFNumberRef CFNumberCreate(CFAllocatorRef a, CFNumberType t, const void *v)
 { (void)a; (void)t; (void)v; return NULL; }
 Boolean CFNumberGetValue(CFNumberRef n, CFNumberType t, void *v)
-{ (void)n; (void)t; (void)v; return 0; }
+{ (void)t; *(int32_t*)v = n->value; return 1; }
 Boolean CFStringGetCString(CFStringRef s, char *b, CFIndex l, uint32_t e)
 { (void)s; (void)e; if (l) *b = '\0'; return 0; }
 CFRange CFRangeMake(CFIndex a, CFIndex b) { CFRange r; r.location = a; r.length = b; return r; }
-CFIndex CFArrayGetCount(CFArrayRef a) { (void)a; return 0; }
-const void *CFArrayGetValueAtIndex(CFArrayRef a, CFIndex i) { (void)a; (void)i; return NULL; }
+CFIndex CFArrayGetCount(CFArrayRef a) { (void)a; return test_element_count; }
+const void *CFArrayGetValueAtIndex(CFArrayRef a, CFIndex i) {
+   static struct __IOHIDElement buttons[300];
+   (void)a;
+   buttons[i].type = kIOHIDElementTypeInput_Button;
+   buttons[i].page = kHIDPage_Button;
+   buttons[i].usage = (uint32_t)i + 1;
+   buttons[i].cookie = (IOHIDElementCookie)(100 + i);
+   if (test_duplicate_usages)
+   {
+      static const uint32_t usages[] = { 7, 7, 3, 3, 7, 5 };
+      if (i < (CFIndex)ARRAY_SIZE(usages))
+         buttons[i].usage = usages[i];
+      else
+      {
+         buttons[i].type = kIOHIDElementTypeInput_Misc;
+         buttons[i].page = kHIDPage_GenericDesktop;
+         buttons[i].usage = i == 8 ? kHIDUsage_GD_Y : kHIDUsage_GD_X;
+      }
+   }
+   return &buttons[i];
+}
 CFMutableArrayRef CFArrayCreateMutable(CFAllocatorRef a, CFIndex n,
       const CFArrayCallBacks *c) { (void)a; (void)n; (void)c; return NULL; }
+static unsigned test_array_copies, test_array_sorts;
 CFMutableArrayRef CFArrayCreateMutableCopy(CFAllocatorRef a, CFIndex n,
-      CFArrayRef s) { (void)a; (void)n; (void)s; return NULL; }
+      CFArrayRef s) { (void)a; (void)n; (void)s; test_array_copies++; return &test_elements; }
 void CFArrayAppendValue(CFMutableArrayRef a, const void *v) { (void)a; (void)v; }
 void CFArraySortValues(CFMutableArrayRef a, CFRange r, CFComparatorFunction f,
-      void *c) { (void)a; (void)r; (void)f; (void)c; }
+      void *c) { (void)a; (void)r; (void)f; (void)c; test_array_sorts++; }
 CFMutableDictionaryRef CFDictionaryCreateMutable(CFAllocatorRef a, CFIndex n,
       const CFDictionaryKeyCallBacks *k, const CFDictionaryValueCallBacks *v)
 { (void)a; (void)n; (void)k; (void)v; return NULL; }
@@ -93,14 +124,45 @@ IOReturn IOHIDDeviceOpen(IOHIDDeviceRef d, IOOptionBits o) { (void)d; (void)o; r
 void IOHIDDeviceScheduleWithRunLoop(IOHIDDeviceRef d, CFRunLoopRef r,
       CFStringRef s) { (void)d; (void)r; (void)s; }
 CFTypeRef IOHIDDeviceGetProperty(IOHIDDeviceRef d, CFStringRef k)
-{ (void)d; (void)k; return NULL; }
+{
+   static const struct __CFNumber vendor = { VID_SONY };
+   static const struct __CFNumber product = { PID_SONY_DS4 };
+   if (d != (IOHIDDeviceRef)(uintptr_t)1)
+      return NULL;
+   if (!strcmp((const char*)k, kIOHIDVendorIDKey))
+      return &vendor;
+   if (!strcmp((const char*)k, kIOHIDProductIDKey))
+      return &product;
+   return NULL;
+}
 CFArrayRef IOHIDDeviceCopyMatchingElements(IOHIDDeviceRef d, CFDictionaryRef m,
-      IOOptionBits o) { (void)d; (void)m; (void)o; return NULL; }
+      IOOptionBits o)
+{
+   (void)d; (void)m; (void)o;
+   test_element_scans++;
+   return test_element_count ? &test_elements : NULL;
+}
 void IOHIDDeviceRegisterInputValueCallback(IOHIDDeviceRef d,
-      IOHIDValueCallback c, void *x) { (void)d; (void)c; (void)x; }
+      IOHIDValueCallback c, void *x) { (void)d; if (c && x) test_value_callbacks++; }
 void IOHIDDeviceRegisterInputReportCallback(IOHIDDeviceRef d, uint8_t *b,
       CFIndex l, IOHIDReportCallback c, void *x)
-{ (void)d; (void)b; (void)l; (void)c; (void)x; }
+{
+   if (b && l >= 10 && c && x)
+   {
+      uint8_t test_report[10] = { 1, 192 };
+      /* A DS4 USB report with the left stick moved right. */
+      test_report_callbacks++;
+      memset(b, 0, 10);
+      c(x, kIOReturnSuccess, d, kIOHIDReportTypeInput, 1, test_report, 10);
+      /* A truncated follow-up must not use the previous last byte. */
+      test_report[1] = 64;
+      c(x, kIOReturnSuccess, d, kIOHIDReportTypeInput, 1, test_report, 9);
+      b[0] = 1;
+      b[1] = 64;
+      c(x, (IOReturn)-1, d, kIOHIDReportTypeInput, 1, b, 10);
+      c(x, kIOReturnSuccess, d, kIOHIDReportTypeInput, 1, b, l + 1);
+   }
+}
 IOReturn IOHIDDeviceSetReport(IOHIDDeviceRef d, IOHIDReportType t, CFIndex i,
       const uint8_t *b, CFIndex l) { (void)d; (void)t; (void)i; (void)b; (void)l; return 0; }
 IOReturn IOHIDDeviceGetReport(IOHIDDeviceRef d, IOHIDReportType t, CFIndex i,
@@ -141,16 +203,6 @@ static const input_pad_view_t *t_view(unsigned p)
 #define BUTTONS 40
 #define AXES    11
 
-static apple_input_rec_t *rec(uint32_t id, uint32_t cookie,
-      apple_input_rec_t *next)
-{
-   apple_input_rec_t *r = (apple_input_rec_t*)calloc(1, sizeof(*r));
-   r->id     = id;
-   r->cookie = cookie;
-   r->next   = next;
-   return r;
-}
-
 /* a pad no handler reads on @slot, with BUTTONS buttons (cookies 100
  * on), AXES axes (200 on) and a hat (300) */
 static struct iohidmanager_hid_adapter *plug(unsigned slot)
@@ -158,13 +210,20 @@ static struct iohidmanager_hid_adapter *plug(unsigned slot)
    int i;
    struct iohidmanager_hid_adapter *a =
       (struct iohidmanager_hid_adapter*)calloc(1, sizeof(*a));
+   struct iohidmanager_controls *controls = &a->input.controls;
    a->slot   = (int32_t)slot;
    a->handle = (IOHIDDeviceRef)(uintptr_t)(slot + 1);
-   for (i = BUTTONS - 1; i >= 0; i--)
-      a->buttons = rec((uint32_t)i, (uint32_t)(100 + i), a->buttons);
-   for (i = AXES - 1; i >= 0; i--)
-      a->axes = rec((uint32_t)i, (uint32_t)(200 + i), a->axes);
-   a->hats = rec(0, 300, NULL);
+   controls->button_count = ARRAY_SIZE(controls->buttons);
+   for (i = 0; i < 32; i++)
+      controls->buttons[i] = (IOHIDElementCookie)(100 + i);
+   controls->axis_count = AXES;
+   for (i = 0; i < AXES; i++)
+   {
+      controls->axes[i].id = (uint32_t)i;
+      controls->axes[i].cookie = (IOHIDElementCookie)(200 + i);
+   }
+   controls->has_hat = true;
+   controls->hat = 300;
    test_hid->slots[slot].data      = a;
    test_hid->slots[slot].connected = true;
    return a;
@@ -204,9 +263,88 @@ int main(void)
 
    test_hid        = (iohidmanager_hid_t*)calloc(1, sizeof(*test_hid));
    test_hid->slots = pad_connection_init(MAX_USERS);
+   /* A matched controller needs no element array, even if none is available. */
+   {
+      IOHIDDeviceRef device = (IOHIDDeviceRef)(uintptr_t)1;
+      iohidmanager_hid_device_add(device, test_hid);
+      if (test_report_callbacks != 1 || test_element_scans)
+      {
+         printf("FAIL: %u report callbacks, %u element scans\n",
+               test_report_callbacks, test_element_scans);
+         return 1;
+      }
+      if (t_axis(0, AXIS_POS(0)) != 16384)
+         bad++;
+      iohidmanager_hid_device_remove(device, test_hid);
+      if (test_hid->slots[0].connected || test_hid->slots[0].data)
+         bad++;
+   }
+   /* No array: never leave a callback or slot pointing at a freed adapter. */
+   iohidmanager_hid_device_add((IOHIDDeviceRef)(uintptr_t)2, test_hid);
+   if (test_value_callbacks || test_hid->slots[0].connected || test_hid->slots[0].data)
+   {
+      printf("FAIL: incomplete element setup retained a callback or slot\n");
+      return 1;
+   }
+   /* Check button mapping with more elements than the pad exposes. */
+   {
+      IOHIDDeviceRef device = (IOHIDDeviceRef)(uintptr_t)2;
+      struct iohidmanager_hid_adapter *a;
+      test_element_count = 300;
+      iohidmanager_hid_device_add(device, test_hid);
+      a = (struct iohidmanager_hid_adapter*)test_hid->slots[0].data;
+      if (test_array_copies || test_array_sorts)
+      {
+         printf("FAIL: ordered elements copied or sorted\n");
+         return 1;
+      }
+      if (!a || test_value_callbacks != 1 || a->input.controls.button_count != 32)
+         return 1;
+      for (i = 0; i < 32; i++)
+         if (a->input.controls.buttons[i] != 100 + i)
+            bad++;
+      iohidmanager_hid_device_remove(device, test_hid);
+   }
+   /* Distinct button usages first, then stable duplicates. Repeated
+    * X axes fill the unclaimed IDs after the real Y axis. */
+   {
+      static const unsigned expected[] = { 102, 105, 100, 103, 101, 104 };
+      IOHIDDeviceRef device = (IOHIDDeviceRef)(uintptr_t)2;
+      struct iohidmanager_hid_adapter *a;
+      test_duplicate_usages = true;
+      test_element_count = 64;
+      iohidmanager_hid_device_add(device, test_hid);
+      a = (struct iohidmanager_hid_adapter*)test_hid->slots[0].data;
+      if (test_array_copies != 1 || test_array_sorts != 1)
+         return 1;
+      if (!a || a->input.controls.axis_count != AXES
+            || a->input.controls.button_count != ARRAY_SIZE(expected))
+         return 1;
+      for (i = 0; i < ARRAY_SIZE(expected); i++)
+         if (a->input.controls.buttons[i] != expected[i])
+            bad++;
+      for (i = 0; i < AXES; i++)
+      {
+         unsigned cookie = i == 1 ? 108 : i == 2 ? 107 : 106 + i;
+         if (a->input.controls.axes[i].cookie != cookie
+               || a->input.controls.axes[i].id != i)
+            bad++;
+      }
+      iohidmanager_hid_device_remove(device, test_hid);
+   }
    memset(want_axes, 0, sizeof(want_axes));
    for (s = 0; s < 2; s++)
       ad[s] = plug(slots[s]);
+
+   test_usage_reads = 0;
+   send(ad[0], kIOHIDElementTypeInput_Button, kHIDPage_Button,
+         1, 100, 0, 1, 0, 1, 0);
+   send(ad[0], kIOHIDElementTypeInput_Misc, kHIDPage_Simulation,
+         0, 200, 0, 2, 0, 2, 2);
+   if (test_usage_reads || test_hid->views[slots[0]].axes[0] != 32767)
+      return 1;
+   send(ad[0], kIOHIDElementTypeInput_Misc, kHIDPage_Simulation,
+         0, 200, 0, 2, 0, 2, 1);
 
    for (n = 0; n < 4000; n++)
    {

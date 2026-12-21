@@ -22,6 +22,11 @@ S_STRING(menu_ozone_color_theme, OZONE_MENU_COLOR_THEME,
 /* The configuration row lives under defined(HAVE_MENU); other passes are
  * unaffected. */
 #if !defined(SETTINGS_DEF_CONFIG_PASS) || (defined(HAVE_MENU))
+S_BOOL(ozone_custom_icons, OZONE_CUSTOM_ICONS,
+      "ozone_custom_icons",
+      DEFAULT_OZONE_CUSTOM_ICONS, SD_FLAG_NONE, 0, 0,
+      "Use Custom Ozone Icons",
+      "Load sidebar and menu entry PNGs from the Ozone assets folder. Missing icons use the built-in designs. Restart RetroArch to apply.")
 S_BOOL(ozone_show_sidebar, OZONE_SHOW_SIDEBAR,
       "ozone_show_sidebar",
       DEFAULT_OZONE_SHOW_SIDEBAR, SD_FLAG_NONE, 0, 0,
@@ -40,5 +45,25 @@ S_BOOL(ozone_collapse_sidebar, OZONE_COLLAPSE_SIDEBAR,
       DEFAULT_OZONE_COLLAPSE_SIDEBAR, SD_FLAG_NONE, 0, 0,
       "Collapse the Sidebar",
       "Have the left sidebar always collapsed.")
+#endif
+#endif
+
+#if defined(HAVE_OZONE) || defined(SETTINGS_DEF_STRINGS_PASS)
+#if !defined(SETTINGS_DEF_CONFIG_PASS) || defined(HAVE_MENU)
+S_BOOL(ozone_reduce_motion, OZONE_REDUCE_MOTION,
+      "ozone_reduce_motion",
+      false, SD_FLAG_NONE, 0, 0,
+      "Reduce Navigation Motion",
+      "Use a steady focus outline and instant menu navigation.")
+#endif
+#endif
+
+#if defined(HAVE_OZONE) || defined(SETTINGS_DEF_STRINGS_PASS)
+#if !defined(SETTINGS_DEF_CONFIG_PASS) || defined(HAVE_MENU)
+S_BOOL(ozone_playlist_cover_list, OZONE_PLAYLIST_COVER_LIST,
+      "ozone_playlist_cover_list",
+      false, SD_FLAG_NONE, 0, 0,
+      "Playlist Cover List",
+      "Show artwork beside game titles in playlists using the primary thumbnail type.")
 #endif
 #endif

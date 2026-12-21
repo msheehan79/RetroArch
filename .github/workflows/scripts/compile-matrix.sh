@@ -42,7 +42,44 @@ show_out() {
    fi
 }
 
-check() {
+# The check lanes run side by side, one per core: each lane's output is
+# kept and printed in the lane's order at the next section header or the
+# end, and a failing lane leaves a mark there that sets the exit status.
+CM_TMP=$(mktemp -d)
+trap 'rm -rf "$CM_TMP"' EXIT
+CM_JOBS=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
+CM_SEQ=0
+CM_RUN=0
+CM_PIDS=
+cm_spawn() {
+   CM_SEQ=$((CM_SEQ + 1))
+   cm_out="$CM_TMP/$(printf '%06d' $CM_SEQ)"
+   ( fail=0; "$@"; [ "$fail" = 0 ] || : > "$cm_out.fail" ) > "$cm_out.out" 2>&1 &
+   CM_PIDS="$CM_PIDS $!"
+   CM_RUN=$((CM_RUN + 1))
+   # a window, not batches: the oldest lane is waited for, so one long
+   # lane (griffin) does not hold a core idle behind it
+   if [ "$CM_RUN" -ge "$CM_JOBS" ]; then
+      set -- $CM_PIDS
+      wait "$1" || :
+      shift
+      CM_PIDS="$*"
+      CM_RUN=$((CM_RUN - 1))
+   fi
+}
+cm_flush() {
+   wait
+   CM_PIDS=
+   CM_RUN=0
+   for cm_f in "$CM_TMP"/*.out; do
+      [ -e "$cm_f" ] || continue
+      cat "$cm_f"
+      [ ! -e "${cm_f%.out}.fail" ] || fail=1
+      rm -f "$cm_f" "${cm_f%.out}.fail"
+   done
+}
+check() { cm_spawn check_run "$@"; }
+check_run() {
    name="$1"; shift
    defs="$1"; shift
    bad=0
@@ -60,6 +97,7 @@ check() {
 AUDIO="libretro-common/formats/audio_transfer.c libretro-common/audio/audio_mixer.c"
 check "wma only" "-DHAVE_RWMA" $AUDIO
 
+cm_flush
 echo "== audio codec combinations =="
 # the sets real platform makefiles select, plus each codec alone and none
 check "wav only (ctr/psp/wiiu)"   "-DHAVE_RWAV"                                   $AUDIO
@@ -76,6 +114,11 @@ check "aac only"                  "-DHAVE_RAAC"                                 
 check "aac+mp4"                   "-DHAVE_RAAC -DHAVE_RMP4"                       $AUDIO
 check "opus only"                 "-DHAVE_ROPUS"                                  $AUDIO
 check "opus+webm"                 "-DHAVE_ROPUS -DHAVE_RWEBM"                     $AUDIO
+# Mixer enum values remain public when their decoder is disabled. Check
+# exhaustive dispatch, as the legacy iOS build does with -Werror.
+check "C11 atomic mixer" "-std=gnu11" libretro-common/audio/audio_mixer.c
+check "DTS disabled, exhaustive mixer switches" "-Werror=switch" $AUDIO
+check "DTS only, exhaustive mixer switches" "-Werror=switch -DHAVE_RDTS_DECODER" $AUDIO
 check "no codecs"                 ""                                              $AUDIO
 check "everything" \
   "-DHAVE_RWAV -DHAVE_RVORBIS -DHAVE_RFLAC -DHAVE_RMP3 -DHAVE_RMODTRACKER -DHAVE_RAAC -DHAVE_ROPUS -DHAVE_RMP4 -DHAVE_RWEBM" \
@@ -94,6 +137,7 @@ check "everything" \
 # complains about is that header: a diagnostic naming a symbol that
 # belongs to some other arm means the chains have drifted apart again.
 echo
+cm_flush
 echo "== mem_stats platform arms =="
 
 # The SDKs are not on a runner, so each arm is compiled against a stub
@@ -200,6 +244,20 @@ SMBD="-DHAVE_RETROSMB -DHAVE_SMBCLIENT"
 console_set "3ds smb"       "-Itools/platform_stubs/ctr $SMBD"  "-D_3DS -DARM11 -DRARCH_CONSOLE -DHAVE_IFINFO" $SMB_SET
 console_set "vita smb"      "-Itools/platform_stubs/vita $SMBD" "-DVITA -DRARCH_CONSOLE -DHAVE_SOCKET_LEGACY" $SMB_SET
 console_set "switch smb"    "-I$STUBS/libnx $SMBD"              "-DHAVE_LIBNX -DSWITCH -D__SWITCH__ -DRARCH_CONSOLE" $SMB_SET
+# The SMB users built at -O2, as a release build is: an uninitialised
+# read gcc only finds with inlining (smb2_stat's result) is an error.
+bad=0
+for tu in $SMB_SET network/cloud_sync/smb.c; do
+   if ! out=$($CC $WARN -Werror=maybe-uninitialized -O2 $INC $BASE \
+         -DHAVE_NETWORKING -DHAVE_CLOUDSYNC -DHAVE_CRYPTO $SMBD \
+         -c -o /dev/null "$tu" 2>&1); then
+      echo "FAIL  smb -O2 uninitialised reads"
+      echo "      $tu"
+      show_out "$out"
+      fail=1; bad=1
+   fi
+done
+[ "$bad" = 1 ] || echo "ok    smb -O2 uninitialised reads"
 
 # The network stack in the old MSVC projects (2005 - 2017), which no job
 # here builds: 32-bit Windows, C89, at the Windows floors those projects
@@ -610,6 +668,7 @@ arm "linux"      ""         ""
 # calls that compile against a prototype and fail only at link.
 # These lanes are the ones a desktop build does not exercise.
 echo
+cm_flush
 echo "== video drivers: API and threading combinations =="
 
 GLINC="-Igfx/include"
@@ -721,7 +780,8 @@ check "widgets: state lock" "$GLINC -DHAVE_GFX_WIDGETS" \
 # against the macro stand-ins, not the wrapper's prototypes. Syntax
 # only here; the link is the threadless job's.
 NOTHREADS=$(echo "$BASE" | sed 's/-DHAVE_THREADS//')
-check_nothreads() {
+check_nothreads() { cm_spawn check_nothreads_run "$@"; }
+check_nothreads_run() {
    name="$1"; shift
    defs="$1"; shift
    bad=0
@@ -803,6 +863,15 @@ check "console menu+gfx: psl1ght" "$HOSTOFF $MG_BASE -Itools/platform_stubs/psl1
 check "console menu+gfx: 3ds"     "$HOSTOFF $MG_BASE -Itools/platform_stubs/ctr -D_3DS -D__3DS__" \
    $(echo "$MENUGFX" | tr ' ' '\n' | grep -v video_thread_wrapper)
 check "console menu+gfx: gekko"   "$HOSTOFF $MG_BASE -Itools/platform_stubs/gekko -DGEKKO -DHW_RVL" $MENUGFX
+# Legacy single-threaded toolchains have no atomic pointer operations.
+check "ozone: no atomic pointers" "-DHAVE_OZONE -UHAVE_THREADS -DRETRO_ATOMIC_FORCE_VOLATILE" \
+   menu/drivers/ozone.c
+# The menu drivers under the tree's own -Wsign-compare (Makefile's
+# DEF_FLAGS): an int width checked against an unsigned glyph width
+# compares as unsigned, so a negative width passes.
+check "menu drivers: sign-compare" "-DHAVE_XMB -DHAVE_OZONE -DHAVE_MATERIALUI -DHAVE_RGUI \
+ -DHAVE_GFX_WIDGETS -DHAVE_OVERLAY -Wsign-compare -Werror=sign-compare" \
+   menu/drivers/xmb.c menu/drivers/ozone.c menu/drivers/materialui.c menu/drivers/rgui.c
 
 # Platform drivers no other job compiles. Each of these reaches a
 # compiler only inside its own console toolchain - griffin includes it
@@ -889,6 +958,42 @@ for tu in libretro-common/crypto/crypto.c libretro-common/crypto/kdf.c libretro-
    android_clang "android clang/aarch64: $(basename $tu)" "$ANDROID_NET" "$tu"
 done
 android_clang "android clang/aarch64: camera" "-Itools/platform_stubs/android -DHAVE_OPENGLES -DHAVE_OPENGLES2 -DHAVE_CAMERA -DRARCH_INTERNAL -include tools/platform_stubs/android/jni.h -include frontend/drivers/platform_unix.h -include verbosity.h" camera/drivers/android.c
+# griffin as the MSVC 2022 project builds it (its defines, x64 and Win32),
+# by mingw-w64: a header colliding only in the Windows unity build
+msvc_out=$(tools/msvc_griffin_check.sh 2>&1) || fail=1
+printf '%s\n' "$msvc_out"
+# The Android native build itself, each ABI, by Android.mk's own compile
+# commands with the NDK the runner carries: griffin as Android builds it
+ndk_out=$(tools/android_ndk_check.sh 2>&1) || fail=1
+printf '%s\n' "$ndk_out"
+# libco.h before libco.c, as in griffin: the backend keeps thread_local
+android_clang "android clang/aarch64: libco after libco.h" "" tools/libco_unity_order.c
+check "libco after libco.h" "" tools/libco_unity_order.c
+# Every backend the same way, preprocessed so any host reads them all:
+# no thread_local left for the compiler to choke on
+LIBCO_STUBS=$(mktemp -d)
+mkdir -p "$LIBCO_STUBS/psp2/kernel"
+for h in kernel.h pspthreadman.h psp2/kernel/sysmem.h psp2/sysmodule.h; do
+   : > "$LIBCO_STUBS/$h"
+done
+bad=0
+for be in libretro-common/libco/*.c; do
+   [ "$be" != libretro-common/libco/libco.c ] || continue
+   be_cc=$CC
+   if [ "$be" = libretro-common/libco/fiber.c ]; then
+      be_cc=$MINGW_CC   # its #if tests need the real windows.h
+      command -v "$be_cc" > /dev/null 2>&1 || continue
+   fi
+   for mp in "" -DLIBCO_MP; do
+      if ! out=$($be_cc -E -w $mp $INC -I"$LIBCO_STUBS" -include libco.h "$be" 2>&1) \
+            || printf '%s\n' "$out" | grep -v '^#' | grep -qw thread_local; then
+         echo "FAIL  libco backends after libco.h: $be ${mp:-}"
+         fail=1; bad=1
+      fi
+   done
+done
+rm -rf "$LIBCO_STUBS"
+[ "$bad" = 1 ] || echo "ok    libco backends after libco.h"
 # The core signature files' Android branches, otherwise compiled only inside
 # griffin on the Android job
 CORESIG_ANDROID="-Itools/platform_stubs/android -DHAVE_CRYPTO -DHAVE_DYNAMIC -DHAVE_CORE_SIGNATURES -DHAVE_CORE_LOAD_CHECK -DRARCH_INTERNAL -D_GNU_SOURCE -include tools/platform_stubs/android/jni.h"
@@ -1085,9 +1190,11 @@ check_nothreads "no threads: cloud sync" "$NETDEFS -DHAVE_CLOUDSYNC" \
 # only through menu_driver.h or gfx_widgets.h is green everywhere and
 # absent from a build with both off.
 echo
+cm_flush
 echo "== menu and widget gates =="
 NOMENU=$(echo "$BASE" | sed 's/-DHAVE_MENU//')
-check_gates() {
+check_gates() { cm_spawn check_gates_run "$@"; }
+check_gates_run() {
    name="$1"; shift
    defs="$1"; shift
    bad=0
@@ -1186,6 +1293,7 @@ check_gates "gates: run-ahead, no UI" \
 # names glibc declares under _GNU_SOURCE, and once without them, as on
 # MSVC, so an undeclared sqrtf() or M_PI fails here.
 echo
+cm_flush
 echo "== dsp filters: C89 =="
 DSP=$(ls libretro-common/audio/dsp_filters/*.c)
 check "dsp filters: C89" "$C89 -DHAVE_FILTERS_BUILTIN" $DSP
@@ -1196,9 +1304,11 @@ check "dsp filters: C89, no C99 math declarations" \
 # in OBJ. A tree configured --disable-qt on a Linux host - which is what
 # a desktop job builds - compiles none of it, so a change to a struct it
 # reads is green everywhere until one of those jobs runs.
+cm_flush
 echo "== ui companion: the shared core =="
 COMPANION="ui/companion/companion_core.c ui/companion/companion_thumbs.c \
- ui/companion/companion_dock.c"
+ ui/companion/companion_dock.c \
+ ui/companion/companion_controls.c"
 check "ui companion" "-DHAVE_RGUI -DHAVE_CONFIGFILE" $COMPANION
 check "ui companion: no threads" \
    "$(echo "$BASE" | sed 's/ -DHAVE_THREADS//') -DHAVE_RGUI -DHAVE_CONFIGFILE" \
@@ -1214,6 +1324,7 @@ check "ui companion: tests" "-DHAVE_RGUI -DHAVE_CONFIGFILE -Iui/companion" \
 # The tree headers the Qt companion includes, read as C++ with Qt's
 # keyword macros: slots, signals and emit are macros there, so a field
 # named slots compiles everywhere but in the Qt build.
+cm_flush
 echo "== tree headers under Qt's keyword macros =="
 QTKW_CXX=${CXX:-g++}
 if command -v "$QTKW_CXX" > /dev/null 2>&1; then
@@ -1247,6 +1358,7 @@ fi
 # driver does, and nothing else here compiles them: this configuration
 # has no Vulkan, no Cg and none of the framebuffer drivers, so a change
 # to those structs is green until a job that does have them runs.
+cm_flush
 echo "== video back ends this configuration does not build =="
 GFXDEFS="-DHAVE_RGUI -DHAVE_OVERLAY -DHAVE_GFX_WIDGETS"
 VK_H=/usr/include/vulkan/vulkan.h
@@ -1274,6 +1386,7 @@ platform_video "x11 shm back end" "$GFXDEFS -DHAVE_X11" "" \
 platform_video "xvideo back end" "$GFXDEFS -DHAVE_X11 -DHAVE_XVIDEO" "" \
    gfx/drivers/xvideo.c "$X11_H"
 
+cm_flush
 echo "== run-ahead: the dynamic-library gates =="
 # The secondary instance exists only with HAVE_DYNAMIC; a build that
 # can load libraries but links its core statically (HAVE_DYLIB alone)
@@ -1284,6 +1397,7 @@ check "runahead: HAVE_DYLIB only"  "$RADEFS -DHAVE_DYLIB"               runahead
 check "runahead: HAVE_DYNAMIC"     "$RADEFS -DHAVE_DYNAMIC"             runahead.c
 check "runahead: both"             "$RADEFS -DHAVE_DYNAMIC -DHAVE_DYLIB" runahead.c
 
+cm_flush
 echo "== core_instance: with and without run-ahead's shadow, and DEBUG =="
 # The slot tables hold one function a slot: two with a shadow, one
 # without; the probe compiles only under DEBUG.
@@ -1415,6 +1529,7 @@ else
    echo "skip  font layout: gdi, d3d8/9/10/11/12 (no MinGW headers)"
 fi
 
+cm_flush
 echo "== unity build: drivers griffin compiles together =="
 # griffin (the MSVC and Xcode builds) includes every driver in one
 # translation unit, where two drivers' file-scope names are
@@ -1426,11 +1541,13 @@ printf '#include "gfx/drivers/gl2.c"\n#include "gfx/drivers/gl3.c"\n#include "gf
 check "unity: gl2 + gl3 + vulkan in one translation unit" \
    "-Igfx/include -DHAVE_OPENGL -DHAVE_OPENGL_CORE -DHAVE_GLSL -DHAVE_VULKAN -DHAVE_SLANG -DHAVE_SHADERPIPELINE -DHAVE_RSLC -DHAVE_GFX_WIDGETS -DHAVE_OVERLAY -DHAVE_X11" \
    "$UNITY_DIR/unity_gfx.c"
+cm_flush   # its lanes read the files about to go
 rm -rf "$UNITY_DIR"
 
 check "image YUV: PS2 C89" "-DPS2 -DRARCH_CONSOLE $HOSTOFF -std=c89" \
    libretro-common/formats/image/image_yuv_blit.c
 
+cm_flush
 echo "== screens' own windows: with HAVE_VIDEO_WINDOWS =="
 # The drivers' window code and the frontend's with GLES2, GLES3 and
 # without threads, which a default desktop build does not compile.
@@ -1465,6 +1582,7 @@ check "windows: vulkan second output" \
 # checked the day it lands, and compiled (not only parsed) for each
 # console's own target triple, which brings that console's __SCE__ and
 # CPU baseline. Host libc headers stand in for the SDK's.
+cm_flush
 echo "== playstation x86 SIMD units =="
 SIMD_PAT='target\("(avx|fma|sse4|bmi|f16c)|_mm256_|_mm512_'
 if git rev-parse --git-dir > /dev/null 2>&1; then
@@ -1507,4 +1625,5 @@ for sce in "ps4 x86_64-scei-ps4 -DORBIS -Itools/platform_stubs/orbis" \
       || echo "ok    $sce_name: SIMD units ($(echo $SIMD_TU | wc -w) files)"
 done
 
+cm_flush
 exit $fail

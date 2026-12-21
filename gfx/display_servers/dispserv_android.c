@@ -30,6 +30,14 @@
 #include "../../frontend/drivers/platform_unix.h"
 #include "edid_sysfs.h"
 
+/* Java owns the snapshot. The JNI elements are valid until release. */
+struct android_display_modes
+{
+   jintArray array;
+   jint *words;
+   unsigned count;
+};
+
 /* The display's peak luminance, as Android reports it (API 24's
  * HdrCapabilities); 0 where it reports none. */
 static void* android_display_server_init(void)
@@ -91,16 +99,6 @@ static float android_display_server_get_refresh_rate(void *data)
    return (float)refresh_rate;
 }
 
-/* The modes the display supports.
- *
- * Mode enumeration is API 23 on the Java side; older devices report a
- * single mode describing their current state, so this always yields
- * at least one entry with exactly one marked current, whatever the
- * device.  The Java packs {id, width, height, millihertz} per mode -
- * millihertz because the config carries an integer rate alongside the
- * float one, and 59.94 must survive the trip as more than 59.
- *
- * The caller owns the returned array and frees it. */
 /* What was last asked for, so it can be asserted again on a new
  * window.
  *
@@ -111,85 +109,89 @@ static float android_display_server_get_refresh_rate(void *data)
 static int   android_last_mode_id  = 0;
 static float android_last_mode_hz  = 0.0f;
 
+static bool android_display_modes_acquire(JNIEnv *env,
+      struct android_display_modes *modes)
+{
+   jsize len;
+
+   if (!env || !g_android || !g_android->getDisplayModeSnapshot)
+      return false;
+
+   CALL_OBJ_METHOD(env, modes->array, g_android->activity->clazz,
+         g_android->getDisplayModeSnapshot);
+   if (!modes->array)
+      return false;
+
+   len = (*env)->GetArrayLength(env, modes->array);
+   if (len >= 4 && (len - 1) % 3 == 0)
+   {
+      modes->count = (unsigned)(len - 1) / 3;
+      modes->words = (*env)->GetIntArrayElements(env, modes->array, NULL);
+      if (modes->words)
+         return true;
+      JNI_EXCEPTION(env);
+   }
+   (*env)->DeleteLocalRef(env, modes->array);
+   return false;
+}
+
+static void android_display_modes_release(JNIEnv *env,
+      struct android_display_modes *modes)
+{
+   (*env)->ReleaseIntArrayElements(env, modes->array, modes->words, JNI_ABORT);
+   (*env)->DeleteLocalRef(env, modes->array);
+}
+
+/* Current id, then {id, VIDEO_SCALE_PACK, millihertz} for each mode. */
+static const jint *android_display_mode_at(
+      const struct android_display_modes *modes, unsigned index)
+{
+   return modes->words + 1 + index * 3;
+}
+
+static unsigned android_display_current_index(
+      const struct android_display_modes *modes)
+{
+   unsigned i;
+   for (i = 0; i < modes->count; i++)
+      if (modes->count == 1 || android_display_mode_at(modes, i)[0] == modes->words[0])
+         break;
+   return i;
+}
+
+/* Only the resolution list caller needs storage beyond this call. */
 static void *android_display_server_get_resolution_list(
       void *data, unsigned *len)
 {
-   struct video_display_config *conf = NULL;
-   jintArray packed                  = NULL;
-   jint *modes                       = NULL;
-   jint current_id                   = 0;
-   jsize packed_len                  = 0;
-   unsigned count                    = 0;
+   struct android_display_modes modes;
+   struct video_display_config *conf;
+   JNIEnv *env = jni_thread_getenv();
+   unsigned count;
    unsigned i;
-   JNIEnv *env                       = jni_thread_getenv();
 
    if (len)
       *len = 0;
-
-   if (!env || !g_android || !g_android->getDisplayModes)
+   if (!android_display_modes_acquire(env, &modes))
       return NULL;
 
-   CALL_OBJ_METHOD(env, packed, g_android->activity->clazz,
-         g_android->getDisplayModes);
-
-   if (!packed)
-      return NULL;
-
-   packed_len = (*env)->GetArrayLength(env, packed);
-   count      = (unsigned)(packed_len / 4);
-
-   if (count < 1)
+   count = modes.count;
+   if (!(conf = (struct video_display_config*)calloc(count, sizeof(*conf))))
    {
-      (*env)->DeleteLocalRef(env, packed);
-      return NULL;
-   }
-
-   if (g_android->getCurrentDisplayModeId)
-      CALL_INT_METHOD(env, current_id, g_android->activity->clazz,
-            g_android->getCurrentDisplayModeId);
-
-   if (!(modes = (*env)->GetIntArrayElements(env, packed, NULL)))
-   {
-      (*env)->DeleteLocalRef(env, packed);
-      return NULL;
-   }
-
-   if (!(conf = (struct video_display_config*)
-         calloc(count, sizeof(struct video_display_config))))
-   {
-      (*env)->ReleaseIntArrayElements(env, packed, modes, JNI_ABORT);
-      (*env)->DeleteLocalRef(env, packed);
+      android_display_modes_release(env, &modes);
       return NULL;
    }
 
    for (i = 0; i < count; i++)
    {
-      jint id       = modes[i * 4];
-      jint width    = modes[i * 4 + 1];
-      jint height   = modes[i * 4 + 2];
-      jint millihz  = modes[i * 4 + 3];
-
-      conf[i].dims = VIDEO_SCALE_PACK((unsigned)width, (unsigned)height);
-      /* Android composites 32-bit regardless of the mode. */
+      const jint *mode = android_display_mode_at(&modes, i);
+      conf[i].dims              = (unsigned)mode[1];
       conf[i].bpp               = 32;
-      conf[i].refreshrate       = (unsigned)((millihz + 500) / 1000);
-      conf[i].refreshrate_float = (float)millihz / 1000.0f;
-      /* The mode id, not the array position: set_resolution has to
-       * hand this exact value back to the platform. */
-      conf[i].idx               = (unsigned)id;
-      conf[i].current           = (id == current_id);
-      conf[i].interlaced        = false;
-      conf[i].dblscan           = false;
+      conf[i].refreshrate       = (unsigned)((mode[2] + 500) / 1000);
+      conf[i].refreshrate_float = (float)mode[2] / 1000.0f;
+      conf[i].idx               = (unsigned)mode[0];
+      conf[i].current           = count == 1 || mode[0] == modes.words[0];
    }
-
-   /* A display that reported no current mode - pre-Marshmallow, or a
-    * query that failed - would otherwise leave the list with nothing
-    * marked, and the menu with no selection. */
-   if (count == 1)
-      conf[0].current = true;
-
-   (*env)->ReleaseIntArrayElements(env, packed, modes, JNI_ABORT);
-   (*env)->DeleteLocalRef(env, packed);
+   android_display_modes_release(env, &modes);
 
    if (len)
       *len = count;
@@ -208,72 +210,46 @@ static void *android_display_server_get_resolution_list(
    return conf;
 }
 
-/* Asks the system for a mode.
- *
- * Android does not let an app set an arbitrary resolution: it picks
- * from the modes the display declares, by id.  The width and height
- * are matched against the list to find that id, and the refresh rate
- * decides between modes that share a size - which is how a 60Hz and a
- * 120Hz entry of the same resolution stay distinguishable.
- *
- * A request, not a guarantee: the system may stay where it is. */
-static bool android_display_server_set_resolution(void *data,
-      unsigned dims, int int_hz, float hz,
-      int center, int monitor_index, int xoffset, int padjust)
+/* Several modes may share a size. Keep the first on a rate tie. */
+static int android_display_match_mode(const struct android_display_modes *modes,
+      unsigned *dims, float hz)
 {
-   struct video_display_config *conf = NULL;
-   unsigned count                    = 0;
    unsigned i;
-   int best_id                       = -1;
-   float best_delta                  = 0.0f;
-   jboolean ok                       = JNI_FALSE;
-   JNIEnv *env                       = jni_thread_getenv();
+   int best_id      = -1;
+   float best_delta = 0.0f;
 
-   if (!env || !g_android || !g_android->setDisplayModeId)
-      return false;
-
-   if (!(conf = (struct video_display_config*)
-         android_display_server_get_resolution_list(data, &count)))
-      return false;
-
-   /* A rate-only change asks for size 0x0.
-    *
-    * video_display_server_set_refresh_rate() - which is how the
-    * frontend changes refresh rate, as opposed to picking an entry
-    * from the resolution list - calls in with width and height both
-    * zero and only the rate filled in.  Matching those literally
-    * matched nothing, so every rate-only switch failed silently.
-    * Zero means "whatever size is current". */
-   if (VIDEO_SCALE_W(dims) == 0 || VIDEO_SCALE_H(dims) == 0)
+   /* Rate-only requests use the current size. */
+   if (!VIDEO_SCALE_W(*dims) || !VIDEO_SCALE_H(*dims))
    {
-      for (i = 0; i < count; i++)
-      {
-         if (!conf[i].current)
-            continue;
-         dims = conf[i].dims;
-         break;
-      }
+      i = android_display_current_index(modes);
+      if (i < modes->count)
+         *dims = (unsigned)android_display_mode_at(modes, i)[1];
    }
 
-   for (i = 0; i < count; i++)
+   for (i = 0; i < modes->count; i++)
    {
+      const jint *mode = android_display_mode_at(modes, i);
       float delta;
 
-      if (conf[i].dims != dims)
+      if ((unsigned)mode[1] != *dims)
          continue;
-
-      delta = conf[i].refreshrate_float - hz;
+      delta = (float)mode[2] / 1000.0f - hz;
       if (delta < 0.0f)
          delta = -delta;
 
       if (best_id < 0 || delta < best_delta)
       {
-         best_id    = (int)conf[i].idx;
+         best_id    = mode[0];
          best_delta = delta;
       }
    }
+   return best_id;
+}
 
-   free(conf);
+static bool android_display_server_request_mode(JNIEnv *env,
+      int best_id, unsigned dims, float hz)
+{
+   jboolean ok = JNI_FALSE;
 
    if (best_id < 0)
       return false;
@@ -343,6 +319,23 @@ static bool android_display_server_set_resolution(void *data,
    return (ok == JNI_TRUE);
 }
 
+static bool android_display_server_set_resolution(void *data,
+      unsigned dims, int int_hz, float hz,
+      int center, int monitor_index, int xoffset, int padjust)
+{
+   struct android_display_modes modes;
+   JNIEnv *env = jni_thread_getenv();
+   int best_id;
+
+   if (!g_android || !g_android->setDisplayModeId ||
+       !android_display_modes_acquire(env, &modes))
+      return false;
+
+   best_id = android_display_match_mode(&modes, &dims, hz);
+   android_display_modes_release(env, &modes);
+   return android_display_server_request_mode(env, best_id, dims, hz);
+}
+
 /* The mode currently in effect, for the "Screen Resolution" label.
  *
  * This is a separate callback from get_resolution_list, and the label
@@ -356,27 +349,46 @@ static bool android_display_server_set_resolution(void *data,
 static void android_display_server_get_video_output_size(void *data,
       unsigned *dims, char *s, size_t len)
 {
-   struct video_display_config *conf = NULL;
-   unsigned count                    = 0;
+   struct android_display_modes modes;
+   JNIEnv *env = jni_thread_getenv();
    unsigned i;
 
-   if (!(conf = (struct video_display_config*)
-         android_display_server_get_resolution_list(data, &count)))
+   if (!env || !g_android)
       return;
 
-   for (i = 0; i < count; i++)
+   if (g_android->getCurrentDisplayInfo)
    {
-      if (!conf[i].current)
-         continue;
-
-      if (dims)
-         *dims = conf[i].dims;
-      if (s && len)
-         snprintf(s, len, "%.2f Hz", conf[i].refreshrate_float);
-      break;
+      jlong info = (*env)->CallLongMethod(env, g_android->activity->clazz,
+            g_android->getCurrentDisplayInfo);
+      if ((*env)->ExceptionCheck(env))
+      {
+         (*env)->ExceptionDescribe(env);
+         (*env)->ExceptionClear(env);
+      }
+      else if (info)
+      {
+         /* Upper word matches VIDEO_SCALE_PACK, lower word is millihertz. */
+         if (dims)
+            *dims = (unsigned)((uint64_t)info >> 32);
+         if (s && len)
+            snprintf(s, len, "%.2f Hz", (float)(uint32_t)info / 1000.0f);
+         return;
+      }
    }
 
-   free(conf);
+   if (!android_display_modes_acquire(env, &modes))
+      return;
+
+   i = android_display_current_index(&modes);
+   if (i < modes.count)
+   {
+      const jint *mode = android_display_mode_at(&modes, i);
+      if (dims)
+         *dims = (unsigned)mode[1];
+      if (s && len)
+         snprintf(s, len, "%.2f Hz", (float)mode[2] / 1000.0f);
+   }
+   android_display_modes_release(env, &modes);
 }
 
 /* Re-assert the chosen mode and frame rate on a window that has just
@@ -424,48 +436,43 @@ void android_display_server_reapply_mode(void)
  * @dir is +1 for next, -1 for previous. */
 static bool android_display_server_step_video_output(void *data, int dir)
 {
-   struct video_display_config *conf = NULL;
-   unsigned count                    = 0;
-   unsigned current                  = 0;
-   unsigned curr_dims                = 0;
-   unsigned i;
-   bool found                        = false;
+   struct android_display_modes modes;
+   JNIEnv *env        = jni_thread_getenv();
+   unsigned curr_dims = 0;
+   unsigned dims      = 0;
+   float hz           = 0.0f;
+   int best_id        = -1;
+   unsigned current, count, i;
 
-   if (!(conf = (struct video_display_config*)
-         android_display_server_get_resolution_list(data, &count)))
+   if (!g_android || !g_android->setDisplayModeId ||
+       !android_display_modes_acquire(env, &modes))
       return false;
 
-   for (i = 0; i < count; i++)
-   {
-      if (conf[i].current)
-      {
-         current     = i;
-         curr_dims = conf[i].dims;
-         break;
-      }
-   }
+   count   = modes.count;
+   current = android_display_current_index(&modes);
+   if (current < count)
+      curr_dims = (unsigned)android_display_mode_at(&modes, current)[1];
+   else
+      current = 0;
 
-   /* Walk the whole list once from the current position, so the
-    * search terminates whether or not a different size exists. */
    for (i = 1; i <= count; i++)
    {
       unsigned idx = (dir > 0)
          ? (current + i) % count
          : (current + count - (i % count)) % count;
+      const jint *mode = android_display_mode_at(&modes, idx);
 
-      if (conf[idx].dims == curr_dims)
+      if ((unsigned)mode[1] == curr_dims)
          continue;
 
-      found = android_display_server_set_resolution(data,
-            conf[idx].dims,
-            (int)conf[idx].refreshrate, conf[idx].refreshrate_float,
-            0, 0, 0, 0);
+      dims    = (unsigned)mode[1];
+      hz      = (float)mode[2] / 1000.0f;
+      best_id = android_display_match_mode(&modes, &dims, hz);
       break;
    }
 
-   free(conf);
-
-   return found;
+   android_display_modes_release(env, &modes);
+   return android_display_server_request_mode(env, best_id, dims, hz);
 }
 
 static void android_display_server_get_video_output_next(void *data)
@@ -478,52 +485,31 @@ static void android_display_server_get_video_output_prev(void *data)
    android_display_server_step_video_output(data, -1);
 }
 
-/* getResources().getDisplayMetrics().densityDpi; 0 when it cannot be
- * read.  What Android itself scales by, including the user's display
- * size setting. */
+/* The caller caches the result. Resolve the method only when the
+ * system property did not supply a density. */
 static int android_display_density_dpi(void)
 {
    JNIEnv *env = jni_thread_getenv();
+   jobject activity;
    jclass cls;
    jmethodID mid;
-   jfieldID fid;
-   jobject res;
-   jobject dm;
-   jint dpi    = 0;
+   jint dpi;
 
    if (!env || !g_android || !g_android->activity)
       return 0;
 
-   cls = (*env)->GetObjectClass(env, g_android->activity->clazz);
-   mid = (*env)->GetMethodID(env, cls, "getResources",
-         "()Landroid/content/res/Resources;");
-   (*env)->DeleteLocalRef(env, cls);
-   if ((*env)->ExceptionCheck(env) || !mid)
+   activity = g_android->activity->clazz;
+   if (!activity)
+      return 0;
+   cls = (*env)->GetObjectClass(env, activity);
+   if (!cls)
       goto fail;
-   res = (*env)->CallObjectMethod(env, g_android->activity->clazz, mid);
-   if ((*env)->ExceptionCheck(env) || !res)
+   mid = (*env)->GetMethodID(env, cls, "getDisplayDensityDpi", "()I");
+   (*env)->DeleteLocalRef(env, cls);
+   if (!mid)
       goto fail;
 
-   cls = (*env)->GetObjectClass(env, res);
-   mid = (*env)->GetMethodID(env, cls, "getDisplayMetrics",
-         "()Landroid/util/DisplayMetrics;");
-   (*env)->DeleteLocalRef(env, cls);
-   if ((*env)->ExceptionCheck(env) || !mid)
-   {
-      (*env)->DeleteLocalRef(env, res);
-      goto fail;
-   }
-   dm = (*env)->CallObjectMethod(env, res, mid);
-   (*env)->DeleteLocalRef(env, res);
-   if ((*env)->ExceptionCheck(env) || !dm)
-      goto fail;
-
-   cls = (*env)->GetObjectClass(env, dm);
-   fid = (*env)->GetFieldID(env, cls, "densityDpi", "I");
-   (*env)->DeleteLocalRef(env, cls);
-   if (!(*env)->ExceptionCheck(env) && fid)
-      dpi = (*env)->GetIntField(env, dm, fid);
-   (*env)->DeleteLocalRef(env, dm);
+   dpi = (*env)->CallIntMethod(env, activity, mid);
    if ((*env)->ExceptionCheck(env))
       goto fail;
    return dpi > 0 ? (int)dpi : 0;

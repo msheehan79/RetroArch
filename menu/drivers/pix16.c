@@ -20,6 +20,8 @@
  *  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <ctype.h>
+#include <limits.h>
 #include <time.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -29,6 +31,7 @@
 
 #include <string/stdstring.h>
 #include <lists/file_list.h>
+#include <compat/intrinsics.h>
 #include <compat/strl.h>
 #include <file/file_path.h>
 #include <retro_inline.h>
@@ -36,6 +39,8 @@
 #include <streams/image_texture_file.h>
 #include <file/config_file.h>
 #include <lists/dir_list.h>
+#include <retro_dirent.h>
+#include <compat/strcasestr.h>
 #include <streams/file_stream.h>
 #include <sys/stat.h>
 
@@ -44,6 +49,8 @@
 #endif
 
 #include "../menu_driver.h"
+#include "menu_core_platform.h"
+#include "menu_core_aliases.h"
 #include "../menu_input.h"
 #include "../menu_media_controls.h"
 #include "../menu_media_browser.h"
@@ -68,6 +75,7 @@
 #include <memory/mem_stats.h>
 #include "../../manual_content_scan.h"
 #include "../../tasks/tasks_internal.h"
+#include "../../tasks/task_image_art_path.h"
 #include "../menu_cbs.h"
 #ifdef HAVE_NETWORKING
 #include "../../core_updater_list.h"
@@ -77,6 +85,7 @@
 #include "../../audio/audio_driver.h"
 #endif
 
+#include "../../gfx/bitmapfont.h"
 #include "pix16_font.h"
 #ifdef HAVE_LANGEXTRA
 #include "rgui_bitmapfont.h"
@@ -88,8 +97,14 @@
 
 /* Framebuffer: 320x240 for 4:3; 480x270 for 16:9 (an exact 4x of
  * 1080p) with the Widescreen Layout setting when the picture is wide */
-#define PIX16_FB_MAX_W        480
-#define PIX16_FB_MAX_H        270
+#define PIX16_WIDE_W          480
+#ifdef RARCH_MOBILE
+/* Mobile extends one axis at a time. Reserve the larger portrait area,
+ * not a rectangle combining the longest edges of both orientations. */
+#define PIX16_FB_PIXELS       (320 * 768)
+#else
+#define PIX16_FB_PIXELS       (PIX16_WIDE_W * 270)
+#endif
 static int pix16_fb_w      = 320;
 static int pix16_fb_h      = 240;
 /* The grid is justified: rows are full except the last, whose tiles
@@ -106,11 +121,19 @@ static int pix16_row_stride= 56;
 static int pix16_tile_gap  = 4;
 #define PIX16_FB_WIDTH        pix16_fb_w
 #define PIX16_FB_HEIGHT       pix16_fb_h
-/* the systems grid sits lower on the taller widescreen frame */
+#ifdef RARCH_MOBILE
+#define PIX16_GRID_DY         0
+#define PIX16_ROW_H           (PIX16_FB_HEIGHT > PIX16_FB_WIDTH ? 28 : 20)
+#define PIX16_J_ROW_H         PIX16_ROW_H
+#define PIX16_TILE_MAX_ROWS   6
+#else
 #define PIX16_GRID_DY         ((PIX16_FB_HEIGHT - 240) / 2)
+#define PIX16_ROW_H           15
+#define PIX16_J_ROW_H         14
+#define PIX16_TILE_MAX_ROWS   3
+#endif
 #define PIX16_SAFE            12   /* overscan margin */
 #define PIX16_BAR_H           18   /* tab bar / title bar */
-#define PIX16_ROW_H           15
 #define PIX16_GAP             6
 #define PIX16_DESC_H          24
 #define PIX16_FOOTER_H        10
@@ -337,7 +360,7 @@ static const uint32_t pix16_fallback_colors[][2] = {
 
 enum pix16_hit_kind
 {
-   PIX16_HIT_ENTRY, PIX16_HIT_GEAR, PIX16_HIT_POWER, PIX16_HIT_ADD,
+   PIX16_HIT_NONE, PIX16_HIT_ENTRY, PIX16_HIT_GEAR, PIX16_HIT_POWER, PIX16_HIT_ADD,
    PIX16_HIT_ORDER, PIX16_HIT_PAGE, PIX16_HIT_TAB, PIX16_HIT_BACK, PIX16_HIT_ARCADE,
    PIX16_HIT_MANAGE, PIX16_HIT_ORDER_ROW, PIX16_HIT_WIZARD,
    PIX16_HIT_GAME, PIX16_HIT_QUIT, PIX16_HIT_PAUSE, PIX16_HIT_SCREEN,
@@ -361,14 +384,13 @@ enum pix16_flags
    PIX16_FLAG_LISTS_CHANGED = (1 << 5)  /* a scan made/changed playlists */
 };
 
+#define PIX16_ART_BUCKETS 32
 struct pix16_art
 {
-   char *name;
-   uint16_t *px;              /* converted pixels; one allocation that
-                               * mask and shine point into */
-   uint8_t *mask;             /* 1 = opaque */
-   uint8_t *shine;            /* 1 = light artwork a glint may cross;
-                               * NULL: the whole opaque area */
+   bool custom;
+   struct pix16_art *next;    /* the cache key follows this struct */
+   uint16_t *px;              /* converted pixels followed by the mask */
+   uint8_t *mask;             /* 0 transparent, 1 opaque, 2 opaque with glint */
    unsigned w, h;             /* 0 = no file */
 };
 
@@ -416,7 +438,7 @@ enum pix16_wiz_row
 enum { PIX16_BROWSE_DIR = 0, PIX16_BROWSE_GAME, PIX16_BROWSE_DAT };
 
 #define PIX16_WIZ_HIST 16
-#define PIX16_PICK_MAX 256
+#define PIX16_PICK_ROWS 9
 #define PIX16_WIZ_ROWS ((size_t)((PIX16_FB_HEIGHT - 52 - 70) / 14))
 
 typedef struct
@@ -449,9 +471,19 @@ typedef struct pix16_media_view
    uintptr_t texture;
    unsigned dims;
    uint8_t flags;
-   bool active, available, missing;
+   bool active, available, missing, missing_image;
+   pix16_rect_t preview;
+   unsigned preview_dims, aspect;
    char title[NAME_MAX_LENGTH];
 } pix16_media_view_t;
+
+typedef struct
+{
+   size_t index;
+   int rank;
+   unsigned char state; /* 0 tile, 1 merged away, 2 hidden */
+   char label[40];
+} pix16_order_slot_t;
 
 #define PIX16_TICK_SLOTS 12   /* the About screen ticks up to 14 cells */
 
@@ -471,14 +503,25 @@ typedef struct
    retro_time_t boot_go_t0;   /* button pressed on the logo: flash, then go */
 
    menu_media_controls_t media;
-   gfx_thumbnail_t media_image, media_secondary;
+   menu_tile_icon_set_t browser_icons;
+   gfx_thumbnail_t media_image, media_secondary, previous_picture;
    font_data_t *media_font;
+   retro_atomic_int_t media_resources_tried;
+   bool media_threaded;
    pix16_media_view_t media_views[3], media_view;
    retro_atomic_int_t media_states[3];
    unsigned media_dims;
-   bool media_active, media_reopen, media_blank;
+   size_t media_bytes; /* selected poster metadata across fullscreen playback */
+   bool media_active, media_reopen, media_blank, media_wait_image;
+   bool tiles_active;
+   struct pix16_preview *preview;
+   size_t preview_checked;
+   bool preview_available;
    char media_title[NAME_MAX_LENGTH];
-   uint16_t *fb;              /* PIX16_FB_WIDTH * PIX16_FB_HEIGHT */
+   uint16_t *fb;              /* private frame or current drawing loan */
+   size_t fb_stride;          /* pixels, including any driver padding */
+   int fb_x, fb_y;            /* logical origin of the drawing surface */
+   bool frame_published;      /* private frame is not the displayed one */
    uint16_t *slide_old;       /* the tab being left */
    uint16_t *upload;          /* packed view when it is narrower; the
                                * launch effects' output */
@@ -490,8 +533,7 @@ typedef struct
    unsigned transition;       /* PIX16_TRANSITION_* */
    unsigned background;       /* PIX16_BACKGROUND_* */
    uint16_t bg_ramp[8];       /* bg_dark .. bg_light .. near white */
-   struct pix16_art *arts;    /* system art cache */
-   size_t art_count;
+   struct pix16_art *arts[PIX16_ART_BUCKETS];
    size_t *grid_map;          /* systems grid: display order -> list index */
    size_t grid_count;
    size_t grid_cap;
@@ -512,11 +554,19 @@ typedef struct
    pix16_hit_t hits[PIX16_MAX_HITS];
    size_t hit_count;
    size_t scroll_count, scroll_rows, scroll_offset, scroll_depth;
-   uint64_t scroll_bias;
+   size_t scroll_origin, scroll_origin_count;
+   int scroll_origin_y;
+   enum pix16_hit_kind track_kind, scroll_target;
    int scroll_top, scroll_track, scroll_thumb_y, scroll_thumb_h, scroll_grab;
-   bool scroll_drag, scroll_swallow;
+   bool scroll_drag, scroll_swallow, scroll_pan, wheel_list;
+   bool press_active;
+#ifdef RARCH_MOBILE
+   unsigned press_dims;
+#endif
+   enum pix16_hit_kind press_kind;
+   size_t press_value;
    uint32_t pointer_pos;
-   enum menu_pointer_type pointer_type;
+   enum menu_pointer_type pointer_type, press_type;
    int pointer_x, pointer_y;
    bool mouse_cursor;
    pix16_rect_t empty_rect;  /* the no systems window, for clicks */
@@ -525,7 +575,7 @@ typedef struct
    /* list index of History / Favorites, or (size_t)-1 when hidden */
    size_t top_idx[2];
    size_t picker_host;        /* tile whose picker is open */
-   size_t pick[PIX16_PICK_MAX];  /* the picker's rows (list indices) */
+   size_t arcade_begin;       /* first visible row in the picker */
    size_t arcade_rep;         /* list index standing in for the group */
    size_t pce_cart, pce_cd;   /* PC Engine playlists, or PIX16_TOP_NONE */
    size_t arcade_sel;         /* row in the picker */
@@ -538,7 +588,8 @@ typedef struct
    uint32_t glove_ctx;
    uint32_t scr_key;
    unsigned flags;
-   unsigned buttons;          /* PIX16_BUTTONS_* */
+   unsigned buttons;          /* MENU_BUTTONS_* */
+   menu_button_state_t guide;
    unsigned game_menu_sel;    /* 0 = RUN, 1 = LOAD SAVE */
    unsigned theme;            /* PIX16_THEME_* */
    unsigned launch_state;     /* PIX16_LAUNCH_* */
@@ -570,9 +621,8 @@ typedef struct
    int boot_systems, boot_games;
 
    /* window open/close transitions (JRPG theme) */
-   pix16_rect_t rec[PIX16_MAX_RECTS];   /* windows/tiles drawn this frame */
-   pix16_rect_t last[PIX16_MAX_RECTS];  /* ...and last frame */
-   pix16_rect_t tr_old[PIX16_MAX_RECTS];/* the screen being closed */
+   pix16_rect_t rects[3][PIX16_MAX_RECTS];
+   pix16_rect_t *rec, *last, *tr_old;
    pix16_rect_t pop_rect;     /* popup windows (pickers, RUN window) */
    pix16_rect_t popc_rect;
    uint16_t colors[PIX16_C_LAST];
@@ -581,8 +631,8 @@ typedef struct
 
    char msg[PIX16_MSG_MAX];
    char title[NAME_MAX_LENGTH];
-   char shown_title[NAME_MAX_LENGTH]; /* title as displayed */
-   char sel_full[NAME_MAX_LENGTH];    /* full name of a cut-off row */
+   char system_title[NAME_MAX_LENGTH];
+   const char *shown_title; /* borrows title or system_title */
    char qm_status[128];       /* "STATE SAVED", shown for a moment */
 
    bool sys_glove_on;
@@ -596,20 +646,18 @@ typedef struct
    bool mg_open;              /* actions window for one system */
    bool mg_pick;              /* choosing a system to merge into */
    bool mg_icon;              /* the picker is choosing an icon */
-   bool mg_icon_more;         /* showing the icon categories */
-   int  mg_icon_cat;          /* >= 0: showing that category's icons */
+   struct string_list *mg_icons; /* sorted stems while MORE is open */
+   size_t mg_begin;            /* first visible picker row */
    int mg_sel;                /* highlighted row */
    size_t mg_n;               /* rows in the merge picker */
-   size_t mg_map[64];         /* grid indices, for the picker */
-   char mg_label[64][40];     /* their labels */
    char mg_name[NAME_MAX_LENGTH];   /* system the actions apply to */
    char mg_member[NAME_MAX_LENGTH]; /* its playlist name */
 
    int order_sel;             /* highlighted row */
-   size_t order_n;            /* rows in it */
-   size_t order_map[64];      /* list indices, top to bottom */
-   char order_label[64][40];  /* their names, copied when it opens */
-   unsigned char order_state[64]; /* 0 tile, 1 merged away, 2 hidden */
+   size_t order_n, order_begin; /* rows and first visible row */
+   size_t order_cap;
+   size_t *order_row;          /* display row -> stable slot */
+   pix16_order_slot_t *order_slots;
    bool picker_pce;           /* ...and it is the PC Engine one */
    bool from_gear;            /* options were opened with the gear */
    bool game_menu_open;       /* RUN / LOAD SAVE window for a game */
@@ -639,12 +687,14 @@ typedef struct
    bool boot_active;
    bool boot_counted;
    bool cnt_done;
-   bool keys;                 /* no pad connected: show keyboard keys */
+   uint8_t preview_family; /* Auto preview family plus one, zero if absent */
+   bool touch_guide;
 #ifdef HAVE_LANGEXTRA
    bitmapfont_lut_t *sheet[7];  /* PIX16_SHEET_*, loaded on first use */
    uint8_t sheet_tried;
    uint8_t sheet_6x10;        /* sheets loaded from the 6x10 set, one bit each */
 #endif
+   uint8_t font8x8[95][PIX16_GLYPH_H];
 } pix16_t;
 
 /* Characters past ASCII: accented Latin that decomposes is drawn as
@@ -1121,18 +1171,19 @@ static void pix16_prepare_colors(pix16_t *pix)
 
 static void pix16_clip_reset(pix16_t *pix)
 {
-   pix->clip_x0 = 0;
-   pix->clip_y0 = 0;
-   pix->clip_x1 = PIX16_FB_WIDTH;
-   pix->clip_y1 = PIX16_FB_HEIGHT;
+   pix->clip_x0 = pix->fb_x;
+   pix->clip_y0 = pix->fb_y;
+   pix->clip_x1 = PIX16_FB_WIDTH  - pix->fb_x;
+   pix->clip_y1 = PIX16_FB_HEIGHT - pix->fb_y;
 }
 
 static void pix16_clip_set(pix16_t *pix, int x0, int y0, int x1, int y1)
 {
-   pix->clip_x0 = x0 < 0 ? 0 : x0;
-   pix->clip_y0 = y0 < 0 ? 0 : y0;
-   pix->clip_x1 = x1 > PIX16_FB_WIDTH  ? PIX16_FB_WIDTH  : x1;
-   pix->clip_y1 = y1 > PIX16_FB_HEIGHT ? PIX16_FB_HEIGHT : y1;
+   pix16_clip_reset(pix);
+   if (x0 > pix->clip_x0) pix->clip_x0 = x0;
+   if (y0 > pix->clip_y0) pix->clip_y0 = y0;
+   if (x1 < pix->clip_x1) pix->clip_x1 = x1;
+   if (y1 < pix->clip_y1) pix->clip_y1 = y1;
 }
 
 static void pix16_fill(pix16_t *pix, int x, int y, int w, int h,
@@ -1146,9 +1197,9 @@ static void pix16_fill(pix16_t *pix, int x, int y, int w, int h,
 
    for (j = y0; j < y1; j++)
    {
-      uint16_t *row = pix->fb + j * PIX16_FB_WIDTH;
+      uint16_t *row = pix->fb + (size_t)(j - pix->fb_y) * pix->fb_stride;
       for (i = x0; i < x1; i++)
-         row[i] = color;
+         row[i - pix->fb_x] = color;
    }
 }
 
@@ -1161,6 +1212,30 @@ static void pix16_panel(pix16_t *pix, int x, int y, int w, int h,
    pix16_fill(pix, x, y, w, h, color);
 }
 
+/* A shadow falls one row below its source. Walking top to bottom
+ * lets the next foreground row cover it just as in two passes. */
+static INLINE void pix16_glyph_native(pix16_t *pix, int x, int y,
+      const uint8_t *bits, uint16_t color, bool shadow)
+{
+   size_t stride = pix->fb_stride;
+   uint16_t *dst = pix->fb + (size_t)(y - pix->fb_y) * stride + (x - pix->fb_x);
+   int gy, gx;
+   for (gy = 0; gy < PIX16_GLYPH_H; gy++)
+   {
+      uint8_t line = bits[gy];
+      if (!line)
+         continue;
+      for (gx = 0; gx < PIX16_GLYPH_W; gx++)
+         if (line & (1 << gx))
+         {
+            uint16_t *pixel = dst + (size_t)gy * stride + gx;
+            *pixel = color;
+            if (shadow)
+               pixel[stride + 1] = pix->colors[PIX16_C_J_SHADOW];
+         }
+   }
+}
+
 static void pix16_glyph(pix16_t *pix, int x, int y, unsigned char c,
       uint16_t color, int scale)
 {
@@ -1169,7 +1244,16 @@ static void pix16_glyph(pix16_t *pix, int x, int y, unsigned char c,
 
    if (c < 0x20 || c > 0x7E)
       c = '?';
-   bits = pix16_font8x8[c - 0x20];
+   bits = pix->font8x8[c - 0x20];
+
+   /* Clip a native-size cell once instead of clipping each lit pixel. */
+   if (scale == 1 && x >= pix->clip_x0 && y >= pix->clip_y0
+         && x + PIX16_GLYPH_W <= pix->clip_x1
+         && y + PIX16_GLYPH_H <= pix->clip_y1)
+   {
+      pix16_glyph_native(pix, x, y, bits, color, false);
+      return;
+   }
 
    for (gy = 0; gy < PIX16_GLYPH_H; gy++)
    {
@@ -1258,11 +1342,11 @@ static bitmapfont_lut_t *pix16_sheet_get(pix16_t *pix, enum pix16_sheet sh)
          RETRO_LANGUAGE_GREEK, RETRO_LANGUAGE_RUSSIAN, RETRO_LANGUAGE_JAPANESE,
          RETRO_LANGUAGE_CHINESE_SIMPLIFIED, RETRO_LANGUAGE_KOREAN };
       pix->sheet_tried |= (uint8_t)(1 << sh);
-      /* Cyrillic: the 6x10 sheet when installed, else the 10x10 one */
+      /* Cyrillic uses the generated 6x10 face. */
       if (sh <= PIX16_SHEET_CYRILLIC
             && (pix->sheet[sh] = bitmapfont_6x10_load(lang[sh])))
          pix->sheet_6x10 |= (uint8_t)(1 << sh);
-      else if (sh >= PIX16_SHEET_CYRILLIC)
+      else if (sh > PIX16_SHEET_CYRILLIC)
          pix->sheet[sh] = bitmapfont_10x10_load(lang[sh]);
    }
    return pix->sheet[sh];
@@ -1379,7 +1463,7 @@ static bool pix16_latin_composed(pix16_t *pix, int x, int y, uint32_t cp,
          above[na++] = mk[k];
    /* the font's own rows; on i and j the mark replaces the dot, so
     * their top two rows are left off */
-   base = pix16_font8x8[c - 0x20];
+   base = pix->font8x8[c - 0x20];
    if ((c == 'i' || c == 'j') && na)
       first = 2;
    ascender = c >= 'a' && !first && (base[0] | base[1]);
@@ -1629,24 +1713,41 @@ static int pix16_text(pix16_t *pix, int x, int y, const char *s,
       /* a capital is as wide as its letter: widths need no change */
       if (pix->text_upper && cp >= 'a')
          cp = pix16_cp_upper(cp);
-      if (pix->text_shadow)
-         pix16_cp_glyph(pix, x + scale, y + scale, cp, units,
-               pix->colors[PIX16_C_J_SHADOW], scale);
-      pix16_cp_glyph(pix, x, y, cp, units, color, scale);
+      if (cp != ' ')
+      {
+         if (pix->text_shadow && scale == 1 && cp >= 0x21 && cp <= 0x7e
+               && x >= pix->clip_x0 && y >= pix->clip_y0
+               && x + PIX16_GLYPH_W < pix->clip_x1
+               && y + PIX16_GLYPH_H < pix->clip_y1)
+            pix16_glyph_native(pix, x, y, pix->font8x8[cp - 0x20], color, true);
+         else
+         {
+            if (pix->text_shadow)
+               pix16_cp_glyph(pix, x + scale, y + scale, cp, units,
+                     pix->colors[PIX16_C_J_SHADOW], scale);
+            pix16_cp_glyph(pix, x, y, cp, units, color, scale);
+         }
+      }
       x += PIX16_UNIT_W * scale * units;
       n += (size_t)units;
    }
    return (int)n * PIX16_UNIT_W;
 }
 
-static size_t pix16_units(const char *s)
+/* For a fit check, stop as soon as the next glyph exceeds the limit. */
+static size_t pix16_measure_units(const char *s, size_t limit)
 {
    size_t n = 0;
    if (!s)
       return 0;
-   while (*s)
+   while (*s && n <= limit)
       n += (size_t)pix16_cp_units(pix16_utf8_next(&s));
    return n;
+}
+
+static size_t pix16_units(const char *s)
+{
+   return pix16_measure_units(s, (size_t)-1);
 }
 
 /* Width of a string in pixels, unscaled */
@@ -1664,7 +1765,7 @@ static size_t pix16_strlen_glyphs(const char *s)
 /* Width of s once cut to cols columns */
 static int pix16_text_w_max(const char *s, size_t cols)
 {
-   int w = pix16_text_w(s);
+   int w = (int)pix16_measure_units(s, cols * 2) * PIX16_UNIT_W;
    return w < (int)cols * PIX16_GLYPH_W ? w : (int)cols * PIX16_GLYPH_W;
 }
 
@@ -1774,20 +1875,29 @@ static const char *pix16_msg(enum msg_hash_enums id)
 }
 
 /* Text that fits in max_chars, adding ".." when truncated */
-static void pix16_text_fit(pix16_t *pix, int x, int y, const char *s,
+static void pix16_text_ellipsis(pix16_t *pix, int x, int y, const char *s,
       uint16_t color, size_t max_chars)
 {
-   size_t len = pix16_strlen_glyphs(s);
-   if (max_chars == 0)
-      return;
-   if (len <= max_chars)
-      pix16_text(pix, x, y, s, color, 1, 0);
-   else if (max_chars > 2)
+   if (max_chars > 2)
    {
       int w = pix16_text(pix, x, y, s, color, 1, max_chars - 2);
-      pix16_text(pix, x + w, y,
-            "..", color, 1, 0);
+      pix16_text(pix, x + w, y, "..", color, 1, 0);
    }
+}
+
+/* Return whether the text needed clipping. */
+static bool pix16_text_fit(pix16_t *pix, int x, int y, const char *s,
+      uint16_t color, size_t max_chars)
+{
+   if (!max_chars)
+      return s && *s;
+   if (pix16_measure_units(s, max_chars * 2) <= max_chars * 2)
+   {
+      pix16_text(pix, x, y, s, color, 1, 0);
+      return false;
+   }
+   pix16_text_ellipsis(pix, x, y, s, color, max_chars);
+   return true;
 }
 
 /* Milliseconds a moving label (its text at its place) has been on
@@ -1820,33 +1930,45 @@ static retro_time_t pix16_tick_ms(pix16_t *pix, const char *s, int x, int y)
    return (now - pix->tick[slot].t0) / 1000;
 }
 
+/* Keep a cell of overhang for accents and shadows. Walk into the
+ * original UTF-8 string and rasterise only the visible stretch. */
+static void pix16_ticker_span(pix16_t *pix, int x, int y, const char *s,
+      uint16_t color)
+{
+   int right = pix->clip_x1 + PIX16_GLYPH_W;
+   if (x >= right)
+      return;
+   while (*s && x + 2 * PIX16_GLYPH_W < pix->clip_x0)
+      x += pix16_cp_units(pix16_utf8_next(&s)) * PIX16_UNIT_W;
+   if (*s && x < right)
+      pix16_text(pix, x, y, s, color, 1,
+            (size_t)(right - x) / PIX16_GLYPH_W + 2);
+}
+
 /* Selected rows: a label too long for its space sits still for a
  * second, then scrolls to the left, loops round and rests again */
 #define PIX16_TICK_WAIT_MS 1000
 #define PIX16_TICK_PX_S    40
 #define PIX16_TICK_GAP     4      /* spaces between the end and the start */
-static void pix16_text_ticker(pix16_t *pix, int x, int y, const char *s,
+static bool pix16_text_ticker(pix16_t *pix, int x, int y, const char *s,
       uint16_t color, size_t max_chars, bool selected)
 {
-   size_t len = pix16_strlen_glyphs(s);
+   int width;
    int off = 0;
    int cx0, cy0, cx1, cy1;
 
-   if (!selected || len <= max_chars || max_chars < 3)
+   if (!selected || pix->reduced_motion || max_chars < 3)
+      return pix16_text_fit(pix, x, y, s, color, max_chars);
+   width = pix16_text_w(s);
+   if ((size_t)width <= max_chars * PIX16_GLYPH_W)
    {
-      pix16_text_fit(pix, x, y, s, color, max_chars);
-      return;
-   }
-   if (pix->reduced_motion)
-   {
-      /* resting only: no scrolling */
-      pix16_text_fit(pix, x, y, s, color, max_chars);
-      return;
+      pix16_text(pix, x, y, s, color, 1, 0);
+      return false;
    }
 
    {
       retro_time_t ms = pix16_tick_ms(pix, s, x, y);
-      int period      = pix16_text_w(s) + PIX16_TICK_GAP * PIX16_GLYPH_W;
+      int period      = width + PIX16_TICK_GAP * PIX16_GLYPH_W;
       int scroll_ms   = period * 1000 / PIX16_TICK_PX_S;
       if (ms >= PIX16_TICK_WAIT_MS)
       {
@@ -1857,133 +1979,144 @@ static void pix16_text_ticker(pix16_t *pix, int x, int y, const char *s,
       }
       if (off == 0)
       {
-         /* resting: the start of the name, cut at the edge */
-         pix16_text_fit(pix, x, y, s, color, max_chars);
-         return;
+         pix16_text_ellipsis(pix, x, y, s, color, max_chars);
+         return true;
       }
       cx0 = pix->clip_x0; cy0 = pix->clip_y0;
       cx1 = pix->clip_x1; cy1 = pix->clip_y1;
       pix16_clip_set(pix, x > cx0 ? x : cx0, cy0,
             x + (int)max_chars * PIX16_GLYPH_W + 1 < cx1
                ? x + (int)max_chars * PIX16_GLYPH_W + 1 : cx1, cy1);
-      pix16_text(pix, x - off, y, s, color, 1, 0);
-      pix16_text(pix, x - off + period, y, s, color, 1, 0);
+      pix16_ticker_span(pix, x - off, y, s, color);
+      pix16_ticker_span(pix, x - off + period, y, s, color);
       pix->clip_x0 = cx0; pix->clip_y0 = cy0;
       pix->clip_x1 = cx1; pix->clip_y1 = cy1;
    }
+   return true;
 }
 
-/* Face buttons by position: RetroPad A is the right one, B the bottom */
-enum pix16_face { PIX16_FACE_RIGHT = 0, PIX16_FACE_BOTTOM };
-
-/* Dark round button with the symbol or letter of the chosen style */
-static void pix16_face_icon(pix16_t *pix, int x, int y, enum pix16_face f)
+/* Draw borrowed spans. Pix16 measures in half-columns, so reserve
+ * whole columns for the tail before emitting the prefix. */
+static bool pix16_list_label(pix16_t *pix, int x, int y, const char *s,
+      uint16_t color, size_t cols, bool selected)
 {
-   static const uint8_t sym[4][6] = {
-      { 0x1E, 0x21, 0x21, 0x21, 0x21, 0x1E },   /* circle */
-      { 0x21, 0x12, 0x0C, 0x0C, 0x12, 0x21 },   /* cross  */
-      { 0x0C, 0x12, 0x12, 0x1E, 0x12, 0x12 },   /* A      */
-      { 0x1C, 0x12, 0x1C, 0x12, 0x12, 0x1C }    /* B      */
+   if ((!selected || pix->reduced_motion) && cols >= 12
+         && menu_entry_is_filename(pix->entry.type))
+   {
+      const char *tail;
+      size_t units = 0;
+      int w;
+      if (pix16_measure_units(s, cols * 2) <= cols * 2)
+      {
+         pix16_text(pix, x, y, s, color, 1, 0);
+         return false;
+      }
+      tail = s + strlen(s);
+      while (tail > s && units < (cols - 2) / 5 * 4)
+      {
+         const char *p;
+         do { tail--; } while (tail > s && ((unsigned char)*tail & 0xc0) == 0x80);
+         p = tail;
+         units += pix16_cp_units(pix16_utf8_next(&p));
+      }
+      w = pix16_text(pix, x, y, s, color, 1, cols - 2 - (units + 1) / 2);
+      w += pix16_text(pix, x + w, y, "..", color, 1, 0);
+      pix16_text(pix, x + w, y, tail, color, 1, 0);
+      return true;
+   }
+   return pix16_text_ticker(pix, x, y, s, color, cols, selected);
+}
+
+/* Dark round button with the symbol or letter of the chosen style. */
+static void pix16_face_icon(pix16_t *pix, int x, int y,
+      enum menu_button_symbol face, unsigned style)
+{
+   static const uint32_t colors[] = {
+      0, 0xFFF07070, 0xFF8AB4F8, 0xFFF090D0, 0xFF6CD86C,
+      0xFFF07070, 0xFFF0D050, 0xFF8AB4F8, 0xFF6CD86C
    };
-   /* [style][face]: symbol, colour */
-   static const uint8_t face_sym[PIX16_BUTTONS_LAST][2] = {
-      { 0, 1 }, { 2, 3 }, { 3, 2 }
+   unsigned family = style < MENU_BUTTONS_AUTO ? style : pix->guide.family;
+   const uint8_t *g;
+   uint16_t edge, body, c;
+   static const uint8_t outer[10] = {2,1,0,0,0,0,0,0,1,2};
+   static const uint8_t inner[10] = {
+      0, 0x3c, 0x7e, 0xff, 0xff, 0xff, 0xff, 0x7e, 0x3c, 0
    };
-   static const uint32_t face_col[PIX16_BUTTONS_LAST][2] = {
-      { 0xFFF07070, 0xFF8AB4F8 },   /* red circle, blue cross */
-      { 0xFFF07070, 0xFFF0D050 },   /* red A, yellow B */
-      { 0xFFF07070, 0xFF6CD86C }    /* red B, green A */
-   };
-   unsigned st   = pix->buttons < PIX16_BUTTONS_LAST
-         ? pix->buttons : PIX16_BUTTONS_PLAYSTATION;
-   const uint8_t *g = sym[face_sym[st][f]];
-   uint16_t edge = pix->conv(0xFF0A0A14);
-   uint16_t body = pix->conv(0xFF3A3A48);
-   uint16_t c    = pix->conv(face_col[st][f]);
+   int left   = MAX(0, pix->clip_x0 - x);
+   int right  = MIN(10, pix->clip_x1 - x);
+   int top    = MAX(0, pix->clip_y0 - y);
+   int bottom = MIN(10, pix->clip_y1 - y);
    int r, k;
-
-   pix16_fill(pix, x + 2, y,     6, 10, edge);
-   pix16_fill(pix, x + 1, y + 1, 8,  8, edge);
-   pix16_fill(pix, x,     y + 2, 10, 6, edge);
-   pix16_fill(pix, x + 3, y + 1, 4,  8, body);
-   pix16_fill(pix, x + 2, y + 2, 6,  6, body);
-   pix16_fill(pix, x + 1, y + 3, 8,  4, body);
-   for (r = 0; r < 6; r++)
-      for (k = 0; k < 6; k++)
-         if (g[r] & (0x20 >> k))
-            pix16_fill(pix, x + 2 + k, y + 2 + r, 1, 1, c);
-}
-
-/* RetroArch's menu OK is RetroPad A and cancel is B, unless
- * "Swap OK/Cancel Buttons" is on */
-static enum pix16_face pix16_face_ok(void)
-{
-   settings_t *settings = config_get_ptr();
-   return (settings && settings->bools.input_menu_swap_ok_cancel_buttons)
-         ? PIX16_FACE_BOTTOM : PIX16_FACE_RIGHT;
-}
-
-static enum pix16_face pix16_face_back(void)
-{
-   return pix16_face_ok() == PIX16_FACE_BOTTOM
-         ? PIX16_FACE_RIGHT : PIX16_FACE_BOTTOM;
-}
-
-/* Shoulder buttons and Start, named for the chosen style */
-static void pix16_button_names(const pix16_t *pix, const char **l,
-      const char **r, const char **start)
-{
-   switch (pix->buttons)
+   if (left >= right || top >= bottom)
+      return;
+   g = menu_button_pixels(face);
+   if (!g)
+      return;
+   edge = pix->conv(0xFF0A0A14);
+   body = pix->conv(0xFF3A3A48);
+   if (family == MENU_BUTTONS_XBOX && face >= MENU_SYMBOL_A)
    {
-      case PIX16_BUTTONS_NINTENDO:
-         *l = "L";
-         *r = "R";
-         *start = "START";
-         break;
-      case PIX16_BUTTONS_XBOX:
-         *l = "LB";
-         *r = "RB";
-         *start = "MENU";
-         break;
-      default:
-         *l = "L1";
-         *r = "R1";
-         *start = "START";
-         break;
+      static const uint32_t xbox[] = {
+         0xFF6CD86C, 0xFFF07070, 0xFF8AB4F8, 0xFFF0D050
+      };
+      c = pix->conv(xbox[face - MENU_SYMBOL_A]);
    }
-   if (pix->keys)
+   else
+      c = pix->conv(colors[face]);
+
+   /* The fill mask covers columns 1 through 8. The six glyph bits
+    * occupy columns 2 through 7 inside the rounded button. */
+   for (r = top; r < bottom; r++)
    {
-      bool narrow = pix16_fb_w < PIX16_FB_MAX_W;
-      *l     = narrow ? "PGU" : "PGUP";
-      *r     = narrow ? "PGD" : "PGDN";
-      *start = narrow ? "SPC" : "SPACE";
+      uint16_t *row = pix->fb + (size_t)(y + r - pix->fb_y) * pix->fb_stride;
+      unsigned glyph = (r >= 2 && r < 8) ? g[r - 2] << 1 : 0;
+      unsigned fill = inner[r];
+      int end = MIN(right, 10 - outer[r]);
+      for (k = MAX(left, outer[r]); k < end; k++)
+      {
+         unsigned bit = 0x100u >> k;
+         row[x + k - pix->fb_x] = (glyph & bit) ? c : (fill & bit) ? body : edge;
+      }
    }
 }
 
-static int pix16_pill(pix16_t *pix, int x, int y, const char *text,
-      uint16_t bg, uint16_t fg);
-/* The actions button: Select on a pad, Right Shift on a keyboard */
+/* Borrowed for the layout and draw of one guide or header. */
+typedef struct
+{
+   const char *text;
+   int width;
+   enum menu_button_symbol face;
+} pix16_button_t;
+
+/* Keep the pill (also a pointer target) when the action has no key. */
+static const char *pix16_button_label(const pix16_t *pix,
+      enum menu_action action)
+{
+   const char *name = menu_button_style_label(action, pix->buttons, NULL);
+   if (string_is_empty(name))
+      return pix->guide.keys ? "-" : "?";
+   return name;
+}
+
 static const char *pix16_select_name(const pix16_t *pix)
 {
-   bool narrow = pix16_fb_w < PIX16_FB_MAX_W;
-   if (pix->keys)
+   const char *name;
+   bool narrow = pix16_fb_w < PIX16_WIDE_W;
+   if (pix->touch_guide)
+      return "...";
+   if (pix->guide.keys && !pix->guide.unified)
       return narrow ? "RSFT" : "RSHIFT";
-   switch (pix->buttons)
-   {
-      case PIX16_BUTTONS_NINTENDO:
-         return "-";
-      case PIX16_BUTTONS_XBOX:
-         return "VIEW";
-      default:
-         return narrow ? "SEL" : "SELECT";
-   }
+   name = pix16_button_label(pix, MENU_ACTION_INFO);
+   if (narrow && string_is_equal_noncase(name, "SELECT"))
+      return "SEL";
+   return name;
 }
 
 /* Key names in the 4:3 layout sit in slimmer pills with less space
  * between items, so a full guide still fits */
 static bool pix16_guide_tight(const pix16_t *pix)
 {
-   return pix->keys && pix16_fb_w < PIX16_FB_MAX_W;
+   return pix->guide.keys && pix16_fb_w < PIX16_WIDE_W;
 }
 
 #define PIX16_PILL_PAD(pix) (pix16_guide_tight(pix) ? 4 : 6)
@@ -1997,34 +2130,57 @@ static const char *pix16_okback_key(bool ok)
 {
    if (!ok && menu_input_dialog_get_display_kb())
       return "ESC";   /* backspace deletes while typing */
-   if (pix16_fb_w < PIX16_FB_MAX_W)
+   if (pix16_fb_w < PIX16_WIDE_W)
       return ok ? "ENTR" : "BK";
    return ok ? "ENTER" : "BKSP";
 }
 
-static int pix16_okback_width(const pix16_t *pix, bool ok)
+static const char *pix16_face_text(const pix16_t *pix, bool ok,
+      enum menu_button_symbol *face)
 {
-   if (pix->keys)
-      return pix16_text_w(pix16_okback_key(ok))
-            + PIX16_PILL_PAD(pix) + PIX16_PILL_GAP(pix);
-   return 13;
+   enum menu_action action = ok ? MENU_ACTION_OK : MENU_ACTION_CANCEL;
+   const char *label;
+   if (pix->touch_guide)
+      return ok ? ">" : "<";
+   if (pix->guide.keys && !pix->guide.unified)
+      return pix16_okback_key(ok);
+   label = pix16_button_label(pix, action);
+   *face = pix->guide.keys ? MENU_SYMBOL_NONE : menu_button_symbol_id(label);
+   return *face == MENU_SYMBOL_NONE ? label : NULL;
 }
+
+static void pix16_measure_face(const pix16_t *pix, bool ok, pix16_button_t *button)
+{
+   button->text = pix16_face_text(pix, ok, &button->face);
+   button->width = button->text ? pix16_text_w(button->text)
+         + PIX16_PILL_PAD(pix) + PIX16_PILL_GAP(pix) : 13;
+}
+
+static int pix16_pill(pix16_t *pix, int x, int y, const char *text,
+      int w, uint16_t bg, uint16_t fg);
 
 /* OK or back: the pad's face button, or its key without a pad */
 static void pix16_hit_add(pix16_t *pix, int x, int y, int w, int h,
       enum pix16_hit_kind kind, size_t value);
 
-static int pix16_okback(pix16_t *pix, int x, int y, bool ok, bool jrpg)
+static int pix16_draw_face(pix16_t *pix, int x, int y, bool jrpg,
+      const pix16_button_t *button)
 {
-   pix16_hit_add(pix, x, y - 1, pix16_okback_width(pix, ok), 13,
-         PIX16_HIT_ACTION, ok ? MENU_ACTION_OK : MENU_ACTION_CANCEL);
-   if (pix->keys)
-      return pix16_pill(pix, x, y, pix16_okback_key(ok),
+   if (button->text)
+      pix16_pill(pix, x, y, button->text, button->width - PIX16_PILL_GAP(pix),
             jrpg ? pix->colors[PIX16_C_J_BORDER] : pix->colors[PIX16_C_LAVENDER],
-            jrpg ? pix->colors[PIX16_C_J_EDGE]   : pix->colors[PIX16_C_DARK_TEXT])
-            + PIX16_PILL_GAP(pix);
-   pix16_face_icon(pix, x, y, ok ? pix16_face_ok() : pix16_face_back());
-   return 13;
+            jrpg ? pix->colors[PIX16_C_J_EDGE]   : pix->colors[PIX16_C_DARK_TEXT]);
+   else
+      pix16_face_icon(pix, x, y, button->face, pix->buttons);
+   return button->width;
+}
+
+static int pix16_okback(pix16_t *pix, int x, int y, bool ok, bool jrpg,
+      const pix16_button_t *button)
+{
+   pix16_hit_add(pix, x, y - 1, button->width, 13,
+         PIX16_HIT_ACTION, ok ? MENU_ACTION_OK : MENU_ACTION_CANCEL);
+   return pix16_draw_face(pix, x, y, jrpg, button);
 }
 
 /* Pixel-art cursor: a 4x7 right-pointing triangle */
@@ -2076,11 +2232,19 @@ static void pix16_vgradient(pix16_t *pix, int x, int y, int w, int h,
       uint32_t top, uint32_t bot)
 {
    int i, j;
+   int left  = x > pix->clip_x0 ? x : pix->clip_x0;
+   int right = x + w < pix->clip_x1 ? x + w : pix->clip_x1;
+   int span  = right - left;
    int tr = (top >> 16) & 0xFF, tg = (top >> 8) & 0xFF, tb = top & 0xFF;
    int br = (bot >> 16) & 0xFF, bg = (bot >> 8) & 0xFF, bb = bot & 0xFF;
 
+   if (span <= 0)
+      return;
+
    for (j = 0; j < h; j++)
    {
+      uint16_t pattern[4];
+      uint16_t *row;
       int py = y + j;
       int r8, g8, b8;
       if (py < pix->clip_y0 || py >= pix->clip_y1)
@@ -2088,21 +2252,27 @@ static void pix16_vgradient(pix16_t *pix, int x, int y, int w, int h,
       r8 = tr + (br - tr) * j / (h > 1 ? h - 1 : 1);
       g8 = tg + (bg - tg) * j / (h > 1 ? h - 1 : 1);
       b8 = tb + (bb - tb) * j / (h > 1 ? h - 1 : 1);
-      for (i = 0; i < w; i++)
+      /* Each Bayer row repeats every four pixels. Start at the
+       * clipped phase and never read back the destination surface. */
+      for (i = 0; i < 4 && i < span; i++)
       {
-         int px = x + i;
+         int px = left + i;
          int d, r, g, b;
-         if (px < pix->clip_x0 || px >= pix->clip_x1)
-            continue;
          /* one 4-bit step is 17 in 8-bit space */
          d = ((int)pix16_bayer4[py & 3][px & 3] - 8) * 17 / 16;
          r = r8 + d; g = g8 + d; b = b8 + d;
          r = r < 0 ? 0 : r > 255 ? 255 : r;
          g = g < 0 ? 0 : g > 255 ? 255 : g;
          b = b < 0 ? 0 : b > 255 ? 255 : b;
-         pix->fb[py * PIX16_FB_WIDTH + px] = pix->conv(
+         pattern[i] = pix->conv(
                0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b);
       }
+      row = pix->fb + (size_t)(py - pix->fb_y) * pix->fb_stride
+            + (left - pix->fb_x);
+      for (i = 0; i + 4 <= span; i += 4)
+         memcpy(row + i, pattern, sizeof(pattern));
+      for (; i < span; i++)
+         row[i] = pattern[i & 3];
    }
 }
 
@@ -2122,34 +2292,99 @@ static void pix16_record(pix16_t *pix, int x, int y, int w, int h, int kind)
 static void pix16_window(pix16_t *pix, int x, int y, int w, int h)
 {
    pix16_record(pix, x, y, w, h, PIX16_RECT_WIN);
-   pix16_round_fill(pix, x,     y,     w,     h,     2, pix->colors[PIX16_C_J_EDGE]);
-   pix16_round_fill(pix, x + 1, y + 1, w - 2, h - 2, 2, pix->colors[PIX16_C_J_BORDER]);
-   pix16_round_fill(pix, x + 3, y + 3, w - 6, h - 6, 1, pix->colors[PIX16_C_J_BORDER_LO]);
+   /* At height 8 the inner fill is only two rows and has square corners. */
+   if (w >= 8 && h > 8 && x >= pix->clip_x0 && y >= pix->clip_y0
+         && x + w <= pix->clip_x1 && y + h <= pix->clip_y1)
+   {
+      uint16_t edge = pix->colors[PIX16_C_J_EDGE];
+      uint16_t bevel = pix->colors[PIX16_C_J_BORDER];
+      uint16_t inner = pix->colors[PIX16_C_J_BORDER_LO];
+      int i;
+
+      /* Mirror the four rounded rows at the top and bottom. */
+      for (i = 0; i < 2; i++)
+      {
+         int dy = i ? -1 : 1;
+         int py = i ? y + h - 1 : y;
+         pix16_fill(pix, x + 2, py,          w - 4, 1, edge);
+         pix16_fill(pix, x + 1, py + dy,     w - 2, 1, edge);
+         pix16_fill(pix, x + 3, py + dy,     w - 6, 1, bevel);
+         pix16_fill(pix, x,     py + 2 * dy, w,     1, edge);
+         pix16_fill(pix, x + 2, py + 2 * dy, w - 4, 1, bevel);
+         pix16_fill(pix, x,     py + 3 * dy, w,     1, edge);
+         pix16_fill(pix, x + 1, py + 3 * dy, w - 2, 1, bevel);
+         pix16_fill(pix, x + 4, py + 3 * dy, w - 8, 1, inner);
+      }
+
+      /* Leave the opaque gradient's interior untouched. */
+      for (i = 4; i < h - 4; i++)
+      {
+         uint16_t *row = pix->fb + (size_t)(y + i - pix->fb_y) * pix->fb_stride
+               + (x - pix->fb_x);
+         row[0] = row[w - 1] = edge;
+         row[1] = row[w - 2] = bevel;
+         row[2] = row[w - 3] = bevel;
+         row[3] = row[w - 4] = inner;
+      }
+   }
+   else
+   {
+      pix16_round_fill(pix, x,     y,     w,     h,     2, pix->colors[PIX16_C_J_EDGE]);
+      pix16_round_fill(pix, x + 1, y + 1, w - 2, h - 2, 2, pix->colors[PIX16_C_J_BORDER]);
+      pix16_round_fill(pix, x + 3, y + 3, w - 6, h - 6, 1, pix->colors[PIX16_C_J_BORDER_LO]);
+   }
    pix16_vgradient(pix, x + 4, y + 4, w - 8, h - 8,
          pix->win_top, pix->win_bot);
 }
 
-/* White glove pointer, 13x9 */
-static const char *pix16_glove[9] = {
-   "....XXXX.....",
-   "...XWWWWXXXX.",
-   "XXXWWWWWWWWWX",
-   "XWWWWWWXXXXX.",
-   "XWWWWWWWWX...",
-   "XWWWWWWXX....",
-   "XSWWWWWWX....",
-   ".XSSWWWX.....",
-   "..XXXXX......"
+/* White glove, 13x9. The mouse uses the same rectangles turned
+ * counterclockwise, with the fingertip at the pointer position. */
+typedef struct
+{
+   uint8_t x, y, w, h, color;
+} pix16_glove_rect_t;
+
+static const pix16_glove_rect_t pix16_glove_rects[] = {
+   {  4, 0, 4, 1, PIX16_C_J_EDGE },
+   {  3, 1, 1, 1, PIX16_C_J_EDGE },
+   {  4, 1, 4, 1, PIX16_C_J_TEXT },
+   {  8, 1, 4, 1, PIX16_C_J_EDGE },
+   {  0, 2, 3, 1, PIX16_C_J_EDGE },
+   {  3, 2, 9, 1, PIX16_C_J_TEXT },
+   { 12, 2, 1, 1, PIX16_C_J_EDGE },
+   {  0, 3, 1, 4, PIX16_C_J_EDGE },
+   {  1, 3, 6, 1, PIX16_C_J_TEXT },
+   {  7, 3, 5, 1, PIX16_C_J_EDGE },
+   {  1, 4, 8, 1, PIX16_C_J_TEXT },
+   {  9, 4, 1, 1, PIX16_C_J_EDGE },
+   {  1, 5, 6, 1, PIX16_C_J_TEXT },
+   {  7, 5, 2, 1, PIX16_C_J_EDGE },
+   {  1, 6, 1, 1, PIX16_C_J_GLOVE_SHADE },
+   {  2, 6, 6, 1, PIX16_C_J_TEXT },
+   {  8, 6, 1, 1, PIX16_C_J_EDGE },
+   {  1, 7, 1, 1, PIX16_C_J_EDGE },
+   {  2, 7, 2, 1, PIX16_C_J_GLOVE_SHADE },
+   {  4, 7, 3, 1, PIX16_C_J_TEXT },
+   {  7, 7, 1, 1, PIX16_C_J_EDGE },
+   {  2, 8, 5, 1, PIX16_C_J_EDGE }
 };
 
 /* Idle bounce: the glove nudges back and forth like an FF cursor */
 static int pix16_glove_bounce(const pix16_t *pix)
 {
    static const int8_t seq[8] = { 0, 1, 2, 2, 1, 0, 0, 0 };
-   retro_time_t ms = menu_driver_get_current_time() / 1000;
+   retro_time_t ms;
    if (pix->reduced_motion)
       return 0;
+   ms = menu_driver_get_current_time() / 1000;
    return seq[(ms / 90) % 8];
+}
+
+static void pix16_clear_hits(pix16_t *pix)
+{
+   pix->hit_count = 0;
+   pix->track_kind = PIX16_HIT_NONE;
+   pix->wheel_list = false;
 }
 
 static void pix16_hit_add(pix16_t *pix, int x, int y, int w, int h,
@@ -2168,6 +2403,8 @@ static void pix16_hit_add(pix16_t *pix, int x, int y, int w, int h,
    hit->rect.w = right - x; hit->rect.h = bottom - y;
    hit->rect.kind = 0;
    hit->kind = kind; hit->value = value;
+   if (kind == PIX16_HIT_SCROLL)
+      pix->track_kind = (enum pix16_hit_kind)value;
 }
 
 static const pix16_hit_t *pix16_hit_at(const pix16_t *pix, int x, int y)
@@ -2185,41 +2422,44 @@ static const pix16_hit_t *pix16_hit_at(const pix16_t *pix, int x, int y)
 
 static void pix16_pointer_update(pix16_t *pix);
 
+/* Discard a pending tap as well as a captured drag when its list changes. */
+static void pix16_cancel_press(pix16_t *pix)
+{
+   pix->scroll_drag = pix->scroll_pan = false;
+   if (pix->press_active)
+   {
+      /* A reset or menu close can suppress the release callback. */
+      pix->press_active = false;
+      pix->scroll_swallow = true;
+   }
+}
+
 static void pix16_glove_cursor(pix16_t *pix, int x, int y)
 {
-   int gx, gy;
-   if (pix->mouse_cursor) return;
+   unsigned i;
+   if (pix->mouse_cursor)
+      return;
    x -= pix16_glove_bounce(pix);
-   for (gy = 0; gy < 9; gy++)
-      for (gx = 0; gx < 13; gx++)
-      {
-         char c = pix16_glove[gy][gx];
-         if (c == 'X')
-            pix16_fill(pix, x + gx, y + gy, 1, 1, pix->colors[PIX16_C_J_EDGE]);
-         else if (c == 'W')
-            pix16_fill(pix, x + gx, y + gy, 1, 1, pix->colors[PIX16_C_J_TEXT]);
-         else if (c == 'S')
-            pix16_fill(pix, x + gx, y + gy, 1, 1, pix->colors[PIX16_C_J_GLOVE_SHADE]);
-      }
+   for (i = 0; i < ARRAY_SIZE(pix16_glove_rects); i++)
+   {
+      const pix16_glove_rect_t *r = &pix16_glove_rects[i];
+      pix16_fill(pix, x + r->x, y + r->y, r->w, r->h, pix->colors[r->color]);
+   }
 }
 
 static void pix16_mouse_draw(pix16_t *pix)
 {
-   int gx, gy;
-   if (!pix->mouse_cursor) return;
+   unsigned i;
+   if (!pix->mouse_cursor)
+      return;
    pix16_clip_reset(pix);
-   for (gy = 0; gy < 9; gy++)
-      for (gx = 0; gx < 13; gx++)
-      {
-         char c = pix16_glove[gy][gx];
-         uint16_t color;
-         if (c == 'X') color = pix->colors[PIX16_C_J_EDGE];
-         else if (c == 'W') color = pix->colors[PIX16_C_J_TEXT];
-         else if (c == 'S') color = pix->colors[PIX16_C_J_GLOVE_SHADE];
-         else continue;
-         pix16_fill(pix, pix->pointer_x + gy - 2,
-               pix->pointer_y + 12 - gx, 1, 1, color);
-      }
+   for (i = 0; i < ARRAY_SIZE(pix16_glove_rects); i++)
+   {
+      const pix16_glove_rect_t *r = &pix16_glove_rects[i];
+      pix16_fill(pix, pix->pointer_x + r->y - 2,
+            pix->pointer_y + 13 - r->x - r->w,
+            r->h, r->w, pix->colors[r->color]);
+   }
 }
 
 static size_t pix16_stack_depth(void);
@@ -2301,13 +2541,20 @@ static void pix16_glove_at(pix16_t *pix, int x, int y, uint32_t ctx)
 static void pix16_load_settings(pix16_t *pix)
 {
    settings_t *settings = config_get_ptr();
-   unsigned i;
+   struct menu_state *menu = menu_state_get_ptr();
+   unsigned buttons = settings ? settings->uints.menu_pix16_button_style
+         : MENU_BUTTONS_PLAYSTATION;
+   /* Do not move the targets under the finger on the first tap. */
+   bool touch = (menu->input_state.pointer.flags & MENU_INP_PTR_FLG_PRESSED)
+         ? pix->touch_guide : menu_button_touch_only(menu);
    pix->wide_cfg = settings && settings->bools.menu_pix16_widescreen;
    pix->reduced_motion = settings && settings->bools.menu_pix16_reduced_motion;
    pix->start_enabled = settings && settings->bools.menu_pix16_start_screen;
+#ifdef RARCH_MOBILE
+   pix->screen_asked = true; /* the display chooses the layout */
+#else
    pix->screen_asked  = settings && settings->bools.menu_pix16_screen_asked;
-   pix->buttons  = settings ? settings->uints.menu_pix16_button_style
-         : PIX16_BUTTONS_PLAYSTATION;
+#endif
    {
       unsigned pal = settings ? settings->uints.menu_pix16_palette
             : PIX16_PALETTE_SIXTEEN;
@@ -2322,14 +2569,15 @@ static void pix16_load_settings(pix16_t *pix)
       pix->background = settings ? settings->uints.menu_pix16_background
             : PIX16_BACKGROUND_DIAMONDS;
    }
-   pix->keys     = true;
-   for (i = 0; i < MAX_USERS; i++)
+   /* A controller can disappear or be replaced while the framebuffer
+    * is idle. Reuse the source already selected by the input poll. */
+   if (menu_button_state_update(&pix->guide, menu, settings)
+         || pix->touch_guide != touch || pix->buttons != buttons
+         || (pix->preview_family && pix->preview_family != menu->legend_family + 1))
    {
-      if (input_config_get_device_name(i))
-      {
-         pix->keys = false;
-         break;
-      }
+      pix->buttons = buttons;
+      pix->touch_guide = touch;
+      pix->flags |= PIX16_FLAG_FORCE_REDRAW;
    }
 }
 
@@ -2340,7 +2588,7 @@ static void pix16_checkerboard(pix16_t *pix)
    uint16_t b = pix->colors[PIX16_C_BG_B];
    for (y = 0; y < PIX16_FB_HEIGHT; y++)
    {
-      uint16_t *row = pix->fb + y * PIX16_FB_WIDTH;
+      uint16_t *row = pix->fb + y * pix->fb_stride;
       for (x = 0; x < PIX16_FB_WIDTH; x++)
          row[x] = (((x >> 4) ^ (y >> 4)) & 1) ? b : a;
    }
@@ -2580,20 +2828,21 @@ static const char *pix16_aliases[][2] = {
 
 /* Turns a playlist base name (no folder, no .lpl) into the name the
  * systems table and the icon files use */
-static void pix16_canon_name(char *base, size_t len)
+static const char *pix16_canonical_key(const char *base)
 {
    size_t i;
    for (i = 0; pix16_aliases[i][0]; i++)
       if (string_is_equal_noncase(base, pix16_aliases[i][0]))
-      {
-         strlcpy(base, pix16_aliases[i][1], len);
-         return;
-      }
+         return pix16_aliases[i][1];
+   return base;
 }
 
-/* Playlist display name -> short name/colours */
-static void pix16_system_lookup(pix16_t *pix, const char *name,
-      char *short_out, size_t short_len, uint16_t *bg, uint16_t *fg);
+static void pix16_canon_name(char *base, size_t len)
+{
+   const char *key = pix16_canonical_key(base);
+   if (key != base)
+      strlcpy(base, key, len);
+}
 
 /* A playlist file name as the tables know it: no extension, canonical */
 static void pix16_system_base(const char *name, char *base, size_t len)
@@ -2604,34 +2853,28 @@ static void pix16_system_base(const char *name, char *base, size_t len)
 }
 
 /* base as pix16_system_base gives it */
-static void pix16_system_lookup_raw(pix16_t *pix, const char *base,
-      char *short_out, size_t short_len, uint16_t *bg, uint16_t *fg)
+static const char *pix16_system_colors(pix16_t *pix, const char *base,
+      uint16_t *bg, uint16_t *fg)
 {
    size_t i;
-   const char *after;
    unsigned hash = 5381;
 
    for (i = 0; pix16_systems[i].playlist; i++)
    {
       if (string_is_equal(base, pix16_systems[i].playlist))
       {
-         strlcpy(short_out, pix16_systems[i].short_name, short_len);
          *bg = pix->conv(pix16_systems[i].color);
          *fg = pix->conv(pix16_systems[i].fg);
-         return;
+         return pix16_systems[i].short_name;
       }
    }
-
-   after = strrchr(base, '-');
-   after = (after && after[1] == ' ') ? after + 2 : base;
-   strlcpy(short_out, after, short_len);
-   pix16_utf8_upper(short_out);
 
    for (i = 0; base[i]; i++)
       hash = ((hash << 5) + hash) + (unsigned char)base[i];
    i   = hash % (sizeof(pix16_fallback_colors) / sizeof(pix16_fallback_colors[0]));
    *bg = pix->conv(pix16_fallback_colors[i][0]);
    *fg = pix->conv(pix16_fallback_colors[i][1]);
+   return NULL;
 }
 
 /* Clean title for a playlist: the table's title, else the part after
@@ -2642,9 +2885,7 @@ static void pix16_system_title(const char *playlist, char *out, size_t len)
    const char *after;
    size_t i;
 
-   strlcpy(base, playlist ? playlist : "", sizeof(base));
-   path_remove_extension(base);
-   pix16_canon_name(base, sizeof(base));
+   pix16_system_base(playlist, base, sizeof(base));
    for (i = 0; pix16_systems[i].playlist; i++)
       if (string_is_equal(base, pix16_systems[i].playlist))
       {
@@ -2657,12 +2898,7 @@ static void pix16_system_title(const char *playlist, char *out, size_t len)
    strlcpy(out, after ? after + 3 : base, len);
 }
 
-static bool pix16_is_playlist_entry(const menu_entry_t *entry)
-{
-   return entry->type == FILE_TYPE_PLAYLIST_COLLECTION;
-}
-
-static void pix16_get_entry(pix16_t *pix, size_t i, bool want_sublabel)
+static void pix16_get_entry(pix16_t *pix, size_t i)
 {
    MENU_ENTRY_INITIALIZE(pix->entry);
    /* LABEL too: RetroArch's OK actions take it (a game's label is its
@@ -2671,8 +2907,6 @@ static void pix16_get_entry(pix16_t *pix, size_t i, bool want_sublabel)
                     |  MENU_ENTRY_FLAG_LABEL_ENABLED
                     |  MENU_ENTRY_FLAG_RICH_LABEL_ENABLED
                     |  MENU_ENTRY_FLAG_VALUE_ENABLED;
-   if (want_sublabel)
-      pix->entry.flags |= MENU_ENTRY_FLAG_SUBLABEL_ENABLED;
    menu_entry_get(&pix->entry, 0, (unsigned)i, NULL, true);
 }
 
@@ -2681,19 +2915,486 @@ static const char *pix16_entry_label(const menu_entry_t *entry)
    return *entry->rich_label ? entry->rich_label : entry->path;
 }
 
-static const char *pix16_entry_value(const menu_entry_t *entry)
+/* The resolver falls back to the represented path for empty titles.
+ * The view lasts until the next use of pix->entry. */
+static const char *pix16_display_label(pix16_t *pix, size_t idx)
 {
-   if (entry->enum_idx == MENU_ENUM_LABEL_CHEEVOS_PASSWORD)
-      return entry->password_value;
-   return entry->value;
+   file_list_t *list = pix16_selection_buf();
+   MENU_ENTRY_INITIALIZE(pix->entry);
+   pix->entry.flags = MENU_ENTRY_FLAG_RICH_LABEL_ENABLED;
+   menu_entry_get(&pix->entry, 0, idx, list, true);
+   return pix16_entry_label(&pix->entry);
+}
+
+/* Resolve the selected title once with its description. Both views
+ * stay live until the next use of pix->entry. */
+static const char *pix16_help_label(pix16_t *pix, file_list_t *list, size_t i)
+{
+   const char *path;
+   MENU_ENTRY_INITIALIZE(pix->entry);
+   if (!list->browser_sortable && !list->browser_preview)
+   {
+      /* As in pix16_display_label(), let an empty rich title request
+       * its represented path. Help needs neither the OK label nor value. */
+      pix->entry.flags = MENU_ENTRY_FLAG_RICH_LABEL_ENABLED
+                       | MENU_ENTRY_FLAG_SUBLABEL_ENABLED;
+      path = menu_entry_get_draw(&pix->entry, i, list);
+      return *pix->entry.rich_label ? pix->entry.rich_label : path;
+   }
+   if (i < list->size && (path = menu_cbs_get_file_caption(&list->list[i])))
+      return path;
+
+   pix->entry.flags = MENU_ENTRY_FLAG_PATH_ENABLED
+                    | MENU_ENTRY_FLAG_RICH_LABEL_ENABLED
+                    | MENU_ENTRY_FLAG_SUBLABEL_ENABLED;
+   path = menu_entry_get_draw(&pix->entry, i, list);
+   return *pix->entry.rich_label ? pix->entry.rich_label : path;
+}
+
+/* Both views are consumed before the next row reuses pix->entry. */
+static const char *pix16_list_row(pix16_t *pix, file_list_t *list,
+      size_t i, bool split, const char **value)
+{
+   const struct item_file *item = &list->list[i];
+   const char *path, *badge = NULL;
+   MENU_ENTRY_INITIALIZE(pix->entry);
+   pix->entry.flags = MENU_ENTRY_FLAG_PATH_ENABLED
+                    | MENU_ENTRY_FLAG_RICH_LABEL_ENABLED;
+   if (!(split && menu_entry_is_filename(item->type)
+            && menu_entry_has_browser_badge(list, i)))
+   {
+      if (list->browser_sortable || list->browser_preview)
+         badge = menu_cbs_get_file_badge(item, &pix->entry.spacing);
+      if (!badge)
+         pix->entry.flags |= MENU_ENTRY_FLAG_VALUE_ENABLED;
+   }
+   path = menu_entry_get_draw(&pix->entry, i, list);
+
+   /* The preview panel hides file badges, but keeps directory
+    * markers and size or date metadata. */
+   if (split && item->type != FILE_TYPE_DIRECTORY
+         && item->type != FILE_TYPE_PARENT_DIRECTORY && !pix->entry.file_metadata)
+      *value = NULL;
+   else if (badge)
+      *value = badge;
+   else if (pix->entry.enum_idx == MENU_ENUM_LABEL_CHEEVOS_PASSWORD)
+      *value = pix->entry.password_value;
+   else
+      *value = pix->entry.value;
+   return *pix->entry.rich_label ? pix->entry.rich_label : path;
+}
+
+static void pix16_diagram_rect(void *ctx, unsigned dims, int x, int y,
+      unsigned w, unsigned h, uint32_t color)
+{
+   (void)dims;
+   pix16_fill((pix16_t*)ctx, x, y, w, h,
+         color > UINT16_MAX ? ((pix16_t*)ctx)->conv(color) : (uint16_t)color);
+}
+
+/* Two glyph columns by one text row, in background and launch effect
+ * enum order. Emit horizontal runs directly into the clipped framebuffer. */
+static void pix16_effect_icon(pix16_t *pix, enum msg_hash_enums id,
+      unsigned index, int x, int y, uint16_t color)
+{
+   static const uint16_t backgrounds[][7] = {
+      {0x1010,0x2828,0x4444,0x8282,0x4444,0x2828,0x1010}, /* Diamonds */
+      {0x0000,0xaaaa,0x3333,0xe38e,0xe38e,0x0ff0,0x0ff0}, /* Mode 7 */
+      {0x1000,0x3821,0x1000,0x0080,0x41c0,0x0084,0x0800}, /* Stars */
+      {0x1c00,0x2200,0x4104,0x9c88,0x2270,0x4104,0x8088}, /* Wavy */
+      {0x0000,0x3030,0x4848,0x8787,0x0000,0x3c3c,0x0000}, /* Water */
+      {0x0300,0x0780,0x1fe0,0x3ff8,0x7ffc,0xfffe,0x0000}, /* Clouds */
+      {0x3e03,0x4184,0x9c48,0xa252,0x4914,0x2822,0x07c1}, /* Plasma */
+      {0x1111,0x2222,0x4444,0x0000,0x0888,0x1110,0x2220}, /* Rain */
+      {0x2004,0x0180,0x8180,0x0021,0x0c00,0x0c0c,0x400c}, /* Snow */
+      {0xffff,0x0000,0xffff,0xffff,0x0000,0xffff,0x0000}  /* Copper */
+   };
+   static const uint16_t transitions[][7] = {
+      {0x0ff0,0x1008,0x27c4,0x2824,0x21c4,0x1008,0x0ff0}, /* Swirl */
+      {0xeeee,0xeeee,0xeeee,0x0000,0xeeee,0xeeee,0xeeee}, /* Mosaic */
+      {0x0000,0x0000,0x0180,0x7ffe,0x0180,0x0000,0x0000}, /* CRT */
+      {0x781e,0x4812,0x0990,0x0000,0x0990,0x4812,0x781e}, /* Zoom */
+      {0x03c0,0x0c30,0x1008,0x1188,0x1008,0x0c30,0x03c0}, /* Iris */
+      {0x0180,0x0180,0x0db0,0x07e0,0x03c0,0x0180,0xffff}, /* Wipe */
+      {0xffa4,0xfc90,0xff42,0xf928,0xfe81,0xf644,0xfd10}, /* Dissolve */
+      {0x0180,0x1188,0x2184,0x7dbe,0x2184,0x1188,0x0180}, /* Split */
+      {0x2184,0x1248,0x07e0,0xffff,0x07e0,0x1248,0x2184}, /* Blast */
+      {0x0180,0x03c0,0x07e0,0x0180,0x0180,0x0000,0xffff}, /* Roll */
+      {0x2d98,0xb346,0x4ab9,0x9572,0x6a85,0xd1ac,0x3965}, /* Static */
+      {0x07e0,0x0810,0x0030,0x01c0,0x0180,0x0000,0x0180}  /* Random */
+   };
+   const uint16_t *pattern;
+   int left, right, row, end;
+   unsigned mask;
+   if (id == MENU_ENUM_LABEL_MENU_PIX16_TRANSITION)
+   {
+      if (index >= ARRAY_SIZE(transitions))
+         return;
+      pattern = transitions[index];
+   }
+   else
+   {
+      if (index >= ARRAY_SIZE(backgrounds))
+         return;
+      pattern = backgrounds[index];
+   }
+   /* Bit 15 is the left edge. Clip before forming a pointer into
+    * the borrowed framebuffer, even when only a sliver is visible. */
+   left  = MAX(x, pix->clip_x0);
+   right = MIN(x + 16, pix->clip_x1);
+   row   = MAX(y, pix->clip_y0);
+   end   = MIN(y + 7, pix->clip_y1);
+   if (left >= right || row >= end)
+      return;
+   mask = (0xffffu >> (left - x)) & (0xffffu << (x + 16 - right));
+   for (; row < end; row++)
+   {
+      unsigned bits = pattern[row - y] & mask;
+      uint16_t *dst = pix->fb + (size_t)(row - pix->fb_y) * pix->fb_stride
+            + (left - pix->fb_x);
+      while (bits)
+      {
+         dst[(x + 15 - left) - compat_ctz(bits)] = color;
+         bits &= bits - 1;
+      }
+   }
+}
+
+static void pix16_picker_gradient(pix16_t *pix, const menu_entry_t *entry,
+      uint32_t preview, int x, int y)
+{
+   unsigned i;
+   /* Keep the two-pixel swatches aligned when the view clips a pair. */
+   if (x < pix->clip_x0 || x + 32 > pix->clip_x1
+         || y < pix->clip_y0 || y + 5 > pix->clip_y1)
+   {
+      for (i = 0; i < 16; i++)
+         pix16_fill(pix, x + (int)i * 2, y, 2, 5,
+               pix->conv(menu_picker_sample(entry, preview, i * 17)));
+      return;
+   }
+
+   for (i = 0; i < 16; i++)
+   {
+      unsigned j;
+      uint16_t color = pix->conv(menu_picker_sample(entry, preview, i * 17));
+      uint16_t *dst = pix->fb + (size_t)(y - pix->fb_y) * pix->fb_stride
+            + (x - pix->fb_x) + 2 * i;
+      for (j = 0; j < 5; j++)
+         dst[j * pix->fb_stride] = dst[j * pix->fb_stride + 1] = color;
+   }
+}
+
+/* Reserve whole bitmap columns before the value. Keep short rows and
+ * checked entries on the text path so the label and star retain space. */
+static size_t pix16_setting_indicator(pix16_t *pix, int left, int right,
+      int y, size_t cols, uint16_t color, bool selected)
+{
+   const menu_entry_t *entry = &pix->entry;
+   unsigned i, index, count;
+   int x = right - (int)cols * PIX16_GLYPH_W;
+
+   if ((entry->flags & MENU_ENTRY_FLAG_CHECKED)
+         || x - left < (menu_setting_has_fixed_diagram(entry) ? 14 : 16) * PIX16_GLYPH_W)
+      return 0;
+   if (entry->setting_type == ST_BOOL)
+   {
+      bool on = string_is_equal(entry->value, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_ON))
+             || string_is_equal(entry->value, msg_hash_to_str(MENU_ENUM_LABEL_ENABLED));
+      if (!on && !string_is_equal(entry->value, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_OFF))
+              && !string_is_equal(entry->value, msg_hash_to_str(MENU_ENUM_LABEL_DISABLED)))
+         return 0;
+      /* A hollow thumb stays distinct on monochrome palettes. */
+      pix16_fill(pix, x - (on ? 15 : 10), y + 3, 6, 1, color);
+      if (on)
+         pix16_fill(pix, x - 9, y + 1, 5, 5, color);
+      else
+      {
+         pix16_fill(pix, x - 15, y + 1, 5, 1, color);
+         pix16_fill(pix, x - 15, y + 5, 5, 1, color);
+         pix16_fill(pix, x - 15, y + 2, 1, 3, color);
+         pix16_fill(pix, x - 11, y + 2, 1, 3, color);
+      }
+      if (selected && menu_setting_has_fixed_diagram(entry)
+            && x - left >= 18 * PIX16_GLYPH_W)
+      {
+         menu_fixed_diagram_draw(entry, pix, 0, x - 36, y + 3,
+               pix->view_x, pix->view_y, 1, color, color, pix16_diagram_rect);
+         return 7;
+      }
+      return 2;
+   }
+   if (!selected && !menu_picker_channel(entry))
+      return 0;
+   if (menu_setting_has_fixed_diagram(entry))
+   {
+      /* Narrow diagrams leave two extra columns for the label. */
+      bool compact = entry->enum_idx == MENU_ENUM_LABEL_VIDEO_SCALE_INTEGER_AXIS
+                  || entry->enum_idx == MENU_ENUM_LABEL_MENU_FRAME_RATE;
+      menu_fixed_diagram_draw(entry, pix, 0, x - (compact ? 12 : 20),
+            y + 3, pix->view_x, pix->view_y, 1, color, color, pix16_diagram_rect);
+      return compact ? 3 : 5;
+   }
+   if (menu_setting_is_response(entry))
+   {
+      const float *samples = menu_setting_response_samples();
+      unsigned previous = 0;
+      int marker = menu_response_track(entry, x - 35 - pix->view_x,
+            y + 3 - pix->view_y, 30, 5, 3);
+      if (marker >= 0)
+         pix16_fill(pix, x - 35 + marker, y + 7, 3, 1, color);
+      for (i = 0; i < MENU_RESPONSE_SAMPLES; i++)
+      {
+         int level = (int)(samples[i] * 5 + 0.5f);
+         pix16_fill(pix, x - 35 + (int)i * 3, y + 5 - level, 3,
+               menu_response_stroke(level, previous, 1), color);
+         previous = level;
+      }
+      return 5;
+   }
+   count = menu_setting_choice_count(entry, &index);
+   if (count)
+   {
+      unsigned pitch = count <= 6 ? 5 : 3;
+      for (i = 0; i < count; i++)
+         pix16_fill(pix, x - 4 - (int)((count - i) * pitch),
+               y + (i == index ? 0 : 3), count <= 6 ? 3 : 2,
+               i == index ? 7 : 1, color);
+      return (count * pitch + 4 + PIX16_GLYPH_W - 1) / PIX16_GLYPH_W;
+   }
+   if (entry->setting_type != ST_STRING_OPTIONS)
+   {
+      menu_input_travel_t travel;
+      float fraction;
+      uint32_t preview;
+      if (menu_setting_input_travel(entry, 32, 2, &travel))
+      {
+         menu_input_meter_track(entry, x - 36 - pix->view_x, y + 3 - pix->view_y,
+               32, 5, travel.marker, 2);
+         if (entry->enum_idx == MENU_ENUM_LABEL_INPUT_BUTTON_AXIS_THRESHOLD)
+         {
+            menu_axis_threshold_draw(pix, 0, x - 36, y + 3, 32, travel.marker,
+                  2, 1, color, pix16_diagram_rect);
+            return 5;
+         }
+         if (menu_setting_is_deadzone(entry->enum_idx))
+            menu_deadzone_tick(entry->enum_idx, &travel, pix, 0,
+                  x - 36, y + 3, 1, color, pix16_diagram_rect);
+         for (i = 0; i < 32; i += 4)
+            pix16_fill(pix, x - 36 + (int)i, y + 3, 2, 1, color);
+         if (entry->enum_idx == MENU_ENUM_LABEL_INPUT_ANALOG_SENSITIVITY)
+         {
+            menu_sensitivity_draw(&travel, pix, 0, x - 36, y + 3, 32, 2, 1,
+                  color, pix16_diagram_rect);
+            return 5;
+         }
+         if (travel.end > travel.start)
+            pix16_fill(pix, x - 36 + (int)travel.start, y + 2,
+                  travel.end - travel.start, 3, color);
+         pix16_fill(pix, x - 36 + (int)MIN(travel.marker, 30u), y, 2, 7, color);
+         return 5;
+      }
+      fraction = menu_setting_meter_preview(entry, &preview);
+      if (fraction >= 0.0f && fraction <= 1.0f)
+      {
+         if (preview)
+         {
+            if (entry->enum_idx <= MENU_ENUM_LABEL_VALUE_PICKER_PALETTE)
+            {
+               if (entry->enum_idx == MENU_ENUM_LABEL_VALUE_PICKER_PALETTE)
+               {
+                  int j;
+                  for (j = -2; j <= 2; j++)
+                     if (j)
+                        pix16_fill(pix, x - 23 + j * 7, y + 1, 5, 5,
+                              pix->conv(menu_picker_neighbor(j)));
+               }
+               pix16_fill(pix, x - 24, y, 7, 7, color);
+               pix16_fill(pix, x - 23, y + 1, 5, 5, pix->conv(preview));
+               return entry->enum_idx == MENU_ENUM_LABEL_VALUE_PICKER_PALETTE ? 6 : 4;
+            }
+            menu_picker_track(entry, x - 36 - pix->view_x, y + 3 - pix->view_y,
+                  32, 5, (int)(fraction * 30 + 0.5f), 2);
+            pix16_picker_gradient(pix, entry, preview, x - 36, y + 1);
+            pix16_fill(pix, x - 36 + (int)(fraction * 30 + 0.5f), y, 2, 7, color);
+         }
+         else
+         {
+            bool gain = menu_setting_is_gain(entry);
+            unsigned lit = menu_setting_meter_steps(entry, fraction, 8);
+            int handle = menu_slider_track(entry, x - 36 - pix->view_x,
+                  y + 3 - pix->view_y, 32, 5, fraction);
+            if (handle >= 0)
+               pix16_fill(pix, x - 36 + handle, y + 6, 2, 1, color);
+            if (gain)
+               pix16_fill(pix, x - 13, y, 1, 6, color);
+            for (i = 0; i < 8; i++)
+               pix16_fill(pix, x - 36 + (int)i * 4 + (gain ? (i < 6 ? -1 : 1) : 0),
+                     y + (i < lit ? 0 : 4), 3, i < lit ? 5 : 1, color);
+         }
+         return 5;
+      }
+   }
+   return 0;
+}
+
+/* Show physical positions in a fixed order, independent of OK/Back swaps. */
+static void pix16_button_preview(pix16_t *pix, int x, int y,
+      unsigned style, uint16_t color)
+{
+   if (style == MENU_BUTTONS_AUTO)
+   {
+      /* The preview follows the pad even while the guide shows keys. */
+      style = menu_state_get_ptr()->legend_family;
+      pix->preview_family = style + 1;
+      if (style >= MENU_BUTTONS_AUTO)
+      {
+         pix16_glyph(pix, x + 7, y, '?', color, 1);
+         return;
+      }
+   }
+   pix16_face_icon(pix, x, y - 1, style == MENU_BUTTONS_PLAYSTATION
+         ? MENU_SYMBOL_CROSS : style == MENU_BUTTONS_XBOX ? MENU_SYMBOL_A : MENU_SYMBOL_B, style);
+   pix16_face_icon(pix, x + 12, y - 1, style == MENU_BUTTONS_PLAYSTATION
+         ? MENU_SYMBOL_CIRCLE : style == MENU_BUTTONS_XBOX ? MENU_SYMBOL_B : MENU_SYMBOL_A, style);
+}
+
+static void pix16_dropdown(pix16_t *pix, int right, int y, uint16_t color)
+{
+   bool current = pix->entry.enum_idx == MENU_ENUM_LABEL_MENU_PIX16_PALETTE;
+   if (pix->entry.dropdown_id == MENU_ENUM_LABEL_MENU_PIX16_BUTTON_STYLE)
+      pix16_button_preview(pix, right - 51, y, pix->entry.dropdown_value, color);
+   else if (pix->entry.dropdown_id == MENU_ENUM_LABEL_MENU_PIX16_BACKGROUND
+         || pix->entry.dropdown_id == MENU_ENUM_LABEL_MENU_PIX16_TRANSITION)
+      pix16_effect_icon(pix, pix->entry.dropdown_id,
+            pix->entry.dropdown_value, right - 48, y, color);
+   else if (current || pix->entry.dropdown_id == MENU_ENUM_LABEL_MENU_PIX16_PALETTE)
+   {
+      unsigned index = current ? config_get_ptr()->uints.menu_pix16_palette
+            : pix->entry.dropdown_value;
+      const pix16_palette_t *t;
+      int x = right - (current ? 36 : 54);
+      if (index >= ARRAY_SIZE(pix16_palettes))
+         return;
+      t = &pix16_palettes[index];
+      pix16_fill(pix, x, y, 7, 7, pix->conv(t->bg_dark));
+      pix16_fill(pix, x + 7, y, 7, 7, pix->conv(t->bg_light));
+      pix16_fill(pix, x + 14, y, 7, 7, pix->conv(t->sel_bot));
+      pix16_fill(pix, x + 21, y, 7, 7, pix->conv(t->sel_top));
+   }
+   else
+      menu_dropdown_draw(&pix->entry, pix, 0, right - 40,
+            y + 3, 1, color, color, pix16_diagram_rect);
+}
+
+/* Measure only the visible twelve columns, once for both alignment and
+ * label reservation. The value is borrowed from the current entry. */
+static size_t pix16_draw_row_value(pix16_t *pix, const char *value,
+      int left, int right, int y, uint16_t color, bool selected)
+{
+   size_t units;
+   size_t cols;
+   int width;
+   const char *meter_sample;
+
+   /* File badges and formatted metadata already have an ASCII
+    * column count. Hidden badges never reach this function. */
+   if ((pix->entry.file_metadata
+            || !(pix->entry.flags & MENU_ENTRY_FLAG_VALUE_ENABLED))
+         && pix->entry.spacing && pix->entry.spacing <= 12)
+   {
+      cols = pix->entry.spacing;
+      pix16_text(pix, right - (int)cols * 2 * PIX16_UNIT_W, y, value, color, 1, 0);
+      return cols;
+   }
+
+   if (menu_entry_is_settings_link(&pix->entry))
+   {
+      int i;
+      /* Fill the focused arrow, leaving the other links open. */
+      for (i = 0; i < 4; i++)
+      {
+         int x = right - 5 + i;
+         if (selected || i == 3)
+            pix16_fill(pix, x, y + i, 1, 7 - 2 * i, color);
+         else
+         {
+            pix16_fill(pix, x, y + i, 1, 1, color);
+            pix16_fill(pix, x, y + 6 - i, 1, 1, color);
+         }
+      }
+      return 1;
+   }
+
+   /* Keep the modifier exception visible beside a keyboard bind. */
+   {
+      size_t limit = (pix->entry.enum_idx >= MENU_ENUM_LABEL_INPUT_HOTKEY_BIND_BEGIN
+            && pix->entry.enum_idx < MENU_ENUM_LABEL_INPUT_HOTKEY_BIND_END)
+            ? 36 : 24;
+      units = pix16_measure_units(value, limit);
+      if (units > limit)
+         units = limit;
+      cols  = (units + 1) / 2;
+      width = (int)units * PIX16_UNIT_W;
+   }
+   pix16_text_fit(pix, right - width, y, value, color, cols);
+   if (pix->entry.enum_idx == MENU_ENUM_LABEL_MENU_PIX16_BUTTON_STYLE
+         && right - width - left >= 15 * PIX16_GLYPH_W)
+   {
+      pix16_button_preview(pix, right - width - 30, y, pix->buttons, color);
+      return cols + 4;
+   }
+   if ((pix->entry.enum_idx == MENU_ENUM_LABEL_MENU_PIX16_BACKGROUND
+            || pix->entry.enum_idx == MENU_ENUM_LABEL_MENU_PIX16_TRANSITION)
+         && right - width - left >= 14 * PIX16_GLYPH_W)
+   {
+      pix16_effect_icon(pix, pix->entry.enum_idx,
+            pix->entry.enum_idx == MENU_ENUM_LABEL_MENU_PIX16_TRANSITION
+               ? pix->transition : pix->background, right - width - 24, y, color);
+      return cols + 3;
+   }
+   if (pix->entry.enum_idx == MENU_ENUM_LABEL_MENU_PIX16_PALETTE
+         && right - width - left >= 16 * PIX16_GLYPH_W)
+   {
+      pix16_dropdown(pix, right - width, y, color);
+      return cols + 5;
+   }
+   if (pix->entry.setting_type == ST_DIR && menu_directory_settings_active()
+         && right - width - left >= 14 * PIX16_GLYPH_W)
+   {
+      int x = right - width - 12;
+      pix16_fill(pix, x, y, 4, 1, color);
+      pix16_fill(pix, x, y + 1, 9, 1, color);
+      pix16_fill(pix, x, y + 3, 9, 4, color);
+      return cols + 2;
+   }
+   if (units > 24 && !menu_setting_has_fixed_diagram(&pix->entry))
+      return cols;
+   if (menu_picker_channel(&pix->entry))
+      cols = MAX(cols, 3);
+   else if (selected && (meter_sample = menu_setting_meter_sample(pix->entry.enum_idx)))
+   {
+      size_t reserve = pix16_measure_units(meter_sample, 24);
+      cols = MAX(cols, (MIN(reserve, 24u) + 1) / 2);
+   }
+   else if (selected && menu_setting_needs_five_chars(pix->entry.enum_idx))
+      cols = MAX(cols, 5);
+   else if (selected && menu_setting_is_runahead_count(pix->entry.enum_idx))
+      cols = MAX(cols, 2);
+   else if (selected && menu_setting_is_overlay_position(pix->entry.enum_idx))
+      cols = MAX(cols, 6);
+   else if (selected && (pix->entry.enum_idx == MENU_ENUM_LABEL_INPUT_ANALOG_SENSITIVITY
+         || pix->entry.enum_idx == MENU_ENUM_LABEL_INPUT_RUMBLE_GAIN))
+      cols = MAX(cols, 4);
+   else if (selected && pix->entry.enum_idx == MENU_ENUM_LABEL_MENU_TICKER_SPEED)
+      cols = MAX(cols, 5);
+   return cols + pix16_setting_indicator(pix, left, right, y, cols, color, selected);
 }
 
 /* Keep the selection on screen */
-static size_t pix16_scroll(size_t selection, size_t count, size_t rows)
+static size_t pix16_scroll_begin(size_t selection, size_t count, size_t rows,
+      size_t begin)
 {
-   struct menu_state *menu_st = menu_state_get_ptr();
-   size_t begin               = menu_st->entries.begin;
-
    if (rows == 0)
       return 0;
    if (selection < begin)
@@ -2705,8 +3406,60 @@ static size_t pix16_scroll(size_t selection, size_t count, size_t rows)
    else if (begin > count - rows)
       begin = count - rows;
 
-   menu_st->entries.begin = begin;
    return begin;
+}
+
+static size_t pix16_scroll(size_t selection, size_t count, size_t rows)
+{
+   struct menu_state *menu_st = menu_state_get_ptr();
+   menu_st->entries.begin = pix16_scroll_begin(selection, count, rows,
+         menu_st->entries.begin);
+   return menu_st->entries.begin;
+}
+
+/* Use the same rounding for drawing and dragging. On dense lists
+ * reserve the two endpoints for the first and last viewport so that
+ * one pixel in from either end corresponds to one hidden row. */
+static size_t pix16_scroll_scale(size_t pos, size_t from, size_t to, bool dense)
+{
+   if (!pos || !from)
+      return 0;
+   if (pos >= from)
+      return to;
+   if (dense && from > 2 && to >= 2)
+      return 1 + (size_t)(((uint64_t)(pos - 1) * (to - 2)
+            + (from - 2) / 2) / (from - 2));
+   return (size_t)(((uint64_t)pos * to + from / 2) / from);
+}
+
+/* Register the track after the rows so it wins overlapping hit tests. */
+static void pix16_scrollbar(pix16_t *pix, int right, int top, int track,
+      size_t begin, size_t rows, size_t count, enum pix16_hit_kind target, bool jrpg)
+{
+   int th, ty;
+   if (!rows || !count || track <= 4)
+      return;
+   /* Wheel navigation also belongs to lists that fit on screen.
+    * Only a visible track should capture a touch pan. */
+   pix->wheel_list = target == PIX16_HIT_ENTRY;
+   pix->scroll_count = count;
+   pix->scroll_rows = rows;
+   if (count <= rows)
+      return;
+   th = (int)((uint64_t)track * rows / count);
+   if (th < 4)
+      th = 4;
+   ty = top + (int)pix16_scroll_scale(begin, count - rows, track - th,
+         count - rows > (size_t)(track - th));
+   pix->scroll_top = top;
+   pix->scroll_track = track;
+   pix->scroll_thumb_y = ty;
+   pix->scroll_thumb_h = th;
+   pix16_hit_add(pix, right - 10, top, 12, track, PIX16_HIT_SCROLL, target);
+   pix16_fill(pix, right - 4, top, 1, track,
+         pix->colors[jrpg ? PIX16_C_J_EDGE : PIX16_C_LAVENDER]);
+   pix16_fill(pix, right - 5, ty, 3, th,
+         pix->colors[jrpg ? PIX16_C_J_GOLD : PIX16_C_YELLOW]);
 }
 
 /* ------------------------------------------------------------------
@@ -2808,12 +3561,142 @@ static void pix16_draw_footer(pix16_t *pix, bool at_root)
 }
 
 /* Generic list: rows with a highlighted, tab-coloured selection */
+static void pix16_draw_browser_status(pix16_t *pix, enum msg_hash_enums message, int x, int y, int w, int h,
+      uint16_t color)
+{
+   const char *msg = pix16_msg(message);
+   size_t cols = (size_t)w / PIX16_GLYPH_W;
+   pix16_text_fit(pix, x + (w - pix16_text_w_max(msg, cols)) / 2,
+         y + (h - PIX16_GLYPH_H) / 2, msg, color, cols);
+}
+
+/* Group IDs can recur in separate runs. Track only the visible run,
+ * looking one row beyond each edge to leave clipped brackets open. */
+typedef struct
+{
+   size_t end;
+   unsigned next_group;
+   bool active;
+   bool continues;
+} pix16_group_t;
+
+static void pix16_group_mark(pix16_t *pix, const file_list_t *list,
+      pix16_group_t *run, size_t i, size_t limit, size_t selection,
+      int x, int y, int h, uint16_t accent, uint16_t dim)
+{
+   int top = 0;
+   int bottom;
+
+   if (i >= run->end)
+   {
+      /* The previous run stopped on this row and already read its ID. */
+      unsigned group = run->end ? run->next_group : menu_settings_group(list, i);
+      if (run->end || !i || menu_settings_group(list, i - 1) != group)
+         top = 2;
+      run->end = i + 1;
+      while (run->end < limit)
+      {
+         unsigned next = menu_settings_group(list, run->end);
+         if (next != group)
+         {
+            run->next_group = next;
+            break;
+         }
+         run->end++;
+      }
+      run->continues = run->end == limit && limit < list->size
+            && menu_settings_group(list, limit) == group;
+      run->active = selection >= i && selection < run->end;
+   }
+   bottom = i + 1 == run->end && !run->continues ? 2 : 0;
+   pix16_fill(pix, x, y + top, 1, h - top - bottom, run->active ? accent : dim);
+   if (run->active)
+   {
+      if (top)
+         pix16_fill(pix, x + 1, y + top, 2, 1, accent);
+      if (bottom)
+         pix16_fill(pix, x + 1, y + h - bottom - 1, 2, 1, accent);
+   }
+}
+
+static const struct pix16_art *pix16_art_get(pix16_t *pix, const char *base);
+static void pix16_art_draw(pix16_t *pix, const struct pix16_art *art,
+      int bx, int by, int bw, int bh);
+
+/* Use the tile cache, including user overrides and cached misses. */
+#include "pix16_dot_art.inc"
+
+/* The generator sorts ASCII asset names case-insensitively. A core
+ * display name may have a trailing implementation in parentheses. */
+static size_t pix16_dot_find(const char *name, size_t len)
+{
+   size_t lo = 0, hi = ARRAY_SIZE(pix16_dot_programs);
+   while (lo < hi)
+   {
+      size_t mid = lo + (hi - lo) / 2;
+      const char *key = pix16_dot_programs[mid].name;
+      int diff = menu_art_name_compare(name, len, key);
+      if (!diff)
+         return mid;
+      if (diff < 0)
+         hi = mid;
+      else
+         lo = mid + 1;
+   }
+   return ARRAY_SIZE(pix16_dot_programs);
+}
+
+static const char *pix16_core_art_name(const char *display)
+{
+   size_t i;
+   const char *suffix;
+   unsigned platform;
+   if (string_is_empty(display))
+      return NULL;
+   i = pix16_dot_find(display, (size_t)-1);
+   if (i < ARRAY_SIZE(pix16_dot_programs))
+      return pix16_canonical_key(pix16_dot_programs[i].name);
+
+   {
+      const char *alias = menu_core_playlist_alias(display);
+      if (alias)
+         return alias;
+   }
+   platform = menu_core_platform(display);
+   if (platform)
+      return pix16_canonical_key(menu_platform_names[platform]);
+   suffix = strstr(display, " (");
+   if (suffix)
+   {
+      i = pix16_dot_find(display, suffix - display);
+      if (i < ARRAY_SIZE(pix16_dot_programs))
+         return pix16_canonical_key(pix16_dot_programs[i].name);
+   }
+   return menu_core_family(display);
+}
+
+static int pix16_core_icon(pix16_t *pix, const struct item_file *row,
+      int x, int y, int width, int height)
+{
+   const char *name;
+   const struct pix16_art *art;
+   if (!menu_core_art_row(row->type) || width < height + 10 * PIX16_GLYPH_W)
+      return 0;
+   name = pix16_core_art_name(row->alt);
+   if (!name || !(art = pix16_art_get(pix, name)))
+      return 0;
+   pix16_art_draw(pix, art, x, y, height, height - 1);
+   return height + 3;
+}
+
 static void pix16_draw_list(pix16_t *pix, int x, int y, int w, int h,
-      uint16_t hl_bg, uint16_t hl_fg, bool systems_view)
+      uint16_t hl_bg, uint16_t hl_fg, bool split)
 {
    size_t i, begin, rows, count;
    struct menu_state *menu_st = menu_state_get_ptr();
    file_list_t *list          = pix16_selection_buf();
+   pix16_group_t group        = {0};
+   size_t group_limit         = 0;
    size_t selection           = menu_st->selection_ptr;
    int inner_x                = x + 4;
    int inner_w                = w - 8;
@@ -2827,6 +3710,15 @@ static void pix16_draw_list(pix16_t *pix, int x, int y, int w, int h,
    if (menu_st->flags & MENU_ST_FLAG_ENTRIES_NONBLOCKING_REFRESH)
       count = 0;
 
+   if (list && list->browser_status
+         && !(menu_st->flags & MENU_ST_FLAG_ENTRIES_NONBLOCKING_REFRESH))
+   {
+      if (count < rows)
+         pix16_draw_browser_status(pix, (enum msg_hash_enums)list->browser_status, inner_x, y + (int)count * PIX16_ROW_H,
+               inner_w, h - (int)count * PIX16_ROW_H, pix->colors[PIX16_C_VALUE]);
+      if (!count)
+         return;
+   }
    if (count == 0)
    {
       pix16_text(pix, inner_x + 12, y + 4 + 4,
@@ -2837,6 +3729,8 @@ static void pix16_draw_list(pix16_t *pix, int x, int y, int w, int h,
    }
 
    begin = pix16_scroll(selection, count, rows);
+   if (selection < count && menu_has_settings_groups(pix16_menu_stack(), MENU_SETTINGS_TAB))
+      group_limit = MIN(count, begin + rows);
    row_y = y + 4;
 
    for (i = begin; i < count && i < begin + rows; i++, row_y += PIX16_ROW_H)
@@ -2846,27 +3740,19 @@ static void pix16_draw_list(pix16_t *pix, int x, int y, int w, int h,
       const char *value;
       size_t value_len = 0;
       size_t max_label;
-      uint16_t fg, val_fg, row_bg = hl_bg, row_fg = hl_fg;
-      char short_name[64];
+      uint16_t fg, val_fg;
 
+      int inset = 12;
+      int text_y = row_y + (PIX16_ROW_H - 7) / 2;
       pix16_hit_add(pix, inner_x, row_y, inner_w, PIX16_ROW_H, PIX16_HIT_ENTRY, i);
-      pix16_get_entry(pix, i, false);
-      label = pix16_entry_label(&pix->entry);
-      value = pix16_entry_value(&pix->entry);
-
-      if (systems_view && pix16_is_playlist_entry(&pix->entry))
-      {
-         pix16_system_lookup(pix, label, short_name, sizeof(short_name),
-               &row_bg, &row_fg);
-         label = short_name;
-      }
+      label = pix16_list_row(pix, list, i, split, &value);
 
       if (selected)
       {
-         pix16_fill(pix, inner_x, row_y, inner_w, PIX16_ROW_H - 1, row_bg);
-         pix16_cursor(pix, inner_x + 3, row_y + 4, row_fg);
-         fg     = row_fg;
-         val_fg = row_fg;
+         pix16_fill(pix, inner_x, row_y, inner_w, PIX16_ROW_H - 1, hl_bg);
+         pix16_cursor(pix, inner_x + 3, text_y, hl_fg);
+         fg     = hl_fg;
+         val_fg = hl_fg;
       }
       else
       {
@@ -2874,35 +3760,37 @@ static void pix16_draw_list(pix16_t *pix, int x, int y, int w, int h,
          val_fg = pix->colors[PIX16_C_VALUE];
       }
 
-      if (!string_is_empty(value) && !systems_view)
-      {
-         value_len = pix16_strlen_glyphs(value);
-         if (value_len > 12)
-            value_len = 12;
-         pix16_text_fit(pix,
-               inner_x + inner_w - 4 - pix16_text_w_max(value, value_len),
-               row_y + 4, value, val_fg, value_len);
-      }
+      if (group_limit)
+         pix16_group_mark(pix, list, &group, i, group_limit, selection,
+               inner_x + 9, row_y,
+               PIX16_ROW_H, selected ? hl_fg : hl_bg, pix->colors[PIX16_C_TEXT_DIM]);
+
+      inset += pix16_core_icon(pix, &list->list[i], inner_x + 12,
+            row_y, inner_w - 16, PIX16_ROW_H);
+      if (!string_is_empty(value))
+         value_len = pix16_draw_row_value(pix, value, inner_x + inset,
+               inner_x + inner_w - 4, text_y, val_fg, selected);
 
       if (pix->entry.flags & MENU_ENTRY_FLAG_CHECKED)
          pix16_glyph(pix,
                inner_x + inner_w - 4 - (int)(value_len + 2) * PIX16_GLYPH_W,
-               row_y + 4, '*', val_fg, 1);
+               text_y, '*', val_fg, 1);
 
-      max_label = (size_t)((inner_w - 12 - 4
+      if (pix->entry.dropdown_id != MSG_UNKNOWN && inner_w >= 16 * PIX16_GLYPH_W)
+      {
+         pix16_dropdown(pix, inner_x + inner_w - 4, text_y, val_fg);
+         value_len = 7;
+      }
+
+      max_label = (size_t)((inner_w - inset - 4
                - (value_len ? (int)(value_len + 1) * PIX16_GLYPH_W : 0))
                / PIX16_GLYPH_W);
-      pix16_text_ticker(pix, inner_x + 12, row_y + 4, label, fg,
+      pix16_list_label(pix, inner_x + inset, text_y, label, fg,
             max_label, selected);
    }
 
-   /* scroll markers */
-   if (begin > 0)
-      pix16_text(pix, x + w - 10, y + 1, "^",
-            pix->colors[PIX16_C_LAVENDER], 1, 0);
-   if (begin + rows < count)
-      pix16_text(pix, x + w - 10, y + h - 9, "v",
-            pix->colors[PIX16_C_LAVENDER], 1, 0);
+   pix16_scrollbar(pix, x + w, y + 4, (int)rows * PIX16_ROW_H,
+         begin, rows, count, PIX16_HIT_ENTRY, false);
 }
 
 /* Word-wrapped text block; returns number of lines drawn */
@@ -2957,8 +3845,7 @@ static int pix16_wrap(pix16_t *pix, int x, int y, const char *s,
 
       if (!pix)
          ; /* counting only */
-      else if (lines == max_lines - 1 && s[n] && s[n] != '\n'
-            && strlen(s + n) > 0)
+      else if (lines == max_lines - 1 && s[n] && s[n] != '\n')
          pix16_text_fit(pix, x, y, s, color, cols); /* last line: ".." */
       else
       {
@@ -3080,57 +3967,96 @@ static void pix16_draw_desc(pix16_t *pix, int x, int y, int w,
 static void pix16_art_free_all(pix16_t *pix)
 {
    size_t i;
-   for (i = 0; i < pix->art_count; i++)
+   for (i = 0; i < PIX16_ART_BUCKETS; i++)
    {
-      free(pix->arts[i].name);
-      free(pix->arts[i].px);       /* mask and shine are in its block */
+      struct pix16_art *art = pix->arts[i];
+      while (art)
+      {
+         struct pix16_art *next = art->next;
+         free(art->px);       /* mask is in its block */
+         free(art);
+         art = next;
+      }
+      pix->arts[i] = NULL;
    }
-   free(pix->arts);
-   pix->arts      = NULL;
-   pix->art_count = 0;
 }
 
-/* Returns the (cached) art for a playlist, or NULL when there's no
- * file. Each file is tried once; results are kept until the video
- * driver changes. */
 /* A Dot-Art icon (pixel art drawn at 32x32 and scaled up to 256x256)
  * back to its own pixels, trimmed to what is drawn and scaled by the
  * largest whole number that fits the tile's icon area */
 #define PIX16_DOT 32
-static bool pix16_art_from_dot_art(pix16_t *pix, struct pix16_art *art,
-      struct texture_image *ti)
+/* Most standard Dot-Art cells are solid. Compare whole rows so the
+ * compiler can check several pixels at once. */
+static INLINE bool pix16_solid_cell(const uint32_t *src, unsigned stride, unsigned size)
 {
-   /* the 32x32 picture is averaged down inside the decoded image: block
-    * (x, y) is stored at y * 32 + x, never past the first of its own
+   unsigned i, j;
+   uint32_t pixel = *src;
+   for (j = 0; j < size; j++)
+   {
+      const uint32_t *row = src + j * stride;
+      uint32_t diff = 0;
+      for (i = 0; i < size; i++)
+         diff |= row[i] ^ pixel;
+      if (diff)
+         return false;
+   }
+   return true;
+}
+
+/* A blank or undersized image is a cacheable miss. Only allocation
+ * failure needs a retry. */
+static bool pix16_art_from_dot_art(pix16_t *pix, struct pix16_art *art,
+      struct texture_image *ti, unsigned side, bool native)
+{
+   /* the sprite is averaged down inside the decoded image: block
+    * (x, y) is stored at y * side + x, never past the first of its own
     * source pixels, so nothing still to be read is overwritten */
-   uint32_t *icon32 = ti->pixels;
-   unsigned bw = ti->width / PIX16_DOT, bh = ti->height / PIX16_DOT;
-   unsigned x, y, x0 = PIX16_DOT, y0 = PIX16_DOT, x1 = 0, y1 = 0, w, h;
+   uint32_t *sprite = ti->pixels;
+   unsigned bw = ti->width / side, bh = ti->height / side;
+   unsigned x, y, x0 = side, y0 = side, x1 = 0, y1 = 0, w, h;
+   /* Compare the alpha sum directly, including for non-square cells. */
+   const uint64_t threshold = (uint64_t)bw * bh * 110;
 
    if (!bw || !bh)
-      return false;
-   for (y = 0; y < PIX16_DOT; y++)
-      for (x = 0; x < PIX16_DOT; x++)
+      return true;
+   for (y = 0; y < side; y++)
+      for (x = 0; x < side; x++)
       {
-         /* the block's average, alpha-weighted so edges keep their colour */
-         uint32_t r = 0, g = 0, b = 0, a = 0, c;
-         unsigned i, j;
-         for (j = 0; j < bh; j++)
-            for (i = 0; i < bw; i++)
-            {
-               c  = ti->pixels[(y * bh + j) * ti->width + x * bw + i];
-               a += (c >> 24) & 0xFF;
-               r += ((c >> 16) & 0xFF) * ((c >> 24) & 0xFF);
-               g += ((c >>  8) & 0xFF) * ((c >> 24) & 0xFF);
-               b += ( c        & 0xFF) * ((c >> 24) & 0xFF);
-            }
-         if (a / (bw * bh) < 110)
+         uint32_t *dst = sprite + y * side + x;
+         uint32_t pixel;
+         /* Native drawings already contain transparent black or opaque
+          * ARGB at the target size. Borrow them directly for cropping. */
+         if (native)
+            pixel = *dst;
+         else
          {
-            icon32[y * PIX16_DOT + x] = 0;
-            continue;
+            const uint32_t *src = ti->pixels + (size_t)y * bh * ti->width + x * bw;
+            if (bw == bh && (bw == 1
+                     || (bw == 8 && pix16_solid_cell(src, ti->width, 8))
+                     || (bw == 4 && pix16_solid_cell(src, ti->width, 4))
+                     || (bw == 2 && pix16_solid_cell(src, ti->width, 2))))
+               pixel = (*src >> 24) < 110 ? 0 : *src | 0xff000000u;
+            else
+            {
+               unsigned i, j;
+               uint32_t r = 0, g = 0, b = 0, a = 0;
+               for (j = 0; j < bh; j++)
+                  for (i = 0; i < bw; i++)
+                  {
+                     uint32_t c = src[j * ti->width + i];
+                     unsigned alpha = c >> 24;
+                     a += alpha;
+                     r += ((c >> 16) & 0xff) * alpha;
+                     g += ((c >>  8) & 0xff) * alpha;
+                     b += ( c        & 0xff) * alpha;
+                  }
+               pixel = a < threshold ? 0 : 0xff000000u
+                     | ((r / a) << 16) | ((g / a) << 8) | (b / a);
+            }
+            *dst = pixel;
          }
-         icon32[y * PIX16_DOT + x] = 0xFF000000u
-               | ((r / a) << 16) | ((g / a) << 8) | (b / a);
+         if (!pixel)
+            continue;
          if (x < x0)
             x0 = x;
          if (y < y0)
@@ -3141,7 +4067,7 @@ static bool pix16_art_from_dot_art(pix16_t *pix, struct pix16_art *art,
             y1 = y;
       }
    if (x1 < x0)
-      return false;
+      return true;
    w = x1 - x0 + 1;
    h = y1 - y0 + 1;
    /* kept at the size it was drawn: the blit fits it to the tile, so a
@@ -3156,88 +4082,142 @@ static bool pix16_art_from_dot_art(pix16_t *pix, struct pix16_art *art,
    for (y = 0; y < art->h; y++)
       for (x = 0; x < art->w; x++)
       {
-         uint32_t c = icon32[(y0 + y) * PIX16_DOT + x0 + x];
-         art->mask[y * art->w + x] = c != 0;
+         uint32_t c = sprite[(y0 + y) * side + x0 + x];
+         art->mask[y * art->w + x] = c ? 2 : 0;
          art->px[y * art->w + x]   = pix->conv(c | 0xFF000000u);
       }
    return true;
 }
 
-static const char *pix16_name_of(const char *playlist);
 static void pix16_order_refresh(pix16_t *pix);
 static const char *pix16_icon_of(const char *playlist);
 
-static const struct pix16_art *pix16_art_get(pix16_t *pix,
-      const char *playlist_base)
+
+#include "pix16_core_sprites.inc"
+
+/* Reconstruct the native 32x32 design before the usual crop, palette
+ * conversion and shine mask. Explicit user artwork bypasses this path. */
+static bool pix16_dot_render(const char *name, uint32_t *pixels)
 {
-   char *path;
-   const char *icon;
+   size_t i = pix16_dot_find(name, (size_t)-1);
+   unsigned j;
+   if (i == ARRAY_SIZE(pix16_dot_programs))
+      return pix16_core_sprite(name, pixels);
+   memset(pixels, 0, PIX16_DOT * PIX16_DOT * sizeof(*pixels));
+   for (j = 0; j < pix16_dot_programs[i].count; j++)
+   {
+      /* Five bits each for x, y, width-1 and height-1, then RGB index. */
+      uint32_t box = pix16_dot_boxes[pix16_dot_programs[i].start + j];
+      uint32_t color = pix16_dot_colors[box >> 20] | 0xff000000u;
+      unsigned x = box & 31, y = (box >> 5) & 31;
+      unsigned w = 1 + ((box >> 10) & 31);
+      unsigned h = 1 + ((box >> 15) & 31);
+      unsigned row, col;
+      for (row = y; row < y + h; row++)
+         for (col = x; col < x + w; col++)
+            pixels[row * PIX16_DOT + col] = color;
+   }
+   return true;
+}
+
+/* Tiles borrow entries until video reset. Inserting another icon must
+ * never move them. A cached entry without pixels records a miss. */
+static const struct pix16_art *pix16_art_load(pix16_t *pix,
+      const char *playlist_base, bool custom)
+{
+   settings_t *settings;
+   char local_path[256];
+   char *path = local_path;
    struct texture_image ti;
-   struct pix16_art *art, *grown;
-   size_t i, n;
+   struct pix16_art *art;
+   size_t i, n, bucket;
    bool ok;
 
-   icon = pix16_icon_of(playlist_base);
-   if (icon && icon[0])
-      playlist_base = icon;
+   /* System names often share a vendor prefix. Sample the middle
+    * and end too, then check the full key on collisions. */
+   n = strlen(playlist_base);
+   bucket = n ? (n * 7 + (unsigned char)playlist_base[0] * 3
+         + (unsigned char)playlist_base[n / 2] * 5
+         + (unsigned char)playlist_base[n - 1]) % PIX16_ART_BUCKETS : 0;
+   for (art = pix->arts[bucket]; art; art = art->next)
+      if (art->custom == custom && string_is_equal((const char*)(art + 1), playlist_base))
+         return art->px ? art : NULL;
 
-   for (i = 0; i < pix->art_count; i++)
-      if (string_is_equal(pix->arts[i].name, playlist_base))
-         return pix->arts[i].px ? &pix->arts[i] : NULL;
-
-   grown = (struct pix16_art*)realloc(pix->arts,
-         (pix->art_count + 1) * sizeof(*pix->arts));
-   if (!grown)
+   /* The caller may reuse its label buffer immediately after lookup. */
+   if (n >= (size_t)-1 - sizeof(*art))
       return NULL;
-   pix->arts = grown;
-   art       = &pix->arts[pix->art_count++];
+   if (!(art = (struct pix16_art*)malloc(sizeof(*art) + n + 1)))
+      return NULL;
    memset(art, 0, sizeof(*art));
-   art->name = strdup(playlist_base);
+   art->custom = custom;
+   memcpy(art + 1, playlist_base, n + 1);
+
+   if (!custom && playlist_base[0] != '@')
+   {
+      uint32_t pixels[PIX16_DOT * PIX16_DOT];
+      if (pix16_dot_render(playlist_base, pixels))
+      {
+         memset(&ti, 0, sizeof(ti));
+         ti.width = ti.height = PIX16_DOT;
+         ti.pixels = pixels;
+         if (!pix16_art_from_dot_art(pix, art, &ti, PIX16_DOT, true))
+         {
+            free(art);
+            return NULL;
+         }
+         goto cache;
+      }
+   }
 
    /* "@boot_logo": assets/pix16/boot_logo.png; a system: its icon in
     * the XMB Dot-Art theme, assets/xmb/dot-art/png/<system>.png */
-   if (!(path = (char*)malloc(PATH_MAX_LENGTH)))
-      return NULL;
-   path[0] = '\0';
+   settings = config_get_ptr();
+   if (!settings || string_is_empty(settings->paths.directory_assets))
+      goto cache;
    {
-      settings_t *settings = config_get_ptr();
-      if (settings && !string_is_empty(settings->paths.directory_assets))
+      bool logo = playlist_base[0] == '@';
+      const char *dir = settings->paths.directory_assets;
+      const char *subdir = logo ? "pix16"
+            : "xmb" PATH_DEFAULT_SLASH() "dot-art" PATH_DEFAULT_SLASH() "png";
+      size_t capacity = MIN(sizeof(local_path), PATH_MAX_LENGTH);
+
+      /* Allow both separators, the extension and the terminator.
+       * Keep long custom asset paths off the render thread's stack. */
+      if (n >= capacity || strlen(dir) + sizeof("/xmb/dot-art/png/.png") > capacity - n)
       {
-         bool art_in_pix16_dir = (playlist_base[0] == '@');
-         fill_pathname_join_special(path, settings->paths.directory_assets,
-               art_in_pix16_dir
-               ? "pix16"
-               : "xmb" PATH_DEFAULT_SLASH() "dot-art" PATH_DEFAULT_SLASH() "png",
-               PATH_MAX_LENGTH);
-         fill_pathname_slash(path, PATH_MAX_LENGTH);
-         strlcat(path, playlist_base + (art_in_pix16_dir ? 1 : 0), PATH_MAX_LENGTH);
-         strlcat(path, ".png", PATH_MAX_LENGTH);
+         capacity = PATH_MAX_LENGTH;
+         if (!(path = (char*)malloc(capacity)))
+         {
+            free(art);
+            return NULL;
+         }
       }
+      fill_pathname_join_special_ext(path, dir, subdir,
+            playlist_base + (logo ? 1 : 0), ".png", capacity);
    }
 
    memset(&ti, 0, sizeof(ti));
    ti.supports_rgba = false; /* ask for ARGB8888 */
-   ok = !string_is_empty(path) && path_is_valid(path)
-      && image_texture_load(&ti, path);
-   free(path);
+   ok = path_is_valid(path) && image_texture_load(&ti, path);
+   if (path != local_path)
+      free(path);
    if (!ok || !ti.pixels || ti.pix10 || ti.fp16)
    {
       image_texture_free(&ti);
-      return NULL;
+      goto cache;
    }
 
    if (playlist_base[0] != '@')
-      ok = pix16_art_from_dot_art(pix, art, &ti);
+      ok = pix16_art_from_dot_art(pix, art, &ti, PIX16_DOT, false);
    else
    {
       n          = (size_t)ti.width * ti.height;
-      /* one block: the pixels, then the mask, then the shine */
-      art->px    = (uint16_t*)malloc(n * (sizeof(uint16_t) + 2));
+      /* one block: the pixels, then the mask */
+      art->px    = (uint16_t*)malloc(n * (sizeof(uint16_t) + 1));
       ok         = art->px != NULL;
       if (ok)
       {
          art->mask  = (uint8_t*)(art->px + n);
-         art->shine = art->mask + n;
          for (i = 0; i < n; i++)
          {
             uint32_t c   = ti.pixels[i];
@@ -3246,8 +4226,8 @@ static const struct pix16_art *pix16_art_get(pix16_t *pix,
             unsigned l   = (((c >> 16) & 0xFF) * 77
                           + ((c >>  8) & 0xFF) * 150
                           + ( c        & 0xFF) * 29) >> 8;
-            art->mask[i]  = ((c >> 24) & 0xFF) >= 0x80;
-            art->shine[i] = art->mask[i] && l >= PIX16_SHINE_LUMA;
+            art->mask[i] = (c >> 24) < 0x80 ? 0
+                  : (l >= PIX16_SHINE_LUMA ? 2 : 1);
             art->px[i]    = pix->conv(c | 0xFF000000);
          }
          art->w = ti.width;
@@ -3257,19 +4237,42 @@ static const struct pix16_art *pix16_art_get(pix16_t *pix,
    image_texture_free(&ti);
    if (!ok)
    {
-      /* mask and shine are in px's block */
-      free(art->px);
-      art->px    = NULL;
-      art->mask  = NULL;
-      art->shine = NULL;
+      free(art);
       return NULL;
    }
-   return art;
+cache:
+   /* Keep native Dot-Art and explicit overrides. The grouped Arcade tile
+    * tries FBNeo next when Arcade.png is absent. */
+   if (!art->px && !custom && playlist_base[0] != '@'
+         && !string_is_equal_noncase(playlist_base, "Arcade"))
+   {
+      unsigned platform = menu_system_platform(playlist_base);
+      if (platform)
+      {
+         memset(&ti, 0, sizeof(ti));
+         ti.width = ti.height = MENU_ART_SIZE;
+         ti.pixels = (uint32_t*)malloc(MENU_ART_SIZE * MENU_ART_SIZE * sizeof(uint32_t));
+         if (ti.pixels)
+         {
+            menu_system_icon_render(ti.pixels, platform, MENU_ART_SPRITE);
+            pix16_art_from_dot_art(pix, art, &ti, 64, false);
+            free(ti.pixels);
+         }
+      }
+   }
+
+   art->next = pix->arts[bucket];
+   pix->arts[bucket] = art;
+   return art->px ? art : NULL;
 }
 
-/* Draws art centred in a box, nearest-neighbour. The art is stored at
- * the native 64x40 size, so a box of that size shows it 1:1; a bigger
- * tile box zooms it up, a smaller one scales it down. */
+static const struct pix16_art *pix16_art_get(pix16_t *pix, const char *base)
+{
+   const char *icon = pix16_icon_of(base);
+   return pix16_art_load(pix, string_is_empty(icon) ? base : icon, !string_is_empty(icon));
+}
+
+/* Centre the cropped sprite in its box using nearest-neighbour sampling. */
 static void pix16_art_draw(pix16_t *pix, const struct pix16_art *art,
       int bx, int by, int bw, int bh)
 {
@@ -3278,7 +4281,8 @@ static void pix16_art_draw(pix16_t *pix, const struct pix16_art *art,
     * set, whatever shape the console is; a very wide one is pulled back
     * in so it never spills out of the box */
    int zoom   = ((bh * 3 / 4) * 100) / (int)art->h;
-   int x, y, ox, oy;
+   int x, y, ox, oy, left, right, top, bottom;
+   unsigned step, remainder, first, phase;
 
    if (zoom < 1)
       zoom = 1;
@@ -3295,20 +4299,65 @@ static void pix16_art_draw(pix16_t *pix, const struct pix16_art *art,
    ox = bx + (bw - (int)dw) / 2;
    oy = by + (bh - (int)dh) / 2;
 
-   for (y = 0; y < (int)dh; y++)
+   left   = ox < pix->clip_x0 ? pix->clip_x0 - ox : 0;
+   right  = ox + (int)dw > pix->clip_x1 ? pix->clip_x1 - ox : (int)dw;
+   top    = oy < pix->clip_y0 ? pix->clip_y0 - oy : 0;
+   bottom = oy + (int)dh > pix->clip_y1 ? pix->clip_y1 - oy : (int)dh;
+   if (left >= right || top >= bottom)
+      return;
+
+   /* Round the 16.16 step up so exact source boundaries stay exact.
+    * For x < dw <= 256 the excess is less than dw / 65536 <= 1 / dw,
+    * the smallest possible gap to the next integer. */
+   if (dw <= 256 && art->w <= 65535)
+   {
+      uint32_t dx = (((uint32_t)art->w << 16) + dw - 1) / dw;
+      /* Even at width 65535, rounding adds less than dw to the
+       * full span, so the exclusive end fits in 32 bits. */
+      uint32_t stop = right * dx;
+      for (y = top; y < bottom; y++)
+      {
+         unsigned sy = (unsigned)y * art->h / dh;
+         size_t base = (size_t)sy * art->w;
+         const uint8_t *mask = art->mask + base;
+         const uint16_t *px = art->px + base;
+         uint32_t u = left * dx;
+         uint16_t *dst = pix->fb + (size_t)(oy + y - pix->fb_y) * pix->fb_stride
+               + (ox + left - pix->fb_x);
+         for (; u < stop; dst++, u += dx)
+         {
+            size_t si = u >> 16;
+            if (mask[si])
+               *dst = px[si];
+         }
+      }
+      return;
+   }
+
+   /* Advance floor(x * width / dw) by its integer and fractional
+    * parts. Start at the clipped column so the sampling grid stays put. */
+   step      = art->w / dw;
+   remainder = art->w % dw;
+   first     = (unsigned)left * art->w / dw;
+   phase     = (unsigned)left * art->w % dw;
+   for (y = top; y < bottom; y++)
    {
       unsigned sy = (unsigned)y * art->h / dh;
-      int py      = oy + y;
-      if (py < pix->clip_y0 || py >= pix->clip_y1)
-         continue;
-      for (x = 0; x < (int)dw; x++)
+      size_t si   = (size_t)sy * art->w + first;
+      unsigned fraction = phase;
+      uint16_t *dst = pix->fb + (size_t)(oy + y - pix->fb_y) * pix->fb_stride
+            + (ox + left - pix->fb_x);
+      for (x = left; x < right; x++, dst++)
       {
-         unsigned sx = (unsigned)x * art->w / dw;
-         size_t   si = (size_t)sy * art->w + sx;
-         int px      = ox + x;
-         if (px < pix->clip_x0 || px >= pix->clip_x1 || !art->mask[si])
-            continue;
-         pix->fb[py * PIX16_FB_WIDTH + px] = art->px[si];
+         if (art->mask[si])
+            *dst = art->px[si];
+         si += step;
+         fraction += remainder;
+         if (fraction >= dw)
+         {
+            fraction -= dw;
+            si++;
+         }
       }
    }
 }
@@ -3322,24 +4371,27 @@ static void pix16_art_draw(pix16_t *pix, const struct pix16_art *art,
 #define PIX16_TOP_NONE ((size_t)-1)
 #define PIX16_BAR_FOCUS(p) ((p)->gear_focus || (p)->power_focus || (p)->add_focus || (p)->order_focus)
 
-/* A rename from the actions window takes the place of the table name;
- * base as pix16_system_base gives it */
-static void pix16_system_lookup_base(pix16_t *pix, const char *base,
-      char *short_out, size_t short_len, uint16_t *bg, uint16_t *fg)
+/* Table and override strings outlive the draw. Only a shortened or
+ * uppercased label needs the tile's own storage. */
+static const char *pix16_tile_name(pix16_t *pix, const char *base,
+      const char *renamed, char *buf, size_t len, uint16_t *bg, uint16_t *fg)
 {
-   const char *renamed;
-   pix16_system_lookup_raw(pix, base, short_out, short_len, bg, fg);
-   renamed = pix16_name_of(base);
-   if (renamed && renamed[0])
-      strlcpy(short_out, renamed, short_len);
-}
-
-static void pix16_system_lookup(pix16_t *pix, const char *name,
-      char *short_out, size_t short_len, uint16_t *bg, uint16_t *fg)
-{
-   char base[NAME_MAX_LENGTH];
-   pix16_system_base(name, base, sizeof(base));
-   pix16_system_lookup_base(pix, base, short_out, short_len, bg, fg);
+   const char *name = pix16_system_colors(pix, base, bg, fg);
+   if (!string_is_empty(renamed))
+      name = renamed;
+   if (name)
+   {
+      if (strlen(name) < len)
+         return name;
+      strlcpy(buf, name, len);
+   }
+   else
+   {
+      const char *after = strrchr(base, '-');
+      strlcpy(buf, (after && after[1] == ' ') ? after + 2 : base, len);
+      pix16_utf8_upper(buf);
+   }
+   return buf;
 }
 
 /* the first rows of pix16_systems are the arcade boards */
@@ -3349,150 +4401,83 @@ static int pix16_system_rank(const char *path);
 /* Where each system's tile goes, as the + button set it up:
  * pix16_groups.txt in the config folder, one line per playlist,
  *    <playlist name> = HOME | ARCADE | <playlist it sits inside> */
-#define PIX16_GROUPS_MAX 64
-typedef struct
-{
-   char member[NAME_MAX_LENGTH];
-   char host[NAME_MAX_LENGTH];
-} pix16_group_t;
-static pix16_group_t *pix16_groups;   /* PIX16_GROUPS_MAX entries */
-static size_t pix16_groups_n;
-
-static char *pix16_groups_file(void)
-{
-   settings_t *settings = config_get_ptr();
-   const char *cfg      = path_get(RARCH_PATH_CONFIG);
-   char *path           = (char*)malloc(2 * PATH_MAX_LENGTH);
-   char *dir;
-   if (!path)
-      return NULL;
-   dir = path + PATH_MAX_LENGTH;
-   if (settings && !string_is_empty(settings->paths.directory_menu_config))
-      strlcpy(dir, settings->paths.directory_menu_config, PATH_MAX_LENGTH);
-   else if (!string_is_empty(cfg))
-      fill_pathname_basedir(dir, cfg, PATH_MAX_LENGTH);
-   else
-   {
-      free(path);
-      return NULL;
-   }
-   fill_pathname_join_special(path, dir, "pix16_groups.txt", PATH_MAX_LENGTH);
-   return path;
-}
-
-static void pix16_trim(char *s)
-{
-   size_t n = strlen(s);
-   char *p  = s;
-   while (n && (s[n - 1] == '\n' || s[n - 1] == '\r'
-            || s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '"'))
-      s[--n] = '\0';
-   while (*p == ' ' || *p == '\t' || *p == '"')
-      p++;
-   if (p != s)
-      memmove(s, p, strlen(p) + 1);
-}
-
-static void pix16_groups_load(void)
-{
-   char line[NAME_MAX_LENGTH * 2 + 8];
-   char *path = pix16_groups_file();
-   RFILE *f   = NULL;
-
-   pix16_groups_n = 0;
-   if (!pix16_groups && !(pix16_groups = (pix16_group_t*)
-            calloc(PIX16_GROUPS_MAX, sizeof(*pix16_groups))))
-   {
-      free(path);
-      return;
-   }
-   if (path && path_is_valid(path))
-      f = filestream_open(path, RETRO_VFS_FILE_ACCESS_READ,
-            RETRO_VFS_FILE_ACCESS_HINT_NONE);
-   free(path);
-   if (!f)
-      return;
-   while (pix16_groups_n < PIX16_GROUPS_MAX
-         && filestream_gets(f, line, sizeof(line)))
-   {
-      char *eq;
-      pix16_trim(line);
-      if (!line[0] || line[0] == '#' || !(eq = strstr(line, " = ")))
-         continue;
-      *eq = '\0';
-      strlcpy(pix16_groups[pix16_groups_n].member, line,
-            sizeof(pix16_groups[0].member));
-      strlcpy(pix16_groups[pix16_groups_n].host, eq + 3,
-            sizeof(pix16_groups[0].host));
-      pix16_trim(pix16_groups[pix16_groups_n].member);
-      pix16_trim(pix16_groups[pix16_groups_n].host);
-      if (pix16_groups[pix16_groups_n].member[0])
-         pix16_groups_n++;
-   }
-   filestream_close(f);
-}
-
-static bool pix16_groups_save(void)
-{
-   char *path = pix16_groups_file();
-   RFILE *f;
-   size_t i;
-
-   if (!path)
-      return false;
-   f = filestream_open(path, RETRO_VFS_FILE_ACCESS_WRITE,
-         RETRO_VFS_FILE_ACCESS_HINT_NONE);
-   free(path);
-   if (!f)
-      return false;
-   filestream_printf(f,
-         "# pix16: where each system goes on the systems screen.\n"
-         "# Written by the + (Add System) button; safe to edit.\n"
-         "#   <playlist name> = HOME | ARCADE | <playlist it sits inside>\n");
-   for (i = 0; i < pix16_groups_n; i++)
-      filestream_printf(f, "%s = %s\n",
-            pix16_groups[i].member, pix16_groups[i].host);
-   filestream_close(f);
-   return true;
-}
-
-static void pix16_groups_set(const char *member, const char *host)
-{
-   size_t i;
-   if (!pix16_groups)
-      return;
-   for (i = 0; i < pix16_groups_n; i++)
-      if (string_is_equal_noncase(pix16_groups[i].member, member))
-         break;
-   if (i == pix16_groups_n)
-   {
-      if (pix16_groups_n >= PIX16_GROUPS_MAX)
-         return;
-      pix16_groups_n++;
-   }
-   strlcpy(pix16_groups[i].member, member, sizeof(pix16_groups[0].member));
-   strlcpy(pix16_groups[i].host,   host,   sizeof(pix16_groups[0].host));
-   pix16_groups_save();
-}
-
-/* "HOME", "ARCADE", a host playlist name, or NULL (no line for it) */
-static const char *pix16_group_host_of(const char *path);
-
-
-/* Renames and icon swaps set from the actions window, one line each:
- * pix16_names.txt / pix16_icons.txt,   <playlist name> = <value> */
-#define PIX16_OVR_MAX 64
 typedef struct
 {
    char member[NAME_MAX_LENGTH];
    char value[NAME_MAX_LENGTH];
-} pix16_ovr_t;
+   size_t head, next; /* bucket head and chain link, one-based */
+} pix16_rule_t;
+typedef struct
+{
+   pix16_rule_t *rows;
+   size_t count, cap;
+   bool incomplete;
+} pix16_rules_t;
 
-static pix16_ovr_t pix16_names[PIX16_OVR_MAX];
-static size_t pix16_names_n;
-static pix16_ovr_t pix16_icons[PIX16_OVR_MAX];
-static size_t pix16_icons_n;
+static pix16_rules_t pix16_groups, pix16_names, pix16_icons;
 static bool pix16_ovr_loaded;
+
+static void pix16_rules_free(pix16_rules_t *rules)
+{
+   free(rules->rows);
+   memset(rules, 0, sizeof(*rules));
+}
+
+static size_t pix16_name_hash(const char *name, size_t len)
+{
+   uint32_t hash = 5381;
+   while (len--)
+      hash = hash * 33 + tolower((unsigned char)*name++);
+   return hash;
+}
+
+static bool pix16_rules_reserve_one(pix16_rules_t *rules)
+{
+   size_t cap;
+   pix16_rule_t *groups;
+   if (rules->count < rules->cap)
+      return true;
+   if (rules->cap > SIZE_MAX / sizeof(*groups) / 2)
+      return false;
+   cap = rules->cap ? rules->cap * 2 : 8;
+   groups = (pix16_rule_t*)realloc(rules->rows, cap * sizeof(*groups));
+   if (!groups)
+      return false;
+   rules->rows = groups;
+   rules->cap = cap;
+   return true;
+}
+
+/* Index in reverse so a duplicate still resolves to its first line. */
+static void pix16_rules_index(pix16_rules_t *rules)
+{
+   size_t i;
+   for (i = 0; i < rules->count; i++)
+      rules->rows[i].head = 0;
+   for (i = rules->count; i > 0; i--)
+   {
+      pix16_rule_t *g = &rules->rows[i - 1];
+      size_t bucket = pix16_name_hash(g->member, strlen(g->member)) % rules->count;
+      g->next = rules->rows[bucket].head;
+      rules->rows[bucket].head = i;
+   }
+}
+
+static size_t pix16_rules_find(const pix16_rules_t *rules, const char *base, size_t len)
+{
+   size_t link;
+   if (!rules->count)
+      return 0;
+   link = rules->rows[pix16_name_hash(base, len) % rules->count].head;
+   while (link)
+   {
+      const pix16_rule_t *g = &rules->rows[link - 1];
+      if (strlen(g->member) == len && string_starts_with_case_insensitive(base, g->member))
+         return link - 1;
+      link = g->next;
+   }
+   return rules->count;
+}
 
 static char *pix16_cfg_file(const char *leaf)
 {
@@ -3516,93 +4501,156 @@ static char *pix16_cfg_file(const char *leaf)
    return path;
 }
 
-static void pix16_ovr_load(pix16_ovr_t *arr, size_t *n, const char *leaf)
+static void pix16_trim(char *s)
 {
-   char line[NAME_MAX_LENGTH * 2];
+   size_t n = strlen(s);
+   char *p  = s;
+   while (n && (s[n - 1] == '\n' || s[n - 1] == '\r'
+            || s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '"'))
+      s[--n] = '\0';
+   while (*p == ' ' || *p == '\t' || *p == '"')
+      p++;
+   if (p != s)
+      memmove(s, p, strlen(p) + 1);
+}
+
+static void pix16_rules_load(pix16_rules_t *rules, const char *leaf)
+{
+   char line[NAME_MAX_LENGTH * 2 + 8];
    char *path = pix16_cfg_file(leaf);
    RFILE *f   = NULL;
 
-   *n = 0;
+   rules->count = 0;
+   rules->incomplete = !path;
    if (path && path_is_valid(path))
+   {
       f = filestream_open(path, RETRO_VFS_FILE_ACCESS_READ,
             RETRO_VFS_FILE_ACCESS_HINT_NONE);
+      rules->incomplete = !f;
+   }
    free(path);
    if (!f)
       return;
-   while (*n < PIX16_OVR_MAX && filestream_gets(f, line, sizeof(line)))
+   while (filestream_gets(f, line, sizeof(line)))
    {
+      pix16_rule_t *row;
       char *eq;
       pix16_trim(line);
       if (!line[0] || line[0] == '#')
          continue;
-      eq = strchr(line, '=');
+      /* Groups require the spaced separator. Older overrides also
+       * accept a bare equals sign. */
+      eq = rules == &pix16_groups ? strstr(line, " = ") : strchr(line, '=');
       if (!eq)
          continue;
       *eq = '\0';
-      strlcpy(arr[*n].member, line, sizeof(arr[0].member));
-      strlcpy(arr[*n].value,  eq + 1, sizeof(arr[0].value));
-      pix16_trim(arr[*n].member);
-      pix16_trim(arr[*n].value);
-      if (arr[*n].member[0])
-         (*n)++;
+      eq += rules == &pix16_groups ? 3 : 1;
+      pix16_trim(line);
+      pix16_trim(eq);
+      if (!*line)
+         continue;
+      if (!pix16_rules_reserve_one(rules))
+      {
+         /* Never rewrite a partial file after an allocation failure. */
+         rules->incomplete = true;
+         break;
+      }
+      row = &rules->rows[rules->count++];
+      strlcpy(row->member, line, sizeof(row->member));
+      strlcpy(row->value, eq, sizeof(row->value));
    }
+   if (filestream_error(f))
+      rules->incomplete = true;
    filestream_close(f);
+   pix16_rules_index(rules);
 }
 
-static bool pix16_ovr_save(pix16_ovr_t *arr, size_t n, const char *leaf)
+static void pix16_notify(const char *msg)
 {
-   char *path = pix16_cfg_file(leaf);
-   RFILE *f;
-   size_t i;
+   runloop_msg_queue_push(msg, strlen(msg), 1, 240, true, NULL,
+         MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
+}
 
-   if (!path)
-      return false;
-   f = filestream_open(path, RETRO_VFS_FILE_ACCESS_WRITE,
-         RETRO_VFS_FILE_ACCESS_HINT_NONE);
+static void pix16_save_error(const char *file)
+{
+   char msg[256];
+   snprintf(msg, sizeof(msg), "%s %s", pix16_msg(MSG_FAILED_SAVING_CONFIG_TO), file);
+   runloop_msg_queue_push(msg, strlen(msg), 1, 240, true, NULL,
+         MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_ERROR);
+}
+
+static bool pix16_rules_save(pix16_rules_t *rules, const char *leaf)
+{
+   const char *header = rules == &pix16_groups ?
+         "# pix16: where each system goes on the systems screen.\n"
+         "# Written by the + (Add System) button; safe to edit.\n"
+         "#   <playlist name> = HOME | ARCADE | <playlist it sits inside>\n"
+         : "# pix16: set from the arrange window; safe to edit.\n";
+   char *path = pix16_cfg_file(leaf);
+   RFILE *f = filestream_open_atomic(path);
+   size_t i;
+   bool ok = false;
+
+   if (f)
+   {
+      int64_t size = (int64_t)strlen(header);
+      ok = filestream_write(f, header, size) == size;
+      for (i = 0; ok && i < rules->count; i++)
+      {
+         const pix16_rule_t *g = &rules->rows[i];
+         int len = (int)(strlen(g->member) + strlen(g->value) + 4);
+         ok = filestream_printf(f, "%s = %s\n", g->member, g->value) == len;
+      }
+      ok = filestream_commit_atomic(f, path, ok) == 0;
+   }
    free(path);
-   if (!f)
+   if (ok)
+      pix16_rules_index(rules);
+   else
+      pix16_rules_load(rules, leaf);
+   return ok;
+}
+
+static bool pix16_rules_put(pix16_rules_t *rules, const char *member, const char *value)
+{
+   size_t i;
+   if (rules->incomplete || !member || !*member)
       return false;
-   filestream_printf(f, "# pix16: set from the arrange window; safe to edit.\n");
-   for (i = 0; i < n; i++)
-      filestream_printf(f, "%s = %s\n", arr[i].member, arr[i].value);
-   filestream_close(f);
+   i = pix16_rules_find(rules, member, strlen(member));
+   if (rules != &pix16_groups && (!value || !*value))
+   {
+      if (i < rules->count)
+      {
+         rules->count--;
+         if (i < rules->count)
+            memmove(&rules->rows[i], &rules->rows[i + 1],
+                  (rules->count - i) * sizeof(*rules->rows));
+      }
+      return true;
+   }
+   if (i == rules->count)
+   {
+      if (!pix16_rules_reserve_one(rules))
+         return false;
+      rules->count++;
+   }
+   strlcpy(rules->rows[i].member, member, sizeof(rules->rows[0].member));
+   strlcpy(rules->rows[i].value, value, sizeof(rules->rows[0].value));
    return true;
 }
 
-static const char *pix16_ovr_get(pix16_ovr_t *arr, size_t n, const char *member)
+/* "HOME", "ARCADE", a host playlist name, or NULL (no line for it) */
+static const char *pix16_group_host_of(const char *path);
+
+static void pix16_groups_load(void)
 {
-   size_t i;
-   if (!member || !member[0])
-      return NULL;
-   for (i = 0; i < n; i++)
-      if (string_is_equal_noncase(arr[i].member, member))
-         return arr[i].value;
-   return NULL;
+   pix16_rules_load(&pix16_groups, "pix16_groups.txt");
 }
 
-static void pix16_ovr_set(pix16_ovr_t *arr, size_t *n, const char *leaf,
-      const char *member, const char *value)
+static bool pix16_groups_set(const char *member, const char *host)
 {
-   size_t i;
-   if (!member || !member[0])
-      return;
-   for (i = 0; i < *n; i++)
-      if (string_is_equal_noncase(arr[i].member, member))
-         break;
-   if (i == *n)
-   {
-      if (*n >= PIX16_OVR_MAX)
-         return;
-      (*n)++;
-   }
-   strlcpy(arr[i].member, member, sizeof(arr[0].member));
-   strlcpy(arr[i].value, value ? value : "", sizeof(arr[0].value));
-   if (!arr[i].value[0])
-   {
-      memmove(&arr[i], &arr[i + 1], (*n - i - 1) * sizeof(arr[0]));
-      (*n)--;
-   }
-   pix16_ovr_save(arr, *n, leaf);
+   return pix16_rules_put(&pix16_groups, member, host)
+         && pix16_rules_save(&pix16_groups, "pix16_groups.txt");
 }
 
 static void pix16_ovr_ready(void)
@@ -3610,28 +4658,55 @@ static void pix16_ovr_ready(void)
    if (pix16_ovr_loaded)
       return;
    pix16_ovr_loaded = true;
-   pix16_ovr_load(pix16_names, &pix16_names_n, "pix16_names.txt");
-   pix16_ovr_load(pix16_icons, &pix16_icons_n, "pix16_icons.txt");
+   pix16_rules_load(&pix16_names, "pix16_names.txt");
+   pix16_rules_load(&pix16_icons, "pix16_icons.txt");
 }
 
-/* The name a tile shows, if the user renamed it. The key is the
- * canonical playlist name, the one the systems table is also read with,
- * so a rename of an aliased playlist ("Sega - Genesis") is found again */
+static const char *pix16_ovr_get(const pix16_rules_t *rules, const char *member)
+{
+   size_t i;
+   if (!member || !*member)
+      return NULL;
+   i = pix16_rules_find(rules, member, strlen(member));
+   return i < rules->count ? rules->rows[i].value : NULL;
+}
+
+/* Commit a rename and its canonical alias together. A newly appended
+ * row changes the bucket count, so rebuild before looking up the alias. */
+static bool pix16_ovr_set(pix16_rules_t *rules, const char *member,
+      const char *alias, const char *value)
+{
+   const char *leaf = rules == &pix16_names ? "pix16_names.txt" : "pix16_icons.txt";
+   pix16_ovr_ready();
+   if (!pix16_rules_put(rules, member, value))
+      goto error;
+   if (alias && *alias && !string_is_equal_noncase(member, alias))
+   {
+      pix16_rules_index(rules);
+      if (!pix16_rules_put(rules, alias, value))
+      {
+         pix16_rules_load(rules, leaf);
+         goto error;
+      }
+   }
+   if (pix16_rules_save(rules, leaf))
+      return true;
+error:
+   pix16_save_error(leaf);
+   return false;
+}
+
 static const char *pix16_name_of(const char *playlist)
 {
-   char base[NAME_MAX_LENGTH];
    pix16_ovr_ready();
-   strlcpy(base, playlist ? playlist : "", sizeof(base));
-   path_remove_extension(base);
-   pix16_canon_name(base, sizeof(base));
-   return pix16_ovr_get(pix16_names, pix16_names_n, base);
+   return pix16_ovr_get(&pix16_names, playlist);
 }
 
 /* The dot-art icon a tile uses, if the user swapped it */
 static const char *pix16_icon_of(const char *playlist)
 {
    pix16_ovr_ready();
-   return pix16_ovr_get(pix16_icons, pix16_icons_n, playlist);
+   return pix16_ovr_get(&pix16_icons, playlist);
 }
 
 static pix16_t *pix16_mg_owner;
@@ -3651,17 +4726,13 @@ static void pix16_mg_kb_cb(void *userdata, const char *str)
       pix16_trim(name);
       if (name[0])
       {
-         char key[NAME_MAX_LENGTH];
-         strlcpy(key, pix->mg_member, sizeof(key));
-         path_remove_extension(key);
-         pix16_canon_name(key, sizeof(key));
-         /* stored under both the playlist's own name and its canonical
-          * one, so a tile finds it whichever name it looks up with */
-         pix16_ovr_set(pix16_names, &pix16_names_n, "pix16_names.txt",
-               pix->mg_member, name);
-         if (!string_is_equal(key, pix->mg_member))
-            pix16_ovr_set(pix16_names, &pix16_names_n, "pix16_names.txt",
-                  key, name);
+         /* mg_member already excludes the playlist extension. */
+         const char *key = pix16_canonical_key(pix->mg_member);
+         if (!pix16_ovr_set(&pix16_names, pix->mg_member, key, name))
+         {
+            menu_input_dialog_end();
+            return;
+         }
          pix->mg_open = false;
          pix16_order_refresh(pix);
          menu_state_get_ptr()->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
@@ -3671,34 +4742,9 @@ static void pix16_mg_kb_cb(void *userdata, const char *str)
 }
 
 
-/* Every icon the Dot-Art folder holds, sorted into groups for the
- * CHANGE ICON picker's MORE list */
-enum { PIX16_CAT_CONSOLE = 0, PIX16_CAT_HANDHELD, PIX16_CAT_COMPUTER,
-       PIX16_CAT_MISC, PIX16_CAT_COUNT };
-#define PIX16_ICON_MAX 1200
-
-static char pix16_icon_all[PIX16_ICON_MAX][64];
-static unsigned char pix16_icon_all_cat[PIX16_ICON_MAX];
-static size_t pix16_icon_all_n;
-static bool pix16_icon_scanned;
-
-static bool pix16_has_icase(const char *hay, const char *needle)
-{
-   char a[128], b[64];
-   size_t i;
-   strlcpy(a, hay ? hay : "", sizeof(a));
-   strlcpy(b, needle ? needle : "", sizeof(b));
-   for (i = 0; a[i]; i++)
-      if (a[i] >= 'A' && a[i] <= 'Z')
-         a[i] = (char)(a[i] + 32);
-   for (i = 0; b[i]; i++)
-      if (b[i] >= 'A' && b[i] <= 'Z')
-         b[i] = (char)(b[i] + 32);
-   return strstr(a, b) != NULL;
-}
-
-/* Icons that are menu furniture or derivatives rather than a system */
-static bool pix16_icon_skip(const char *n)
+/* The directory entry is borrowed until the next retro_readdir().
+ * Retain only the stem of each usable system icon. */
+static bool pix16_icon_append(struct string_list *list, const char *name)
 {
    static const char *prefixes[] = {
       "input_", "menu_", "core-", "Source Code - ",
@@ -3706,110 +4752,95 @@ static bool pix16_icon_skip(const char *n)
    static const char *words[] = {
       "content", "tapes", "(beta)", "hack", "cursor", "pointer",
       "setting", "non game", NULL };
-   size_t i;
+   union string_list_elem_attr attr = {0};
+   size_t i, len = strlen(name);
+   if (name[0] == '.' || name[0] == '$' || len <= 4
+         || len - 4 >= NAME_MAX_LENGTH
+         || !string_is_equal_noncase(name + len - 4, ".png")
+         || !strstr(name, " - "))
+      return true;
    for (i = 0; prefixes[i]; i++)
-      if (pix16_has_icase(n, prefixes[i]) && !strncmp(n, prefixes[i],
-               strlen(prefixes[i])))
+      if (string_starts_with_case_insensitive(name, prefixes[i]))
          return true;
    for (i = 0; words[i]; i++)
-      if (pix16_has_icase(n, words[i]))
+      if (compat_strcasestr(name, words[i]))
          return true;
-   return false;
+   return string_list_append_n(list, name, len - 4, attr);
 }
 
-static void pix16_icon_scan(void)
+static struct string_list *pix16_icon_scan(void)
 {
-   struct string_list *list;
    settings_t *settings = config_get_ptr();
+   struct string_list *list;
+   struct RDIR *entry;
    char dir[PATH_MAX_LENGTH];
-   size_t i;
 
-   if (pix16_icon_scanned)
-      return;
-   pix16_icon_scanned = true;
    if (!settings || string_is_empty(settings->paths.directory_assets))
-      return;
+      return NULL;
    fill_pathname_join_special(dir, settings->paths.directory_assets,
          "xmb" PATH_DEFAULT_SLASH() "dot-art" PATH_DEFAULT_SLASH() "png",
          sizeof(dir));
-   list = dir_list_new(dir, "png", false, false, false, false);
-   if (!list)
-      return;
-   dir_list_sort(list, true);
-   for (i = 0; i < list->size && pix16_icon_all_n < PIX16_ICON_MAX; i++)
+   entry = retro_opendir_include_hidden(dir, false);
+   if (!entry)
+      return NULL;
+   list = string_list_new();
+   while (list && retro_readdir(entry))
    {
-      const char *path = list->elems[i].data;
-      char base[64];
-      if (!path)
-         continue;
-      strlcpy(base, path_basename(path), sizeof(base));
-      path_remove_extension(base);
-      if (!base[0])
-         continue;
-      if (pix16_icon_skip(base))
-         continue;
-      /* keep "Maker - System" names only, not loose one-off entries */
-      if (!strstr(base, " - "))
-         continue;
-      strlcpy(pix16_icon_all[pix16_icon_all_n], base, sizeof(pix16_icon_all[0]));
-      pix16_icon_all_n++;
+      const char *name = retro_dirent_get_name(entry);
+      if (name && !retro_dirent_is_dir(entry, NULL) && !pix16_icon_append(list, name))
+      {
+         string_list_free(list);
+         list = NULL;
+      }
    }
-   string_list_free(list);
+   retro_closedir(entry);
+   if (list && list->size > 1)
+      dir_list_sort(list, false);
+   return list;
+}
+
+static void pix16_icon_close(pix16_t *pix)
+{
+   string_list_free(pix->mg_icons);
+   pix->mg_icons = NULL;
 }
 
 /* rows and labels for whatever the picker is showing */
 static size_t pix16_mg_pick_count(pix16_t *pix)
 {
-   if (pix->mg_icon_more)
-   {
-      pix16_icon_scan();
-      return pix16_icon_all_n;
-   }
+   if (pix->mg_icons)
+      return pix->mg_icons->size;
    if (pix->mg_icon)
       return pix->mg_n + 1;              /* the popular list and MORE... */
    return pix->mg_n;
 }
 
+/* The merge picker borrows the current order, skipping the source. */
+static size_t pix16_merge_slot(const pix16_t *pix, size_t row)
+{
+   return pix->order_row[row + (row >= (size_t)pix->order_sel)];
+}
+
 static const char *pix16_mg_pick_text(pix16_t *pix, size_t row)
 {
-   if (pix->mg_icon_more)
-      return row < pix16_icon_all_n ? pix16_icon_all[row] : "";
+   if (pix->mg_icons)
+      return row < pix->mg_icons->size ? pix->mg_icons->elems[row].data : "";
    if (pix->mg_icon)
-      return row == 0 ? pix16_msg(MSG_PIX16_MORE) : pix->mg_label[row - 1];
-   return pix->mg_label[row];
+      return row == 0 ? pix16_msg(MSG_PIX16_MORE) : pix16_systems[row - 1].short_name;
+   return pix->order_slots[pix16_merge_slot(pix, row)].label;
 }
 
-/* Drop a system's line from pix16_groups.txt (its tile returns) */
-static void pix16_groups_clear(const char *member)
+static bool pix16_groups_has_members(const char *host)
 {
    size_t i;
-   if (!pix16_groups || !member || !member[0])
-      return;
-   for (i = 0; i < pix16_groups_n; i++)
-   {
-      if (!string_is_equal_noncase(pix16_groups[i].member, member))
-         continue;
-      memmove(&pix16_groups[i], &pix16_groups[i + 1],
-            (pix16_groups_n - i - 1) * sizeof(pix16_groups[0]));
-      pix16_groups_n--;
-      pix16_groups_save();
-      return;
-   }
-}
-
-/* How many systems sit inside this one (0 means it is nobody's host) */
-static size_t pix16_groups_member_count(const char *host)
-{
-   size_t i, n = 0;
-   if (!pix16_groups || !host || !host[0])
-      return 0;
-   for (i = 0; i < pix16_groups_n; i++)
-      if (     string_is_equal_noncase(pix16_groups[i].host, host)
-            && !string_is_equal_noncase(pix16_groups[i].host, "HOME")
-            && !string_is_equal_noncase(pix16_groups[i].host, "ARCADE")
-            && !string_is_equal_noncase(pix16_groups[i].host, "HIDDEN"))
-         n++;
-   return n;
+   if (!host || !*host || string_is_equal_noncase(host, "HOME")
+         || string_is_equal_noncase(host, "ARCADE")
+         || string_is_equal_noncase(host, "HIDDEN"))
+      return false;
+   for (i = 0; i < pix16_groups.count; i++)
+      if (string_is_equal_noncase(pix16_groups.rows[i].value, host))
+         return true;
+   return false;
 }
 
 /* A system the manage window hid: its tile stays off the grid */
@@ -3819,19 +4850,69 @@ static bool pix16_is_hidden(const char *path)
    return host && string_is_equal_noncase(host, "HIDDEN");
 }
 
+static pix16_rule_t *pix16_group_rule(const char *path)
+{
+   const char *base;
+   size_t i, len;
+   if (!path || !pix16_groups.count)
+      return NULL;
+   base = path_basename(path);
+   len = strlen(base);
+   if (len >= NAME_MAX_LENGTH)
+      len = NAME_MAX_LENGTH - 1;
+   /* Members may already be bare names containing dots. */
+   if (len >= 4 && string_starts_with_case_insensitive(base + len - 4, ".lpl"))
+      len -= 4;
+   i = pix16_rules_find(&pix16_groups, base, len);
+   return i < pix16_groups.count ? &pix16_groups.rows[i] : NULL;
+}
+
 static const char *pix16_group_host_of(const char *path)
 {
-   char base[NAME_MAX_LENGTH];
-   size_t i;
-   if (!path || !pix16_groups_n)
-      return NULL;
-   strlcpy(base, path_basename(path), sizeof(base));
-   if (string_is_equal_noncase(path_get_extension(base), "lpl"))
-      path_remove_extension(base);
-   for (i = 0; i < pix16_groups_n; i++)
-      if (string_is_equal_noncase(pix16_groups[i].member, base))
-         return pix16_groups[i].host;
-   return NULL;
+   const pix16_rule_t *rule = pix16_group_rule(path);
+   return rule ? rule->value : NULL;
+}
+
+/* Split only members in the current scan. Empty names are never loaded,
+ * so they can mark removals without changing the bucket links. */
+static bool pix16_groups_unmerge(const file_list_t *list, const char *member)
+{
+   size_t i, kept = 0;
+   bool split = false;
+   if (pix16_groups.incomplete || !member || !*member)
+      return false;
+   if (list && pix16_groups_has_members(member))
+   {
+      for (i = 0; i < list->size; i++)
+      {
+         pix16_rule_t *rule;
+         if (list->list[i].type != FILE_TYPE_PLAYLIST_COLLECTION)
+            continue;
+         rule = pix16_group_rule(list->list[i].path);
+         if (rule && string_is_equal_noncase(rule->value, member))
+         {
+            rule->member[0] = '\0';
+            split = true;
+         }
+      }
+   }
+   if (!split)
+   {
+      i = pix16_rules_find(&pix16_groups, member, strlen(member));
+      if (i == pix16_groups.count)
+         return false;
+      pix16_groups.rows[i].member[0] = '\0';
+   }
+   for (i = 0; i < pix16_groups.count; i++)
+   {
+      if (!pix16_groups.rows[i].member[0])
+         continue;
+      if (kept != i)
+         pix16_groups.rows[kept] = pix16_groups.rows[i];
+      kept++;
+   }
+   pix16_groups.count = kept;
+   return pix16_rules_save(&pix16_groups, "pix16_groups.txt");
 }
 
 /* Arcade collections: FBNeo / MAME sets, Capcom CPS boards, Naomi,
@@ -3889,36 +4970,103 @@ static bool pix16_pce_grouped(const pix16_t *pix)
    return pix->pce_cart != PIX16_TOP_NONE && pix->pce_cd != PIX16_TOP_NONE;
 }
 
-/* Rows of the picker window: list indices and their labels */
-static size_t pix16_picker_items(const pix16_t *pix, size_t *idx, size_t max)
+/* Read the grid's indices in place. The cursor is local to one walk,
+ * so rebuilding the grid never leaves the picker holding an old pointer. */
+static size_t pix16_picker_next(const pix16_t *pix, size_t *cursor)
 {
-   size_t k, n = 0;
-   if (pix->picker_pce || pix->picker_host != PIX16_TOP_NONE)
+   size_t host, prefix;
+   if (!pix->picker_pce && pix->picker_host == PIX16_TOP_NONE)
+      return *cursor < pix->arcade_count
+            ? pix->arcade_idx[(*cursor)++] : PIX16_TOP_NONE;
+
+   host = pix->picker_pce ? pix->pce_cart : pix->picker_host;
+   prefix = pix->picker_pce ? 2 : 1;
+   if (*cursor < prefix)
+      return (*cursor)++ == 0 ? host : pix->pce_cd;
+   while (*cursor - prefix < pix->sub_count)
    {
-      size_t host = pix->picker_pce ? pix->pce_cart : pix->picker_host;
-      if (max >= 2 && pix->picker_pce)
-      {
-         idx[n++] = pix->pce_cart;
-         idx[n++] = pix->pce_cd;
-      }
-      else if (max >= 1)
-         idx[n++] = host;
-      for (k = 0; k < pix->sub_count && n < max; k++)
-         if (pix->sub_host[k] == host)
-            idx[n++] = pix->sub_idx[k];
-      return n;
+      size_t k = (*cursor)++ - prefix;
+      if (pix->sub_host[k] == host)
+         return pix->sub_idx[k];
    }
-   for (k = 0; k < pix->arcade_count && n < max; k++)
-      idx[n++] = pix->arcade_idx[k];
-   return n;
+   return PIX16_TOP_NONE;
+}
+
+static size_t pix16_picker_count(const pix16_t *pix)
+{
+   size_t cursor = 0, count = 0;
+   if (!pix->picker_pce && pix->picker_host == PIX16_TOP_NONE)
+      return pix->arcade_count;
+   while (pix16_picker_next(pix, &cursor) != PIX16_TOP_NONE)
+      count++;
+   return count;
+}
+
+/* Seek once, then walk only the visible rows. */
+static size_t pix16_picker_seek(const pix16_t *pix, size_t row)
+{
+   size_t cursor = 0;
+   if (!pix->picker_pce && pix->picker_host == PIX16_TOP_NONE)
+      return row;
+   while (row && pix16_picker_next(pix, &cursor) != PIX16_TOP_NONE)
+      row--;
+   return cursor;
+}
+
+static void pix16_picker_open(pix16_t *pix, bool pce, size_t host, size_t selected)
+{
+   size_t cursor = 0, row = 0, idx;
+   pix->arcade_open = true;
+   pix->picker_pce = pce;
+   pix->picker_host = host;
+   pix->arcade_sel = 0;
+   pix->arcade_begin = 0;
+   while ((idx = pix16_picker_next(pix, &cursor)) != PIX16_TOP_NONE)
+   {
+      if (idx == selected)
+      {
+         pix->arcade_sel = row;
+         break;
+      }
+      row++;
+   }
+   pix16_sfx(PIX16_SFX_OK);
+   pix->flags |= PIX16_FLAG_FORCE_REDRAW;
 }
 
 /* Optional order: pix16_order.txt next to pix16_groups.txt, one playlist
  * name per line. Applied once per grid build, never in the sort. */
-#define PIX16_ORDER_MAX 64
-static char pix16_order[PIX16_ORDER_MAX][NAME_MAX_LENGTH];
-static size_t pix16_order_n;
-static bool pix16_order_tried;
+static char (*pix16_order)[NAME_MAX_LENGTH];
+static size_t pix16_order_n, pix16_order_cap;
+/* First n slots are scratch for grid positions or Save. The next 2n
+ * index saved names, so redraws need no allocations or name scans. */
+static size_t *pix16_order_work;
+static bool pix16_order_tried, pix16_order_incomplete;
+
+static bool pix16_order_reserve(size_t count)
+{
+   char (*names)[NAME_MAX_LENGTH];
+   size_t *work;
+   size_t cap = pix16_order_cap ? pix16_order_cap : 64;
+   if (count <= pix16_order_cap)
+      return true;
+   if (count > INT_MAX)
+      return false;
+   while (cap < count)
+      cap *= 2;
+   if (cap > SIZE_MAX / sizeof(*names) || cap > SIZE_MAX / (3 * sizeof(*work)))
+      return false;
+   work = (size_t*)realloc(pix16_order_work, 3 * cap * sizeof(*work));
+   if (!work)
+      return false;
+   pix16_order_work = work;
+   names = (char (*)[NAME_MAX_LENGTH])realloc(pix16_order, cap * sizeof(*names));
+   if (!names)
+      return false;
+   pix16_order = names;
+   pix16_order_cap = cap;
+   return true;
+}
 
 static char *pix16_order_file(void)
 {
@@ -3943,14 +5091,50 @@ static char *pix16_order_file(void)
    return path;
 }
 
+/* As before, truncate to the saved name width before removing the
+ * last extension. Lookups can borrow this prefix without copying it. */
+static size_t pix16_order_stem_len(const char *base, size_t limit)
+{
+   size_t len = 0, dot = limit;
+   while (len < limit && base[len])
+   {
+      if (base[len] == '.')
+         dot = len;
+      len++;
+   }
+   return dot < len ? dot : len;
+}
+
 static void pix16_order_base(const char *path, char *out, size_t len)
 {
-   const char *b = path ? path_basename(path) : NULL;
-   out[0] = '\0';
-   if (!b)
+   const char *base = path ? path_basename(path) : NULL;
+   size_t n;
+   if (!len)
       return;
-   strlcpy(out, b, len);
-   path_remove_extension(out);
+   n = base ? pix16_order_stem_len(base, len - 1) : 0;
+   if (n)
+      memcpy(out, base, n);
+   out[n] = '\0';
+}
+
+static void pix16_order_index(void)
+{
+   size_t i, buckets = 2 * pix16_order_n;
+   size_t *index;
+   if (!buckets)
+      return;
+   index = pix16_order_work + pix16_order_n;
+   memset(index, 0, buckets * sizeof(*index));
+   /* Rank plus one keeps zero empty. Insert in file order so the first
+    * occurrence still wins when a name appears more than once. */
+   for (i = 0; i < pix16_order_n; i++)
+   {
+      size_t pos = pix16_name_hash(pix16_order[i], strlen(pix16_order[i])) % buckets;
+      while (index[pos])
+         if (++pos == buckets)
+            pos = 0;
+      index[pos] = i + 1;
+   }
 }
 
 static void pix16_order_load(void)
@@ -3962,146 +5146,212 @@ static void pix16_order_load(void)
    pix16_order_tried = true;
    pix16_order_n     = 0;
    path              = pix16_order_file();
+   pix16_order_incomplete = !path;
    if (path && path_is_valid(path))
+   {
       f = filestream_open(path, RETRO_VFS_FILE_ACCESS_READ,
             RETRO_VFS_FILE_ACCESS_HINT_NONE);
+      pix16_order_incomplete = !f;
+   }
    free(path);
    if (!f)
       return;
-   while (pix16_order_n < PIX16_ORDER_MAX
-         && filestream_gets(f, line, sizeof(line)))
+   while (filestream_gets(f, line, sizeof(line)))
    {
       pix16_trim(line);
       if (!line[0] || line[0] == '#')
          continue;
+      if (!pix16_order_reserve(pix16_order_n + 1))
+      {
+         pix16_order_incomplete = true;
+         break;
+      }
       strlcpy(pix16_order[pix16_order_n], line, sizeof(pix16_order[0]));
       pix16_order_n++;
    }
+   if (filestream_error(f))
+      pix16_order_incomplete = true;
    filestream_close(f);
+   pix16_order_index();
 }
 
 static bool pix16_order_save(void)
 {
+   static const char header[] = "# pix16: the order of the systems screen.\n";
    char *path = pix16_order_file();
-   RFILE *f;
+   RFILE *f = filestream_open_atomic(path);
    size_t i;
+   bool ok = false;
 
-   if (!path)
-      return false;
-   f = filestream_open(path, RETRO_VFS_FILE_ACCESS_WRITE,
-         RETRO_VFS_FILE_ACCESS_HINT_NONE);
+   if (f)
+   {
+      ok = filestream_write(f, header, sizeof(header) - 1) == sizeof(header) - 1;
+      for (i = 0; ok && i < pix16_order_n; i++)
+         ok = filestream_printf(f, "%s\n", pix16_order[i]) == (int)strlen(pix16_order[i]) + 1;
+      ok = filestream_commit_atomic(f, path, ok) == 0;
+   }
    free(path);
-   if (!f)
-      return false;
-   filestream_printf(f, "# pix16: the order of the systems screen.\n");
-   for (i = 0; i < pix16_order_n; i++)
-      filestream_printf(f, "%s\n", pix16_order[i]);
-   filestream_close(f);
-   return true;
+   return ok;
 }
 
-/* One pass over the built grid: named systems first, in file order */
-static void pix16_order_apply(pix16_t *pix)
+/* Where a row's playlist sits in the saved arrangement: -1 when the
+ * arrangement does not name it, so it sorts after the named ones */
+static int pix16_order_name_rank(const char *base, size_t len)
 {
-   file_list_t *list;
-   size_t *tmp;
-   size_t i, k, w = 0;
+   const size_t *index;
+   size_t pos, buckets = 2 * pix16_order_n;
+   if (!buckets)
+      return -1;
+   index = pix16_order_work + pix16_order_n;
+   pos = pix16_name_hash(base, len) % buckets;
+   while (index[pos])
+   {
+      size_t rank = index[pos] - 1;
+      const char *name = pix16_order[rank];
+      if (strlen(name) == len && string_starts_with_case_insensitive(base, name))
+         return (int)rank;
+      if (++pos == buckets)
+         pos = 0;
+   }
+   return -1;
+}
 
+static int pix16_order_rank(const file_list_t *list, size_t idx)
+{
+   const char *base;
+   if (!pix16_order_n || !list || idx >= list->size || !list->list[idx].path)
+      return -1;
+   base = path_basename(list->list[idx].path);
+   return pix16_order_name_rank(base, pix16_order_stem_len(base, NAME_MAX_LENGTH - 1));
+}
+
+/* Each pass starts in the tie-break order. end[k] counts the rows
+ * already seen with rank <= k. Leave unranked entries in input order
+ * behind the ranked ones without looking their names up again. */
+static void pix16_grid_insert(size_t *map, size_t i, size_t rank,
+      size_t *end, size_t ranks)
+{
+   size_t pos = end[rank];
+   size_t k;
+   if (pos < i)
+   {
+      size_t idx = map[i];
+      memmove(map + pos + 1, map + pos, (i - pos) * sizeof(*map));
+      map[pos] = idx;
+   }
+   for (k = rank; k < ranks; k++)
+      end[k]++;
+}
+
+static void pix16_order_apply(pix16_t *pix, const file_list_t *list)
+{
+   size_t i, next = 0;
+   size_t *dest;
    if (!pix16_order_tried)
       pix16_order_load();
    if (!pix16_order_n || pix->grid_count < 2)
       return;
-   list = pix16_selection_buf();
-   if (!list)
-      return;
-   tmp = (size_t*)malloc(pix->grid_count * sizeof(size_t));
-   if (!tmp)
-      return;
 
-   for (k = 0; k < pix16_order_n; k++)
-      for (i = 0; i < pix->grid_count; i++)
-      {
-         char base[NAME_MAX_LENGTH];
-         pix16_order_base(list->list[pix->grid_map[i]].path, base,
-               sizeof(base));
-         if (string_is_equal_noncase(base, pix16_order[k]))
-         {
-            size_t j;
-            bool done = false;
-            for (j = 0; j < w; j++)
-               if (tmp[j] == pix->grid_map[i])
-               {
-                  done = true;
-                  break;
-               }
-            if (!done)
-               tmp[w++] = pix->grid_map[i];
-         }
-      }
+   /* Members stored in sub_idx never appear as grid tiles. Its unused
+    * tail can hold one destination per tile throughout this pass. */
+   dest = pix->sub_idx + pix->sub_count;
+   memset(pix16_order_work, 0, pix16_order_n * sizeof(*pix16_order_work));
    for (i = 0; i < pix->grid_count; i++)
    {
-      size_t j;
-      bool done = false;
-      for (j = 0; j < w; j++)
-         if (tmp[j] == pix->grid_map[i])
-         {
-            done = true;
-            break;
-         }
-      if (!done)
-         tmp[w++] = pix->grid_map[i];
+      int rank = pix16_order_rank(list, pix->grid_map[i]);
+      dest[i] = rank < 0 ? pix16_order_n : (size_t)rank;
+      if (rank >= 0)
+         pix16_order_work[rank]++;
    }
-   memcpy(pix->grid_map, tmp, pix->grid_count * sizeof(size_t));
-   free(tmp);
+   for (i = 0; i < pix16_order_n; i++)
+   {
+      size_t count = pix16_order_work[i];
+      pix16_order_work[i] = next;
+      next += count;
+   }
+   /* Assign in original order to keep ties stable, then permute in
+    * place. Unranked playlists follow all saved names. */
+   for (i = 0; i < pix->grid_count; i++)
+      dest[i] = dest[i] == pix16_order_n ? next++ : pix16_order_work[dest[i]]++;
+   for (i = 0; i < pix->grid_count; i++)
+      while (dest[i] != i)
+      {
+         size_t j = dest[i];
+         size_t tmp = pix->grid_map[j];
+         pix->grid_map[j] = pix->grid_map[i];
+         pix->grid_map[i] = tmp;
+         dest[i] = dest[j];
+         dest[j] = j;
+      }
 }
 
 /* Writes the arrangement the window shows: the rows in their order, then
  * every system the window does not show, kept where it was */
-static void pix16_order_commit(pix16_t *pix)
+static bool pix16_order_commit(pix16_t *pix)
 {
    file_list_t *ol = pix16_selection_buf();
-   size_t k;
-   size_t kept = pix16_order_n;
-   char (*before)[NAME_MAX_LENGTH] = NULL;
+   size_t k, kept = 0;
+   size_t visible = pix->order_n;
 
+   if (!ol || !visible || pix16_order_incomplete)
+      return false;
+   if (pix16_order_n)
+      memset(pix16_order_work, 0, pix16_order_n * sizeof(*pix16_order_work));
+
+   /* Mark names supplied by the window before reusing the saved array.
+    * The selection list owns the paths throughout this operation. */
+   for (k = 0; k < pix->order_n; k++)
+   {
+      const char *base;
+      size_t len;
+      int rank;
+      size_t idx = pix->order_slots[pix->order_row[k]].index;
+      if (idx >= ol->size || ol->list[idx].type != FILE_TYPE_PLAYLIST_COLLECTION
+            || !ol->list[idx].path)
+         return false;
+      base = path_basename(ol->list[idx].path);
+      len = pix16_order_stem_len(base, NAME_MAX_LENGTH - 1);
+      if (!len)
+         return false;
+      rank = pix16_order_name_rank(base, len);
+      if (rank >= 0)
+         pix16_order_work[rank] = 1;
+   }
+
+   /* The index resolves duplicates to their first occurrence. Keep
+    * only that occurrence for absent names, in original file order.
+    * The compacted indices never overwrite a flag still to be read. */
+   for (k = 0; k < pix16_order_n; k++)
+      if (!pix16_order_work[k] && pix16_order_name_rank(
+               pix16_order[k], strlen(pix16_order[k])) == (int)k)
+         pix16_order_work[kept++] = k;
+   if (!pix16_order_reserve(visible + kept))
+      return false;
+   for (k = 0; k < kept; k++)
+   {
+      size_t src = pix16_order_work[k];
+      if (k != src)
+         memmove(pix16_order[k], pix16_order[src], strlen(pix16_order[src]) + 1);
+   }
    if (kept)
+      memmove(pix16_order + visible, pix16_order, kept * sizeof(pix16_order[0]));
+
+   for (k = 0; k < visible; k++)
    {
-      before = (char (*)[NAME_MAX_LENGTH])malloc(kept * sizeof(*before));
-      if (before)
-         memcpy(before, pix16_order, kept * sizeof(*before));
+      size_t idx = pix->order_slots[pix->order_row[k]].index;
+      pix16_order_base(ol->list[idx].path, pix16_order[k], sizeof(pix16_order[0]));
    }
-   pix16_order_n = 0;
-   if (ol)
-      for (k = 0; k < pix->order_n && pix16_order_n < PIX16_ORDER_MAX; k++)
-      {
-         char base[NAME_MAX_LENGTH];
-         pix16_order_base(ol->list[pix->order_map[k]].path, base, sizeof(base));
-         if (base[0])
-            strlcpy(pix16_order[pix16_order_n++], base, sizeof(pix16_order[0]));
-      }
-   if (before)
+   pix16_order_n = visible + kept;
+   if (pix16_order_save())
    {
-      size_t b;
-      for (b = 0; b < kept && pix16_order_n < PIX16_ORDER_MAX; b++)
-      {
-         size_t j;
-         bool have = false;
-         for (j = 0; j < pix16_order_n; j++)
-            if (string_is_equal_noncase(before[b], pix16_order[j]))
-            {
-               have = true;
-               break;
-            }
-         if (!have)
-            strlcpy(pix16_order[pix16_order_n++], before[b],
-                  sizeof(pix16_order[0]));
-      }
-      free(before);
+      pix16_order_index();
+      return true;
    }
-   pix16_order_save();
+   pix16_order_load();
+   return false;
 }
 
-static void pix16_grid_sort(pix16_t *pix);
+static void pix16_grid_sort(pix16_t *pix, const file_list_t *list);
 static bool pix16_is_grid_view(void);
 
 /* the tile a grouped playlist sits inside, or PIX16_TOP_NONE */
@@ -4123,36 +5373,16 @@ static bool pix16_has_subs(const pix16_t *pix, size_t host)
    return false;
 }
 
-/* List index of the playlist whose name matches this system, or
- * PIX16_TOP_NONE */
-static size_t pix16_playlist_index(const pix16_t *pix, const char *name)
-{
-   file_list_t *list = pix16_selection_buf();
-   size_t i;
-   if (!list)
-      return PIX16_TOP_NONE;
-   for (i = 0; i < list->size; i++)
-   {
-      char base[NAME_MAX_LENGTH];
-      if (     list->list[i].type != FILE_TYPE_PLAYLIST_COLLECTION
-            || !list->list[i].path)
-         continue;
-      strlcpy(base, path_basename(list->list[i].path), sizeof(base));
-      path_remove_extension(base);
-      pix16_canon_name(base, sizeof(base));
-      if (string_is_equal_noncase(base, name))
-         return i;
-   }
-   return PIX16_TOP_NONE;
-}
-
 static void pix16_grid_build(pix16_t *pix)
 {
    file_list_t *list = pix16_selection_buf();
    size_t i, n = list ? list->size : 0;
+   size_t arcade = 0, sub = 0;
 
    pix->grid_count   = 0;
+   pix->sub_count    = 0;
    pix->arcade_count = 0;
+   pix->arcade_rep   = PIX16_TOP_NONE;
    pix->pce_cart     = PIX16_TOP_NONE;
    pix->pce_cd       = PIX16_TOP_NONE;
    pix->top_idx[0]   = PIX16_TOP_NONE; /* History   */
@@ -4186,13 +5416,12 @@ static void pix16_grid_build(pix16_t *pix)
          return;
       pix->sub_cap = n;
    }
-   pix->sub_count = 0;
 
    /* pix16_groups.txt: playlists shown inside another system's tile */
-   for (i = 0; i < n && pix16_groups_n; i++)
+   for (i = 0; i < n && pix16_groups.count; i++)
    {
       const char *host;
-      size_t j;
+      size_t j, host_len;
       if (list->list[i].type != FILE_TYPE_PLAYLIST_COLLECTION)
          continue;
       host = pix16_group_host_of(list->list[i].path);
@@ -4200,22 +5429,21 @@ static void pix16_grid_build(pix16_t *pix)
             || string_is_equal_noncase(host, "ARCADE")
             || string_is_equal_noncase(host, "HIDDEN"))
          continue;
+      host_len = strlen(host);
       for (j = 0; j < n; j++)
       {
-         char base[NAME_MAX_LENGTH];
-         const char *hh;
+         const char *base, *hh;
          if (j == i || list->list[j].type != FILE_TYPE_PLAYLIST_COLLECTION
                || !list->list[j].path)
             continue;
-         strlcpy(base, path_basename(list->list[j].path), sizeof(base));
-         path_remove_extension(base);
-         if (!string_is_equal_noncase(base, host))
+         base = path_basename(list->list[j].path);
+         if (pix16_order_stem_len(base, NAME_MAX_LENGTH - 1) != host_len
+               || !string_starts_with_case_insensitive(base, host))
             continue;
          /* one level only: the host must be a tile of its own */
          hh = pix16_group_host_of(list->list[j].path);
-         if (hh && !string_is_equal_noncase(hh, "HOME"))
-            break;
-         if (pix16_is_arcade_playlist(list->list[j].path))
+         if (hh ? !string_is_equal_noncase(hh, "HOME")
+                : pix16_is_arcade_builtin(list->list[j].path))
             break;
          pix->sub_idx[pix->sub_count]  = i;
          pix->sub_host[pix->sub_count] = j;
@@ -4225,14 +5453,30 @@ static void pix16_grid_build(pix16_t *pix)
    }
    /* ARCADE: two or more arcade playlists share one tile; the first in
     * list order stands in for the group */
-   pix->arcade_rep = PIX16_TOP_NONE;
    for (i = 0; i < n; i++)
    {
+      const char *path = list->list[i].path;
       if (list->list[i].type != FILE_TYPE_PLAYLIST_COLLECTION)
          continue;
-      if (pix16_sub_host(pix, i) != PIX16_TOP_NONE)
+      /* Find both PC Engine playlists before filtering grouped rows. */
+      if (path && !pix16_pce_grouped(pix))
+      {
+         char base[NAME_MAX_LENGTH];
+         pix16_system_base(path_basename(path), base, sizeof(base));
+         if (pix->pce_cart == PIX16_TOP_NONE
+               && string_is_equal_noncase(base, "NEC - PC Engine - TurboGrafx 16"))
+            pix->pce_cart = i;
+         else if (pix->pce_cd == PIX16_TOP_NONE
+               && string_is_equal_noncase(base, "NEC - PC Engine CD - TurboGrafx-CD"))
+            pix->pce_cd = i;
+      }
+      /* sub_idx was populated in ascending playlist order. */
+      if (sub < pix->sub_count && pix->sub_idx[sub] == i)
+      {
+         sub++;
          continue;
-      if (pix16_is_arcade_playlist(list->list[i].path))
+      }
+      if (pix16_is_arcade_playlist(path))
          pix->arcade_idx[pix->arcade_count++] = i;
    }
    if (pix->arcade_count >= 2)
@@ -4241,25 +5485,26 @@ static void pix16_grid_build(pix16_t *pix)
       pix->arcade_count = 0;
 
    /* PC Engine + PC Engine CD share one tile when both are there */
-   pix->pce_cart = pix16_playlist_index(pix,
-         "NEC - PC Engine - TurboGrafx 16");
-   pix->pce_cd   = pix16_playlist_index(pix,
-         "NEC - PC Engine CD - TurboGrafx-CD");
-   if (pix->pce_cart == PIX16_TOP_NONE || pix->pce_cd == PIX16_TOP_NONE)
+   if (!pix16_pce_grouped(pix))
       pix->pce_cart = pix->pce_cd = PIX16_TOP_NONE;
 
+   sub = 0;
    for (i = 0; i < n; i++)
    {
       const char *label = list->list[i].label;
       if (list->list[i].type == FILE_TYPE_PLAYLIST_COLLECTION)
       {
+         bool grouped = sub < pix->sub_count && pix->sub_idx[sub] == i;
+         bool member = arcade < pix->arcade_count && pix->arcade_idx[arcade] == i;
+         if (grouped)
+            sub++;
+         if (member)
+            arcade++;
          if (pix16_is_hidden(list->list[i].path))
             ;  /* hidden by the manage window */
-         else if (pix16_sub_host(pix, i) != PIX16_TOP_NONE)
+         else if (grouped)
             ;  /* shown inside its host's tile */
-         else if (     pix->arcade_rep != PIX16_TOP_NONE
-                    && i != pix->arcade_rep
-                    && pix16_is_arcade_playlist(list->list[i].path))
+         else if (member && i != pix->arcade_rep)
             ;  /* shown inside the ARCADE tile */
          else if (pix16_pce_grouped(pix) && i == pix->pce_cd)
             ;  /* shown inside the PC Engine tile */
@@ -4297,8 +5542,8 @@ static void pix16_grid_build(pix16_t *pix)
          pix->top_idx[1] = list->size - 1;
    }
 
-   pix16_grid_sort(pix);
-   pix16_order_apply(pix);
+   pix16_grid_sort(pix, list);
+   pix16_order_apply(pix, list);
 }
 
 /* Position of a playlist in the systems table (grid order), or -1 */
@@ -4308,9 +5553,7 @@ static int pix16_system_rank(const char *path)
    int i;
    if (!path)
       return -1;
-   strlcpy(base, path_basename(path), sizeof(base));
-   path_remove_extension(base);
-   pix16_canon_name(base, sizeof(base));
+   pix16_system_base(path_basename(path), base, sizeof(base));
    for (i = 0; pix16_systems[i].playlist; i++)
       if (string_is_equal(base, pix16_systems[i].playlist))
          return i;
@@ -4320,35 +5563,25 @@ static int pix16_system_rank(const char *path)
 /* Grid order: the ARCADE tile, then known systems by maker, consoles
  * before handhelds, oldest first; then unknown playlists in RetroArch's
  * (alphabetical) order */
-static void pix16_grid_sort(pix16_t *pix)
+static void pix16_grid_sort(pix16_t *pix, const file_list_t *list)
 {
-   file_list_t *list = pix16_selection_buf();
-   size_t i, j;
-   if (!list)
-      return;
-   for (i = 1; i < pix->grid_count; i++)
+   /* Rank zero is the grouped arcade tile. The table's terminator
+    * gives us one extra slot for it. */
+   size_t end[sizeof(pix16_systems) / sizeof(pix16_systems[0])] = {0};
+   size_t i;
+   for (i = 0; i < pix->grid_count; i++)
    {
-      size_t v   = pix->grid_map[i];
-      long   key = (pix16_arcade_grouped(pix) && v == pix->arcade_rep)
-                 ? -1L
-                 : (pix16_system_rank(list->list[v].path) >= 0
-                    ? (long)pix16_system_rank(list->list[v].path)
-                    : 200000L + (long)v);
-      j = i;
-      while (j > 0)
+      size_t idx = pix->grid_map[i];
+      size_t rank = 0;
+      if (idx != pix->arcade_rep)
       {
-         size_t u    = pix->grid_map[j - 1];
-         long   ukey = (pix16_arcade_grouped(pix) && u == pix->arcade_rep)
-                     ? -1L
-                     : (pix16_system_rank(list->list[u].path) >= 0
-                        ? (long)pix16_system_rank(list->list[u].path)
-                        : 200000L + (long)u);
-         if (ukey <= key)
-            break;
-         pix->grid_map[j] = u;
-         j--;
+         int system_rank = pix16_system_rank(list->list[idx].path);
+         if (system_rank < 0)
+            continue;
+         rank = (size_t)system_rank + 1;
       }
-      pix->grid_map[j] = v;
+      pix16_grid_insert(pix->grid_map, i, rank, end,
+            sizeof(end) / sizeof(end[0]));
    }
 }
 
@@ -4356,9 +5589,9 @@ static void pix16_grid_sort(pix16_t *pix)
  * shown as the ARCADE tile) */
 static size_t pix16_canon(const pix16_t *pix, size_t idx)
 {
-   size_t k;
-   if (pix16_sub_host(pix, idx) != PIX16_TOP_NONE)
-      idx = pix16_sub_host(pix, idx);
+   size_t k, host = pix16_sub_host(pix, idx);
+   if (host != PIX16_TOP_NONE)
+      idx = host;
    if (pix16_pce_grouped(pix) && idx == pix->pce_cd)
       return pix->pce_cart;
    if (!pix16_arcade_grouped(pix))
@@ -4379,16 +5612,7 @@ static int pix16_top_focus(pix16_t *pix, size_t sel)
    return -1;
 }
 
-static bool pix16_grid_has(pix16_t *pix, size_t list_idx)
-{
-   size_t d;
-   list_idx = pix16_canon(pix, list_idx);
-   for (d = 0; d < pix->grid_count; d++)
-      if (pix->grid_map[d] == list_idx)
-         return true;
-   return false;
-}
-
+/* A top button or hidden entry has no tile. */
 static size_t pix16_grid_pos(pix16_t *pix, size_t list_idx)
 {
    size_t d;
@@ -4396,7 +5620,7 @@ static size_t pix16_grid_pos(pix16_t *pix, size_t list_idx)
    for (d = 0; d < pix->grid_count; d++)
       if (pix->grid_map[d] == list_idx)
          return d;
-   return 0;
+   return pix->grid_count;
 }
 
 static bool pix16_is_grid_view(void)
@@ -4431,9 +5655,8 @@ static void pix16_tile_info(pix16_t *pix, size_t list_idx,
    const char *label;
    char base[NAME_MAX_LENGTH];
 
-   pix16_get_entry(pix, list_idx, false);
-   label         = pix16_entry_label(&pix->entry);
-   t->is_sys     = pix16_is_playlist_entry(&pix->entry);
+   label         = pix16_display_label(pix, list_idx);
+   t->is_sys     = pix->entry.type == FILE_TYPE_PLAYLIST_COLLECTION;
    t->art        = NULL;
    t->name_upper = false;
 
@@ -4449,12 +5672,34 @@ static void pix16_tile_info(pix16_t *pix, size_t list_idx,
 
    if (t->is_sys)
    {
-      /* the canonical name once, for the lookup and the art */
+      const char *name = NULL, *icon = NULL;
       pix16_system_base(label, base, sizeof(base));
-      pix16_system_lookup_base(pix, base, t->name_buf, sizeof(t->name_buf),
+      pix16_ovr_ready();
+      if (pix16_names.count || pix16_icons.count)
+      {
+         /* Actions stores the actual playlist stem. Only probe a
+          * second key when the display name differs from it. */
+         const file_list_t *list = pix16_selection_buf();
+         const char *path = list && list_idx < list->size ? list->list[list_idx].path : NULL;
+         const char *key = path ? path_basename(path) : base;
+         size_t len = path ? pix16_order_stem_len(key, NAME_MAX_LENGTH - 1) : strlen(base);
+         if (len != strlen(base) || !string_starts_with_case_insensitive(key, base))
+         {
+            size_t n = pix16_rules_find(&pix16_names, key, len);
+            size_t i = pix16_rules_find(&pix16_icons, key, len);
+            if (n < pix16_names.count)
+               name = pix16_names.rows[n].value;
+            if (i < pix16_icons.count)
+               icon = pix16_icons.rows[i].value;
+         }
+         if (!name)
+            name = pix16_name_of(base);
+         if (!icon)
+            icon = pix16_icon_of(base);
+      }
+      t->name = pix16_tile_name(pix, base, name, t->name_buf, sizeof(t->name_buf),
             &t->sys_bg, &t->sys_fg);
-      t->name = t->name_buf;
-      t->art  = pix16_art_get(pix, base);
+      t->art = pix16_art_load(pix, string_is_empty(icon) ? base : icon, !string_is_empty(icon));
    }
    else
    {
@@ -4600,7 +5845,6 @@ static void pix16_j_grid_tile(pix16_t *pix, size_t list_idx, int tx,
  * stays inside. */
 #define PIX16_TILE_MIN_W      71
 #define PIX16_TILE_MIN_H      54
-#define PIX16_TILE_MAX_ROWS   3
 #define PIX16_TILE_VGAP       2
 #define PIX16_TILE_TARGET     1.35f   /* the shape a tile wants to be */
 
@@ -4783,7 +6027,6 @@ static void pix16_grid_pages(pix16_t *pix, int x0, int y0,
    int scroll, stride, glove_x = 0, glove_y = 0;
    bool glove = false;
 
-   pix16_grid_build(pix);
    pix16_grid_layout(pix, avail_w, avail_h,
          pix->grid_count ? pix->grid_count : (size_t)1);
    stride = PIX16_ROW_STRIDE;
@@ -4808,11 +6051,9 @@ static void pix16_grid_pages(pix16_t *pix, int x0, int y0,
    }
 
    pix->grid_pages = (pix->grid_count + PIX16_GRID_PER_PAGE - 1) / PIX16_GRID_PER_PAGE;
-   if (pix16_grid_has(pix, menu_st->selection_ptr))
-   {
-      sel_pos = pix16_grid_pos(pix, menu_st->selection_ptr);
-      page    = sel_pos / PIX16_GRID_PER_PAGE;
-   }
+   sel_pos = pix16_grid_pos(pix, menu_st->selection_ptr);
+   if (sel_pos < pix->grid_count)
+      page = sel_pos / PIX16_GRID_PER_PAGE;
    else /* on a top button: keep showing the same page */
       page    = (pix->grid_page < pix->grid_pages) ? pix->grid_page : 0;
    pix->grid_page  = page;
@@ -4851,7 +6092,7 @@ static void pix16_grid_pages(pix16_t *pix, int x0, int y0,
          tx       = px + (i % PIX16_GRID_COLS) * (tw + PIX16_TILE_GAP_X);
          ty       = y0 + row * stride;
          selected = !PIX16_BAR_FOCUS(pix) && !pix->arcade_open
-               && (pix->grid_map[d] == pix16_canon(pix, menu_st->selection_ptr));
+               && d == sel_pos;
          if (here) pix16_hit_add(pix, tx, ty, tw, PIX16_TILE_H, PIX16_HIT_ENTRY, pix->grid_map[d]);
          if (jrpg)
             pix16_j_grid_tile(pix, pix->grid_map[d], tx, ty, tw, selected);
@@ -4886,21 +6127,28 @@ static void pix16_grid_pages(pix16_t *pix, int x0, int y0,
 static int pix16_page_dots(pix16_t *pix, int right_x, int y,
       uint16_t on, uint16_t off)
 {
+   size_t start = 0;
    int n = (int)pix->grid_pages, i, w, x;
+   if (pix->order_open || pix->arcade_open || pix->wiz.open)
+      return 0;
    if (n <= 1)
       return 0;
    if (n > 12)
+   {
+      if (pix->grid_page > 6)
+         start = MIN(pix->grid_page - 6, pix->grid_pages - 12);
       n = 12;
+   }
    w = n * 7 - 2;
    x = right_x - w;
    for (i = 0; i < n; i++)
    {
-      size_t first = (size_t)i * PIX16_GRID_PER_PAGE;
+      size_t first = (start + i) * PIX16_GRID_PER_PAGE;
       if (first < pix->grid_count)
          pix16_hit_add(pix, x + i * 7 - 1, y - 1, 7, 11,
                PIX16_HIT_PAGE, pix->grid_map[first]);
       pix16_fill(pix, x + i * 7, y + 2, 5, 5,
-            ((size_t)i == pix->grid_page) ? on : off);
+            (start + i == pix->grid_page) ? on : off);
    }
    return w + 6;
 }
@@ -4908,74 +6156,79 @@ static int pix16_page_dots(pix16_t *pix, int right_x, int y,
 static void pix16_j_tile(pix16_t *pix, int x, int y, int w, int h,
       bool selected);
 
-/* 14x14 gear */
+/* Solid rectangles in icon-local pixels. Clip each run as a unit,
+ * keeping the entire shadow behind the foreground. */
 #define PIX16_GEAR_N 14
-static const char *pix16_gear[PIX16_GEAR_N] = {
-   "......##......",
-   "......##......",
-   "..##.####.##..",
-   "..##########..",
-   "...########...",
-   "..####..####..",
-   "#####....#####",
-   "#####....#####",
-   "..####..####..",
-   "...########...",
-   "..##########..",
-   "..##.####.##..",
-   "......##......",
-   "......##......"
-};
+
+typedef struct
+{
+   uint8_t x, y, w, h;
+} pix16_icon_rect_t;
+
+static void pix16_icon_rects(pix16_t *pix, int x, int y, uint16_t color,
+      const pix16_icon_rect_t *rects, unsigned count, bool shadow)
+{
+   int pass;
+   /* The gear, power button and heart all fit in a 14-pixel square.
+    * Clip individual rectangles only at the edge of the viewport. */
+   bool inside = x >= pix->clip_x0 && y >= pix->clip_y0
+         && x + PIX16_GEAR_N + shadow <= pix->clip_x1
+         && y + PIX16_GEAR_N + shadow <= pix->clip_y1;
+   for (pass = shadow ? 1 : 0; pass >= 0; pass--)
+   {
+      unsigned i;
+      uint16_t ink = pass ? pix->colors[PIX16_C_J_SHADOW] : color;
+      if (inside)
+      {
+         uint16_t pair[2];
+         uint16_t *base = pix->fb + (size_t)(y + pass - pix->fb_y) * pix->fb_stride
+               + (x + pass - pix->fb_x);
+         pair[0] = pair[1] = ink;
+         for (i = 0; i < count; i++)
+         {
+            int r, k;
+            const pix16_icon_rect_t *rect = &rects[i];
+            int width = rect->w;
+            for (r = 0; r < rect->h; r++)
+            {
+               uint16_t *dst = base + (rect->y + r) * pix->fb_stride + rect->x;
+               for (k = 0; k + 1 < width; k += 2)
+                  memcpy(dst + k, pair, sizeof(pair));
+               if (k < width)
+                  dst[k] = ink;
+            }
+         }
+      }
+      else
+         for (i = 0; i < count; i++)
+            pix16_fill(pix, x + rects[i].x + pass, y + rects[i].y + pass,
+                  rects[i].w, rects[i].h, ink);
+   }
+}
 
 static void pix16_gear_icon(pix16_t *pix, int x, int y, uint16_t color)
 {
-   int gx, gy;
-   for (gy = 0; gy < PIX16_GEAR_N; gy++)
-      for (gx = 0; gx < PIX16_GEAR_N; gx++)
-         if (pix16_gear[gy][gx] == '#')
-         {
-            if (pix->text_shadow)
-               pix16_fill(pix, x + gx + 1, y + gy + 1, 1, 1,
-                     pix->colors[PIX16_C_J_SHADOW]);
-         }
-   for (gy = 0; gy < PIX16_GEAR_N; gy++)
-      for (gx = 0; gx < PIX16_GEAR_N; gx++)
-         if (pix16_gear[gy][gx] == '#')
-            pix16_fill(pix, x + gx, y + gy, 1, 1, color);
+   static const pix16_icon_rect_t rects[] = {
+      {  6,  0,  2, 2 }, {  2,  2,  2, 1 }, {  5,  2,  4, 1 },
+      { 10,  2,  2, 1 }, {  2,  3, 10, 1 }, {  3,  4,  8, 1 },
+      {  2,  5,  4, 1 }, {  8,  5,  4, 1 }, {  0,  6,  5, 2 },
+      {  9,  6,  5, 2 }, {  2,  8,  4, 1 }, {  8,  8,  4, 1 },
+      {  3,  9,  8, 1 }, {  2, 10, 10, 1 }, {  2, 11,  2, 1 },
+      {  5, 11,  4, 1 }, { 10, 11,  2, 1 }, {  6, 12,  2, 2 }
+   };
+   pix16_icon_rects(pix, x, y, color, rects, ARRAY_SIZE(rects), pix->text_shadow);
 }
-
-/* Power symbol, 14x13 */
-static const char *pix16_power_px[13] = {
-   "......##......",
-   "...#..##..#...",
-   "..##..##..##..",
-   ".##...##...##.",
-   "##....##....##",
-   "##....##....##",
-   "##..........##",
-   "##..........##",
-   "##..........##",
-   ".##........##.",
-   ".###......###.",
-   "..##########..",
-   "....######...."
-};
 
 static void pix16_power_icon(pix16_t *pix, int x, int y, uint16_t color)
 {
-   int gx, gy;
-   for (gy = 0; gy < 13; gy++)
-      for (gx = 0; gx < 14; gx++)
-         if (pix16_power_px[gy][gx] == '#')
-         {
-            if (pix->text_shadow)
-               pix16_fill(pix, x + gx + 1, y + gy + 1, 1, 1,
-                     pix->colors[PIX16_C_J_SHADOW]);
-         }
-   for (gy = 0; gy < 13; gy++)
-      for (gx = 0; gx < 14; gx++)
-         if (pix16_power_px[gy][gx] == '#')
-            pix16_fill(pix, x + gx, y + gy, 1, 1, color);
+   static const pix16_icon_rect_t rects[] = {
+      {  6,  0,  2, 6 }, {  3,  1,  1, 1 }, { 10,  1,  1, 1 },
+      {  2,  2,  2, 1 }, { 10,  2,  2, 1 }, {  1,  3,  2, 1 },
+      { 11,  3,  2, 1 }, {  0,  4,  2, 5 }, { 12,  4,  2, 5 },
+      {  1,  9,  2, 1 }, { 11,  9,  2, 1 }, {  1, 10,  3, 1 },
+      { 10, 10,  3, 1 }, {  2, 11, 10, 1 }, {  4, 12,  6, 1 }
+   };
+   pix16_icon_rects(pix, x, y, color, rects, ARRAY_SIZE(rects), pix->text_shadow);
 }
 
 /* "+" for the Add System button, 11x11 */
@@ -5197,8 +6450,11 @@ static size_t pix16_mg_rows(pix16_t *pix, int *act)
    bool hidden   = host && string_is_equal_noncase(host, "HIDDEN");
    bool merged   = host && !string_is_equal_noncase(host, "HOME")
                 && !string_is_equal_noncase(host, "ARCADE") && !hidden;
+   bool split = merged || hidden || pix16_groups_has_members(pix->mg_member);
+   if (!act)
+      return 4 + split + !hidden;
    act[n++] = PIX16_MG_MERGE;
-   if (merged || hidden || pix16_groups_member_count(pix->mg_member) > 0)
+   if (split)
       act[n++] = PIX16_MG_UNMERGE;
    act[n++] = PIX16_MG_RENAME;
    act[n++] = PIX16_MG_ICON;
@@ -5210,48 +6466,58 @@ static size_t pix16_mg_rows(pix16_t *pix, int *act)
 
 /* Every playlist, tiles and members alike, so merged and hidden systems
  * can be seen and acted on from the arrange window */
-/* Where a row's playlist sits in the saved arrangement: -1 when the
- * arrangement does not name it, so it sorts after the named ones */
-static int pix16_order_rank(const file_list_t *list, size_t idx)
-{
-   char base[NAME_MAX_LENGTH];
-   size_t k;
-   if (!list || idx >= list->size || !list->list[idx].path)
-      return -1;
-   pix16_order_base(list->list[idx].path, base, sizeof(base));
-   for (k = 0; k < pix16_order_n; k++)
-      if (string_is_equal_noncase(base, pix16_order[k]))
-         return (int)k;
-   return -1;
-}
-
-static void pix16_order_fill(pix16_t *pix)
+static void pix16_order_fill(pix16_t *pix, bool refresh)
 {
    file_list_t *list = pix16_selection_buf();
    size_t i;
+   size_t previous = pix->order_n;
    pix->order_n = 0;
    if (!list)
       return;
-   for (i = 0; i < list->size && pix->order_n < 64; i++)
+   if (list->size > pix->order_cap)
+   {
+      size_t *rows;
+      pix16_order_slot_t *slots;
+      if (list->size > INT_MAX || list->size > SIZE_MAX / sizeof(*slots))
+         return;
+      rows = (size_t*)realloc(pix->order_row, list->size * sizeof(*rows));
+      if (!rows)
+         return;
+      pix->order_row = rows;
+      slots = (pix16_order_slot_t*)realloc(pix->order_slots, list->size * sizeof(*slots));
+      if (!slots)
+         return;
+      pix->order_slots = slots;
+      pix->order_cap = list->size;
+   }
+   for (i = 0; i < list->size; i++)
    {
       const char *lbl;
       const char *host;
       if (list->list[i].type != FILE_TYPE_PLAYLIST_COLLECTION
             || !list->list[i].path)
          continue;
-      pix16_get_entry(pix, i, false);
-      lbl = pix16_entry_label(&pix->entry);
+      lbl = pix16_display_label(pix, i);
       host = pix16_group_host_of(list->list[i].path);
-      pix->order_map[pix->order_n] = i;
-      pix->order_state[pix->order_n] =
+      if (pix->order_n >= previous || pix->order_slots[pix->order_n].index != i)
+         refresh = false;
+      pix->order_slots[pix->order_n].index = i;
+      pix->order_slots[pix->order_n].state =
            (host && string_is_equal_noncase(host, "HIDDEN")) ? 2
          : (host && !string_is_equal_noncase(host, "HOME")
                && !string_is_equal_noncase(host, "ARCADE")) ? 1
          : 0;
-      strlcpy(pix->order_label[pix->order_n], lbl ? lbl : "",
-            sizeof(pix->order_label[0]));
+      strlcpy(pix->order_slots[pix->order_n].label, lbl ? lbl : "",
+            sizeof(pix->order_slots[0].label));
       pix->order_n++;
    }
+
+   /* Group and icon edits update labels without discarding pending
+    * moves. Only reuse the permutation if every slot still matches. */
+   if (refresh && previous == pix->order_n)
+      return;
+   for (i = 0; i < pix->order_n; i++)
+      pix->order_row[i] = i;
 
    /* The list comes in the menu's own order; show the arrangement the
     * user set instead, so the window does not fall back to alphabetical
@@ -5260,28 +6526,31 @@ static void pix16_order_fill(pix16_t *pix)
       pix16_order_load();
    if (pix16_order_n && pix->order_n > 1)
    {
-      size_t a;
-      for (a = 1; a < pix->order_n; a++)
+      /* Preserve the window's existing stable order, including -1
+       * for new playlists. Resolve each path just once. */
+      for (i = 0; i < pix->order_n; i++)
       {
-         size_t b = a;
-         while (b > 0 && pix16_order_rank(list, pix->order_map[b - 1]) >
-               pix16_order_rank(list, pix->order_map[b]))
+         size_t pos = i;
+         pix->order_slots[i].rank = pix16_order_rank(list, pix->order_slots[i].index);
+         while (pos && pix->order_slots[pix->order_row[pos - 1]].rank > pix->order_slots[i].rank)
+            pos--;
+         if (pos < i)
          {
-            size_t mi = pix->order_map[b];
-            int    st = pix->order_state[b];
-            char   lb[sizeof(pix->order_label[0])];
-            strlcpy(lb, pix->order_label[b], sizeof(lb));
-            pix->order_map[b]   = pix->order_map[b - 1];
-            pix->order_state[b] = pix->order_state[b - 1];
-            memmove(pix->order_label[b], pix->order_label[b - 1],
-                  sizeof(pix->order_label[b]));
-            pix->order_map[b - 1]   = mi;
-            pix->order_state[b - 1] = st;
-            strlcpy(pix->order_label[b - 1], lb, sizeof(pix->order_label[b - 1]));
-            b--;
+            memmove(pix->order_row + pos + 1, pix->order_row + pos,
+                  (i - pos) * sizeof(*pix->order_row));
+            pix->order_row[pos] = i;
          }
       }
    }
+}
+
+static void pix16_order_move(pix16_t *pix, int delta)
+{
+   int row = pix->order_sel;
+   size_t slot = pix->order_row[row];
+   pix->order_row[row] = pix->order_row[row + delta];
+   pix->order_row[row + delta] = slot;
+   pix->order_sel += delta;
 }
 
 /* What the second row says: a hidden system comes back, a member splits
@@ -5301,7 +6570,7 @@ static const char *pix16_mg_label(const pix16_t *pix, int act)
       const char *host = pix16_group_host_of(pix->mg_member);
       if (host && string_is_equal_noncase(host, "HIDDEN"))
          return pix16_msg(MSG_PIX16_MG_SHOW);
-      if (pix16_groups_member_count(pix->mg_member) > 0)
+      if (pix16_groups_has_members(pix->mg_member))
          return pix16_msg(MSG_PIX16_MG_SPLIT_ALL);
       return pix16_msg(MSG_PIX16_MG_UNMERGE);
    }
@@ -5314,11 +6583,11 @@ static void pix16_mg_open(pix16_t *pix)
    size_t idx;
    if (!list || (size_t)pix->order_sel >= pix->order_n)
       return;
-   idx = pix->order_map[pix->order_sel];
+   idx = pix->order_slots[pix->order_row[pix->order_sel]].index;
    if (idx >= list->size || !list->list[idx].path)
       return;
    pix16_order_base(list->list[idx].path, pix->mg_member, sizeof(pix->mg_member));
-   strlcpy(pix->mg_name, pix->order_label[pix->order_sel], sizeof(pix->mg_name));
+   strlcpy(pix->mg_name, pix->order_slots[pix->order_row[pix->order_sel]].label, sizeof(pix->mg_name));
    pix->mg_sel  = 0;
    pix->mg_pick = false;
    pix->mg_open = true;
@@ -5326,38 +6595,22 @@ static void pix16_mg_open(pix16_t *pix)
 }
 
 /* merge targets: every other system on the grid */
-static void pix16_mg_fill(pix16_t *pix)
-{
-   size_t k;
-   pix->mg_n = 0;
-   for (k = 0; k < pix->order_n && pix->mg_n < 64; k++)
-   {
-      if ((int)k == pix->order_sel)
-         continue;
-      pix->mg_map[pix->mg_n] = pix->order_map[k];
-      strlcpy(pix->mg_label[pix->mg_n], pix->order_label[k],
-            sizeof(pix->mg_label[0]));
-      pix->mg_n++;
-   }
-}
-
 /* rebuild the open order window's rows after an edit */
 static void pix16_order_refresh(pix16_t *pix)
 {
    if (!pix->order_open)
       return;
-   pix16_order_fill(pix);
+   pix16_order_fill(pix, true);
    if (pix->order_n && (size_t)pix->order_sel >= pix->order_n)
       pix->order_sel = (int)pix->order_n - 1;
 }
 
 static void pix16_mg_apply(pix16_t *pix, int action)
 {
-   file_list_t *list = pix16_selection_buf();
    switch (action)
    {
       case PIX16_MG_MERGE:
-         pix16_mg_fill(pix);
+         pix->mg_n = pix->order_n ? pix->order_n - 1 : 0;
          if (pix->mg_n)
          {
             pix->mg_pick = true;
@@ -5366,24 +6619,11 @@ static void pix16_mg_apply(pix16_t *pix, int action)
          break;
       case PIX16_MG_UNMERGE:
          {
-            size_t i;
-            bool split = false;
-            for (i = 0; list && i < list->size; i++)
+            if (!pix16_groups_unmerge(pix16_selection_buf(), pix->mg_member))
             {
-               char base[NAME_MAX_LENGTH];
-               const char *h;
-               if (list->list[i].type != FILE_TYPE_PLAYLIST_COLLECTION
-                     || !list->list[i].path)
-                  continue;
-               h = pix16_group_host_of(list->list[i].path);
-               if (!h || !string_is_equal_noncase(h, pix->mg_member))
-                  continue;
-               pix16_order_base(list->list[i].path, base, sizeof(base));
-               pix16_groups_clear(base);
-               split = true;
+               pix16_save_error("pix16_groups.txt");
+               return;
             }
-            if (!split)
-               pix16_groups_clear(pix->mg_member);
             /* the order window stays open: rebuild its rows so a system
              * that just came back loses its [H] and its dim colour */
             pix16_order_refresh(pix);
@@ -5406,27 +6646,22 @@ static void pix16_mg_apply(pix16_t *pix, int action)
          break;
       case PIX16_MG_ICON:
          {
-            size_t k;
-            pix->mg_n = 0;
-            for (k = 0; pix16_systems[k].playlist && pix->mg_n < 64; k++)
-            {
-               strlcpy(pix->mg_label[pix->mg_n], pix16_systems[k].short_name,
-                     sizeof(pix->mg_label[0]));
-               pix->mg_map[pix->mg_n] = k;
-               pix->mg_n++;
-            }
+            /* The final entry is the table sentinel. */
+            pix->mg_n = sizeof(pix16_systems) / sizeof(pix16_systems[0]) - 1;
             if (pix->mg_n)
             {
                pix->mg_pick      = true;
                pix->mg_icon      = true;
-               pix->mg_icon_more = false;
-               pix->mg_icon_cat  = -1;
                pix->mg_sel       = 0;
             }
          }
          break;
       case PIX16_MG_HIDE:
-         pix16_groups_set(pix->mg_member, "HIDDEN");
+         if (!pix16_groups_set(pix->mg_member, "HIDDEN"))
+         {
+            pix16_save_error("pix16_groups.txt");
+            return;
+         }
          pix->mg_open = false;
          pix16_order_refresh(pix);
          menu_state_get_ptr()->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
@@ -5446,26 +6681,30 @@ static void pix16_mg_pick_apply(pix16_t *pix, size_t row)
    size_t idx;
    char target[NAME_MAX_LENGTH];
 
-   /* MORE... on the popular list: show the categories */
-   if (pix->mg_icon && !pix->mg_icon_more && pix->mg_icon_cat < 0
-         && row == 0)
+   if (pix->mg_icon && !pix->mg_icons && row == 0)
    {
-      pix->mg_icon_more = true;
-      pix->mg_sel       = 0;
+      struct string_list *icons = pix16_icon_scan();
+      /* Keep MORE selectable so a download can be retried in place. */
+      if (!icons || !icons->size)
+      {
+         pix16_notify(pix16_msg(icons ? MSG_PIX16_NO_ITEMS : MSG_MISSING_ASSETS));
+         string_list_free(icons);
+         return;
+      }
+      pix->mg_icons = icons;
+      pix->mg_sel = 0;
+      pix->mg_begin = 0;
       return;
    }
-   /* an icon out of the full list */
-   if (pix->mg_icon_more)
+   if (pix->mg_icons)
    {
-      const char *nm = row < pix16_icon_all_n ? pix16_icon_all[row] : NULL;
-      if (nm && nm[0])
-         pix16_ovr_set(pix16_icons, &pix16_icons_n, "pix16_icons.txt",
-               pix->mg_member, nm);
+      const char *nm = pix16_mg_pick_text(pix, row);
+      if (!nm || !*nm || !pix16_ovr_set(&pix16_icons, pix->mg_member, NULL, nm))
+         return;
       pix->mg_open      = false;
       pix->mg_pick      = false;
       pix->mg_icon      = false;
-      pix->mg_icon_more = false;
-      pix->mg_icon_cat  = -1;
+      pix16_icon_close(pix);
       pix16_order_refresh(pix);
       menu_state_get_ptr()->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
       pix16_sfx(PIX16_SFX_OK);
@@ -5481,18 +6720,22 @@ static void pix16_mg_pick_apply(pix16_t *pix, size_t row)
       row--;
       if (row >= pix->mg_n)
          return;
-      pix16_ovr_set(pix16_icons, &pix16_icons_n, "pix16_icons.txt",
-            pix->mg_member, pix16_systems[pix->mg_map[row]].playlist);
+      if (!pix16_ovr_set(&pix16_icons, pix->mg_member, NULL, pix16_systems[row].playlist))
+         return;
    }
    else
    {
       if (row >= pix->mg_n || !list)
          return;
-      idx = pix->mg_map[row];
+      idx = pix->order_slots[pix16_merge_slot(pix, row)].index;
       if (idx >= list->size || !list->list[idx].path)
          return;
       pix16_order_base(list->list[idx].path, target, sizeof(target));
-      pix16_groups_set(pix->mg_member, target);
+      if (!pix16_groups_set(pix->mg_member, target))
+      {
+         pix16_save_error("pix16_groups.txt");
+         return;
+      }
    }
    pix->mg_open    = false;
    pix->mg_pick    = false;
@@ -5504,6 +6747,13 @@ static void pix16_mg_pick_apply(pix16_t *pix, size_t row)
 
 static void pix16_mg_input(pix16_t *pix, enum menu_action action)
 {
+   /* Actions and pickers share row IDs. Drop the old targets before
+    * a transition can give the same row a different meaning. */
+   if (action == MENU_ACTION_CANCEL || action == MENU_ACTION_OK || action == MENU_ACTION_START)
+   {
+      pix16_cancel_press(pix);
+      pix16_clear_hits(pix);
+   }
    if (pix->mg_pick)
    {
       switch (action)
@@ -5521,6 +6771,8 @@ static void pix16_mg_input(pix16_t *pix, enum menu_action action)
             break;
          case MENU_ACTION_CANCEL:
             pix->mg_pick = false;
+            pix->mg_icon = false;
+            pix16_icon_close(pix);
             pix->mg_sel  = 0;
             pix16_sfx(PIX16_SFX_BACK);
             break;
@@ -5555,16 +6807,38 @@ static void pix16_mg_input(pix16_t *pix, enum menu_action action)
    pix->flags |= PIX16_FLAG_FORCE_REDRAW;
 }
 
+#define PIX16_MG_ROW_H 14
+#define PIX16_MG_ROWS ((PIX16_FB_HEIGHT - 2 * PIX16_SAFE - 34) / PIX16_MG_ROW_H)
+
+/* Keep Back above the scrollable rows, including on narrow layouts. */
+static void pix16_order_header(pix16_t *pix, int x, int y, int w,
+      const char *title, uint16_t color, bool jrpg)
+{
+   const char *back = pix16_msg(MSG_PIX16_GUIDE_BACK);
+   int label_w = pix16_text_w_max(back, 8);
+   int label_x = x + w - 8 - label_w;
+   pix16_button_t button;
+   int button_x;
+   pix16_measure_face(pix, false, &button);
+   button_x = label_x - button.width;
+   pix16_text_fit(pix, x + 8, y + 6, title, color,
+         (size_t)((button_x - x - 16) / PIX16_GLYPH_W));
+   pix16_okback(pix, button_x, y + 4, false, jrpg, &button);
+   pix16_text_fit(pix, label_x, y + 6, back, color, 8);
+   pix16_hit_add(pix, label_x, y + 3, label_w, 13,
+         PIX16_HIT_ACTION, MENU_ACTION_CANCEL);
+}
+
 /* Actions for one system: merge it into another tile, split it out,
  * or hide it from the grid. Merging works like ARCADE: one tile that
  * opens a picker of the systems inside it. */
 static void pix16_draw_manage(pix16_t *pix, bool jrpg)
 {
-   int w = PIX16_FB_WIDTH - 2 * PIX16_SAFE - 40, row_h = 14, h, x, y, i;
+   int w = PIX16_FB_WIDTH - 2 * PIX16_SAFE - 40, row_h = PIX16_MG_ROW_H, h, x, y, i;
    uint16_t fg  = jrpg ? pix->colors[PIX16_C_J_TEXT] : pix->colors[PIX16_C_TEXT];
    uint16_t sel = jrpg ? pix->colors[PIX16_C_J_GOLD] : pix->colors[PIX16_C_YELLOW];
    int acts[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
-   int max_rows = (PIX16_FB_HEIGHT - 2 * PIX16_SAFE - 34) / 14;
+   int max_rows = PIX16_MG_ROWS;
    int rows;
    int first = 0;
    size_t n;
@@ -5573,14 +6847,7 @@ static void pix16_draw_manage(pix16_t *pix, bool jrpg)
    if (pix->mg_pick)
    {
       n     = pix16_mg_pick_count(pix);
-      title = pix->mg_icon
-            ? (pix->mg_icon_cat >= 0
-                  ? pix16_msg(
-                       pix->mg_icon_cat == PIX16_CAT_CONSOLE  ? MSG_PIX16_MG_CONSOLES
-                     : pix->mg_icon_cat == PIX16_CAT_HANDHELD ? MSG_PIX16_MG_HANDHELDS
-                     : pix->mg_icon_cat == PIX16_CAT_COMPUTER ? MSG_PIX16_MG_COMPUTERS
-                     :                                          MSG_PIX16_MG_MISC)
-                  : pix16_msg(MSG_PIX16_MG_ICON_TITLE))
+      title = pix->mg_icon ? pix16_msg(MSG_PIX16_MG_ICON_TITLE)
             : pix16_msg(MSG_PIX16_MG_MERGE_TITLE);
    }
    else
@@ -5590,15 +6857,19 @@ static void pix16_draw_manage(pix16_t *pix, bool jrpg)
    }
 
    rows = (int)n > max_rows ? max_rows : (int)n;
-   if (pix->mg_sel >= rows)
-      first = pix->mg_sel - rows + 1;
+   pix->mg_begin = pix16_scroll_begin((size_t)pix->mg_sel, n,
+         (size_t)rows, pix->mg_begin);
+   first = (int)pix->mg_begin;
    h = 34 + rows * row_h;
    x = PIX16_SAFE + (PIX16_FB_WIDTH - 2 * PIX16_SAFE - w) / 2;
    y = PIX16_SAFE + (PIX16_FB_HEIGHT - 2 * PIX16_SAFE - h) / 2;
-   pix->hit_count = 0;
+   pix16_clear_hits(pix);
    pix16_window(pix, x, y, w, h);
    pix->text_shadow = jrpg;
-   pix16_text(pix, x + 8, y + 6, title, sel, 1, (size_t)((w - 16) / PIX16_GLYPH_W));
+   if (pix->mg_pick)
+      pix16_order_header(pix, x, y, w, title, sel, jrpg);
+   else
+      pix16_text(pix, x + 8, y + 6, title, sel, 1, (size_t)((w - 16) / PIX16_GLYPH_W));
    for (i = 0; i < rows; i++)
    {
       int row = first + i;
@@ -5614,15 +6885,20 @@ static void pix16_draw_manage(pix16_t *pix, bool jrpg)
       if (row == pix->mg_sel)
          pix16_glove_cursor(pix, x - 13, ry - 1);
    }
+   pix16_scrollbar(pix, x + w, y + 19, rows * row_h, pix->mg_begin,
+         (size_t)rows, n, PIX16_HIT_MANAGE, jrpg);
    pix->text_shadow = false;
 }
+
+#define PIX16_ORDER_ROW_H 12
+#define PIX16_ORDER_ROWS ((PIX16_FB_HEIGHT - 2 * PIX16_SAFE - 40) / PIX16_ORDER_ROW_H)
 
 /* System order window: the grid's systems as a list the user reorders */
 static void pix16_draw_order(pix16_t *pix, bool jrpg)
 {
    int w        = PIX16_FB_WIDTH - 2 * PIX16_SAFE - 16;
-   int row_h    = 12;
-   int max_rows = (PIX16_FB_HEIGHT - 2 * PIX16_SAFE - 40) / 12;
+   int row_h    = PIX16_ORDER_ROW_H;
+   int max_rows = PIX16_ORDER_ROWS;
    int rows     = (int)pix->order_n;
    int first    = 0;
    int h, x, y, i;
@@ -5631,23 +6907,25 @@ static void pix16_draw_order(pix16_t *pix, bool jrpg)
 
    if (rows > max_rows)
       rows = max_rows;
-   if (pix->order_sel >= rows)
-      first = pix->order_sel - rows + 1;
+   /* Hovering a visible row must not move the list under the pointer. */
+   pix->order_begin = pix16_scroll_begin((size_t)pix->order_sel,
+         pix->order_n, (size_t)rows, pix->order_begin);
+   first = (int)pix->order_begin;
    h = 46 + rows * row_h;
    x = PIX16_SAFE + (PIX16_FB_WIDTH - 2 * PIX16_SAFE - w) / 2;
    y = PIX16_SAFE + (PIX16_FB_HEIGHT - 2 * PIX16_SAFE - h) / 2;
 
-   pix->hit_count = 0;
+   pix16_clear_hits(pix);
    pix16_window(pix, x, y, w, h);
    pix->text_shadow = jrpg;
-   pix16_text_fit(pix, x + 8, y + 6, pix16_msg(MSG_PIX16_ORDER_TITLE),
-         sel, (size_t)((w - 16) / PIX16_GLYPH_W));
+   pix16_order_header(pix, x, y, w, pix16_msg(MSG_PIX16_ORDER_TITLE), sel, jrpg);
    for (i = 0; i < rows; i++)
    {
       char marked[80];
-      const char *label = pix->order_label[first + i];
+      const pix16_order_slot_t *slot = &pix->order_slots[pix->order_row[first + i]];
+      const char *label = slot->label;
       int ry = y + 20 + i * row_h;
-      if (pix->order_state[first + i] == 2)
+      if (slot->state == 2)
       {
          snprintf(marked, sizeof(marked), "[H] %s", label);
          label = marked;
@@ -5657,9 +6935,9 @@ static void pix16_draw_order(pix16_t *pix, bool jrpg)
          pix16_vgradient(pix, x + 6, ry - 1, w - 12, row_h, pix->sel_top, pix->sel_bot);
       {
          uint16_t col = fg;
-         if (pix->order_state[first + i] == 1)
+         if (slot->state == 1)
             col = pix->colors[PIX16_C_VALUE];
-         else if (pix->order_state[first + i] == 2)
+         else if (slot->state == 2)
             col = pix->colors[PIX16_C_TEXT_DIM];
          pix16_text(pix, x + 10, ry + 1, label, col, 1,
                (size_t)((w - 22) / PIX16_GLYPH_W));
@@ -5670,21 +6948,56 @@ static void pix16_draw_order(pix16_t *pix, bool jrpg)
    {
       int hx = x + 8;
       int hy = y + h - 26;
+      int actions_x;
       uint16_t pill_bg = pix->tab_color[PIX16_TAB_SETUP];
       uint16_t pill_fg = pix->tab_fg[PIX16_TAB_SETUP];
       const char *save = pix16_msg(MSG_PIX16_ORDER_SAVE);
+      const char *select_name = pix16_select_name(pix);
+      int save_w = pix16_text_w(save);
+      pix16_button_t button;
+      /* The controller moves rows with Left/Right. Show the resulting
+       * direction for pointer users and keep both buttons stationary. */
+      int move_x = x + w - 8 - 46;
       pix16_text_fit(pix, hx, hy + 2, pix16_msg(MSG_PIX16_ORDER_HINT),
-            fg, (size_t)((w - 16) / PIX16_GLYPH_W));
+            fg, (size_t)((move_x - hx - 4) / PIX16_GLYPH_W));
+      for (i = 0; i < 2; i++)
+      {
+         int k, bx = move_x + i * 24;
+         bool enabled = i ? (size_t)(pix->order_sel + 1) < pix->order_n
+                          : pix->order_sel > 0;
+         if (enabled)
+         {
+            pix16_fill(pix, bx, hy, 22, 11, pill_bg);
+            pix16_hit_add(pix, bx, hy - 1, 22, 13, PIX16_HIT_ACTION,
+                  i ? MENU_ACTION_RIGHT : MENU_ACTION_LEFT);
+         }
+         for (k = 0; k < 5; k++)
+            pix16_fill(pix, bx + 10 - k, hy + (i ? 7 - k : 3 + k),
+                  1 + 2 * k, 1, enabled ? pill_fg : pix->colors[PIX16_C_LAVENDER]);
+      }
       hx  = x + 8;
       hy += 13;
-      hx += pix16_okback(pix, hx, hy, true, jrpg) + 4;
+      pix16_measure_face(pix, true, &button);
+      hx += pix16_okback(pix, hx, hy, true, jrpg, &button) + 4;
       pix16_text(pix, hx, hy + 2, save, fg, 1, 0);
-      hx += pix16_text_w(save) + 10;
-      hx += pix16_pill(pix, hx, hy, pix16_select_name(pix), pill_bg, pill_fg) + 4;
+      pix16_hit_add(pix, hx, hy - 1, save_w, 13,
+            PIX16_HIT_ACTION, MENU_ACTION_OK);
+      hx += save_w + 10;
+      actions_x = hx;
+      hx += pix16_pill(pix, hx, hy, select_name,
+            pix16_text_w(select_name) + PIX16_PILL_PAD(pix), pill_bg, pill_fg) + 4;
       if (x + w - 8 > hx)
-         pix16_text_fit(pix, hx, hy + 2, pix16_msg(MSG_PIX16_ORDER_ACTIONS),
-               fg, (size_t)((x + w - 8 - hx) / PIX16_GLYPH_W));
+      {
+         const char *actions = pix16_msg(MSG_PIX16_ORDER_ACTIONS);
+         size_t cols = (size_t)((x + w - 8 - hx) / PIX16_GLYPH_W);
+         pix16_text_fit(pix, hx, hy + 2, actions, fg, cols);
+         hx += pix16_text_w_max(actions, cols);
+      }
+      pix16_hit_add(pix, actions_x, hy - 1, hx - actions_x, 13,
+            PIX16_HIT_ACTION, MENU_ACTION_INFO);
    }
+   pix16_scrollbar(pix, x + w, y + 19, rows * row_h, pix->order_begin,
+         (size_t)rows, pix->order_n, PIX16_HIT_ORDER_ROW, jrpg);
    pix->text_shadow = false;
    if (pix->mg_open)
       pix16_draw_manage(pix, jrpg);
@@ -5693,25 +7006,25 @@ static void pix16_draw_order(pix16_t *pix, bool jrpg)
 static void pix16_draw_arcade_picker(pix16_t *pix, bool jrpg)
 {
    file_list_t *list = pix16_selection_buf();
-   size_t *items = pix->pick;
-   size_t count  = pix16_picker_items(pix, items, PIX16_PICK_MAX);
+   size_t cursor, count = pix16_picker_count(pix);
    int row_h  = 14;
-   int rows   = (int)count;
+   int rows   = count > PIX16_PICK_ROWS ? PIX16_PICK_ROWS : (int)count;
    int w      = (pix->picker_pce && count <= 2) ? 144 : 232;
    char head[NAME_MAX_LENGTH];
-   int h, x, y, k, begin = 0;
+   int h, x, y, k;
 
+   pix16_clear_hits(pix);
    if (!list || count == 0)
       return;
-   if (rows > 9)
-      rows = 9;
-   if ((int)pix->arcade_sel >= rows)
-      begin = (int)pix->arcade_sel - rows + 1;
+   if (pix->arcade_sel >= count)
+      pix->arcade_sel = count - 1;
+   pix->arcade_begin = pix16_scroll_begin(pix->arcade_sel, count,
+         (size_t)rows, pix->arcade_begin);
+   cursor = pix16_picker_seek(pix, pix->arcade_begin);
    h = 28 + rows * row_h + 6;
    x = (PIX16_FB_WIDTH  - w) / 2;
    y = (PIX16_FB_HEIGHT - h) / 2;
 
-   pix->hit_count = 0;
    if (jrpg)
    {
       if (!pix16_popup_window(pix, x, y, w, h))
@@ -5738,22 +7051,24 @@ static void pix16_draw_arcade_picker(pix16_t *pix, bool jrpg)
 
    for (k = 0; k < rows; k++)
    {
-      size_t a = (size_t)(begin + k);
+      size_t a = pix->arcade_begin + (size_t)k;
+      size_t idx = pix16_picker_next(pix, &cursor);
       char name[NAME_MAX_LENGTH];
       int ty   = y + 28 + k * row_h + 3;
       bool sel = (a == pix->arcade_sel);
       const char *ap;
-      if (a >= count)
+      const char *label = name;
+      if (idx >= list->size)
          break;
       pix16_hit_add(pix, x + 6, ty - 3, w - 12, row_h, PIX16_HIT_ARCADE, a);
-      ap = list->list[items[a]].path;
+      ap = list->list[idx].path;
       if (pix->picker_pce && a < 2)
-         strlcpy(name, a == 0 ? pix16_msg(MSG_PIX16_CARTRIDGE) : pix16_msg(MSG_PIX16_CD_ROM), sizeof(name));
+         label = pix16_msg(a == 0 ? MSG_PIX16_CARTRIDGE : MSG_PIX16_CD_ROM);
       else
          pix16_system_title(ap ? path_basename(ap) : "", name, sizeof(name));
       if (!jrpg && sel)
          pix16_fill(pix, x + 6, ty - 3, w - 12, row_h - 1, pix->conv(0xFFF08A2A));
-      pix16_text_ticker(pix, x + 26, ty, name,
+      pix16_text_ticker(pix, x + 26, ty, label,
             jrpg ? pix->colors[PIX16_C_J_TEXT]
                  : (sel ? pix->colors[PIX16_C_DARK_TEXT] : pix->colors[PIX16_C_TEXT_DIM]),
             (size_t)((w - 38) / PIX16_GLYPH_W), sel);
@@ -5766,10 +7081,8 @@ static void pix16_draw_arcade_picker(pix16_t *pix, bool jrpg)
       else if (sel)
          pix16_cursor(pix, x + 12, ty, pix->colors[PIX16_C_DARK_TEXT]);
    }
-   if (begin > 0)
-      pix16_text(pix, x + w - 14, y + 2, "^", pix->colors[PIX16_C_J_GOLD], 1, 0);
-   if (begin + rows < (int)count)
-      pix16_text(pix, x + w - 14, y + h - 10, "v", pix->colors[PIX16_C_J_GOLD], 1, 0);
+   pix16_scrollbar(pix, x + w, y + 28, rows * row_h, pix->arcade_begin,
+         (size_t)rows, count, PIX16_HIT_ARCADE, jrpg);
    pix->text_shadow = false;
 }
 
@@ -5788,8 +7101,6 @@ static void pix16_systems_screen(pix16_t *pix, bool jrpg)
                + PIX16_GRID_DY;
    int grid_h  = PIX16_FB_HEIGHT - PIX16_SAFE - PIX16_FOOTER_H - 4 - grid_y;
 
-   pix16_grid_build(pix);
-
    /* back from options: put the cursor on the gear */
    if (pix->flags & PIX16_FLAG_RETURN_GEAR)
    {
@@ -5802,7 +7113,7 @@ static void pix16_systems_screen(pix16_t *pix, bool jrpg)
    }
 
    if (     pix16_top_focus(pix, menu_st->selection_ptr) < 0
-         && !pix16_grid_has(pix, menu_st->selection_ptr))
+         && pix16_grid_pos(pix, menu_st->selection_ptr) == pix->grid_count)
    {
       /* selection is on something hidden (e.g. Import Content) */
       if (pix->grid_count > 0)
@@ -5896,7 +7207,7 @@ static void pix16_draw_messagebox(pix16_t *pix, const char *msg)
    const char *p;
    uint16_t text_c = pix->colors[PIX16_C_DARK_TEXT];
 
-   pix->hit_count = 0;
+   pix16_clear_hits(pix);
    for (p = msg; *p; )
    {
       uint32_t cp = pix16_utf8_next(&p);
@@ -5935,17 +7246,43 @@ static void pix16_draw_messagebox(pix16_t *pix, const char *msg)
    if (confirm)
    {
       menu_dialog_buttons_t buttons;
+      const char *labels[MENU_DIALOG_BUTTONS_MAX];
+      pix16_button_t legends[2];
+      bool ok[MENU_DIALOG_BUTTONS_MAX];
+      bool show = !menu_st->legend_pointer;
       unsigned k;
+      int remaining = w - 16 + 6; /* No gap before the first button. */
       int bx[MENU_DIALOG_BUTTONS_MAX], bw[MENU_DIALOG_BUTTONS_MAX];
       int by = y + h - 14;
       int hover = -1;
       menu_dialog_get_buttons(menu_st, &buttons);
+      /* Borrow each caption once. Reserve the same OK space as focus
+       * moves between choices, measuring the shared button only once. */
+      legends[0].width = legends[1].width = 0;
       for (k = 0; k < buttons.count; k++)
-         bw[k] = (int)pix16_strlen_glyphs(pix16_msg((enum msg_hash_enums)buttons.label[k]))
-               * PIX16_GLYPH_W + 8;
+      {
+         labels[k] = pix16_msg((enum msg_hash_enums)buttons.label[k]);
+         bw[k] = (int)pix16_strlen_glyphs(labels[k]) * PIX16_GLYPH_W + 8;
+         if (show)
+         {
+            ok[k] = menu_dialog_button_action(buttons.icon[k]) == MENU_ACTION_OK;
+            if (!legends[ok[k]].width)
+               pix16_measure_face(pix, ok[k], &legends[ok[k]]);
+            bw[k] += legends[ok[k]].width;
+            remaining -= bw[k] + 6;
+         }
+      }
+      if (show && remaining < 0)
+      {
+         /* Keep the captions intact when a remap is too wide. */
+         show = false;
+         for (k = 0; k < buttons.count; k++)
+            bw[k] -= legends[ok[k]].width;
+      }
       menu_dialog_buttons_layout(bw, buttons.count, 6, x + 8, w - 16, bx);
       for (k = 0; k < buttons.count; k++)
       {
+         int label_x = bx[k] + 4;
          bool lit;
          if (pix->pointer_type != MENU_POINTER_DISABLED
                && pix->pointer_x >= bx[k] && pix->pointer_x < bx[k] + bw[k]
@@ -5955,8 +7292,15 @@ static void pix16_draw_messagebox(pix16_t *pix, const char *msg)
          if (lit && pix->theme != PIX16_THEME_JRPG)
             pix16_fill(pix, bx[k], by - 1, bw[k], 12,
                   pix->colors[PIX16_C_J_BG]);
-         pix16_text(pix, bx[k] + 4, by + 1,
-               pix16_msg((enum msg_hash_enums)buttons.label[k]), text_c, 1, 0);
+         if (show)
+         {
+            const pix16_button_t *button = &legends[ok[k]];
+            if (buttons.icon[k] != MENU_DIALOG_ICON_OK_DIM)
+               pix16_draw_face(pix, label_x, by,
+                     pix->theme == PIX16_THEME_JRPG, button);
+            label_x += button->width;
+         }
+         pix16_text(pix, label_x, by + 1, labels[k], text_c, 1, 0);
          if (pix->theme == PIX16_THEME_JRPG && (int)k == buttons.highlight)
             pix16_glove_at(pix, bx[k] - 10, by,
                   pix16_glove_context(pix, 78));
@@ -5997,7 +7341,7 @@ static void pix16_draw_osk(pix16_t *pix)
    size_t blen;
    int i;
 
-   pix->hit_count = 0;
+   pix16_clear_hits(pix);
    if (pix->theme == PIX16_THEME_JRPG)
       pix16_window(pix, x - 4, y - 4, w + 8, h + 8);
    else
@@ -6063,10 +7407,10 @@ static void pix16_draw_osk(pix16_t *pix)
  * ------------------------------------------------------------------ */
 
 #define PIX16_J_BAR_H   24
-#define PIX16_J_ROW_H   14
 #define PIX16_J_HELP_H  40
 
-/* Command window with the tabs; the glove points at the active one */
+/* The gold diamond marks the current page. Only the list or BACK
+ * owns the glove, matching the action taken by Confirm. */
 static void pix16_j_tabs(pix16_t *pix, int active, int x, int y, int w, int h)
 {
    int order[PIX16_TAB_COUNT];
@@ -6105,9 +7449,21 @@ static void pix16_j_tabs(pix16_t *pix, int active, int x, int y, int w, int h)
    {
       size_t cols = slots[i] > 22 ? (size_t)((slots[i] - 22) / PIX16_GLYPH_W) : 0;
       pix16_hit_add(pix, sx, y, slots[i], h, i == n ? PIX16_HIT_BACK : PIX16_HIT_TAB, i == n ? 0 : order[i]);
+      if (i < n && order[i] == active)
+      {
+         int cx = sx + 10;
+         int cy = y + h / 2;
+         int d;
+         for (d = -3; d <= 3; d++)
+         {
+            int r = 3 - abs(d);
+            pix16_fill(pix, cx - r, cy + d, 2 * r + 1, 1, pix->colors[PIX16_C_J_GOLD]);
+         }
+      }
       if (i == cur)
       {
-         pix16_glove_cursor(pix, sx + 2, ty - 1);
+         if (i == n)
+            pix16_glove_cursor(pix, sx + 2, ty - 1);
          pix16_text_fit(pix, sx + 18, ty, names[i], pix->colors[PIX16_C_J_TEXT], cols);
       }
       else
@@ -6342,39 +7698,23 @@ static void pix16_fav_toggle(pix16_t *pix)
    pix->flags |= PIX16_FLAG_FORCE_REDRAW;
 }
 
-/* 7x6 pixel heart */
+/* 7x6 pixel heart, always shadowed */
 static void pix16_heart(pix16_t *pix, int x, int y)
 {
-   static const char *hp[6] = {
-      ".##.##.",
-      "#WR####",
-      "#######",
-      ".#####.",
-      "..###..",
-      "...#..."
+   static const pix16_icon_rect_t rects[] = {
+      { 1, 0, 2, 1 }, { 4, 0, 2, 1 }, { 0, 1, 7, 2 },
+      { 1, 3, 5, 1 }, { 2, 4, 3, 1 }, { 3, 5, 1, 1 }
    };
-   uint16_t red = pix->conv(0xFFF04868);
-   uint16_t hi  = pix->conv(0xFFFFD0E0);
-   uint16_t sh  = pix->colors[PIX16_C_J_SHADOW];
-   int gx, gy;
-   for (gy = 0; gy < 6; gy++)
-      for (gx = 0; gx < 7; gx++)
-         if (hp[gy][gx] != '.')
-            pix16_fill(pix, x + gx + 1, y + gy + 1, 1, 1, sh);
-   for (gy = 0; gy < 6; gy++)
-      for (gx = 0; gx < 7; gx++)
-      {
-         char c = hp[gy][gx];
-         if (c == '.')
-            continue;
-         pix16_fill(pix, x + gx, y + gy, 1, 1, c == 'W' ? hi : red);
-      }
+   pix16_icon_rects(pix, x, y, pix->conv(0xFFF04868), rects, ARRAY_SIZE(rects), true);
+   pix16_fill(pix, x + 1, y + 1, 1, 1, pix->conv(0xFFFFD0E0));
 }
 
-static void pix16_j_list(pix16_t *pix, int x, int y, int w, int h)
+static void pix16_j_list(pix16_t *pix, int x, int y, int w, int h, bool split)
 {
    struct menu_state *menu_st = menu_state_get_ptr();
    file_list_t *list          = pix16_selection_buf();
+   pix16_group_t group        = {0};
+   size_t group_limit         = 0;
    size_t selection           = menu_st->selection_ptr;
    size_t i, begin, rows, count;
    int row_y0, row_y;
@@ -6391,6 +7731,15 @@ static void pix16_j_list(pix16_t *pix, int x, int y, int w, int h)
    if (menu_st->flags & MENU_ST_FLAG_ENTRIES_NONBLOCKING_REFRESH)
       count = 0;
 
+   if (list && list->browser_status
+         && !(menu_st->flags & MENU_ST_FLAG_ENTRIES_NONBLOCKING_REFRESH))
+   {
+      if (count < rows)
+         pix16_draw_browser_status(pix, (enum msg_hash_enums)list->browser_status, x + 6, y + (int)count * PIX16_J_ROW_H,
+               w - 12, h - (int)count * PIX16_J_ROW_H, pix->colors[PIX16_C_J_DIM]);
+      if (!count)
+         return;
+   }
    if (count == 0)
    {
       pix16_text(pix, x + 24, y + 9,
@@ -6401,6 +7750,8 @@ static void pix16_j_list(pix16_t *pix, int x, int y, int w, int h)
    }
 
    begin      = pix16_scroll(selection, count, rows);
+   if (selection < count && menu_has_settings_groups(pix16_menu_stack(), MENU_SETTINGS_TAB))
+      group_limit = MIN(count, begin + rows);
    row_y0     = y + 6 + ((h - 12) - (int)rows * PIX16_J_ROW_H) / 2;
    show_glove = !(pix->opt_back && pix16_stack_depth() == 1);
 
@@ -6442,42 +7793,44 @@ static void pix16_j_list(pix16_t *pix, int x, int y, int w, int h)
       const char *label, *value;
       size_t value_len = 0, max_label;
       int ty           = row_y + (PIX16_J_ROW_H - PIX16_GLYPH_H) / 2;
+      int lx = x + 24 + (hearts ? 10 : 0);
       int right        = x + w - 12;
 
       pix16_hit_add(pix, x + 6, row_y, w - 12, PIX16_J_ROW_H, PIX16_HIT_ENTRY, i);
-      pix16_get_entry(pix, i, false);
-      label = pix16_entry_label(&pix->entry);
-      value = pix16_entry_value(&pix->entry);
+      label = pix16_list_row(pix, list, i, split, &value);
       if (list->list[i].label && string_is_equal(list->list[i].label, PIX16_FAV_LABEL))
          value = NULL;   /* the toggle has no "..." */
 
+      if (group_limit)
+         pix16_group_mark(pix, list, &group, i, group_limit, selection,
+               x + 21, row_y,
+               PIX16_J_ROW_H, pix->colors[PIX16_C_J_GOLD], pix->colors[PIX16_C_J_DIM]);
+
+      lx += pix16_core_icon(pix, &list->list[i], lx, row_y,
+            right - lx, PIX16_J_ROW_H);
       if (!string_is_empty(value))
-      {
-         value_len = pix16_strlen_glyphs(value);
-         if (value_len > 12)
-            value_len = 12;
-         pix16_text_fit(pix, right - pix16_text_w_max(value, value_len), ty,
-               value, pix->colors[PIX16_C_J_VALUE], value_len);
-      }
+         value_len = pix16_draw_row_value(pix, value, lx,
+               right, ty, pix->colors[PIX16_C_J_VALUE], selected);
       if (pix->entry.flags & MENU_ENTRY_FLAG_CHECKED)
          pix16_glyph(pix, right - (int)(value_len + 2) * PIX16_GLYPH_W, ty,
                '*', pix->colors[PIX16_C_J_GOLD], 1);
 
       {
-         int lx = x + 24 + (hearts ? 10 : 0);
          if (     hearts && list->list[i].type == FILE_TYPE_RPL_ENTRY
                && pix16_is_favorite(list->list[i].label))
             pix16_heart(pix, x + 23, ty + 1);
+         if (pix->entry.dropdown_id != MSG_UNKNOWN && right - lx >= 16 * PIX16_GLYPH_W)
+         {
+            pix16_dropdown(pix, right, ty, pix->colors[PIX16_C_J_VALUE]);
+            value_len = 7;
+         }
+
          max_label = (size_t)((right - lx - 4
                   - (value_len ? (int)(value_len + 1) * PIX16_GLYPH_W : 0))
                   / PIX16_GLYPH_W);
-         pix16_text_ticker(pix, lx, ty, label,
-               pix->colors[PIX16_C_J_TEXT], max_label, selected);
-         if (selected && pix16_strlen_glyphs(label) > max_label)
-         {
+         if (pix16_list_label(pix, lx, ty, label,
+                  pix->colors[PIX16_C_J_TEXT], max_label, selected) && selected)
             pix->sel_cut = true;
-            strlcpy(pix->sel_full, label, sizeof(pix->sel_full));
-         }
       }
    }
 
@@ -6490,28 +7843,8 @@ static void pix16_j_list(pix16_t *pix, int x, int y, int w, int h)
    if (begin + rows < count)
       pix16_text(pix, x + w - 14, y + h - 10, "v", pix->colors[PIX16_C_J_GOLD], 1, 0);
 
-   /* scroll thumb: how far through the list this window sits */
-   if (count > rows)
-   {
-      int top   = y + 6 + ((h - 12) - (int)rows * PIX16_J_ROW_H) / 2;
-      int track = (int)rows * PIX16_J_ROW_H;
-      int th    = (int)((long)track * (long)rows / (long)count);
-      int ty;
-      if (th < 4)
-         th = 4;
-      ty = top + (int)((long)(track - th) * (long)begin
-            / (long)(count - rows));
-      pix->scroll_count = count;
-      pix->scroll_rows = rows;
-      pix->scroll_top = top;
-      pix->scroll_track = track;
-      pix->scroll_thumb_y = ty;
-      pix->scroll_thumb_h = th;
-      /* A generous hit width makes the thin track usable on touch. */
-      pix16_hit_add(pix, x + w - 10, top, 12, track, PIX16_HIT_SCROLL, 0);
-      pix16_fill(pix, x + w - 4, top, 1, track, pix->colors[PIX16_C_J_EDGE]);
-      pix16_fill(pix, x + w - 5, ty, 3, th, pix->colors[PIX16_C_J_GOLD]);
-   }
+   pix16_scrollbar(pix, x + w, row_y0, (int)rows * PIX16_J_ROW_H,
+         begin, rows, count, PIX16_HIT_ENTRY, true);
 }
 
 static void pix16_j_help(pix16_t *pix, const char *text,
@@ -6580,8 +7913,18 @@ static void pix16_j_grid_tile(pix16_t *pix, size_t list_idx, int tx,
 typedef struct
 {
    const char *label;
+   pix16_button_t button;
+   int label_w;
    char key;          /* 'A' ok, 'B' back, 'L' shoulders, 'S' start */
 } pix16_guide_item_t;
+
+/* At most OK, Back, Start and one pair of shoulders. */
+#define PIX16_GUIDE_MAX 4
+typedef struct
+{
+   pix16_guide_item_t items[PIX16_GUIDE_MAX];
+   pix16_button_t shoulder_r;
+} pix16_guide_t;
 
 static bool pix16_is_grid_view(void);
 
@@ -6593,8 +7936,14 @@ static size_t pix16_guide_build(pix16_t *pix, pix16_guide_item_t *g)
    size_t sel                 = menu_st->selection_ptr;
    size_t n                   = 0;
 
-#define PIX16_G(k, l) do { g[n].key = (k); g[n].label = (l); n++; } while (0)
-   if (pix->order_focus || pix->order_open)
+#define PIX16_G(k, l) do { \
+   if (n < PIX16_GUIDE_MAX) { g[n].key = (k); g[n].label = (l); n++; } \
+} while (0)
+   /* System Order draws its own controls. A second OK target here
+    * would save the order or run the highlighted management action. */
+   if (pix->order_open)
+      return 0;
+   if (pix->order_focus)
    {
       PIX16_G('A', pix16_msg(MSG_PIX16_GUIDE_ORDER));
       return n;
@@ -6657,64 +8006,77 @@ static size_t pix16_guide_build(pix16_t *pix, pix16_guide_item_t *g)
    return n;
 }
 
-/* START as a small rounded pill */
 static int pix16_pill(pix16_t *pix, int x, int y, const char *text,
-      uint16_t bg, uint16_t fg)
+      int w, uint16_t bg, uint16_t fg)
 {
-   int pad = PIX16_PILL_PAD(pix);
-   int w   = pix16_text_w(text) + pad;
    bool sh = pix->text_shadow;
    pix16_round_fill(pix, x, y, w, 10, 1, bg);
    pix->text_shadow = false;
-   pix16_text(pix, x + pad / 2, y + 1, text, fg, 1, 0);
+   pix16_text(pix, x + PIX16_PILL_PAD(pix) / 2, y + 1, text, fg, 1, 0);
    pix->text_shadow = sh;
    return w;
 }
 
-static size_t pix16_guide_build(pix16_t *pix, pix16_guide_item_t *g);
-
-/* Width of one guide item, its gap to the next included */
-static int pix16_guide_item_width(pix16_t *pix, const pix16_guide_item_t *it)
+/* Resolve only this item's controls. Keep the same names, face and
+ * pixel advances for the draw pass, even when the guide has pages. */
+static int pix16_guide_item_width(pix16_t *pix, pix16_guide_item_t *it,
+      pix16_button_t *right)
 {
-   const char *l, *r, *start;
+   bool keys;
+   bool narrow = pix16_fb_w < PIX16_WIDE_W;
    int pad = PIX16_PILL_PAD(pix);
-   int w   = pix16_text_w(it->label) + PIX16_GUIDE_GAP(pix);
-   pix16_button_names(pix, &l, &r, &start);
-   switch (it->key)
+   int w;
+   it->label_w = pix16_text_w(it->label);
+   w = it->label_w + PIX16_GUIDE_GAP(pix);
+   if (pix->touch_guide)
    {
-      case 'A':
-      case 'B':
-         w += pix16_okback_width(pix, it->key == 'A');
-         break;
-      case 'L':
-         w += pix16_text_w(l) + pix16_text_w(r) + 2 * pad
-               + PIX16_PAIR_GAP(pix) + PIX16_PILL_GAP(pix);
-         break;
-      case 'S':
-         w += pix16_text_w(start) + pad + PIX16_PILL_GAP(pix);
-         break;
+      if (it->key != 'L')
+         return w + pad;
+      it->button.text = "<";
+      right->text = ">";
+      it->button.width = right->width = pix16_text_w("<") + pad + 8;
+      return w + 2 * right->width + PIX16_PAIR_GAP(pix) + PIX16_PILL_GAP(pix);
    }
-   return w;
+   if (it->key == 'A' || it->key == 'B')
+   {
+      pix16_measure_face(pix, it->key == 'A', &it->button);
+      return w + it->button.width;
+   }
+   keys = pix->guide.keys && !pix->guide.unified;
+   if (it->key == 'L')
+   {
+      it->button.text = keys ? (narrow ? "PGU" : "PGUP")
+            : pix16_button_label(pix, MENU_ACTION_SCROLL_UP);
+      right->text = keys ? (narrow ? "PGD" : "PGDN")
+            : pix16_button_label(pix, MENU_ACTION_SCROLL_DOWN);
+      right->width = pix16_text_w(right->text) + pad;
+      w += right->width + PIX16_PAIR_GAP(pix);
+   }
+   else
+      it->button.text = keys ? (narrow ? "SPC" : "SPACE")
+            : pix16_button_label(pix, MENU_ACTION_START);
+   it->button.width = pix16_text_w(it->button.text) + pad;
+   return w + it->button.width + PIX16_PILL_GAP(pix);
 }
 
-/* The guide's items that fit in max_w: *first gets the index in g of
+/* The guide's items that fit in max_w: *first gets the index of
  * the first one shown, and they are returned in place rather than
  * moved. When they don't all fit they take turns a page at a time. *w
  * gets their width */
 #define PIX16_GUIDE_PAGE_MS 3000
-static size_t pix16_guide_fit(pix16_t *pix, pix16_guide_item_t *g,
+static size_t pix16_guide_fit(pix16_t *pix, pix16_guide_t *guide,
       int max_w, int *w, size_t *first)
 {
-   size_t n = pix16_guide_build(pix, g), k, count = 0;
-   size_t starts[6];
-   int widths[6];
+   size_t n = pix16_guide_build(pix, guide->items), k, count = 0;
+   size_t starts[PIX16_GUIDE_MAX];
+   int widths[PIX16_GUIDE_MAX];
    size_t pages = 0, page = 0;
    int gap   = PIX16_GUIDE_GAP(pix);
    int total = 0;
 
    for (k = 0; k < n; k++)
    {
-      int iw = pix16_guide_item_width(pix, &g[k]);
+      int iw = pix16_guide_item_width(pix, &guide->items[k], &guide->shoulder_r);
       if (k == 0 || total + iw - gap > max_w)
       {
          if (pages > 0)
@@ -6727,7 +8089,7 @@ static size_t pix16_guide_fit(pix16_t *pix, pix16_guide_item_t *g,
    if (pages > 0)
       widths[pages - 1] = total;
    if (pages > 1)
-      page = (size_t)(pix16_tick_ms(pix, g[0].label, max_w, (int)n)
+      page = (size_t)(pix16_tick_ms(pix, guide->items[0].label, max_w, (int)n)
             / PIX16_GUIDE_PAGE_MS % pages);
    *first = 0;
    if (pages > 0)
@@ -6741,41 +8103,49 @@ static size_t pix16_guide_fit(pix16_t *pix, pix16_guide_item_t *g,
 }
 
 static int pix16_draw_guide_items(pix16_t *pix, int x, int y, bool jrpg,
-      const pix16_guide_item_t *g, size_t n)
+      const pix16_guide_t *guide, size_t first, size_t n)
 {
+   const pix16_guide_item_t *g = guide->items + first;
    uint16_t text  = jrpg ? pix->colors[PIX16_C_J_TEXT] : pix->colors[PIX16_C_TEXT];
    uint16_t lr_bg = jrpg ? pix->colors[PIX16_C_J_BORDER] : pix->colors[PIX16_C_LAVENDER];
    uint16_t lr_fg = jrpg ? pix->colors[PIX16_C_J_EDGE]   : pix->colors[PIX16_C_DARK_TEXT];
-   const char *l, *r, *start;
    size_t k;
    int w;
 
-   pix16_button_names(pix, &l, &r, &start);
    for (k = 0; k < n; k++)
    {
       int left = x;
-      switch (g[k].key)
+      if (pix->touch_guide && g[k].key != 'L')
+         x += pix16_pill(pix, x, y, g[k].label,
+               g[k].label_w + PIX16_PILL_PAD(pix), lr_bg, lr_fg);
+      else
       {
-         case 'A':
-         case 'B':
-            x += pix16_okback(pix, x, y, g[k].key == 'A', jrpg);
-            break;
-         case 'L':
-            w = pix16_pill(pix, x, y, l, lr_bg, lr_fg);
-            pix16_hit_add(pix, x, y - 1, w, 13, PIX16_HIT_ACTION, MENU_ACTION_SCROLL_UP);
-            x += w + PIX16_PAIR_GAP(pix);
-            w = pix16_pill(pix, x, y, r, lr_bg, lr_fg);
-            pix16_hit_add(pix, x, y - 1, w, 13, PIX16_HIT_ACTION, MENU_ACTION_SCROLL_DOWN);
-            x += w + PIX16_PILL_GAP(pix);
-            break;
-         case 'S':
-            x += pix16_pill(pix, x, y, start, lr_bg, lr_fg) + PIX16_PILL_GAP(pix);
-            break;
+         switch (g[k].key)
+         {
+            case 'A':
+            case 'B':
+               x += pix16_okback(pix, x, y, g[k].key == 'A', jrpg, &g[k].button);
+               break;
+            case 'L':
+               w = pix16_pill(pix, x, y, g[k].button.text, g[k].button.width,
+                     lr_bg, lr_fg);
+               pix16_hit_add(pix, x, y - 1, w, 13, PIX16_HIT_ACTION, MENU_ACTION_SCROLL_UP);
+               x += w + PIX16_PAIR_GAP(pix);
+               w = pix16_pill(pix, x, y, guide->shoulder_r.text,
+                     guide->shoulder_r.width, lr_bg, lr_fg);
+               pix16_hit_add(pix, x, y - 1, w, 13, PIX16_HIT_ACTION, MENU_ACTION_SCROLL_DOWN);
+               x += w + PIX16_PILL_GAP(pix);
+               break;
+            case 'S':
+               x += pix16_pill(pix, x, y, g[k].button.text, g[k].button.width,
+                     lr_bg, lr_fg) + PIX16_PILL_GAP(pix);
+               break;
+         }
+         pix->text_shadow = jrpg;
+         pix16_text(pix, x, y + 1, g[k].label, text, 1, 0);
+         pix->text_shadow = false;
+         x += g[k].label_w;
       }
-      pix->text_shadow = jrpg;
-      pix16_text(pix, x, y + 1, g[k].label, text, 1, 0);
-      pix->text_shadow = false;
-      x += pix16_text_w(g[k].label);
       if (g[k].key != 'L')
          pix16_hit_add(pix, left, y - 1, x - left, 13, PIX16_HIT_ACTION,
                g[k].key == 'A' ? MENU_ACTION_OK :
@@ -6787,22 +8157,22 @@ static int pix16_draw_guide_items(pix16_t *pix, int x, int y, bool jrpg,
 
 static int pix16_draw_guide(pix16_t *pix, int x, int right, int y, bool jrpg)
 {
-   pix16_guide_item_t g[6];   /* pix16_guide_build fills those it uses */
+   pix16_guide_t guide;
    size_t n, first;
    int w;
-   n = pix16_guide_fit(pix, g, right - x, &w, &first);
-   return pix16_draw_guide_items(pix, x, y, jrpg, g + first, n);
+   n = pix16_guide_fit(pix, &guide, right - x, &w, &first);
+   return pix16_draw_guide_items(pix, x, y, jrpg, &guide, first, n);
 }
 
 /* Guide centred between left and right */
 static int pix16_draw_guide_c(pix16_t *pix, int left, int right, int y, bool jrpg)
 {
-   pix16_guide_item_t g[6];
+   pix16_guide_t guide;
    size_t n, first;
    int w;
-   n = pix16_guide_fit(pix, g, right - left, &w, &first);
+   n = pix16_guide_fit(pix, &guide, right - left, &w, &first);
    return pix16_draw_guide_items(pix, left + (right - left - w) / 2, y,
-         jrpg, g + first, n);
+         jrpg, &guide, first, n);
 }
 
 static const signed char pix16_sin64[64] = {
@@ -6828,7 +8198,7 @@ static void pix16_bg_plot(pix16_t *pix, int x, int y, uint16_t c,
       int x0, int y0, int x1, int y1)
 {
    if (x >= x0 && x < x1 && y >= y0 && y < y1)
-      pix->fb[(size_t)y * PIX16_FB_WIDTH + x] = c;
+      pix->fb[(size_t)y * pix->fb_stride + x] = c;
 }
 
 /* Soft dithered diamonds (Bayer 4x4, like the window gradients);
@@ -6839,22 +8209,38 @@ static void pix16_bg_diamonds(pix16_t *pix, int x0, int y0, int w, int h,
    uint16_t dark  = pix->bg_dark;
    uint16_t light = pix->bg_light;
    int off = (t / 70) & 1023;
+   int period = w < 32 ? w : 32;
+   /* The 64 wave offsets each last two rows. Both vertical periods
+    * preserve the diamond and Bayer phases. */
+   int repeat = wavy ? 128 : 32;
+   int rows = h < repeat ? h : repeat;
    int x, y;
-   for (y = y0; y < y0 + h; y++)
+   for (y = y0; y < y0 + rows; y++)
    {
-      uint16_t *row = pix->fb + (size_t)y * PIX16_FB_WIDTH;
+      uint16_t pattern[32];
+      int py;
       int v  = ((y + off / 2) & 31) - 16;
       int av = v < 0 ? -v : v;
       int sx = off;
       if (wavy)
          sx = pix16_sin64[((y >> 1) + t / 45) & 63] * 6 / 127;
-      for (x = x0; x < x0 + w; x++)
+      /* The diamond and Bayer phases repeat together every 32 pixels.
+       * Keep the row pattern local so a borrowed surface is write-only. */
+      for (x = x0; x < x0 + period; x++)
       {
          int u   = ((x + sx) & 31) - 16;
          int d   = (u < 0 ? -u : u) + av;      /* 0 (centre) .. 32 */
          int lvl = (24 - d) * 16 / 14;         /* soft edge        */
          if (lvl > 9) lvl = 9;                 /* never full bright */
-         row[x] = (lvl > (int)pix16_bayer4[y & 3][x & 3]) ? light : dark;
+         pattern[x - x0] = (lvl > (int)pix16_bayer4[y & 3][x & 3]) ? light : dark;
+      }
+      for (py = y; py < y0 + h; py += repeat)
+      {
+         uint16_t *row = pix->fb + (size_t)py * pix->fb_stride + x0;
+         for (x = 0; x + 32 <= w; x += 32)
+            memcpy(row + x, pattern, sizeof(pattern));
+         if (x < w)
+            memcpy(row + x, pattern, (w - x) * sizeof(*row));
       }
    }
 }
@@ -6868,7 +8254,7 @@ static void pix16_bg_mode7(pix16_t *pix, int x0, int y0, int w, int h, int t)
    int x, y;
    for (y = y0; y < y0 + h; y++)
    {
-      uint16_t *row = pix->fb + (size_t)y * PIX16_FB_WIDTH;
+      uint16_t *row = pix->fb + (size_t)y * pix->fb_stride;
       if (y < hz)
       {
          int v = 4 + y * 36 / hz;
@@ -6897,7 +8283,7 @@ static void pix16_bg_gradient(pix16_t *pix, int x0, int y0, int w, int h,
    int x, y;
    for (y = y0; y < y0 + h; y++)
    {
-      uint16_t *row = pix->fb + (size_t)y * PIX16_FB_WIDTH;
+      uint16_t *row = pix->fb + (size_t)y * pix->fb_stride;
       int v = top + (bot - top) * y / PIX16_FB_HEIGHT;
       for (x = x0; x < x0 + w; x++)
          row[x] = pix16_bg_level(pix, v, x, y);
@@ -6941,7 +8327,7 @@ static void pix16_bg_water(pix16_t *pix, int x0, int y0, int w, int h, int t)
    int x, y;
    for (y = y0; y < y0 + h; y++)
    {
-      uint16_t *row = pix->fb + (size_t)y * PIX16_FB_WIDTH;
+      uint16_t *row = pix->fb + (size_t)y * pix->fb_stride;
       int wy = pix16_sin64[(y >> 1) & 63] >> 5;
       for (x = x0; x < x0 + w; x++)
       {
@@ -6963,7 +8349,7 @@ static void pix16_bg_clouds(pix16_t *pix, int x0, int y0, int w, int h, int t)
    int x, y, b;
    for (y = y0; y < y0 + h; y++)
    {
-      uint16_t *row = pix->fb + (size_t)y * PIX16_FB_WIDTH;
+      uint16_t *row = pix->fb + (size_t)y * pix->fb_stride;
       int sky = 6 + y * 24 / fh;
       for (x = x0; x < x0 + w; x++)
       {
@@ -6996,7 +8382,7 @@ static void pix16_bg_plasma(pix16_t *pix, int x0, int y0, int w, int h, int t)
    int x, y;
    for (y = y0; y < y0 + h; y++)
    {
-      uint16_t *row = pix->fb + (size_t)y * PIX16_FB_WIDTH;
+      uint16_t *row = pix->fb + (size_t)y * pix->fb_stride;
       int ry = pix16_sin64[(y / 4 - t / 70) & 63];
       for (x = x0; x < x0 + w; x++)
       {
@@ -7059,7 +8445,7 @@ static void pix16_bg_copper(pix16_t *pix, int x0, int y0, int w, int h, int t)
    int x, y, b;
    for (y = y0; y < y0 + h; y++)
    {
-      uint16_t *row = pix->fb + (size_t)y * PIX16_FB_WIDTH;
+      uint16_t *row = pix->fb + (size_t)y * pix->fb_stride;
       int v = 4;
       for (b = 0; b < 5; b++)
       {
@@ -7266,6 +8652,230 @@ static void pix16_j_grid_footer(pix16_t *pix, int y)
          pix->colors[PIX16_C_J_GOLD], pix->colors[PIX16_C_J_BORDER_LO]);
 }
 
+/* The image task borrows the path until its main-thread callback.
+ * A selection change can detach the request, even during teardown. */
+/* Poster callbacks can arrive after a driver switch. Keep their slot
+ * and metadata alive, as Tiles does, and reset its file identity on exit. */
+static gfx_thumbnail_t pix16_poster;
+static uint64_t pix16_poster_bytes;
+static void pix16_media_publish(pix16_t *pix);
+
+struct pix16_preview
+{
+   pix16_t *owner;
+   struct texture_image *image;
+   size_t bytes;
+   retro_time_t due;
+   pix16_rect_t box;
+   bool pending, gpu, ready, live;
+   char path[1];
+};
+
+static void pix16_preview_drop(pix16_t *pix)
+{
+   struct pix16_preview *p = pix->preview;
+   if (!p)
+      return;
+   pix->preview = NULL;
+   p->owner = NULL;
+   if (p->gpu)
+   {
+      if (!p->live)
+         gfx_thumbnail_reset(&pix16_poster);
+      else if (!pix->media_active && !pix->tiles_active)
+         gfx_thumbnail_reset(&pix->media_image);
+      if (!pix->media_active)
+         pix16_media_publish(pix);
+   }
+   if (p->pending)
+      return;
+   if (p->image)
+   {
+      image_texture_free(p->image);
+      free(p->image);
+   }
+   free(p);
+}
+
+static void pix16_preview_reset(pix16_t *pix)
+{
+   pix16_preview_drop(pix);
+   pix->preview_checked = 0;
+   pix->preview_available = false;
+}
+
+static void pix16_preview_done(retro_task_t *task, void *data,
+      void *userdata, const char *err)
+{
+   struct pix16_preview *p = (struct pix16_preview*)userdata;
+   struct texture_image *img = (struct texture_image*)data;
+   p->pending = false;
+   if (p->owner)
+   {
+      p->owner->flags |= PIX16_FLAG_FORCE_REDRAW;
+      if (!err && img && img->pixels && img->width && img->height)
+      {
+         p->bytes = task_image_source_size(task);
+         p->image = img;
+         return;
+      }
+   }
+   else
+      free(p);
+   if (img)
+   {
+      image_texture_free(img);
+      free(img);
+   }
+}
+
+static bool pix16_previewable(const struct item_file *item, bool archive)
+{
+   if (archive)
+      return (item->type == FILE_TYPE_IMAGEVIEWER || item->type == FILE_TYPE_IMAGE)
+         && !string_is_empty(item->path);
+   return item->type != FILE_TYPE_DIRECTORY
+       && item->type != FILE_TYPE_PARENT_DIRECTORY
+       && !string_is_empty(item->path)
+       && (image_texture_get_type(item->path) != IMAGE_TYPE_NONE
+             || task_image_art_path(item->path));
+}
+
+static void pix16_preview_select(pix16_t *pix, const char *dir,
+      const struct item_file *item, bool archive)
+{
+   struct pix16_preview *p = pix->preview;
+   char path[PATH_MAX_LENGTH];
+   size_t len;
+   if (!pix16_previewable(item, archive))
+   {
+      pix16_preview_drop(pix);
+      return;
+   }
+   /* Preserve the entire member name, including any nested directory. */
+   if (archive)
+      len = fill_pathname_join_delim(path, dir, item->path, '#', sizeof(path));
+   else if (path_is_absolute(item->path))
+      len = strlcpy(path, item->path, sizeof(path));
+   else
+      len = fill_pathname_join(path, dir, item->path, sizeof(path));
+   if (p && string_is_equal(p->path, path))
+      return;
+   pix16_preview_drop(pix);
+   if (len >= sizeof(path) - 1)
+      return;
+   p = (struct pix16_preview*)calloc(1, sizeof(*p) + len);
+   if (!p)
+      return;
+   memcpy(p->path, path, len + 1);
+   p->owner = pix;
+   /* Let wheel and touch scrolling settle before starting a decode. */
+   p->due = menu_driver_get_current_time() + 120000;
+   pix->preview = p;
+}
+
+/* Sample directly into the current framebuffer loan, preserving aspect. */
+static void pix16_preview_blit(pix16_t *pix, const struct texture_image *img,
+      int x, int y, int w, int h)
+{
+   int i, j;
+   int dw = w, dh = h;
+   if ((uint64_t)img->width * h > (uint64_t)img->height * w)
+      dh = (int)((uint64_t)img->height * w / img->width);
+   else
+      dw = (int)((uint64_t)img->width * h / img->height);
+   if (!dw) dw = 1;
+   if (!dh) dh = 1;
+   x += (w - dw) / 2;
+   y += (h - dh) / 2;
+   for (j = 0; j < dh; j++)
+   {
+      const uint32_t *src = img->pixels + (size_t)(j * img->height / dh) * img->width;
+      if (y + j < pix->clip_y0 || y + j >= pix->clip_y1)
+         continue;
+      for (i = 0; i < dw; i++)
+      {
+         uint32_t c = src[i * img->width / dw];
+         if ((c >> 24) >= 128 && x + i >= pix->clip_x0 && x + i < pix->clip_x1)
+            pix->fb[(size_t)(y + j - pix->fb_y) * pix->fb_stride
+                  + (x + i - pix->fb_x)] = pix->conv(c | 0xff000000u);
+      }
+   }
+}
+
+static int pix16_browser_panel(pix16_t *pix, int x, int y,
+      int width, int h, bool jrpg)
+{
+   file_list_t *stack = pix16_menu_stack();
+   file_list_t *list = pix16_selection_buf();
+   size_t sel = menu_state_get_ptr()->selection_ptr;
+   const char *dir;
+   struct pix16_preview *p;
+   char count[48];
+   bool portrait = PIX16_FB_HEIGHT > PIX16_FB_WIDTH;
+   int w = portrait ? width : width * 2 / 5;
+   int cols = (w - 16) / PIX16_GLYPH_W;
+   uint16_t gold = pix->colors[jrpg ? PIX16_C_J_GOLD : PIX16_C_YELLOW];
+   uint16_t text = pix->colors[jrpg ? PIX16_C_J_TEXT : PIX16_C_TEXT];
+
+   bool archive;
+   if (!stack || !stack->size || !list || sel >= list->size)
+      return 0;
+   archive = menu_browser_archive_label(stack->list[stack->size - 1].label);
+   dir = stack->list[stack->size - 1].path;
+   if (string_is_empty(dir) || (!archive &&
+         ((list->list[0].type != FILE_TYPE_PARENT_DIRECTORY && !list->browser_sortable)
+            || path_extension_is_compressed(path_get_extension(dir)))))
+      return 0;
+
+   /* Directory walks may append rows in batches. Keep the split stable
+    * across folders and non-media rows in a mixed listing. */
+   while (!pix->preview_available && pix->preview_checked < list->size)
+      pix->preview_available = pix16_previewable(&list->list[pix->preview_checked++], archive);
+   if (!pix->preview_available)
+      return 0;
+   pix16_preview_select(pix, dir, &list->list[sel], archive);
+   p = pix->preview;
+   if (portrait)
+      h = h * 2 / 5;
+   if (jrpg)
+      pix16_window(pix, x, y, w, h);
+   else
+      pix16_panel(pix, x, y, w, h, pix->colors[PIX16_C_PANEL]);
+   pix16_fill(pix, x + 7, y + 7, w - 14, h - 48,
+         pix->colors[jrpg ? PIX16_C_J_BORDER_LO : PIX16_C_LAVENDER]);
+   pix16_fill(pix, x + 8, y + 8, w - 16, h - 50, pix->bg_dark);
+   if (p && p->ready)
+   {
+      /* The video driver composites the 16-bit menu over the preview.
+       * Later software draws (dialogs, cursor) still cover the opening. */
+      p->box.x = x + 8 - pix->view_x;
+      p->box.y = y + 8 - pix->view_y;
+      p->box.w = w - 16;
+      p->box.h = h - 50;
+      pix16_fill(pix, x + 8, y + 8, w - 16, h - 50, 0);
+      pix16_media_publish(pix);
+   }
+   else if (p && p->image)
+      pix16_preview_blit(pix, p->image, x + 8, y + 8, w - 16, h - 50);
+   else if (p && (p->due || p->pending || p->gpu))
+      pix16_text(pix, x + w / 2 - 12, y + h / 2 - 21, "...", gold, 1, 3);
+   else
+      pix16_wrap(pix, x + 9, y + h / 2 - 30,
+            pix16_msg(MSG_NO_THUMBNAIL_AVAILABLE), text, cols, 3, 10);
+
+   snprintf(count, sizeof(count), "%u / %u", (unsigned)sel + 1, (unsigned)list->size);
+   pix16_text_fit(pix, x + 8, y + h - 34, count, gold, cols);
+   if (p && p->bytes)
+   {
+      snprintf(count, sizeof(count), "%.1f %s",
+            p->bytes >= 1048576 ? p->bytes / 1048576.0 : p->bytes / 1024.0,
+            p->bytes >= 1048576 ? "MB" : "KB");
+      pix16_text_fit(pix, x + 8, y + h - 19, count, text, cols);
+   }
+   return (portrait ? h : w) + (jrpg ? 2 : PIX16_GAP);
+}
+
 /* Everything except the systems grid, JRPG style */
 static void pix16_j_screen(pix16_t *pix, bool quick, bool at_root,
       int tab, size_t depth)
@@ -7287,7 +8897,7 @@ static void pix16_j_screen(pix16_t *pix, bool quick, bool at_root,
       pix16_fill(pix, 0, 0, PIX16_FB_WIDTH, PIX16_FB_HEIGHT,
             pix->colors[PIX16_C_SCRIM]);
       pix16_j_title(pix, pix16_msg(MENU_ENUM_LABEL_VALUE_CONTENT_SETTINGS), false, x, y, qw, PIX16_J_BAR_H);
-      pix16_j_list(pix, x, list_y, qw, bottom - list_y);
+      pix16_j_list(pix, x, list_y, qw, bottom - list_y, false);
       pix16_draw_guide_c(pix, x, x + w, guide_y, true);
       return;
    }
@@ -7302,8 +8912,14 @@ static void pix16_j_screen(pix16_t *pix, bool quick, bool at_root,
    if (at_root && pix->opt_back)
       pix16_j_about(pix, x, list_y, w, bottom - PIX16_J_HELP_H - 2 - list_y);
    else
-      pix16_j_list(pix, x, list_y, w,
-            bottom - PIX16_J_HELP_H - 2 - list_y);
+   {
+      int h = bottom - PIX16_J_HELP_H - 2 - list_y;
+      int side = at_root ? 0 : pix16_browser_panel(pix, x, list_y, w, h, true);
+      if (PIX16_FB_HEIGHT > PIX16_FB_WIDTH)
+         pix16_j_list(pix, x, list_y + side, w, h - side, side != 0);
+      else
+         pix16_j_list(pix, x + side, list_y, w - side, h, side != 0);
+   }
 
    if (at_root && pix->opt_back)
       pix16_j_help(pix, pix16_msg(MSG_PIX16_ABOUT_HELP),
@@ -7312,25 +8928,24 @@ static void pix16_j_screen(pix16_t *pix, bool quick, bool at_root,
    {
       /* name too long for the list: in full here, then the description */
       int hx = x, hy = bottom - PIX16_J_HELP_H, cols = (w - 20) / PIX16_GLYPH_W;
-      int lines;
       bool sub;
-      pix16_get_entry(pix, sel, true);
+      const char *title = pix16_help_label(pix, list, sel);
       pix16_window(pix, hx, hy, w, PIX16_J_HELP_H);
       sub   = *pix->entry.sublabel
-            && !string_is_equal(pix->entry.sublabel, pix->sel_full);
-      lines = pix16_wrap(NULL, 0, 0, pix->sel_full, 0, (size_t)cols, 64, 0);
-      if (sub && lines >= 2 && !pix->reduced_motion)
+            && !string_is_equal(pix->entry.sublabel, title);
+      if (sub && !pix->reduced_motion
+            && pix16_wrap(NULL, 0, 0, title, 0, (size_t)cols, 2, 0) == 2)
       {
          /* a two-line name would hide the description: both scroll,
           * each drawn from its own string */
          pix16_wrap_scroll(pix, hx + 10, hy + 9,
-               pix->sel_full, pix->colors[PIX16_C_J_GOLD],
+               title, pix->colors[PIX16_C_J_GOLD],
                pix->entry.sublabel, pix->colors[PIX16_C_J_TEXT],
                (size_t)cols, 2, 12);
       }
       else
       {
-         lines = pix16_wrap(pix, hx + 10, hy + 9, pix->sel_full,
+         int lines = pix16_wrap(pix, hx + 10, hy + 9, title,
                pix->colors[PIX16_C_J_GOLD], (size_t)cols, 2, 12);
          if (lines < 2 && sub)
             pix16_wrap_scroll(pix, hx + 10, hy + 9 + 12 * lines,
@@ -7340,10 +8955,10 @@ static void pix16_j_screen(pix16_t *pix, bool quick, bool at_root,
    }
    else if (list && sel < list->size)
    {
-      pix16_get_entry(pix, sel, true);
+      const char *title = pix16_help_label(pix, list, sel);
       pix16_j_help(pix,
             *pix->entry.sublabel ? pix->entry.sublabel
-                                 : pix16_entry_label(&pix->entry),
+                                 : title,
             x, bottom - PIX16_J_HELP_H, w, PIX16_J_HELP_H);
    }
    else
@@ -7422,13 +9037,32 @@ static void pix16_pause_title(char *out, size_t len)
  * columns and the text looks squished, so only the part of the
  * framebuffer the mode can show 1:1 is sent: 224 lines lose the empty
  * border rows; narrow modes keep the centre (for the pause window). */
-/* 480x270 when set up for 16:9 and the picture really is wide; 320x240
+/* Desktop: 480x270 when set up for 16:9 and the picture really is wide; 320x240
  * otherwise (a 4:3 game's pause menu on a widescreen TV, or 4:3 set) */
-static void pix16_apply_size(pix16_t *pix)
+static void pix16_apply_size(pix16_t *pix, unsigned dims)
 {
+   int w, h;
+#ifdef RARCH_MOBILE
+   unsigned width = VIDEO_SCALE_W(dims);
+   unsigned height = VIDEO_SCALE_H(dims);
+   /* Keep the short edge readable. Round to even framebuffer dimensions
+    * and ignore transient zero-size surfaces while rotating. */
+   if (!width || !height)
+      return;
+   if (width * 3 < height * 4)
+   {
+      w = 320;
+      h = MIN(768u, ((height * 160 + width / 2) / width) * 2);
+   }
+   else
+   {
+      h = width * 5 >= height * 8 ? 270 : 240;
+      w = MIN(672u, ((width * (h / 2) + height / 2) / height) * 2);
+   }
+#else
    struct video_viewport vp;
    bool wide = pix->wide_cfg;
-   int w, h;
+   (void)dims;
 
    /* no game: the menu fills the screen (see pix16_set_texture), so
     * only a game's own picture can make it 4:3 */
@@ -7443,15 +9077,23 @@ static void pix16_apply_size(pix16_t *pix)
    }
    w = wide ? 480 : 320;
    h = wide ? 270 : 240;
+#endif
    if (w == pix16_fb_w && h == pix16_fb_h)
       return;
 
+   pix->fb_stride  = w;
    pix16_fb_w      = w;
    pix16_fb_h      = h;
-   pix16_tile_gap  = wide ? 6 : 4;
+   pix16_tile_gap  = w >= PIX16_WIDE_W ? 6 : 4;
+   pix16_cancel_press(pix);
+   pix16_clear_hits(pix);
+   pix->flags |= PIX16_FLAG_FORCE_REDRAW;
    pix->view_w     = 0;              /* update_view sets the upload size */
    pix->view_h     = 0;
-   pix->scr_key_valid = false;       /* no transitions across the switch */
+   /* On rotation keep the current screen key so its windows stay open. */
+#ifndef RARCH_MOBILE
+   pix->scr_key_valid = false;
+#endif
    pix->slide_active  = false;
    pix->swirl_active  = false;
    pix->handover      = false;
@@ -7461,14 +9103,16 @@ static void pix16_apply_size(pix16_t *pix)
    pix->grid_valid    = false;
    pix->last_n        = 0;
    pix16_clip_reset(pix);
-   memset(pix->fb, 0, sizeof(uint16_t) * PIX16_FB_MAX_W * PIX16_FB_MAX_H);
+   memset(pix->fb, 0, sizeof(uint16_t) * PIX16_FB_PIXELS);
 }
 
 static void pix16_update_view(pix16_t *pix, bool pause)
 {
-   struct video_viewport vp;
    int vw = PIX16_FB_WIDTH, vh = PIX16_FB_HEIGHT;
-
+#ifdef RARCH_MOBILE
+   (void)pause;
+#else
+   struct video_viewport vp;
    memset(&vp, 0, sizeof(vp));
    if (pix16_content_running() && video_driver_get_viewport_info(&vp)
          && VIDEO_SCALE_W(vp.full_dims) && VIDEO_SCALE_H(vp.full_dims))
@@ -7482,6 +9126,7 @@ static void pix16_update_view(pix16_t *pix, bool pause)
       if (pause && cols % PIX16_FB_WIDTH != 0 && cols >= 240 && cols < PIX16_FB_WIDTH)
          vw = cols;
    }
+#endif
    vw &= ~1;
    vh &= ~1;
    if (vw != pix->view_w || vh != pix->view_h)
@@ -7514,7 +9159,7 @@ static void pix16_draw_pause(pix16_t *pix, bool jrpg)
    int y = (PIX16_FB_HEIGHT - h) / 2 - 8;
    unsigned k;
 
-   pix->hit_count = 0;
+   pix16_clear_hits(pix);
    if (!pix->qm_slot_valid)
       pix16_pause_refresh_slot(pix);
    if (!pix16_pause_row_enabled(pix, pix->qm_sel))
@@ -7766,9 +9411,12 @@ static void pix16_boot_count_step(pix16_t *pix)
       if (settings && !string_is_empty(settings->paths.directory_playlist))
          pix->cnt_files = dir_list_new(settings->paths.directory_playlist,
                "lpl", false, false, false, false);
-      pix->cnt_buf = (char*)malloc(PIX16_CNT_CHUNK + 8);
-      if (!pix->cnt_files || !pix->cnt_buf)
+      if (!pix->cnt_files || !pix->cnt_files->size ||
+            !(pix->cnt_buf = (char*)malloc(PIX16_CNT_CHUNK + klen - 1)))
       {
+         if (pix->cnt_files)
+            string_list_free(pix->cnt_files);
+         pix->cnt_files = NULL;
          pix->cnt_done = true;
          return;
       }
@@ -7808,7 +9456,7 @@ static void pix16_boot_count_step(pix16_t *pix)
          continue;
       }
       end = pix->cnt_buf + pix->cnt_tail + n;
-      for (p = pix->cnt_buf; p + klen <= end; p++)
+      for (p = pix->cnt_buf; (size_t)(end - p) >= klen; p++)
          if (*p == '"' && !memcmp(p, PIX16_CNT_KEY, klen))
          {
             pix->boot_games++;
@@ -7842,7 +9490,7 @@ static void pix16_boot_count_free(pix16_t *pix)
 }
 
 /* The text of BIOS line i */
-static size_t pix16_boot_line_text(pix16_t *pix, size_t i, char *buf,
+static const char *pix16_boot_line_text(pix16_t *pix, size_t i, char *buf,
       size_t len)
 {
    const pix16_boot_line_t *l = &pix16_boot_lines[i];
@@ -7850,9 +9498,16 @@ static size_t pix16_boot_line_text(pix16_t *pix, size_t i, char *buf,
    switch (l->kind)
    {
       case PIX16_BL_TEXT:
-         return strlcpy(buf, l->text, len);
+         return l->text;
       case PIX16_BL_MSG:
-         return strlcpy(buf, pix16_msg(l->msg), len);
+      {
+         const char *msg = pix16_msg(l->msg);
+         /* Preserve the original byte limit for long translations. */
+         if (strlen(msg) < len)
+            return msg;
+         strlcpy(buf, msg, len);
+         break;
+      }
       case PIX16_BL_CHECK:
       {
          /* "NAME ..... OK" with OK at the right edge and at least two
@@ -7869,11 +9524,11 @@ static size_t pix16_boot_line_text(pix16_t *pix, size_t i, char *buf,
             int c         = pix16_cp_units(pix16_utf8_next(&q));
             if (units + c > end - 6 || n + (size_t)(q - p) + 1 >= len)
                break;
-            memcpy(buf + n, p, (size_t)(q - p));
             n     += (size_t)(q - p);
             units += c;
             p      = q;
          }
+         memcpy(buf, label, n);
          if (n + 1 < len)
          {
             buf[n++] = ' ';
@@ -7884,8 +9539,8 @@ static size_t pix16_boot_line_text(pix16_t *pix, size_t i, char *buf,
             buf[n++] = '.';
             units   += 2;
          }
-         buf[n] = '\0';
-         return n + snprintf(buf + n, len - n, " %s", ok);
+         snprintf(buf + n, len - n, " %s", ok);
+         break;
       }
       case PIX16_BL_MODE:
       {
@@ -7910,23 +9565,24 @@ static size_t pix16_boot_line_text(pix16_t *pix, size_t i, char *buf,
          else
             snprintf(mode, sizeof(mode), "%dx%d", PIX16_FB_WIDTH,
                   PIX16_FB_HEIGHT);
-         return snprintf(buf, len,
-               pix16_msg(MSG_PIX16_BIOS_DETECTED), mode);
+         snprintf(buf, len, pix16_msg(MSG_PIX16_BIOS_DETECTED), mode);
+         break;
       }
       case PIX16_BL_COUNT:
       {
          int n = snprintf(buf, len, pix16_msg(MSG_PIX16_BIOS_SYSTEMS),
                pix->boot_systems);
          if (n < 0 || (size_t)n + 3 >= len)
-            return n;
+            break;
          strlcpy(buf + n, "   ", len - n);
-         return n + 3 + snprintf(buf + n + 3, len - n - 3,
+         snprintf(buf + n + 3, len - n - 3,
                pix16_msg(MSG_PIX16_BIOS_GAMES), pix->boot_games);
+         break;
       }
       default:
          break;
    }
-   return 0;
+   return buf;
 }
 
 /* How long a line takes to appear */
@@ -7935,8 +9591,8 @@ static int pix16_boot_line_ms(pix16_t *pix, size_t i)
    char buf[96];
    if (pix16_boot_lines[i].kind == PIX16_BL_BAR)
       return PIX16_BOOT_BAR_MS;
-   pix16_boot_line_text(pix, i, buf, sizeof(buf));
-   return (int)pix16_strlen_glyphs(buf) * PIX16_BOOT_CHAR_MS;
+   return (int)pix16_strlen_glyphs(pix16_boot_line_text(pix, i, buf,
+            sizeof(buf))) * PIX16_BOOT_CHAR_MS;
 }
 
 /* Right-hand panel of the BIOS screen (widescreen): what this machine
@@ -7944,7 +9600,16 @@ static int pix16_boot_line_ms(pix16_t *pix, size_t i)
 #define PIX16_INFO_ROWS 16
 #define PIX16_INFO_CHAR_MS 21   /* a little slower than the left column */
 #define PIX16_INFO_COLS 25      /* text columns in the specs panel */
-static char pix16_info[PIX16_INFO_ROWS][2][64];
+#define PIX16_INFO_KEY_COLS 10
+/* Keep the padded display line, including the original byte offsets
+ * for typing translated keys wider than the key column. */
+static struct
+{
+   char line[127];
+   unsigned char key_cols;
+   unsigned char len;
+   unsigned char timed_len;
+} pix16_info[PIX16_INFO_ROWS];
 static int  pix16_info_n = -1;
 
 static void pix16_upper(char *s)
@@ -7966,12 +9631,23 @@ static void pix16_upper(char *s)
 
 static void pix16_info_add(const char *k, const char *v)
 {
-   if (pix16_info_n < 0 || pix16_info_n >= PIX16_INFO_ROWS)
+   int i = pix16_info_n;
+   size_t offset, value_len;
+   char *line;
+   if (i < 0 || i >= PIX16_INFO_ROWS)
       return;
-   strlcpy(pix16_info[pix16_info_n][0], k, sizeof(pix16_info[0][0]));
-   strlcpy(pix16_info[pix16_info_n][1], (v && *v) ? v : "-",
-         sizeof(pix16_info[0][1]));
-   pix16_upper(pix16_info[pix16_info_n][1]);
+   line = pix16_info[i].line;
+   pix16_info[i].key_cols = *k ? PIX16_INFO_KEY_COLS : 0;
+   offset = strlcpy(line, k, 64);
+   if (offset > 63)
+      offset = 63;
+   while (offset < pix16_info[i].key_cols)
+      line[offset++] = ' ';
+   strlcpy(line + offset, (v && *v) ? v : "-", 64);
+   pix16_upper(line + offset);
+   value_len = strlen(line + offset);
+   pix16_info[i].len = (unsigned char)(offset + value_len);
+   pix16_info[i].timed_len = (unsigned char)(pix16_info[i].key_cols + value_len);
    pix16_info_n++;
 }
 
@@ -7982,13 +9658,13 @@ static void pix16_info_build(void)
    const char *cpu                   = frontend_driver_get_cpu_model_name();
    struct video_viewport vp;
    core_info_list_t *cl              = NULL;
-   char v[96], arch[32];
+   char v[96];
+   size_t _len;
 
    pix16_info_n = 0;
 
    pix16_info_add("RETROARCH", PACKAGE_VERSION);   /* the name */
-   snprintf(v, sizeof(v), "%s", __DATE__);
-   pix16_info_add(pix16_msg(MSG_PIX16_INFO_BUILT), v);
+   pix16_info_add(pix16_msg(MSG_PIX16_INFO_BUILT), __DATE__);
    pix16_info_add(pix16_msg(MSG_PIX16_INFO_MENU), "PIX16 V1.0");
 
    v[0] = '\0';
@@ -8001,14 +9677,13 @@ static void pix16_info_build(void)
    }
    pix16_info_add(pix16_msg(MSG_PIX16_INFO_OS), v);
 
-   arch[0] = '\0';
-   frontend_driver_get_cpu_architecture_str(arch, sizeof(arch));
-   snprintf(v, sizeof(v), pix16_msg(MSG_PIX16_INFO_THREADS),
+   _len = snprintf(v, sizeof(v), pix16_msg(MSG_PIX16_INFO_THREADS),
          cpu_features_get_core_amount());
-   if (*arch)
+   /* Every architecture name fits in 8 */
+   if (_len + 1 + 8 <= sizeof(v))
    {
-      strlcat(v, " ", sizeof(v));
-      strlcat(v, arch, sizeof(v));
+      v[_len++] = ' ';
+      frontend_driver_get_cpu_architecture_str(v + _len, sizeof(v) - _len);
    }
    pix16_info_add(pix16_msg(MSG_PIX16_INFO_CPU), v);
    if (cpu && *cpu)
@@ -8042,7 +9717,6 @@ static void pix16_info_build(void)
          char *p = model;
          while (*p)
          {
-            char line[PIX16_INFO_COLS + 2];
             size_t n;
             while (*p == ' ')
                p++;
@@ -8056,16 +9730,15 @@ static void pix16_info_build(void)
                   cut--;
                if (cut <= 1)
                   cut = PIX16_INFO_COLS;
-               memcpy(line, p, cut);
-               line[cut] = '\0';
-               p += cut;
+               n = cut;
             }
-            else
             {
-               strlcpy(line, p, sizeof(line));
+               char saved = p[n];
+               p[n] = '\0';
+               pix16_info_add("", p);
+               p[n] = saved;
                p += n;
             }
-            pix16_info_add("", line);
          }
       }
    }
@@ -8120,7 +9793,7 @@ static void pix16_info_build(void)
  * screen stays up until it is done */
 static int pix16_bios_panel_ms(void)
 {
-   int t = 320, k, kw = 10;
+   int t = 320, k;
    int cols = (PIX16_FB_WIDTH - 12 - (20 + 28 * PIX16_GLYPH_W + 8) - 16)
             / PIX16_GLYPH_W;
    if (cols < 24)
@@ -8129,7 +9802,7 @@ static int pix16_bios_panel_ms(void)
       pix16_info_build();
    for (k = 0; k < pix16_info_n; k++)
    {
-      int len = (pix16_info[k][0][0] ? kw : 0) + (int)strlen(pix16_info[k][1]);
+      int len = pix16_info[k].timed_len;
       if (len > cols)
          len = cols;
       t += len * PIX16_INFO_CHAR_MS + 90;
@@ -8140,7 +9813,7 @@ static int pix16_bios_panel_ms(void)
 static void pix16_draw_bios_panel(pix16_t *pix, int ms, int x, int y, int w,
       uint16_t green, uint16_t dim, uint16_t bg)
 {
-   int rows, k, t, kw = 10;   /* key column: 10 characters */
+   int rows, k, t;
    int lh = 12, h;
    int cols = (w - 16) / PIX16_GLYPH_W;
    const char *title = pix16_msg(MSG_PIX16_INFO_TITLE);
@@ -8148,7 +9821,7 @@ static void pix16_draw_bios_panel(pix16_t *pix, int ms, int x, int y, int w,
    if (pix16_info_n < 0)
       pix16_info_build();
    rows = pix16_info_n;
-   while (rows > 0 && !pix16_info[rows - 1][0][0])
+   while (rows > 0 && !pix16_info[rows - 1].key_cols)
       rows--;                       /* the build leaves spare rows empty */
    if (y + 28 + rows * lh > PIX16_FB_HEIGHT)
       rows = (PIX16_FB_HEIGHT - y - 28) / lh;   /* keep the table on screen */
@@ -8182,13 +9855,10 @@ static void pix16_draw_bios_panel(pix16_t *pix, int ms, int x, int y, int w,
    t = 320;
    for (k = 0; k < rows; k++)
    {
-      char line[160];
-      int into = ms - t, n, len;
+      const char *line = pix16_info[k].line;
+      int into = ms - t, n, len = pix16_info[k].len;
       int ry = y + 20 + k * lh;
-      int rkw = pix16_info[k][0][0] ? kw : 0;   /* a value-only row */
-      snprintf(line, sizeof(line), "%-*.63s%.63s", rkw, pix16_info[k][0],
-            pix16_info[k][1]);
-      len = (int)strlen(line);
+      int rkw = pix16_info[k].key_cols;
       if (len > cols)
          len = cols;
       if (into < 0)
@@ -8282,7 +9952,7 @@ static void pix16_draw_bios(pix16_t *pix, int ms)
    for (i = 0; i < PIX16_BOOT_LINES; i++)
    {
       const pix16_boot_line_t *l = &pix16_boot_lines[i];
-      int dur  = pix16_boot_line_ms(pix, i);
+      int dur  = PIX16_BOOT_BAR_MS;
       int into = ms - t;
       if (into < 0)
          break;
@@ -8305,18 +9975,19 @@ static void pix16_draw_bios(pix16_t *pix, int ms)
       else
       {
          char buf[96];
-         size_t n, full;
-         int full_w;
-         pix16_boot_line_text(pix, i, buf, sizeof(buf));
-         full   = pix16_strlen_glyphs(buf);
-         full_w = pix16_text_w_max(buf, PIX16_BOOT_COLS);
+         const char *text = pix16_boot_line_text(pix, i, buf, sizeof(buf));
+         size_t units = pix16_units(text);
+         size_t n, full = (units + 1) / 2;
+         int full_w = (int)(units > PIX16_BOOT_COLS * 2
+               ? PIX16_BOOT_COLS * 2 : units) * PIX16_UNIT_W;
+         dur = (int)full * PIX16_BOOT_CHAR_MS;
          if (full > PIX16_BOOT_COLS)
             full = PIX16_BOOT_COLS;
          n = (size_t)(into / PIX16_BOOT_CHAR_MS);
          if (n > full)
             n = full;
          if (n)
-            pix16_text(pix, x, y, buf, (i < 2 || l->kind == PIX16_BL_COUNT)
+            pix16_text(pix, x, y, text, (i < 2 || l->kind == PIX16_BL_COUNT)
                   ? green : dim, 1, n);
          /* "OK" in bright green once typed */
          if (l->kind == PIX16_BL_CHECK && n >= full)
@@ -8460,33 +10131,44 @@ static void pix16_logo_shine(pix16_t *pix, const struct pix16_art *art,
 {
    int ph = ms % PIX16_SHINE_EVERY_MS;
    int w  = (int)art->w, h = (int)art->h;
-   int span, pos, x, y;
-   uint16_t core = pix->conv(0xFFFFFFFF);
-   uint16_t edge = pix->conv(0xFFC8DCFF);
+   int span, pos, x, y, left, right, bottom;
+   uint16_t core, edge;
+
    if (ms < 400 || ph >= PIX16_SHINE_MS)
       return;
    span = w + h + 24;                      /* the band travels x + y */
    pos  = -12 + span * ph / PIX16_SHINE_MS;
-   for (y = 0; y < h; y++)
+
+   /* Intersect the visible logo with the diagonal band before
+    * touching the mask. All bounds are in logo coordinates. */
+   left   = MAX(0, pix->clip_x0 - lx);
+   right  = MIN(w, pix->clip_x1 - lx);
+   y      = MAX(0, pix->clip_y0 - ly);
+   bottom = MIN(h, pix->clip_y1 - ly);
+   y      = MAX(y, pos - 6 - (right - 1));
+   bottom = MIN(bottom, pos + 7 - left);
+   if (left >= right || y >= bottom)
+      return;
+
+   core = pix->conv(0xFFFFFFFF);
+   edge = pix->conv(0xFFC8DCFF);
+   for (; y < bottom; y++)
    {
-      int py = ly + y;
-      if (py < pix->clip_y0 || py >= pix->clip_y1)
-         continue;
-      for (x = 0; x < w; x++)
+      int centre = pos - y;
+      int end = MIN(right, centre + 7);
+      uint16_t *row = pix->fb + (size_t)(ly + y - pix->fb_y) * pix->fb_stride;
+      for (x = MAX(left, centre - 6); x < end; x++)
       {
-         int d = x + y - pos, px = lx + x;
-         const uint8_t *on = art->shine ? art->shine : art->mask;
-         if (d < -6 || d > 6 || !on[(size_t)y * art->w + x])
-            continue;
-         if (px < pix->clip_x0 || px >= pix->clip_x1)
+         int d = x - centre, px = lx + x - pix->fb_x;
+         if (art->mask[(size_t)y * art->w + x] != 2)
             continue;
          /* white core, pale band, dithered fringe */
          if (d >= -1 && d <= 1)
-            pix->fb[py * PIX16_FB_WIDTH + px] = core;
+            row[px] = core;
          else if (d >= -3 && d <= 3)
-            pix->fb[py * PIX16_FB_WIDTH + px] = edge;
+            row[px] = edge;
          else if (((x ^ y) & 1) == 0)
-            pix->fb[py * PIX16_FB_WIDTH + px] = edge;
+            row[px] = edge;
       }
    }
 }
@@ -8622,7 +10304,7 @@ static void pix16_draw_screen_prompt(pix16_t *pix, bool jrpg)
    x    = (PIX16_FB_WIDTH  - w) / 2;
    y    = (PIX16_FB_HEIGHT - h) / 2;
 
-   pix->hit_count = 0;
+   pix16_clear_hits(pix);
    if (jrpg)
    {
       if (!pix16_popup_window(pix, x, y, w, h))
@@ -8888,7 +10570,7 @@ static void pix16_draw_quit_confirm(pix16_t *pix, bool jrpg)
    x     = (PIX16_FB_WIDTH  - w) / 2;
    y     = (PIX16_FB_HEIGHT - h) / 2;
 
-   pix->hit_count = 0;
+   pix16_clear_hits(pix);
    if (jrpg)
    {
       if (!pix16_popup_window(pix, x, y, w, h))
@@ -9138,6 +10820,10 @@ static bool pix16_is_root_dir(const char *d)
 
 static void pix16_wiz_walk_stop(pix16_t *pix)
 {
+   /* A release from the old directory must not activate a new row. */
+   if ((pix->scroll_target == PIX16_HIT_WIZARD && pix->scroll_drag)
+         || (pix->press_active && pix->press_kind == PIX16_HIT_WIZARD))
+      pix16_cancel_press(pix);
    dir_list_iter_free(pix->wiz.walk);
    if (pix->wiz.walk_list)
       string_list_free(pix->wiz.walk_list);
@@ -9578,12 +11264,6 @@ static void pix16_wiz_open_downloader(pix16_t *pix)
 #endif
 }
 
-static void pix16_notify(const char *msg)
-{
-   runloop_msg_queue_push(msg, strlen(msg), 1, 240, true, NULL,
-         MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
-}
-
 /* Adds the system: scans the folder (or adds the one game), and
  * records where its tile goes */
 static void pix16_wiz_run(pix16_t *pix)
@@ -9692,10 +11372,32 @@ static void pix16_wiz_run(pix16_t *pix)
       pix16_notify(msg);
    }
 
-   pix16_groups_set(w->system, *w->place ? w->place : "HOME");
+   if (!pix16_groups_set(w->system, *w->place ? w->place : "HOME"))
+      pix16_save_error("pix16_groups.txt");
    pix16_wiz_close(pix);
    menu_state_get_ptr()->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
    pix16_sfx(PIX16_SFX_OK);
+}
+
+/* Remember the child directly in the asynchronous selection hint.
+ * After consecutive Back actions the directory can end in a slash,
+ * while the directory iterator returns the child without it. */
+static void pix16_wiz_parent(pix16_t *pix)
+{
+   pix16_wiz_t *w = &pix->wiz;
+   size_t len = strlen(w->dir);
+   if (pix16_is_root_dir(w->dir))
+      w->dir[0] = w->hint[0] = '\0';
+   else
+   {
+      strlcpy(w->hint, w->dir, sizeof(w->hint));
+      if (len && PATH_CHAR_IS_SLASH(w->hint[len - 1]))
+         w->hint[len - 1] = '\0';
+      path_parent_dir(w->dir, len);
+   }
+   pix16_wiz_build(pix);
+   if (!w->walk)
+      w->hint[0] = '\0';
 }
 
 static void pix16_wiz_input(pix16_t *pix, enum menu_action action)
@@ -9745,17 +11447,7 @@ static void pix16_wiz_input(pix16_t *pix, enum menu_action action)
       case MENU_ACTION_CANCEL:
          pix16_sfx(PIX16_SFX_BACK);
          if (w->step == PIX16_WIZ_BROWSE && *w->dir)
-         {
-            /* up a folder */
-            char from[PATH_MAX_LENGTH];
-            strlcpy(from, w->dir, sizeof(from));
-            if (pix16_is_root_dir(w->dir))
-               w->dir[0] = '\0';
-            else
-               path_parent_dir(w->dir, strlen(w->dir));
-            pix16_wiz_build(pix);
-            strlcpy(w->hint, from, sizeof(w->hint));
-         }
+            pix16_wiz_parent(pix);
          else if (w->hist_n > 0)
          {
             int h         = w->hist[--w->hist_n];
@@ -9823,21 +11515,13 @@ static void pix16_wiz_input(pix16_t *pix, enum menu_action action)
                pix16_wiz_enter(pix, PIX16_WIZ_BROWSE, true);
                break;
             case PIX16_WR_DIR:
+               w->hint[0] = '\0';
                strlcpy(w->dir, val, sizeof(w->dir));
                pix16_wiz_build(pix);
                break;
             case PIX16_WR_UP:
-            {
-               char from[PATH_MAX_LENGTH];
-               strlcpy(from, w->dir, sizeof(from));
-               if (pix16_is_root_dir(w->dir))
-                  w->dir[0] = '\0';
-               else
-                  path_parent_dir(w->dir, strlen(w->dir));
-               pix16_wiz_build(pix);
-               strlcpy(w->hint, from, sizeof(w->hint));
+               pix16_wiz_parent(pix);
                break;
-            }
             case PIX16_WR_USE_DIR:
                strlcpy(w->pick, w->dir, sizeof(w->pick));
                pix16_wiz_after_browse(pix);
@@ -9929,7 +11613,7 @@ static void pix16_draw_wizard(pix16_t *pix, bool jrpg)
    uint16_t dim  = jrpg ? pix->colors[PIX16_C_J_DIM]  : pix->colors[PIX16_C_TEXT_DIM];
    uint16_t val  = jrpg ? pix->colors[PIX16_C_J_VALUE] : pix->colors[PIX16_C_TEXT_DIM];
 
-   pix->hit_count = 0;
+   pix16_clear_hits(pix);
    pix16_wiz_walk_poll(pix);
    n = w->rows ? w->rows->size : 0;
 
@@ -9986,10 +11670,7 @@ static void pix16_draw_wizard(pix16_t *pix, bool jrpg)
       pix16_fill(pix, x + 10, y + 58, PIX16_WIZ_W - 20, 1,
             pix->colors[PIX16_C_J_BORDER_LO]);
 
-   if (w->sel < w->top)
-      w->top = w->sel;
-   if (w->sel >= w->top + PIX16_WIZ_ROWS)
-      w->top = w->sel - PIX16_WIZ_ROWS + 1;
+   w->top = pix16_scroll_begin(w->sel, n, PIX16_WIZ_ROWS, w->top);
 
    for (k = 0; k < PIX16_WIZ_ROWS; k++)
    {
@@ -10027,10 +11708,9 @@ static void pix16_draw_wizard(pix16_t *pix, bool jrpg)
       else if (sel)
          pix16_cursor(pix, x + 12, ty, pix->colors[PIX16_C_DARK_TEXT]);
    }
-   if (w->top > 0)
-      pix16_text(pix, x + PIX16_WIZ_W - 14, row_y0 - 4, "^", gold, 1, 0);
-   if (w->top + PIX16_WIZ_ROWS < n)
-      pix16_text(pix, x + PIX16_WIZ_W - 14, y + PIX16_WIZ_H - 11, "v", gold, 1, 0);
+   pix16_scrollbar(pix, x + PIX16_WIZ_W, row_y0 - 3,
+         (int)PIX16_WIZ_ROWS * PIX16_WIZ_RH, w->top, PIX16_WIZ_ROWS, n,
+         PIX16_HIT_WIZARD, jrpg);
    pix->text_shadow = false;
 }
 
@@ -10130,13 +11810,6 @@ static INLINE uint16_t pix16_lift_px(const pix16_lift_t *l, uint16_t c)
 }
 
 /* Fills the whole framebuffer with one colour */
-static void pix16_fill_flat(pix16_t *pix, uint16_t c)
-{
-   size_t i, n = (size_t)PIX16_FB_WIDTH * (size_t)PIX16_FB_HEIGHT;
-   for (i = 0; i < n; i++)
-      pix->fb[i] = c;
-}
-
 /* The swirl is over and the core is loading: hold the flash, fade it out,
  * then stay black until the game has a frame. Nothing else is drawn, so
  * the menu cannot flash up between the two. */
@@ -10153,7 +11826,8 @@ static void pix16_draw_handover(pix16_t *pix)
          t = 300;
       f = (unsigned)(255 - (t * 255) / 300);
    }
-   pix16_fill_flat(pix, pix16_toward_white(0, f, pix->fmt_565));
+   pix16_fill(pix, 0, 0, PIX16_FB_WIDTH, PIX16_FB_HEIGHT,
+         pix16_toward_white(0, f, pix->fmt_565));
 }
 
 /* Spins the finished frame into a vortex. A pixel at distance r turns
@@ -10168,7 +11842,7 @@ static void pix16_draw_handover(pix16_t *pix)
             ? empty : src[(size_t)sy_ * (size_t)w + sx_]; \
       if (flash) \
          c_ = pix16_lift_px(&lift, c_); \
-      dst[(size_t)(py) * (size_t)w + (px)] = c_; \
+      dst[(size_t)(py) * pix->fb_stride + (px)] = c_; \
    } while (0)
 static void pix16_battle_swirl(pix16_t *pix, float t)
 {
@@ -10274,7 +11948,7 @@ static void pix16_launch_mosaic(pix16_t *pix, float t)
             c = pix16_toward_black(c, dim, pix->fmt_565);
          for (by = y; by < y + block && by < h; by++)
          {
-            uint16_t *row = pix->fb + (size_t)by * (size_t)w;
+            uint16_t *row = pix->fb + (size_t)by * pix->fb_stride;
             for (bx = x; bx < x + block && bx < w; bx++)
                row[bx] = c;
          }
@@ -10290,7 +11964,6 @@ static void pix16_launch_crt(pix16_t *pix, float t)
    float nh = (t < 0.5f) ? (1.0f - t / 0.5f) : 0.0f;
    float nw = (t < 0.5f) ? 1.0f : (1.0f - (t - 0.5f) / 0.35f);
    int hb, wb, y0, x0, x, y;
-   size_t i, n = (size_t)w * (size_t)h;
    uint16_t black = pix->conv(0xFF000000);
 
    if (nw < 0.0f)
@@ -10304,13 +11977,12 @@ static void pix16_launch_crt(pix16_t *pix, float t)
    y0 = (h - hb) / 2;
    x0 = (w - wb) / 2;
 
-   for (i = 0; i < n; i++)
-      pix->fb[i] = black;
+   pix16_fill(pix, 0, 0, w, h, black);
 
    for (y = 0; y < hb; y++)
    {
       const uint16_t *srow = pix->upload + (size_t)(y * h / hb) * (size_t)w;
-      uint16_t *drow = pix->fb + (size_t)(y0 + y) * (size_t)w;
+      uint16_t *drow = pix->fb + (size_t)(y0 + y) * pix->fb_stride;
       for (x = 0; x < wb; x++)
          drow[x0 + x] = srow[x * w / wb];
    }
@@ -10323,7 +11995,7 @@ static void pix16_launch_crt(pix16_t *pix, float t)
             (unsigned)((t - 0.55f) / 0.45f * 255.0f), pix->fmt_565);
       for (y = 0; y < hb; y++)
       {
-         uint16_t *row = pix->fb + (size_t)(y0 + y) * (size_t)w;
+         uint16_t *row = pix->fb + (size_t)(y0 + y) * pix->fb_stride;
          for (x = 0; x < wb; x++)
             row[x0 + x] = pix16_lift_px(&lift, row[x0 + x]);
       }
@@ -10348,7 +12020,7 @@ static void pix16_launch_zoom(pix16_t *pix, float t)
       pix16_lift_init(&lift, flash, pix->fmt_565);
    for (y = 0; y < h; y++)
    {
-      uint16_t *drow = pix->fb + (size_t)y * (size_t)w;
+      uint16_t *drow = pix->fb + (size_t)y * pix->fb_stride;
       int sy = cy + (int)((float)(y - cy) / s);
       for (x = 0; x < w; x++)
       {
@@ -10369,7 +12041,7 @@ static void pix16_launch_zoom(pix16_t *pix, float t)
  * flash does not cut in */
 static void pix16_launch_flashout(pix16_t *pix, float t)
 {
-   size_t i, n = (size_t)PIX16_FB_WIDTH * (size_t)PIX16_FB_HEIGHT;
+   int x, y;
    unsigned f;
    pix16_lift_t lift;
    if (t <= 0.85f)
@@ -10378,8 +12050,12 @@ static void pix16_launch_flashout(pix16_t *pix, float t)
    if (f > 255)
       f = 255;
    pix16_lift_init(&lift, f, pix->fmt_565);
-   for (i = 0; i < n; i++)
-      pix->fb[i] = pix16_lift_px(&lift, pix->fb[i]);
+   for (y = 0; y < PIX16_FB_HEIGHT; y++)
+   {
+      uint16_t *row = pix->fb + (size_t)y * pix->fb_stride;
+      for (x = 0; x < PIX16_FB_WIDTH; x++)
+         row[x] = pix16_lift_px(&lift, row[x]);
+   }
 }
 
 /* The picture closes down to a point behind a bright iris */
@@ -10398,7 +12074,7 @@ static void pix16_launch_iris(pix16_t *pix, float t)
    for (y = 0; y < h; y++)
    {
       float dy = (float)(y - cy);
-      uint16_t *row = pix->fb + (size_t)y * (size_t)w;
+      uint16_t *row = pix->fb + (size_t)y * pix->fb_stride;
       for (x = 0; x < w; x++)
       {
          float dx = (float)(x - cx);
@@ -10426,7 +12102,7 @@ static void pix16_launch_wipe(pix16_t *pix, float t)
    for (y = 0; y < h; y++)
    {
       float d = line - (float)y;
-      uint16_t *row       = pix->fb + (size_t)y * (size_t)w;
+      uint16_t *row       = pix->fb + (size_t)y * pix->fb_stride;
       const uint16_t *src = pix->upload + (size_t)y * (size_t)w;
       if (d > 8.0f)                    /* behind the line */
       {
@@ -10458,7 +12134,7 @@ static void pix16_launch_dissolve(pix16_t *pix, float t)
 
    for (y = 0; y < h; y++)
    {
-      uint16_t *row = pix->fb + (size_t)y * (size_t)w;
+      uint16_t *row = pix->fb + (size_t)y * pix->fb_stride;
       for (x = 0; x < w; x++)
       {
          unsigned n = pix16_hash((uint32_t)(y * w + x) * 2654435761u);
@@ -10481,7 +12157,7 @@ static void pix16_launch_split(pix16_t *pix, float t)
 
    for (y = 0; y < h; y++)
    {
-      uint16_t *row = pix->fb + (size_t)y * (size_t)w;
+      uint16_t *row = pix->fb + (size_t)y * pix->fb_stride;
       for (x = 0; x < w; x++)
       {
          if (x < w / 2)
@@ -10522,7 +12198,7 @@ static void pix16_launch_blast(pix16_t *pix, float t)
    for (y = 0; y < h; y++)
    {
       float dy = (float)(y - cy);
-      uint16_t *row = pix->fb + (size_t)y * (size_t)w;
+      uint16_t *row = pix->fb + (size_t)y * pix->fb_stride;
       for (x = 0; x < w; x++)
       {
          float dx = (float)(x - cx);
@@ -10550,7 +12226,7 @@ static void pix16_launch_roll(pix16_t *pix, float t)
    for (y = 0; y < h; y++)
    {
       int sy = (y + shift) % h;
-      uint16_t *row = pix->fb + (size_t)y * (size_t)w;
+      uint16_t *row = pix->fb + (size_t)y * pix->fb_stride;
       if (sy < band)
       {
          for (x = 0; x < w; x++)
@@ -10576,7 +12252,7 @@ static void pix16_launch_static(pix16_t *pix, float t)
 
    for (y = 0; y < h; y++)
    {
-      uint16_t *row = pix->fb + (size_t)y * (size_t)w;
+      uint16_t *row = pix->fb + (size_t)y * pix->fb_stride;
       for (x = 0; x < w; x++)
       {
          unsigned n = pix16_hash((uint32_t)(y * w + x) ^ seed);
@@ -10587,28 +12263,111 @@ static void pix16_launch_static(pix16_t *pix, float t)
    pix16_launch_flashout(pix, t);
 }
 
-static void pix16_launch_effect(pix16_t *pix, float t)
+static bool pix16_ensure_buffer(uint16_t **buffer)
 {
-   uint16_t *drawn;
+   if (!*buffer)
+      *buffer = (uint16_t*)calloc(PIX16_FB_PIXELS,
+            sizeof(uint16_t));
+   return *buffer != NULL;
+}
 
-   /* dissolve and static only overwrite pixels: in place */
-   if (     pix->launch_kind == PIX16_TRANSITION_DISSOLVE
-         || pix->launch_kind == PIX16_TRANSITION_STATIC)
+/* A driver loan must be submitted before another driver call. Only
+ * borrow for self-contained draws that overwrite the whole target.
+ * The pause window and handover use clipped primitives exclusively,
+ * so they can also draw straight into a centred CRT crop. */
+static uint16_t *pix16_begin_view(pix16_t *pix, gfx_display_t *disp)
+{
+   video_driver_state_t *video = video_state_get_ptr();
+   size_t row = (size_t)pix->view_w * sizeof(uint16_t);
+   size_t pitch = row;
+   uint16_t *own = pix->fb;
+   uint16_t *target;
+
+   if (!video->poke || !video->poke->set_texture_frame
+         || pix->view_w <= 0 || pix->view_h <= 0
+         || menu_driver_media_startup_token()
+         || disp->framebuf_dims != VIDEO_SCALE_PACK(pix->view_w, pix->view_h))
+      return NULL;
+   target = (uint16_t*)video_driver_get_menu_framebuffer(
+         disp->framebuf_dims, false, &pitch);
+   if (!target || pitch < row || (pitch & 1)
+         || pitch > (size_t)-1 / (size_t)pix->view_h)
    {
-      if (pix->launch_kind == PIX16_TRANSITION_DISSOLVE)
-         pix16_launch_dissolve(pix, t);
-      else
-         pix16_launch_static(pix, t);
-      return;
+      /* With no loan, a narrow view can still be drawn tightly into
+       * private storage, eliminating the intermediate packing pass. */
+      if (pix->view_w == PIX16_FB_WIDTH)
+         return NULL;
+      target = own;
+      pitch  = row;
    }
-   if (!pix->upload)
-      return;
+   pix->fb        = target;
+   pix->fb_stride = pitch / sizeof(uint16_t);
+   pix->fb_x      = pix->view_x;
+   pix->fb_y      = pix->view_y;
+   pix16_clip_reset(pix);
+   return own;
+}
 
-   /* the others move pixels: they read the frame just drawn from upload
-    * and write the result to fb, so the buffers trade places around the
-    * effect, the result is sent from upload and fb keeps the frame */
-   drawn       = pix->fb;
-   pix->fb     = pix->upload;
+static void pix16_set_texture(void *data);
+
+static void pix16_finish_view(pix16_t *pix, gfx_display_t *disp, uint16_t *own)
+{
+   pix->frame_published = own != NULL;
+   if (own)
+   {
+      video_driver_state_t *video = video_state_get_ptr();
+      const uint16_t *frame = pix->fb;
+      pix->fb        = own;
+      pix->fb_stride = PIX16_FB_WIDTH;
+      pix->fb_x      = 0;
+      pix->fb_y      = 0;
+      pix16_clip_reset(pix);
+      disp->flags &= ~GFX_DISP_FLAG_FB_DIRTY;
+      video->poke->set_texture_frame(video->data, frame, false,
+            disp->framebuf_dims, 1.0f);
+      pix->media_blank = false;
+   }
+   else
+   {
+      disp->flags |= GFX_DISP_FLAG_FB_DIRTY;
+      /* Submit the finished private frame before the threaded renderer
+       * takes its menu texture, just as for a loan above. Returning from
+       * the viewer also needs the browser in the current submission. */
+      if (pix->media_blank || (!pix->media_active
+               && VIDEO_DRIVER_IS_THREADED_INTERNAL(video_state_get_ptr())
+               && !menu_driver_media_startup_token()))
+         pix16_set_texture(pix);
+   }
+}
+
+/* For effects that sample the original image, keep that image in
+ * private storage and render the result straight into a full-size loan.
+ * Return the private buffer for pix16_finish_view to restore. */
+static uint16_t *pix16_launch_effect(pix16_t *pix, gfx_display_t *disp, float t)
+{
+   uint16_t *scratch = pix->upload;
+   uint16_t *drawn   = pix->fb;
+   uint16_t *own     = NULL;
+
+   if (pix->launch_kind == PIX16_TRANSITION_DISSOLVE)
+   {
+      pix16_launch_dissolve(pix, t);
+      return NULL;
+   }
+   if (pix->launch_kind == PIX16_TRANSITION_STATIC)
+   {
+      pix16_launch_static(pix, t);
+      return NULL;
+   }
+
+   if (pix->view_w == PIX16_FB_WIDTH && pix->view_h == PIX16_FB_HEIGHT)
+      own = pix16_begin_view(pix, disp);
+   if (!own)
+   {
+      if (!pix16_ensure_buffer(&scratch))
+         return NULL;
+      pix->fb = scratch;
+   }
    pix->upload = drawn;
 
    switch (pix->launch_kind)
@@ -10642,9 +12401,27 @@ static void pix16_launch_effect(pix16_t *pix, float t)
          break;
    }
 
-   pix->upload              = pix->fb;
-   pix->fb                  = drawn;
-   pix->launch_fx_in_upload = true;
+   pix->upload = scratch;
+   if (!own)
+   {
+      pix->fb = drawn;
+      pix->launch_fx_in_upload = true;
+   }
+   return own;
+}
+
+/* The run loop presents between render and set_texture. Retire the
+ * browser texture before publishing the first fullscreen image. */
+static void pix16_media_clear_browser(pix16_t *pix)
+{
+   video_driver_state_t *video_st = video_state_get_ptr();
+   static const uint32_t transparent = 0;
+   if (!pix->media_blank && video_st->poke && video_st->poke->set_texture_frame)
+   {
+      video_st->poke->set_texture_frame(video_st->data, &transparent, true,
+            VIDEO_SCALE_PACK(1, 1), 1.0f);
+      pix->media_blank = true;
+   }
 }
 
 /* The polling owner publishes values; the render thread never reads a
@@ -10658,6 +12435,8 @@ static void pix16_media_publish(pix16_t *pix)
    view.available = retro_atomic_load_acquire_int(&pix->media_image.status)
       == GFX_THUMBNAIL_STATUS_AVAILABLE;
    view.missing = retro_atomic_load_acquire_int(&pix->media_image.status) == GFX_THUMBNAIL_STATUS_MISSING;
+   view.missing_image = view.active && view.missing
+         && menu_media_selected_is_image(menu_state_get_ptr());
    view.texture = pix->media_image.texture;
    view.dims = pix->media_image.dims;
    view.flags = pix->media_image.flags;
@@ -10665,6 +12444,39 @@ static void pix16_media_publish(pix16_t *pix)
    for (slot = 0; slot < 3; slot++)
       if (retro_atomic_cas_int(&pix->media_states[slot], 0, 1)) break;
    if (slot == 3) return;
+   if (pix->media_wait_image)
+   {
+      if (!view.active || view.missing || (view.available && view.texture))
+      {
+         if (view.active)
+            pix16_media_clear_browser(pix);
+         pix->media_wait_image = false;
+      }
+      else
+         view.active = false;
+   }
+   if (pix->previous_picture.texture)
+   {
+      if (view.missing || (view.available && view.texture))
+         gfx_thumbnail_reset(&pix->previous_picture);
+      else
+      {
+         view.available = true;
+         view.texture = pix->previous_picture.texture;
+         view.dims = pix->previous_picture.dims;
+         view.flags = pix->previous_picture.flags;
+      }
+   }
+   if (!view.active && pix->preview && pix->preview->ready)
+   {
+      gfx_thumbnail_t *source = pix->preview->live ? &pix->media_image : &pix16_poster;
+      view.preview = pix->preview->box;
+      view.preview_dims = VIDEO_SCALE_PACK(pix->view_w, pix->view_h);
+      view.texture = source->texture;
+      view.dims = source->dims;
+      view.flags = source->flags;
+      view.aspect = retro_atomic_load_acquire_int(&source->display_aspect);
+   }
    pix->media_views[slot] = view;
    for (i = 0; i < 3; i++)
       if (i != slot) retro_atomic_cas_int(&pix->media_states[i], 2, 0);
@@ -10677,6 +12489,7 @@ static void pix16_media_close(pix16_t *pix, bool reset)
    if (retro_atomic_load_acquire_int(&pix->media_image.status) == GFX_THUMBNAIL_STATUS_PENDING
          || retro_atomic_load_acquire_int(&pix->media_secondary.status) == GFX_THUMBNAIL_STATUS_PENDING)
       gfx_thumbnail_cancel_pending_requests();
+   gfx_thumbnail_reset(&pix->previous_picture);
    gfx_thumbnail_reset(&pix->media_image);
    gfx_thumbnail_reset(&pix->media_secondary);
    if (!reset) pix->media_active = false;
@@ -10684,14 +12497,88 @@ static void pix16_media_close(pix16_t *pix, bool reset)
    pix->flags |= PIX16_FLAG_FORCE_REDRAW;
 }
 
+/* Keep the player in its original slot. Decoder callbacks and their
+ * texture loans still refer to it after the fullscreen controls close. */
+static void pix16_media_back(pix16_t *pix)
+{
+   file_list_t *stack = pix16_menu_stack();
+   file_list_t *list = pix16_selection_buf();
+   size_t sel = menu_state_get_ptr()->selection_ptr;
+   settings_t *settings = config_get_ptr();
+   bool tiles = settings->uints.menu_file_browser_view == MENU_FILE_BROWSER_VIEW_TILES;
+   gfx_thumbnail_t *image = &pix->media_image;
+
+   bool playing = image->anim_player
+         && (image->flags & GFX_THUMB_FLAG_ANIM_ACTIVE)
+         && !(image->flags & GFX_THUMB_FLAG_MEDIA_ENDED);
+
+   if (stack && stack->size > 1 && list && sel < list->size
+         && disp_get_ptr()->dispctx && disp_get_ptr()->dispctx->draw
+         && !pix->fmt_565 && image->texture
+         && ((tiles && playing) || (!tiles
+               && (list->browser_sortable || list->list[0].type == FILE_TYPE_PARENT_DIRECTORY)
+               && (playing ? settings->bools.menu_file_browser_list_autoplay
+                           : menu_media_selected_is_image(menu_state_get_ptr())))))
+   {
+      const struct item_file *top = &stack->list[stack->size - 1];
+      if (!string_is_empty(top->path) && !menu_browser_archive_label(top->label))
+      {
+         struct pix16_preview *p;
+         pix16_preview_drop(pix);
+         pix16_preview_select(pix, top->path, &list->list[sel], false);
+         p = pix->preview;
+         if (p && gfx_thumbnail_has_file(image, p->path))
+         {
+            /* A completed still can move straight to the list poster.
+             * Leave the normal scroll delay in place if it cannot move. */
+            if (!playing)
+            {
+               gfx_thumbnail_take_still(&pix16_poster, image);
+               if (!image->texture)
+               {
+                  p->gpu = p->ready = true;
+                  p->bytes = pix->media_bytes;
+                  p->due = 0;
+               }
+               pix16_media_close(pix, false);
+               return;
+            }
+            menu_media_controls_cancel(&pix->media);
+            gfx_thumbnail_reset(&pix->previous_picture);
+            gfx_thumbnail_reset(&pix->media_secondary);
+            pix->media_active = pix->media_wait_image = false;
+            p->live = p->gpu = p->ready = true;
+            p->bytes = pix->media_bytes;
+            p->due = 0;
+            gfx_thumbnail_set_paused(image, false, menu_driver_get_current_time());
+            pix16_media_publish(pix);
+            pix->flags |= PIX16_FLAG_FORCE_REDRAW;
+            return;
+         }
+      }
+   }
+   pix16_media_close(pix, false);
+}
+
 static bool pix16_media_open(pix16_t *pix)
 {
    struct menu_state *menu_st = menu_state_get_ptr();
+   if (pix->media_active && menu_media_selected_is_image(menu_st))
+      gfx_thumbnail_take_still(&pix->previous_picture, &pix->media_image);
+   else if (pix->previous_picture.texture)
+      gfx_thumbnail_reset(&pix->previous_picture);
    if (!menu_media_open_selected_file(menu_st, &pix->media_image,
             &pix->media_secondary, pix->media_title, sizeof(pix->media_title)))
       return false;
+   pix->media_bytes = pix->preview && gfx_thumbnail_has_file(&pix->media_image, pix->preview->path)
+         ? pix->preview->bytes : 0;
    if (!*pix->media_title && menu_st->thumbnail_path_data)
       strlcpy(pix->media_title, path_basename(menu_st->thumbnail_path_data->content_path), sizeof(pix->media_title));
+   if (!pix->media_active)
+   {
+      pix->media_wait_image = menu_media_selected_is_image(menu_st);
+      menu_media_viewer_begin(&pix->media, menu_st);
+   }
    pix->media_active = true;
    pix->media_reopen = false;
    pix->boot_active = false;
@@ -10749,8 +12636,8 @@ static void pix16_media_update(pix16_t *pix, unsigned dims)
    menu_media_controls_thumbnail(&pix->media, &pix->media_image,
          &pix->media_secondary, pix->media_active,
          VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims), &pointer, now);
-   gfx_thumbnail_animate(&pix->media_image, now);
-   gfx_thumbnail_animate(&pix->media_secondary, now);
+   gfx_thumbnail_animate_group(&pix->media_image, &pix->media_secondary,
+         NULL, now);
    gfx_thumbnail_flush_requests();
    pix16_media_publish(pix);
 }
@@ -10765,7 +12652,131 @@ static void pix16_media_quad(gfx_display_t *display, void *userdata,
          VIDEO_SCALE_PACK(VIDEO_SCALE_W(dims), height), dims, color, NULL);
 }
 
-static bool pix16_media_frame(pix16_t *pix, video_frame_info_t *info)
+static void pix16_preview_update(pix16_t *pix)
+{
+   struct pix16_preview *p = pix->preview;
+   retro_time_t now = menu_driver_get_current_time();
+   video_driver_state_t *video = video_state_get_ptr();
+   if (!p)
+      return;
+   if (p->live)
+   {
+      gfx_thumbnail_animate(&pix->media_image, now);
+      if (p->box.w)
+         pix16_media_publish(pix);
+      return;
+   }
+   if (p->due && now >= p->due)
+   {
+      p->due = 0;
+      if (!pix->fmt_565 && disp_get_ptr()->dispctx && disp_get_ptr()->dispctx->draw
+            && video->poke && video->poke->load_texture)
+      {
+         /* Match the still texture returned by the fullscreen viewer. */
+         unsigned cap = image_type_is_movie(image_texture_get_type(p->path))
+               ? 192 : gfx_thumbnail_downscale_cap();
+         p->gpu = true;
+         pix16_poster_bytes = 0;
+         gfx_thumbnail_request_poster(p->path, &pix16_poster, cap, NULL, &pix16_poster_bytes);
+      }
+      else
+         p->pending = task_push_image_load_ex(p->path, TASK_IMAGE_LOAD_BORROW_PATHS,
+               0, 192, pix16_preview_done, p);
+      pix->flags |= PIX16_FLAG_FORCE_REDRAW;
+   }
+   if (p->gpu)
+   {
+      int status = retro_atomic_load_acquire_int(&pix16_poster.status);
+      if (gfx_thumbnail_reset_if_orphaned(&pix16_poster))
+      {
+         p->due = now + 120000;
+         return;
+      }
+      if (!p->ready && status == GFX_THUMBNAIL_STATUS_AVAILABLE
+            && !(pix16_poster.flags & GFX_THUMB_FLAG_ANIM_ACTIVE)
+            && !path_contains_compressed_file(p->path)
+            && config_get_ptr()->bools.menu_file_browser_list_autoplay)
+         gfx_thumbnail_play_poster(&pix16_poster, p->path, false);
+      if (status == GFX_THUMBNAIL_STATUS_MISSING)
+      {
+         gfx_thumbnail_reset(&pix16_poster);
+         p->gpu = false;
+         pix->flags |= PIX16_FLAG_FORCE_REDRAW;
+      }
+      if (pix16_poster.flags & GFX_THUMB_FLAG_ANIM_ACTIVE)
+      {
+         gfx_thumbnail_animate(&pix16_poster, now);
+         if (p->box.w)
+            pix16_media_publish(pix);
+      }
+      /* Starting playback may replace the poster surface. Wait for
+       * its first texture before opening the software panel. */
+      if (!p->ready && status == GFX_THUMBNAIL_STATUS_AVAILABLE && pix16_poster.texture)
+      {
+         p->ready = true;
+         p->bytes = pix16_poster_bytes;
+         pix->flags |= PIX16_FLAG_FORCE_REDRAW;
+      }
+   }
+}
+
+/* The threaded driver applies the runloop's texture enable before
+ * menu_driver_frame. A fullscreen request here would only be queued
+ * for the next frame, where the runloop sets it back to false. */
+static bool pix16_menu_fullscreen(bool wide)
+{
+   video_driver_state_t *video = video_state_get_ptr();
+#ifdef RARCH_MOBILE
+   (void)wide;
+   return video->poke && video->poke->set_texture_enable;
+#else
+   return wide && !video_driver_thread_wrapper_active()
+      && !pix16_content_running() && video->poke && video->poke->set_texture_enable;
+#endif
+}
+
+static void pix16_preview_frame(const pix16_media_view_t *view,
+      video_frame_info_t *info, bool fullscreen)
+{
+   video_driver_state_t *video = video_state_get_ptr();
+   gfx_display_t *display = disp_get_ptr();
+   struct video_viewport vp = {0};
+   gfx_thumbnail_t image;
+   unsigned dims = info->dims;
+   float sx, sy, x, y;
+   unsigned box;
+   float black[16] = {0,0,0,1, 0,0,0,1, 0,0,0,1, 0,0,0,1};
+   if (!view->preview.w || !view->texture || !display->dispctx)
+      return;
+   if (!fullscreen && video->current_video && video->current_video->viewport_info)
+      video->current_video->viewport_info(video->data, &vp);
+   if (!vp.dims)
+      vp.dims = dims;
+   sx = (float)VIDEO_SCALE_W(vp.dims) / VIDEO_SCALE_W(view->preview_dims);
+   sy = (float)VIDEO_SCALE_H(vp.dims) / VIDEO_SCALE_H(view->preview_dims);
+   x = VIDEO_POS_X(vp.pos) + view->preview.x * sx;
+   y = VIDEO_POS_Y(vp.pos) + view->preview.y * sy;
+   box = VIDEO_SCALE_PACK((unsigned)(view->preview.w * sx), (unsigned)(view->preview.h * sy));
+   gfx_thumbnail_init_blank(&image);
+   image.texture = view->texture;
+   image.dims = view->dims;
+   image.flags = view->flags;
+   image.alpha = 1.0f;
+   retro_atomic_store_release_int(&image.display_aspect, view->aspect);
+   retro_atomic_store_release_int(&image.status, GFX_THUMBNAIL_STATUS_AVAILABLE);
+   if (video->current_video && video->current_video->set_viewport)
+      video->current_video->set_viewport(video->data, dims, true, false);
+   if (display->dispctx->blend_begin) display->dispctx->blend_begin(info->userdata);
+   gfx_display_draw_quad(display, info->userdata, dims, (int)x, (int)y, box, dims, black, NULL);
+   gfx_thumbnail_draw(info->userdata, dims, &image, x, y, box,
+         GFX_THUMBNAIL_ALIGN_CENTRE, 1.0f, 1.0f, NULL);
+   if (display->dispctx->blend_end) display->dispctx->blend_end(info->userdata);
+   if (video->current_video && video->current_video->set_viewport)
+      video->current_video->set_viewport(video->data, dims, false, true);
+}
+
+static bool pix16_media_frame(pix16_t *pix, video_frame_info_t *info,
+      bool fullscreen, font_data_t *font)
 {
    gfx_display_t *display = disp_get_ptr();
    video_driver_state_t *video = video_state_get_ptr();
@@ -10781,7 +12792,11 @@ static bool pix16_media_frame(pix16_t *pix, video_frame_info_t *info)
          retro_atomic_store_release_int(&pix->media_states[i], 0);
          break;
       }
-   if (!view->active) return false;
+   if (!view->active)
+   {
+      pix16_preview_frame(view, info, fullscreen);
+      return false;
+   }
    menu_media_controls_frame(&pix->media);
    if (view->missing) menu_driver_media_startup_ready(menu_driver_media_startup_token());
    if (!display->dispctx) return true;
@@ -10797,22 +12812,26 @@ static bool pix16_media_frame(pix16_t *pix, video_frame_info_t *info)
       image.texture = view->texture; image.dims = view->dims;
       image.flags = view->flags; image.alpha = 1.0f;
       retro_atomic_store_release_int(&image.status, GFX_THUMBNAIL_STATUS_AVAILABLE);
-      gfx_thumbnail_draw_shader(info->userdata, dims, &image, 0, (float)bar,
-            VIDEO_SCALE_PACK(w, h - 2 * bar), GFX_THUMBNAIL_ALIGN_CENTRE,
-            1.0f, 1.0f, NULL);
+      menu_media_draw_thumbnail(&pix->media.view, false, info->userdata, dims, &image, 0, (float)bar,
+            VIDEO_SCALE_PACK(w, h - 2 * bar), 1.0f, NULL);
       menu_driver_media_startup_ready(menu_driver_media_startup_token());
    }
+   if (view->missing_image && font)
+      gfx_display_draw_text(font, msg_hash_to_str(MSG_UNABLE_TO_DISPLAY_IMAGE),
+            w * 0.5f, h * 0.51f, dims, 0xffffffffU, TEXT_ALIGN_CENTER,
+            (h / 20) * 0.65f / font->size, false, 0.0f, false);
    if (bars)
    {
       pix16_media_quad(display, info->userdata, dims, 0, bar, 0.12f);
       pix16_media_quad(display, info->userdata, dims, (int)(h - bar), bar, 0.12f);
-      if (pix->media_font)
-         gfx_display_draw_text(pix->media_font, view->title,
+      if (font)
+         gfx_display_draw_text(font, pix->media.view.external_image
+               ? msg_hash_to_str(MENU_ENUM_LABEL_VALUE_IMAGE) : view->title,
                (float)bar, bar * 0.8f, dims, 0xffffffffU,
-               TEXT_ALIGN_LEFT, bar * 0.65f / pix->media_font->size,
+               TEXT_ALIGN_LEFT, bar * 0.65f / font->size,
                false, 0.0f, false);
    }
-   menu_media_controls_draw(&pix->media, display, info->userdata, dims, pix->media_font);
+   menu_media_controls_draw(&pix->media, display, info->userdata, dims, font);
    if (display->dispctx->blend_end) display->dispctx->blend_end(info->userdata);
    if (video->current_video && video->current_video->set_viewport)
       video->current_video->set_viewport(video->data, dims, false, true);
@@ -10822,28 +12841,164 @@ static bool pix16_media_frame(pix16_t *pix, video_frame_info_t *info)
 static int pix16_menu_entry_action(void *userdata, menu_entry_t *entry,
       size_t i, enum menu_action action);
 
+/* Move and Actions operate on this system. Keep it selected while
+ * scrolling, falling back to the closest visible row. */
+static int pix16_order_visible(size_t selection, size_t begin, size_t rows)
+{
+   if (selection < begin)
+      return (int)begin;
+   if (selection >= begin + rows)
+      return (int)(begin + rows - 1);
+   return (int)selection;
+}
+
+/* Move the viewport with the selection until the list reaches an edge. */
+static size_t pix16_list_wheel(pix16_t *pix, size_t *begin, size_t selection,
+      size_t count, size_t rows, int notches)
+{
+   int64_t sel = (int64_t)selection + notches;
+   int64_t first = (int64_t)*begin + notches;
+   if (!count)
+      return 0;
+   if (sel < 0)
+      sel = 0;
+   if (sel >= (int64_t)count)
+      sel = (int64_t)count - 1;
+   *begin = pix16_scroll_begin((size_t)sel, count, rows,
+         first < 0 ? 0 : (size_t)first);
+   /* Rows moved, but further wheel events before redraw still belong
+    * to this track. A screen change clears both via pix16_clear_hits. */
+   pix->hit_count = 0;
+   pix->flags |= PIX16_FLAG_FORCE_REDRAW;
+   return (size_t)sel;
+}
+
 static bool pix16_media_wheel(void *data, int notches)
 {
    pix16_t *pix = (pix16_t*)data;
    struct menu_state *menu_st = menu_state_get_ptr();
-   unsigned steps;
+   unsigned steps, previous_steps;
    bool mouse;
    if (!pix || !notches) return false;
+   if (pix->scroll_drag)
+      return true;
+   pix16_cancel_press(pix);
+   if (pix->wiz.open && !pix->media_active)
+   {
+      pix16_wiz_t *w = &pix->wiz;
+      size_t count = w->rows ? w->rows->size : 0;
+      w->sel = pix16_list_wheel(pix, &w->top, w->sel, count, PIX16_WIZ_ROWS, notches);
+      pix16_wiz_fix_sel(pix);
+      return true;
+   }
+   if (pix->arcade_open && !pix->media_active)
+   {
+      pix->arcade_sel = pix16_list_wheel(pix, &pix->arcade_begin,
+            pix->arcade_sel, pix16_picker_count(pix), PIX16_PICK_ROWS, notches);
+      return true;
+   }
+   if (pix->order_open && !pix->media_active)
+   {
+      if (pix->mg_open)
+      {
+         int previous = pix->mg_sel;
+         size_t count = pix->mg_pick ? pix16_mg_pick_count(pix) : pix16_mg_rows(pix, NULL);
+         pix->mg_sel = (int)pix16_list_wheel(pix, &pix->mg_begin,
+               (size_t)previous, count, PIX16_MG_ROWS, notches);
+         if (!pix->mg_pick && previous != pix->mg_sel)
+            pix16_sfx(notches < 0 ? PIX16_SFX_UP : PIX16_SFX_DOWN);
+      }
+      else
+      {
+         size_t selected = (size_t)pix->order_sel;
+         int64_t requested = (int64_t)pix->order_begin + notches;
+         size_t row = pix16_list_wheel(pix, &pix->order_begin, selected,
+               pix->order_n, PIX16_ORDER_ROWS, notches);
+         /* Once the viewport stops, remaining notches navigate rows. */
+         if (pix->order_n > (size_t)PIX16_ORDER_ROWS)
+         {
+            int64_t visible = pix16_order_visible(selected, pix->order_begin, PIX16_ORDER_ROWS);
+            visible += requested - (int64_t)pix->order_begin;
+            row = visible < 0 ? 0 : (size_t)visible;
+            if (row >= pix->order_n)
+               row = pix->order_n - 1;
+         }
+         pix->order_sel = (int)row;
+      }
+      return true;
+   }
+   if (!pix->media_active && !pix->opt_back && !MENU_ENTRIES_NEEDS_REFRESH(menu_st)
+         && pix->wheel_list)
+   {
+      file_list_t *list = pix16_selection_buf();
+      if (list && list->size == pix->scroll_count)
+      {
+         menu_st->selection_ptr = pix16_list_wheel(pix, &menu_st->entries.begin,
+               menu_st->selection_ptr, list->size, pix->scroll_rows, notches);
+         menu_st->input_state.ptr = (unsigned)menu_st->selection_ptr;
+         return true;
+      }
+   }
    mouse = pix->mouse_cursor;
+   previous_steps = menu_st->scroll.steps;
+   menu_st->scroll.steps = 1;
    steps = notches < 0 ? (unsigned)(-(notches + 1)) + 1 : (unsigned)notches;
    MENU_ENTRY_INITIALIZE(pix->entry);
    /* Shared menu wheel callbacks use negative notches for up. */
    while (steps--)
    {
+      enum menu_action action = notches < 0 ? MENU_ACTION_UP : MENU_ACTION_DOWN;
       if (pix->media_active)
-         generic_menu_entry_action(pix, &pix->entry, menu_st->selection_ptr,
-               notches < 0 ? MENU_ACTION_UP : MENU_ACTION_DOWN);
+      {
+         if (!menu_media_step_viewer(&pix->media, menu_st, action,
+                  config_get_ptr()->bools.menu_navigation_wraparound_enable))
+            generic_menu_entry_action(pix, &pix->entry, menu_st->selection_ptr, action);
+      }
       else
-         pix16_menu_entry_action(pix, &pix->entry, menu_st->selection_ptr,
-               notches < 0 ? MENU_ACTION_UP : MENU_ACTION_DOWN);
+         pix16_menu_entry_action(pix, &pix->entry, menu_st->selection_ptr, action);
    }
+   menu_st->scroll.steps = previous_steps;
    pix->mouse_cursor = mouse;
    return true;
+}
+
+static void pix16_swap_rects(pix16_rect_t **a, pix16_rect_t **b)
+{
+   pix16_rect_t *tmp = *a;
+   *a = *b;
+   *b = tmp;
+}
+
+/* The software menu needs neither a display font nor playback icons.
+ * Prepare them on the menu thread before publishing a browser or viewer
+ * frame. Try once per context even if a resource is unavailable. */
+static void pix16_prepare_media_resources(pix16_t *pix)
+{
+   menu_media_icons_init(&pix->media);
+   menu_tile_icons_init(&pix->browser_icons, true);
+   pix->media_font = gfx_display_font_file(disp_get_ptr(),
+         config_get_ptr()->paths.path_font, 24.0f, pix->media_threaded);
+   retro_atomic_store_release_int(&pix->media_resources_tried, 1);
+}
+
+static void pix16_grid_label(void *ctx, unsigned dims, int x, int y, int height,
+      const char *hex, uint32_t argb)
+{
+   pix16_t *pix = (pix16_t*)ctx;
+   if (height >= 9)
+      pix16_text(pix, x + pix->view_x - 7 * PIX16_GLYPH_W / 2,
+            y + pix->view_y - 4, hex, pix->conv(argb), 1, 7);
+}
+
+static void pix16_grid_rect(void *ctx, unsigned dims, int x, int y,
+      unsigned w, unsigned h, uint32_t argb)
+{
+   pix16_t *pix = (pix16_t*)ctx;
+   /* A transparent panel requests the native window frame. */
+   if (!argb)
+      pix16_window(pix, x + pix->view_x, y + pix->view_y, w, h);
+   else
+      pix16_fill(pix, x + pix->view_x, y + pix->view_y, w, h, pix->conv(argb));
 }
 
 static void pix16_render(void *data, unsigned dims, bool is_idle)
@@ -10855,13 +13010,42 @@ static void pix16_render(void *data, unsigned dims, bool is_idle)
    size_t depth;
    int tab;
    bool quick, at_root;
+   uint16_t *own = NULL;
 
    if (!pix || !pix->fb)
       return;
+#ifdef RARCH_MOBILE
+   /* Reflow before idle-frame rejection and pointer processing. */
+   pix16_apply_size(pix, dims);
+   pix16_update_view(pix, false);
+#endif
+   if (!retro_atomic_load_relaxed_int(&pix->media_resources_tried)
+         && (pix->media_active || pix->media.settings_open || menu_tiles_in_browser()))
+      pix16_prepare_media_resources(pix);
+   if (menu_tiles_update(&pix->media, dims, pix->media_active || pix->media.settings_open,
+            &pix->media_image, &pix->media_secondary))
+   {
+      /* Tiles draw directly behind the cached software menu texture. */
+      pix->tiles_active = true;
+      pix16_preview_reset(pix);
+      pix16_media_clear_browser(pix);
+      return;
+   }
+   if (pix->tiles_active)
+   {
+      pix->tiles_active = false;
+      if (!pix->media_active && !pix->media.settings_open && pix->media_image.anim_player)
+         gfx_thumbnail_reset(&pix->media_image);
+      pix->flags |= PIX16_FLAG_FORCE_REDRAW;
+   }
    pix16_media_update(pix, dims);
    if (pix->media_active)
    {
-      pix16_apply_size(pix);
+      pix16_preview_reset(pix);
+      if (pix->media_wait_image) return;
+#ifndef RARCH_MOBILE
+      pix16_apply_size(pix, dims);
+#endif
       pix->view_x = pix->view_y = 0;
       pix->view_w = PIX16_FB_WIDTH; pix->view_h = PIX16_FB_HEIGHT;
       return;
@@ -10912,10 +13096,14 @@ static void pix16_render(void *data, unsigned dims, bool is_idle)
       }
       else
       {
-         pix16_apply_size(pix);
+#ifndef RARCH_MOBILE
+         pix16_apply_size(pix, dims);
+#endif
          pix16_update_view(pix, false);
          pix16_clip_reset(pix);
-         pix->hit_count = 0;
+         pix16_clear_hits(pix);
+         pix->frame_published = false;
+         pix->launch_fx_in_upload = false;
          pix16_draw_boot(pix);
          if (pix->screen_prompt)
             pix16_draw_screen_prompt(pix, pix->theme == PIX16_THEME_JRPG);
@@ -10972,13 +13160,17 @@ static void pix16_render(void *data, unsigned dims, bool is_idle)
          pix->handover = false;
       else
       {
-         pix16_apply_size(pix);
+#ifndef RARCH_MOBILE
+         pix16_apply_size(pix, dims);
+#endif
          pix16_update_view(pix, false);
          pix16_clip_reset(pix);
+         pix->launch_fx_in_upload = false;
+         own = pix16_begin_view(pix, p_disp);
          pix16_draw_handover(pix);
          pix16_mouse_draw(pix);
-         pix->flags    |= PIX16_FLAG_FORCE_REDRAW;
-         p_disp->flags |= GFX_DISP_FLAG_FB_DIRTY;
+         pix->flags |= PIX16_FLAG_FORCE_REDRAW;
+         pix16_finish_view(pix, p_disp, own);
          GFX_ANIMATION_CLEAR_ACTIVE(p_anim);
          return;
       }
@@ -11069,6 +13261,9 @@ static void pix16_render(void *data, unsigned dims, bool is_idle)
       pix->flags |= PIX16_FLAG_FORCE_REDRAW;
    }
 
+   pix16_preview_update(pix);
+   if (menu_settings_take_redraw())
+      pix->flags |= PIX16_FLAG_FORCE_REDRAW;
    if (!(pix->flags & PIX16_FLAG_FORCE_REDRAW))
    {
       if (MENU_ENTRIES_NEEDS_REFRESH(menu_st))
@@ -11078,7 +13273,9 @@ static void pix16_render(void *data, unsigned dims, bool is_idle)
          return;
    }
    pix->flags &= ~PIX16_FLAG_FORCE_REDRAW;
-   pix->hit_count = 0;
+   pix->preview_family = 0;
+   pix16_clear_hits(pix);
+   menu_picker_tracks_clear();
 
    depth   = pix16_stack_depth();
    tab     = pix16_root_tab();
@@ -11102,12 +13299,17 @@ static void pix16_render(void *data, unsigned dims, bool is_idle)
    menu_entries_get_title(pix->title, sizeof(pix->title));
    /* a system's game list: its clean name instead of the playlist's */
    if (!quick && tab == PIX16_TAB_LISTS && depth == 2)
-      pix16_system_title(pix->title, pix->shown_title, sizeof(pix->shown_title));
+   {
+      pix16_system_title(pix->title, pix->system_title, sizeof(pix->system_title));
+      pix->shown_title = pix->system_title;
+   }
    else
-      strlcpy(pix->shown_title, pix->title, sizeof(pix->shown_title));
+      pix->shown_title = pix->title;
 
    pix->text_shadow = false;
-   pix16_apply_size(pix);
+#ifndef RARCH_MOBILE
+   pix16_apply_size(pix, dims);
+#endif
    pix16_clip_reset(pix);
 
    /* window transitions: a new screen closes the old windows and opens
@@ -11124,10 +13326,11 @@ static void pix16_render(void *data, unsigned dims, bool is_idle)
       bool grid_now    = !quick && depth <= 1 && tab == PIX16_TAB_LISTS
             && pix16_is_grid_view();
       if (     pix->scr_key_valid && key != pix->scr_key
-            && pix->slide_old
+            && jrpg && !pix->frame_published
             && !pix->reduced_motion
             && (  (opt_now && pix->prev_opt && tab != pix->prev_tab)
-               || grid_now))
+               || grid_now)
+            && pix16_ensure_buffer(&pix->slide_old))
       {
          /* MAIN / SETUP / NET: same screen, the contents slide over.
           * fb still holds the frame shown last and is redrawn in full,
@@ -11138,7 +13341,7 @@ static void pix16_render(void *data, unsigned dims, bool is_idle)
          pix->scr_key      = key;
          pix->slide_dir    = (pix16_opt_pos(tab) > pix16_opt_pos(pix->prev_tab)) ? 1 : -1;
          pix->slide_t0     = now;
-         pix->slide_active = jrpg;
+         pix->slide_active = true;
          pix->tr_active    = false;
       }
       else if (!pix->scr_key_valid || key != pix->scr_key)
@@ -11146,7 +13349,10 @@ static void pix16_render(void *data, unsigned dims, bool is_idle)
          pix->slide_active = false;
          pix->tr_old_n = pix->scr_key_valid ? pix->last_n : 0;
          if (pix->tr_old_n)
-            memcpy(pix->tr_old, pix->last, sizeof(pix16_rect_t) * pix->tr_old_n);
+         {
+            pix16_swap_rects(&pix->tr_old, &pix->last);
+            pix->last_n = 0;
+         }
          /* a list that is still being fetched (the core downloader asks
           * the network first): do not shrink the previous screen's windows
           * over it, or they look like a flash of the wrong menu */
@@ -11182,6 +13388,18 @@ static void pix16_render(void *data, unsigned dims, bool is_idle)
 
    pix16_update_view(pix, quick && !pix->qm_full);
 
+   /* Build once, before a loan: missing top buttons can append entries.
+    * Page animation draws at the current scroll offset. Only a tab slide
+    * needs the previous screen, which it captured above. */
+   if (at_root && !quick && tab == PIX16_TAB_LISTS)
+      pix16_grid_build(pix);
+   if (!pix->swirl_active && !pix->slide_active && !pix->game_menu_open
+         && ((quick && !pix->qm_full)
+            || (at_root && !quick && tab == PIX16_TAB_LISTS
+               && !pix->wiz.open && !pix->wiz.resume
+               && pix->view_h == PIX16_FB_HEIGHT)))
+      own = pix16_begin_view(pix, p_disp);
+
    if (quick && !pix->qm_full)
       pix16_draw_pause(pix, pix->theme == PIX16_THEME_JRPG);
    else if (     pix->theme == PIX16_THEME_JRPG
@@ -11216,8 +13434,7 @@ static void pix16_render(void *data, unsigned dims, bool is_idle)
             PIX16_SHADOW, PIX16_BAR_H, pix->colors[PIX16_C_SHADOW]);
       pix16_draw_list(pix, PIX16_SAFE, PIX16_SAFE + PIX16_BAR_H + 2, w,
             h - PIX16_BAR_H - 2,
-            pix->colors[PIX16_C_YELLOW], pix->colors[PIX16_C_DARK_TEXT],
-            false);
+            pix->colors[PIX16_C_YELLOW], pix->colors[PIX16_C_DARK_TEXT], false);
    }
    else
    {
@@ -11242,9 +13459,9 @@ static void pix16_render(void *data, unsigned dims, bool is_idle)
          uint16_t fg = pix->colors[PIX16_C_YELLOW];
          if (tab == PIX16_TAB_LISTS && depth == 2)
          {
-            char short_name[64];
-            pix16_system_lookup(pix, pix->title, short_name,
-                  sizeof(short_name), &bg, &fg);
+            char base[NAME_MAX_LENGTH];
+            pix16_system_base(pix->title, base, sizeof(base));
+            pix16_system_colors(pix, base, &bg, &fg);
             hl_bg = bg;
             hl_fg = fg;
          }
@@ -11259,18 +13476,25 @@ static void pix16_render(void *data, unsigned dims, bool is_idle)
          size_t sel = menu_st->selection_ptr;
          file_list_t *list = pix16_selection_buf();
 
-         pix16_draw_list(pix, PIX16_SAFE, list_y, full_w,
-               desc_y - PIX16_GAP - list_y, hl_bg, hl_fg, false);
+         int h = desc_y - PIX16_GAP - list_y;
+         int side = at_root ? 0 : pix16_browser_panel(pix, PIX16_SAFE,
+               list_y, full_w, h, false);
+         if (PIX16_FB_HEIGHT > PIX16_FB_WIDTH)
+            pix16_draw_list(pix, PIX16_SAFE, list_y + side, full_w,
+                  h - side, hl_bg, hl_fg, side != 0);
+         else
+            pix16_draw_list(pix, PIX16_SAFE + side, list_y, full_w - side,
+                  h, hl_bg, hl_fg, side != 0);
 
          if (list && sel < list->size)
          {
-            pix16_get_entry(pix, sel, true);
+            const char *title = pix16_help_label(pix, list, sel);
             /* no help text (e.g. games in a playlist): show the full
              * name instead, since long names get cut in the list */
             pix16_draw_desc(pix, PIX16_SAFE, desc_y, full_w,
                   *pix->entry.sublabel
                   ? pix->entry.sublabel
-                  : pix16_entry_label(&pix->entry));
+                  : title);
          }
          else
             pix16_draw_desc(pix, PIX16_SAFE, desc_y, full_w, NULL);
@@ -11320,10 +13544,13 @@ static void pix16_render(void *data, unsigned dims, bool is_idle)
       }
       pix16_transition_overlay(pix, quick);
       pix->rec_on = false;
-      memcpy(pix->last, pix->rec, sizeof(pix16_rect_t) * pix->rec_n);
+      pix16_swap_rects(&pix->last, &pix->rec);
       pix->last_n = pix->rec_n;
-      /* background drift, glove bounce, sprite bob: keep drawing */
-      pix->flags |= PIX16_FLAG_FORCE_REDRAW;
+      /* A stationary backdrop needs no animation refresh while idle. */
+      if (!pix->reduced_motion || pix->swirl_active || pix->popc_active
+            || MENU_ENTRIES_NEEDS_REFRESH(menu_st)
+            || !string_is_empty(pix->msg) || menu_input_dialog_get_display_kb())
+         pix->flags |= PIX16_FLAG_FORCE_REDRAW;
    }
    pix->rec_on = false;
 
@@ -11350,11 +13577,15 @@ static void pix16_render(void *data, unsigned dims, bool is_idle)
       if (t >= 1.0f)
          pix->swirl_active = false;   /* the launch takes over next tick */
       else
-         pix16_launch_effect(pix, t);
+         own = pix16_launch_effect(pix, p_disp, t);
    }
 
-   pix16_mouse_draw(pix);
-   p_disp->flags |= GFX_DISP_FLAG_FB_DIRTY;
+   menu_grid_draw(pix, p_disp->framebuf_dims, MENU_GRID_PIX16, pix16_grid_rect, pix16_grid_label);
+
+   /* The sampled launch image, unlike the menu, excludes the cursor. */
+   if (!pix->swirl_active || (!own && !pix->launch_fx_in_upload))
+      pix16_mouse_draw(pix);
+   pix16_finish_view(pix, p_disp, own);
    GFX_ANIMATION_CLEAR_ACTIVE(p_anim);
 }
 
@@ -11376,15 +13607,10 @@ static void pix16_set_texture(void *data)
    if (!pix || !pix->fb)
       return;
 
-   if (pix->media_active)
+   if (pix->tiles_active || pix->media_active)
    {
-      static const uint32_t transparent = 0;
-      if (!pix->media_blank && video_st->poke && video_st->poke->set_texture_frame)
-      {
-         video_st->poke->set_texture_frame(video_st->data, &transparent, true,
-               VIDEO_SCALE_PACK(1, 1), 1.0f);
-         pix->media_blank = true;
-      }
+      if (pix->tiles_active || !pix->media_wait_image)
+         pix16_media_clear_browser(pix);
       return;
    }
    pix->media_blank = false;
@@ -11392,10 +13618,11 @@ static void pix16_set_texture(void *data)
    if (menu_driver_media_startup_token())
    {
       memset(pix->fb, 0, PIX16_FB_WIDTH * PIX16_FB_HEIGHT * sizeof(uint16_t));
+      pix->frame_published = false;
       pix->launch_fx_in_upload = false;   /* the blank frame is sent */
       p_disp->flags |= GFX_DISP_FLAG_FB_DIRTY;
    }
-   else if (!(p_disp->flags & GFX_DISP_FLAG_FB_DIRTY))
+   else if (pix->frame_published || !(p_disp->flags & GFX_DISP_FLAG_FB_DIRTY))
       return;
    else
       p_disp->flags &= ~GFX_DISP_FLAG_FB_DIRTY;
@@ -11413,7 +13640,7 @@ static void pix16_set_texture(void *data)
        * it then takes without copying; else into upload, whose rows
        * only move toward the start, so it can be packed onto itself */
       if (     pix->view_w && pix->view_w != PIX16_FB_WIDTH
-            && pix->view_h && pix->upload)
+            && pix->view_h)
       {
          size_t view_row   = (size_t)pix->view_w * sizeof(uint16_t);
          size_t lend_pitch = view_row;
@@ -11425,6 +13652,11 @@ static void pix16_set_texture(void *data)
             pack_stride = lend_pitch / sizeof(uint16_t);
          else
          {
+            if (!pix16_ensure_buffer(&pix->upload))
+            {
+               p_disp->flags |= GFX_DISP_FLAG_FB_DIRTY;
+               return;
+            }
             pack        = pix->upload;
             pack_stride = (size_t)pix->view_w;
             /* packed over: the effect's frame is gone from upload */
@@ -11446,11 +13678,19 @@ static void pix16_frame(void *data, video_frame_info_t *video_info)
 {
    pix16_t *pix                   = (pix16_t*)data;
    video_driver_state_t *video_st = video_state_get_ptr();
-   if (pix && pix16_media_frame(pix, video_info)) return;
-   /* widescreen with no game: the menu fills the whole screen whatever
-    * the aspect ratio setting is (that one is for the games) */
-   if (     pix && pix->wide_cfg && !pix16_content_running()
-         && video_st->poke && video_st->poke->set_texture_enable)
+   font_data_t *font;
+   bool fullscreen;
+   if (!pix)
+      return;
+   font = retro_atomic_load_acquire_int(&pix->media_resources_tried)
+      ? pix->media_font : NULL;
+   if (menu_tiles_begin_frame() && menu_tiles_draw_frame(video_info, font, 0, 0,
+            font ? &pix->browser_icons.theme : NULL))
+      return;
+   fullscreen = pix16_menu_fullscreen(pix->wide_cfg);
+   if (pix16_media_frame(pix, video_info, fullscreen, font))
+      return;
+   if (fullscreen)
       video_st->poke->set_texture_enable(video_st->data, true, true);
 }
 
@@ -11475,14 +13715,15 @@ static void *pix16_init(void **userdata, bool video_is_threaded)
    if (!pix)
       goto error;
 
-   pix->fb = (uint16_t*)calloc(PIX16_FB_MAX_W * PIX16_FB_MAX_H,
+   pix->fb = (uint16_t*)calloc(PIX16_FB_PIXELS,
          sizeof(uint16_t));
    if (!pix->fb)
       goto error;
-   pix->upload = (uint16_t*)calloc(PIX16_FB_MAX_W * PIX16_FB_MAX_H,
-         sizeof(uint16_t));
-   pix->slide_old = (uint16_t*)calloc(PIX16_FB_MAX_W * PIX16_FB_MAX_H,
-         sizeof(uint16_t));
+   pix16_draw_font((uint8_t*)pix->font8x8);
+   pix->fb_stride = PIX16_FB_WIDTH;
+   pix->rec    = pix->rects[0];
+   pix->last   = pix->rects[1];
+   pix->tr_old = pix->rects[2];
    pix->view_w = PIX16_FB_WIDTH;
    pix->view_h = PIX16_FB_HEIGHT;
 
@@ -11494,8 +13735,11 @@ static void *pix16_init(void **userdata, bool video_is_threaded)
       pix->boot_enabled = settings && settings->bools.menu_pix16_boot_screen;
       pix16_load_settings(pix);
    }
+   gfx_thumbnail_init_blank(&pix16_poster);
+   gfx_thumbnail_init_blank(&pix->previous_picture);
    gfx_thumbnail_init_blank(&pix->media_image);
    gfx_thumbnail_init_blank(&pix->media_secondary);
+   retro_atomic_int_init(&pix->media_resources_tried, 0);
    retro_atomic_int_init(&pix->media_states[0], 0);
    retro_atomic_int_init(&pix->media_states[1], 0);
    retro_atomic_int_init(&pix->media_states[2], 0);
@@ -11525,6 +13769,11 @@ static void *pix16_init(void **userdata, bool video_is_threaded)
    menu_state_get_ptr()->entries.begin = 0;
 
 #ifdef HAVE_LANGEXTRA
+#ifdef HAVE_THREADS
+   pix->sheet[PIX16_SHEET_HAN] = bitmapfont_han_take(menu_state_get_ptr()->han_preload);
+   if (pix->sheet[PIX16_SHEET_HAN])
+      pix->sheet_tried |= (uint8_t)(1 << PIX16_SHEET_HAN);
+#endif
    pix16_sheets_preload(pix);
 #endif
    *userdata = pix;
@@ -11551,6 +13800,15 @@ static void pix16_free(void *data)
    font_driver_free(pix->media_font);
    pix->media_font = NULL;
    pix16_art_free_all(pix);
+   free(pix->order_row);
+   free(pix->order_slots);
+   free(pix16_order);
+   free(pix16_order_work);
+   pix16_order = NULL;
+   pix16_order_work = NULL;
+   pix16_order_cap = pix16_order_n = 0;
+   pix16_order_tried = false;
+   pix16_preview_reset(pix);
    free(pix->grid_map);
    pix->grid_map = NULL;
    free(pix->arcade_idx);
@@ -11559,9 +13817,13 @@ static void pix16_free(void *data)
 #ifdef HAVE_LANGEXTRA
    pix16_sheets_free(pix);
 #endif
-   free(pix16_groups);
-   pix16_groups   = NULL;
-   pix16_groups_n = 0;
+   pix16_icon_close(pix);
+   pix16_rules_free(&pix16_groups);
+   pix16_rules_free(&pix16_names);
+   pix16_rules_free(&pix16_icons);
+   pix16_ovr_loaded = false;
+   if (pix16_mg_owner == pix)
+      pix16_mg_owner = NULL;
    free(pix->sub_host);
    pix16_wiz_close(pix);
    if (pix16_wiz_owner == pix)
@@ -11602,8 +13864,9 @@ static void pix16_context_reset(void *data, bool is_threaded)
 
    if (!p_disp->dispctx)
       gfx_display_init_first_driver(p_disp, is_threaded);
-   pix->media_font = gfx_display_font_file(p_disp, config_get_ptr()->paths.path_font,
-         24.0f, is_threaded);
+   pix->media_threaded = is_threaded;
+   if (pix->media_active || pix->tiles_active)
+      pix16_prepare_media_resources(pix);
    if (pix->media_active) pix->media_reopen = true;
    video_driver_monitor_reset();
    p_disp->framebuf_dims  = VIDEO_SCALE_PACK(PIX16_FB_WIDTH, PIX16_FB_HEIGHT);
@@ -11619,10 +13882,14 @@ static void pix16_context_destroy(void *data)
 {
    pix16_t *pix = (pix16_t*)data;
    if (!pix) return;
+   pix16_preview_reset(pix);
+   menu_media_icons_free(&pix->media);
+   menu_tile_icons_free(&pix->browser_icons);
    pix16_media_close(pix, true);
    pix->media_blank = false;
    font_driver_free(pix->media_font);
    pix->media_font = NULL;
+   retro_atomic_store_release_int(&pix->media_resources_tried, 0);
 }
 
 static void pix16_populate_entries(void *data, const char *path,
@@ -11631,7 +13898,9 @@ static void pix16_populate_entries(void *data, const char *path,
    pix16_t *pix = (pix16_t*)data;
    if (!pix)
       return;
-   pix->scroll_drag = false;
+   pix16_preview_reset(pix);
+   pix16_cancel_press(pix);
+   pix16_clear_hits(pix);
    pix->flags |= PIX16_FLAG_FORCE_REDRAW;
 }
 
@@ -11644,6 +13913,24 @@ static int pix16_environ(enum menu_environ_cb type, void *data,
    pix16_t *pix = (pix16_t*)userdata;
    if (!pix)
       return -1;
+   if (type == MENU_ENVIRON_DROP_HIT_ENTRY)
+   {
+      const struct menu_drop_row *row = (const struct menu_drop_row*)data;
+      struct video_viewport vp;
+      const pix16_hit_t *hit;
+      if (!video_driver_get_viewport_info(&vp) || !VIDEO_SCALE_W(vp.dims) || !VIDEO_SCALE_H(vp.dims))
+         return -1;
+#ifdef RARCH_MOBILE
+      if (VIDEO_SCALE_W(vp.full_dims) && VIDEO_SCALE_H(vp.full_dims))
+      {
+         vp.pos  = 0;
+         vp.dims = vp.full_dims;
+      }
+#endif
+      hit = pix16_hit_at(pix, pix->view_x + (row->x - VIDEO_POS_X(vp.pos)) * (int)pix->view_w / (int)VIDEO_SCALE_W(vp.dims),
+            pix->view_y + (row->y - VIDEO_POS_Y(vp.pos)) * (int)pix->view_h / (int)VIDEO_SCALE_H(vp.dims));
+      return hit && hit->kind == PIX16_HIT_ENTRY && hit->value == row->index ? 0 : -1;
+   }
    if (type == MENU_ENVIRON_ENABLE_MOUSE_CURSOR)
    {
       pix->mouse_cursor = true;
@@ -11659,8 +13946,35 @@ static int pix16_environ(enum menu_environ_cb type, void *data,
       pix->flags |= PIX16_FLAG_FORCE_REDRAW;
       return 0;
    }
+   if (type == MENU_ENVIRON_OPEN_CLIPBOARD_IMAGE || type == MENU_ENVIRON_OPEN_HTTP_MOVIE)
+   {
+      if (type == MENU_ENVIRON_OPEN_HTTP_MOVIE)
+      {
+#if defined(HAVE_NETWORKING) && !defined(__EMSCRIPTEN__)
+         if (!gfx_thumbnail_request_http_movie((const char*)data, &pix->media_image))
+#endif
+            return -1;
+      }
+      else
+      if (!gfx_thumbnail_show_image(&pix->media_image, (struct texture_image*)data))
+         return -1;
+      gfx_thumbnail_reset(&pix->media_secondary);
+      gfx_thumbnail_reset(&pix->previous_picture);
+      if (!pix->media_active)
+         menu_media_viewer_begin(&pix->media, menu_state_get_ptr());
+      pix->media_active = true;
+      pix->media_bytes = 0;
+      pix->media_wait_image = false;
+      strlcpy(pix->media_title, type == MENU_ENVIRON_OPEN_HTTP_MOVIE
+            ? path_basename((const char*)data) : msg_hash_to_str(MENU_ENUM_LABEL_VALUE_IMAGE),
+            sizeof(pix->media_title));
+      pix->flags |= PIX16_FLAG_FORCE_REDRAW;
+      return 0;
+   }
    if (type == MENU_ENVIRON_QUERY_FULLSCREEN_THUMBNAILS)
       return pix->media_active ? 0 : -1;
+   if (type == MENU_ENVIRON_FULLSCREEN_SHADERS)
+      return menu_media_controls_toggle_shaders(&pix->media) ? 0 : -1;
    if (type == MENU_ENVIRON_RESET_HORIZONTAL_LIST)
    {
       RARCH_LOG("[pix16] Playlists changed: rebuilding the systems screen.\n");
@@ -11674,7 +13988,12 @@ static int pix16_environ(enum menu_environ_cb type, void *data,
 static void pix16_toggle(void *userdata, bool menu_on)
 {
    pix16_t *pix = (pix16_t*)userdata;
-   if (pix && menu_on)
+   if (!pix)
+      return;
+   pix16_preview_reset(pix);
+   pix16_cancel_press(pix);
+   pix16_clear_hits(pix);
+   if (menu_on)
    {
       pix->flags        |= PIX16_FLAG_FORCE_REDRAW;
       /* each time the menu opens in a game: the pause window, on RESUME */
@@ -11704,7 +14023,13 @@ static void pix16_navigation_set(void *data, bool scroll)
    if (pix)
    {
       if (pix->media_active && !menu_media_controls_settings_active(&pix->media))
+      {
+         /* A skipped file must not complete into the next picture's slot. */
+         if (retro_atomic_load_acquire_int(&pix->media_image.status)
+               == GFX_THUMBNAIL_STATUS_PENDING)
+            gfx_thumbnail_cancel_pending_requests();
          pix16_media_open(pix);
+      }
       pix->flags |= PIX16_FLAG_FORCE_REDRAW;
    }
 }
@@ -11875,7 +14200,7 @@ static void pix16_game_menu_open(pix16_t *pix, size_t idx)
 
 static void pix16_draw_game_menu(pix16_t *pix, bool jrpg)
 {
-   char title[NAME_MAX_LENGTH];
+   const char *title;
    char slot_txt[64];
    bool has_save = (pix->game_menu_slot != PIX16_SLOT_NONE);
    int rows      = has_save ? 2 : 1;
@@ -11884,9 +14209,6 @@ static void pix16_draw_game_menu(pix16_t *pix, bool jrpg)
    int x         = (PIX16_FB_WIDTH  - w) / 2;
    int y         = (PIX16_FB_HEIGHT - h) / 2;
    int k;
-
-   pix16_get_entry(pix, pix->game_menu_idx, false);
-   strlcpy(title, pix16_entry_label(&pix->entry), sizeof(title));
 
    if (pix->game_menu_slot == -1)
       strlcpy(slot_txt, pix16_msg(MSG_PIX16_AUTO), sizeof(slot_txt));
@@ -11907,7 +14229,7 @@ static void pix16_draw_game_menu(pix16_t *pix, bool jrpg)
       w = PIX16_FB_WIDTH - 2 * PIX16_SAFE;
    x = (PIX16_FB_WIDTH - w) / 2;
 
-   pix->hit_count = 0;
+   pix16_clear_hits(pix);
    if (jrpg)
    {
       if (!pix16_popup_window(pix, x, y, w, h))
@@ -11919,6 +14241,9 @@ static void pix16_draw_game_menu(pix16_t *pix, bool jrpg)
       pix16_fill(pix, x, y, w, 2, pix->tab_color[PIX16_TAB_LISTS]);
    }
    pix->text_shadow = jrpg;
+   title = pix16_display_label(pix, pix->game_menu_idx);
+   /* Keep the popup's original title limit in the entry scratch space. */
+   pix->entry.rich_label[NAME_MAX_LENGTH - 1] = '\0';
    pix16_text_ticker(pix, x + 12, y + 10, title,
          jrpg ? pix->colors[PIX16_C_J_GOLD] : pix->colors[PIX16_C_YELLOW],
          (size_t)((w - 24) / PIX16_GLYPH_W), true);
@@ -11990,8 +14315,7 @@ static void pix16_sfx_move(enum menu_action action)
 static char pix16_entry_initial(pix16_t *pix, size_t idx)
 {
    const char *l;
-   pix16_get_entry(pix, idx, false);
-   for (l = pix16_entry_label(&pix->entry); *l; l++)
+   for (l = pix16_display_label(pix, idx); *l; l++)
    {
       unsigned char c = (unsigned char)*l;
       if (c >= 'a' && c <= 'z')
@@ -12007,27 +14331,22 @@ static char pix16_entry_initial(pix16_t *pix, size_t idx)
 /* Start of the next (dir > 0) or previous (dir < 0) letter group */
 static size_t pix16_letter_jump(pix16_t *pix, size_t sel, size_t n, int dir)
 {
-   char cur = pix16_entry_initial(pix, sel);
+   char cur;
    size_t j;
 
    if (dir > 0)
    {
+      cur = pix16_entry_initial(pix, sel);
       for (j = sel + 1; j < n; j++)
          if (pix16_entry_initial(pix, j) != cur)
             return j;
       return 0; /* past the last letter: back to the top */
    }
 
-   /* not at the start of this group yet: go to its start */
-   if (sel > 0 && pix16_entry_initial(pix, sel - 1) == cur)
-   {
-      while (sel > 0 && pix16_entry_initial(pix, sel - 1) == cur)
-         sel--;
-      return sel;
-   }
+   /* Backward always goes to the first row in the group containing
+    * the preceding entry, even within the current letter group. */
    if (sel == 0)
       return 0;
-   /* otherwise: start of the previous group */
    j   = sel - 1;
    cur = pix16_entry_initial(pix, j);
    while (j > 0 && pix16_entry_initial(pix, j - 1) == cur)
@@ -12083,6 +14402,52 @@ static bool pix16_fast_scroll(pix16_t *pix, enum menu_action action)
    return true;
 }
 
+static void pix16_select_entry(pix16_t *pix, size_t value)
+{
+   struct menu_state *menu_st = menu_state_get_ptr();
+   pix->gear_focus = pix->power_focus = pix->add_focus = pix->order_focus = pix->opt_back = false;
+   menu_st->selection_ptr = value;
+   menu_st->input_state.ptr = (unsigned)value;
+}
+
+/* Keep the same tile position, clamping on a short final page. */
+static void pix16_grid_step(pix16_t *pix, enum menu_action action)
+{
+   struct menu_state *menu_st = menu_state_get_ptr();
+   size_t per = PIX16_GRID_PER_PAGE, n, pages, page, in, target;
+   if (pix->order_open || pix->arcade_open || pix->wiz.open || pix->game_menu_open)
+      return;
+
+   pix16_grid_build(pix);
+   n = pix->grid_count;
+   if (n > 0)
+   {
+      size_t pos = pix16_grid_pos(pix, menu_st->selection_ptr);
+      pages = (n + per - 1) / per;
+      if (pos < n && !PIX16_BAR_FOCUS(pix))
+      {
+         page = pos / per;
+         in   = pos % per;
+      }
+      else
+      {
+         page = pix->grid_page;
+         in   = 0;
+      }
+      if (action == MENU_ACTION_SCROLL_UP ? page > 0 : page + 1 < pages)
+      {
+         page   = (action == MENU_ACTION_SCROLL_UP) ? page - 1 : page + 1;
+         target = page * per + in;
+         if (target >= n)
+            target = n - 1;
+         pix16_select_entry(pix, pix->grid_map[target]);
+         pix16_clear_hits(pix);
+         pix->flags |= PIX16_FLAG_FORCE_REDRAW;
+         pix16_sfx_move(action);
+      }
+   }
+}
+
 static int pix16_menu_entry_action(void *userdata, menu_entry_t *entry,
       size_t i, enum menu_action action)
 {
@@ -12091,8 +14456,8 @@ static int pix16_menu_entry_action(void *userdata, menu_entry_t *entry,
    if (pix && action != MENU_ACTION_NOOP)
    {
       pix->mouse_cursor = false;
-      pix->scroll_drag = false;
-      pix->hit_count = 0;
+      pix16_cancel_press(pix);
+      pix16_clear_hits(pix);
       pix->flags |= PIX16_FLAG_FORCE_REDRAW;
    }
 
@@ -12100,14 +14465,19 @@ static int pix16_menu_entry_action(void *userdata, menu_entry_t *entry,
    {
       if (action == MENU_ACTION_CANCEL || action == MENU_ACTION_SELECT)
       {
-         pix16_media_close(pix, false);
+         pix16_media_back(pix);
          return MENU_ACTION_NOOP;
       }
       if (menu_media_controls_action(&pix->media, action, menu_driver_get_current_time()))
          return MENU_ACTION_NOOP;
       if (action == MENU_ACTION_UP || action == MENU_ACTION_DOWN
             || action == MENU_ACTION_LEFT || action == MENU_ACTION_RIGHT)
+      {
+         if (menu_media_step_viewer(&pix->media, menu_state_get_ptr(), action,
+                  config_get_ptr()->bools.menu_navigation_wraparound_enable))
+            return MENU_ACTION_NOOP;
          return generic_menu_entry_action(userdata, entry, i, action);
+      }
       return MENU_ACTION_NOOP;
    }
    if (pix && !menu_media_controls_settings_active(&pix->media)
@@ -12257,7 +14627,7 @@ static int pix16_menu_entry_action(void *userdata, menu_entry_t *entry,
             pix->flags         |= PIX16_FLAG_AUTO_RUN;
             pix->auto_run_depth = pix16_stack_depth() + 1;
             menu_state_get_ptr()->selection_ptr = idx;
-            pix16_get_entry(pix, idx, false);
+            pix16_get_entry(pix, idx);
             return generic_menu_entry_action(userdata, &pix->entry, idx,
                   MENU_ACTION_OK);
          }
@@ -12284,44 +14654,11 @@ static int pix16_menu_entry_action(void *userdata, menu_entry_t *entry,
          return generic_menu_entry_action(userdata, entry, i, MENU_ACTION_NOOP);
       }
 
-      /* L/R: previous / next page of the grid (same spot on the page) */
       if (action == MENU_ACTION_SCROLL_UP || action == MENU_ACTION_SCROLL_DOWN)
       {
-         size_t per = PIX16_GRID_PER_PAGE, n, pages, page, in, target;
-         pix16_grid_build(pix);
-         n = pix->grid_count;
-         if (n > 0 && !pix->arcade_open && !pix->game_menu_open)
-         {
-            pages = (n + per - 1) / per;
-            if (pix16_grid_has(pix, menu_st->selection_ptr)
-                  && !PIX16_BAR_FOCUS(pix))
-            {
-               size_t pos = pix16_grid_pos(pix, menu_st->selection_ptr);
-               page = pos / per;
-               in   = pos % per;
-            }
-            else
-            {
-               page = pix->grid_page;
-               in   = 0;
-            }
-            if (action == MENU_ACTION_SCROLL_UP ? page > 0 : page + 1 < pages)
-            {
-               page   = (action == MENU_ACTION_SCROLL_UP) ? page - 1 : page + 1;
-               target = page * per + in;
-               if (target >= n)
-                  target = n - 1;
-               pix->gear_focus        = false;
-               menu_st->selection_ptr = pix->grid_map[target];
-               pix->flags            |= PIX16_FLAG_FORCE_REDRAW;
-               pix16_sfx_move(action);
-            }
-         }
+         pix16_grid_step(pix, action);
          return generic_menu_entry_action(userdata, entry, i, MENU_ACTION_NOOP);
       }
-
-      pix16_grid_build(pix);
-      cnt = pix->grid_count;
 
       /* Actions for one system */
       if (pix->order_open && pix->mg_open)
@@ -12339,7 +14676,6 @@ static int pix16_menu_entry_action(void *userdata, menu_entry_t *entry,
                if (pix->order_sel > 0)
                {
                   pix->order_sel--;
-                  pix16_order_commit(pix);
                   pix16_sfx(PIX16_SFX_UP);
                }
                break;
@@ -12347,60 +14683,31 @@ static int pix16_menu_entry_action(void *userdata, menu_entry_t *entry,
                if ((size_t)(pix->order_sel + 1) < pix->order_n)
                {
                   pix->order_sel++;
-                  pix16_order_commit(pix);
                   pix16_sfx(PIX16_SFX_DOWN);
                }
                break;
             case MENU_ACTION_LEFT:
                if (pix->order_sel > 0)
                {
-                  size_t s = (size_t)pix->order_sel, tmp = pix->order_map[s];
-                  char tl[40];
-                  size_t k;
-                  for (k = 0; k < 40; k++)
-                     tl[k] = pix->order_label[s][k];
-                  pix->order_map[s]     = pix->order_map[s - 1];
-                  pix->order_map[s - 1] = tmp;
-                  {
-                     int st = pix->order_state[s];
-                     pix->order_state[s]     = pix->order_state[s - 1];
-                     pix->order_state[s - 1] = st;
-                  }
-                  for (k = 0; k < 40; k++)
-                     pix->order_label[s][k] = pix->order_label[s - 1][k];
-                  for (k = 0; k < 40; k++)
-                     pix->order_label[s - 1][k] = tl[k];
-                  pix->order_sel--;
+                  pix16_order_move(pix, -1);
                   pix16_sfx(PIX16_SFX_UP);
                }
                break;
             case MENU_ACTION_RIGHT:
                if ((size_t)(pix->order_sel + 1) < pix->order_n)
                {
-                  size_t s = (size_t)pix->order_sel, tmp = pix->order_map[s];
-                  char tl[40];
-                  size_t k;
-                  for (k = 0; k < 40; k++)
-                     tl[k] = pix->order_label[s][k];
-                  pix->order_map[s]     = pix->order_map[s + 1];
-                  pix->order_map[s + 1] = tmp;
-                  {
-                     int st = pix->order_state[s];
-                     pix->order_state[s]     = pix->order_state[s + 1];
-                     pix->order_state[s + 1] = st;
-                  }
-                  for (k = 0; k < 40; k++)
-                     pix->order_label[s][k] = pix->order_label[s + 1][k];
-                  for (k = 0; k < 40; k++)
-                     pix->order_label[s + 1][k] = tl[k];
-                  pix->order_sel++;
+                  pix16_order_move(pix, 1);
                   pix16_sfx(PIX16_SFX_DOWN);
                }
                break;
             case MENU_ACTION_OK:
             case MENU_ACTION_START:
                {
-                  pix16_order_commit(pix);
+                  if (!pix16_order_commit(pix))
+                  {
+                     pix16_save_error("pix16_order.txt");
+                     break;
+                  }
                   menu_state_get_ptr()->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
                   pix->order_open  = false;
                   pix->order_focus = false;
@@ -12423,6 +14730,9 @@ static int pix16_menu_entry_action(void *userdata, menu_entry_t *entry,
          return generic_menu_entry_action(userdata, entry, i, MENU_ACTION_NOOP);
       }
 
+      pix16_grid_build(pix);
+      cnt = pix->grid_count;
+
       /* Arcade collection / PC Engine picker */
       if (pix->arcade_open)
       {
@@ -12436,7 +14746,7 @@ static int pix16_menu_entry_action(void *userdata, menu_entry_t *entry,
                }
                break;
             case MENU_ACTION_DOWN:
-               if (pix->arcade_sel + 1 < pix16_picker_items(pix, pix->pick, PIX16_PICK_MAX))
+               if (pix->arcade_sel + 1 < pix16_picker_count(pix))
                {
                   pix->arcade_sel++;
                   pix16_sfx(PIX16_SFX_DOWN);
@@ -12447,14 +14757,18 @@ static int pix16_menu_entry_action(void *userdata, menu_entry_t *entry,
                pix16_sfx(PIX16_SFX_BACK);
                break;
             case MENU_ACTION_OK:
-               if (pix->arcade_sel < pix16_picker_items(pix, pix->pick, PIX16_PICK_MAX))
                {
-                  size_t idx       = pix->pick[pix->arcade_sel];
-                  pix->arcade_open = false;
-                  menu_st->selection_ptr = idx;
-                  pix16_get_entry(pix, idx, false);
-                  return generic_menu_entry_action(userdata, &pix->entry, idx,
-                        MENU_ACTION_OK);
+                  size_t cursor = pix16_picker_seek(pix, pix->arcade_sel);
+                  size_t idx = pix16_picker_next(pix, &cursor);
+                  file_list_t *list = pix16_selection_buf();
+                  if (list && idx < list->size)
+                  {
+                     pix->arcade_open = false;
+                     menu_st->selection_ptr = idx;
+                     pix16_get_entry(pix, idx);
+                     return generic_menu_entry_action(userdata, &pix->entry, idx,
+                           MENU_ACTION_OK);
+                  }
                }
                break;
             default:
@@ -12536,9 +14850,9 @@ static int pix16_menu_entry_action(void *userdata, menu_entry_t *entry,
                   pix->add_focus   = false;
                   pix->gear_focus  = false;
                   pix->power_focus = false;
-                  pix16_order_fill(pix);
+                  pix16_order_fill(pix, false);
                   pix->order_sel  = 0;
-                  pix->order_open = true;
+                  pix->order_open = pix->order_n > 0;
                   pix16_sfx(PIX16_SFX_OK);
                   break;
                }
@@ -12558,17 +14872,8 @@ static int pix16_menu_entry_action(void *userdata, menu_entry_t *entry,
                  && pix16_canon(pix, menu_st->selection_ptr) == pix->arcade_rep)
             && pix16_has_subs(pix, pix16_canon(pix, menu_st->selection_ptr)))
       {
-         size_t *pick = pix->pick, np, k;
-         pix->arcade_open = true;
-         pix->picker_pce  = false;
-         pix->picker_host = pix16_canon(pix, menu_st->selection_ptr);
-         pix->arcade_sel  = 0;
-         np = pix16_picker_items(pix, pix->pick, PIX16_PICK_MAX);
-         for (k = 0; k < np; k++)
-            if (pick[k] == menu_st->selection_ptr)
-               pix->arcade_sel = k;
-         pix16_sfx(PIX16_SFX_OK);
-         pix->flags |= PIX16_FLAG_FORCE_REDRAW;
+         pix16_picker_open(pix, false, pix16_canon(pix, menu_st->selection_ptr),
+               menu_st->selection_ptr);
          return generic_menu_entry_action(userdata, entry, i, MENU_ACTION_NOOP);
       }
 
@@ -12577,17 +14882,8 @@ static int pix16_menu_entry_action(void *userdata, menu_entry_t *entry,
             && pix16_arcade_grouped(pix)
             && pix16_canon(pix, menu_st->selection_ptr) == pix->arcade_rep)
       {
-         size_t k;
-         pix->arcade_open = true;
-         pix->picker_pce  = false;
-         pix->picker_host = PIX16_TOP_NONE;
-         pix->arcade_sel  = 0;
-         pix16_sfx(PIX16_SFX_OK);
-         /* start on the collection last opened */
-         for (k = 0; k < pix->arcade_count; k++)
-            if (pix->arcade_idx[k] == menu_st->selection_ptr)
-               pix->arcade_sel = k;
-         pix->flags |= PIX16_FLAG_FORCE_REDRAW;
+         pix16_picker_open(pix, false, PIX16_TOP_NONE,
+               menu_st->selection_ptr);
          return generic_menu_entry_action(userdata, entry, i, MENU_ACTION_NOOP);
       }
 
@@ -12596,17 +14892,8 @@ static int pix16_menu_entry_action(void *userdata, menu_entry_t *entry,
             && pix16_pce_grouped(pix)
             && pix16_canon(pix, menu_st->selection_ptr) == pix->pce_cart)
       {
-         size_t *pick = pix->pick, np, k;
-         pix->arcade_open = true;
-         pix->picker_pce  = true;
-         pix->picker_host = PIX16_TOP_NONE;
-         pix->arcade_sel  = (menu_st->selection_ptr == pix->pce_cd) ? 1 : 0;
-         np = pix16_picker_items(pix, pix->pick, PIX16_PICK_MAX);
-         for (k = 2; k < np; k++)
-            if (pick[k] == menu_st->selection_ptr)
-               pix->arcade_sel = k;
-         pix16_sfx(PIX16_SFX_OK);
-         pix->flags |= PIX16_FLAG_FORCE_REDRAW;
+         pix16_picker_open(pix, true, PIX16_TOP_NONE,
+               menu_st->selection_ptr);
          return generic_menu_entry_action(userdata, entry, i, MENU_ACTION_NOOP);
       }
 
@@ -12646,9 +14933,9 @@ static int pix16_menu_entry_action(void *userdata, menu_entry_t *entry,
                if (cnt > 1)
                {
                   pix->order_focus = true;
-                  pix16_order_fill(pix);
+                  pix16_order_fill(pix, false);
                   pix->order_sel  = 0;
-                  pix->order_open = true;
+                  pix->order_open = pix->order_n > 0;
                   pix16_sfx(PIX16_SFX_OK);
                }
                break;
@@ -12746,6 +15033,8 @@ static int pix16_menu_entry_action(void *userdata, menu_entry_t *entry,
          size_t per   = PIX16_GRID_PER_PAGE;
          size_t page, in, col, row, pages;
          pos   = pix16_grid_pos(pix, menu_st->selection_ptr);
+         if (pos == cnt)
+            pos = 0;
          page  = pos / per;
          in    = pos % per;
          col   = in % PIX16_GRID_COLS;
@@ -12953,9 +15242,7 @@ static void pix16_pointer_focus(pix16_t *pix, const pix16_hit_t *hit)
    {
       case PIX16_HIT_ENTRY:
          if (!pix16_selection_buf() || value >= pix16_selection_buf()->size) return;
-         pix->gear_focus = pix->power_focus = pix->add_focus = pix->order_focus = pix->opt_back = false;
-         menu_st->selection_ptr = value;
-         menu_st->input_state.ptr = (unsigned)value;
+         pix16_select_entry(pix, value);
          break;
       case PIX16_HIT_GEAR: case PIX16_HIT_POWER: case PIX16_HIT_ADD: case PIX16_HIT_ORDER:
          pix->gear_focus = hit->kind == PIX16_HIT_GEAR;
@@ -12985,23 +15272,87 @@ static void pix16_scroll_drag_to(pix16_t *pix, int y)
    int travel = pix->scroll_track - pix->scroll_thumb_h;
    int at = y - pix->scroll_top - pix->scroll_grab;
    size_t begin;
-   if (!list || list->size != pix->scroll_count || travel <= 0
+   bool valid;
+   switch (pix->scroll_target)
+   {
+      case PIX16_HIT_WIZARD:
+         valid = pix->wiz.open && pix->wiz.rows && pix->wiz.rows->size == pix->scroll_count;
+         break;
+      case PIX16_HIT_ARCADE:
+         valid = pix->arcade_open && list && pix16_picker_count(pix) == pix->scroll_count;
+         break;
+      case PIX16_HIT_MANAGE:
+         valid = pix->order_open && pix->mg_open && pix->mg_pick
+               && pix16_mg_pick_count(pix) == pix->scroll_count;
+         break;
+      case PIX16_HIT_ORDER_ROW:
+         valid = pix->order_open && !pix->mg_open && pix->order_n == pix->scroll_count;
+         break;
+      default:
+         valid = !pix->order_open && !pix->arcade_open && !pix->wiz.open
+               && list && list->size == pix->scroll_count;
+         break;
+   }
+   /* A redraw may have replaced the track and its live row count
+    * since the press, even at the same stack depth. */
+   if (!valid || travel <= 0 || pix->track_kind != pix->scroll_target
+         || pix->scroll_count != pix->scroll_origin_count
          || pix16_stack_depth() != pix->scroll_depth
          || MENU_ENTRIES_NEEDS_REFRESH(menu_st))
    {
-      pix->scroll_drag = false;
+      pix16_cancel_press(pix);
       return;
    }
-   if (at < 0) at = 0;
-   if (at > travel) at = travel;
-   begin = (size_t)(((uint64_t)at * (pix->scroll_count - pix->scroll_rows)
-         + pix->scroll_bias + (unsigned)travel / 2) / (unsigned)travel);
-   if (begin > pix->scroll_count - pix->scroll_rows)
-      begin = pix->scroll_count - pix->scroll_rows;
-   menu_st->entries.begin = begin;
-   menu_st->selection_ptr = begin + pix->scroll_offset;
-   menu_st->input_state.ptr = (unsigned)menu_st->selection_ptr;
-   pix->opt_back = false;
+   /* Several rows can share a thumb pixel. Preserve the exact row on
+    * grab, but never carry its rounding error to the track endpoints. */
+   if (pix->scroll_pan)
+   {
+      /* Use the original touch, not accumulated frame deltas, so
+       * reversing the gesture restores the original viewport. */
+      int row_h = pix->scroll_track / (int)pix->scroll_rows;
+      int64_t first = (int64_t)pix->scroll_origin
+            + (pix->scroll_origin_y - y) / row_h;
+      begin = first < 0 ? 0 : (size_t)first;
+      if (begin > pix->scroll_count - pix->scroll_rows)
+         begin = pix->scroll_count - pix->scroll_rows;
+   }
+   else if (pix->scroll_origin_y >= 0 && y == pix->scroll_origin_y)
+      begin = pix->scroll_origin;
+   else if (at <= 0)
+      begin = 0;
+   else
+      begin = pix16_scroll_scale(at, travel, pix->scroll_count - pix->scroll_rows,
+            pix->scroll_count - pix->scroll_rows > (size_t)travel);
+   if (pix->scroll_target == PIX16_HIT_WIZARD)
+   {
+      pix->wiz.top = begin;
+      pix->wiz.sel = begin + pix->scroll_offset;
+      pix16_wiz_fix_sel(pix);
+   }
+   else if (pix->scroll_target == PIX16_HIT_ARCADE)
+   {
+      pix->arcade_begin = begin;
+      pix->arcade_sel = begin + pix->scroll_offset;
+   }
+   else if (pix->scroll_target == PIX16_HIT_MANAGE)
+   {
+      pix->mg_begin = begin;
+      pix->mg_sel = (int)(begin + pix->scroll_offset);
+   }
+   else if (pix->scroll_target == PIX16_HIT_ORDER_ROW)
+   {
+      pix->order_begin = begin;
+      pix->order_sel = pix16_order_visible(pix->scroll_origin + pix->scroll_offset,
+            begin, pix->scroll_rows);
+   }
+   else
+   {
+      menu_st->entries.begin = begin;
+      menu_st->selection_ptr = begin + pix->scroll_offset;
+      menu_st->input_state.ptr = (unsigned)menu_st->selection_ptr;
+      pix->opt_back = false;
+   }
+   pix->hit_count = 0;
    pix->flags |= PIX16_FLAG_FORCE_REDRAW;
 }
 
@@ -13010,6 +15361,8 @@ static void pix16_pointer_update(pix16_t *pix)
    menu_input_pointer_t pointer;
    const pix16_hit_t *hit;
    bool moved;
+   bool keyboard = (menu_state_get_ptr()->flags & MENU_ST_FLAG_INP_DLG_KB_DISPLAY) != 0;
+   bool message = !string_is_empty(pix->msg);
    menu_input_get_pointer_state(&pointer);
    moved = pointer.pos != pix->pointer_pos || pointer.type != pix->pointer_type;
    pix->pointer_pos = pointer.pos;
@@ -13022,20 +15375,47 @@ static void pix16_pointer_update(pix16_t *pix)
       pix->mouse_cursor = true;
    else if (pointer.type == MENU_POINTER_TOUCHSCREEN)
       pix->mouse_cursor = false;
+   if (menu_grid_captures_pointer())
+   {
+      pix16_cancel_press(pix);
+      if (moved)
+         pix->flags |= PIX16_FLAG_FORCE_REDRAW;
+      return;
+   }
+   /* Overlays replace the list hit map later in this frame. Stop any
+    * underlying drag before applying this frame's pointer position. */
+   if (keyboard || message || pointer.type == MENU_POINTER_DISABLED
+         || (pix->press_active && pointer.type != pix->press_type)
+         || (pointer.flags & MENU_INP_PTR_FLG_RESET)
+         || !(pointer.flags & MENU_INP_PTR_FLG_PRESSED))
+   {
+      pix16_cancel_press(pix);
+   }
+   else if (pix->scroll_pan && (pointer.flags & MENU_INP_PTR_FLG_DRAGGED))
+      pix->scroll_drag = pix->scroll_swallow = true;
    if (pix->scroll_drag)
    {
-      if (pointer.type == MENU_POINTER_DISABLED || (pointer.flags & MENU_INP_PTR_FLG_RESET))
-         pix->scroll_drag = false;
-      else if (pointer.flags & MENU_INP_PTR_FLG_PRESSED)
-         pix16_scroll_drag_to(pix, pix->pointer_y);
+      pix16_scroll_drag_to(pix, pix->pointer_y);
+      return;
+   }
+   if ((pix->press_active || pix->scroll_swallow)
+         && (pointer.flags & MENU_INP_PTR_FLG_PRESSED))
+   {
+      if (moved && pix->mouse_cursor)
+         pix->flags |= PIX16_FLAG_FORCE_REDRAW;
       return;
    }
    if (moved || (pointer.flags & MENU_INP_PTR_FLG_PRESSED))
    {
       pix->flags |= PIX16_FLAG_FORCE_REDRAW;
-      if (!(pointer.flags & MENU_INP_PTR_FLG_DRAGGED)
+      if (!message && !(pointer.flags & MENU_INP_PTR_FLG_DRAGGED)
             && (pix->mouse_cursor || (pointer.flags & MENU_INP_PTR_FLG_PRESSED))
-            && (hit = pix16_hit_at(pix, pix->pointer_x, pix->pointer_y)))
+            && (hit = pix16_hit_at(pix, pix->pointer_x, pix->pointer_y))
+            /* System Order acts on the selected row from the footer.
+             * Crossing other rows to get there must not change it.
+             * Select on mouse press or touch tap. */
+            && hit->kind != PIX16_HIT_ORDER_ROW
+            && (!keyboard || hit->kind == PIX16_HIT_OSK))
          pix16_pointer_focus(pix, hit);
    }
 }
@@ -13058,27 +15438,83 @@ static int pix16_pointer_down(void *data, unsigned x, unsigned y,
    (void)ptr; (void)cbs; (void)entry; (void)action;
    if (pix && !pix->media_active)
    {
-      pix->scroll_swallow = false;
+      pix->scroll_drag = pix->scroll_pan = pix->scroll_swallow = false;
       hit = pix16_hit_at(pix, (int)x + pix->view_x, (int)y + pix->view_y);
-      if (hit && hit->kind == PIX16_HIT_SCROLL)
+      /* The next frame rebuilds hits, so remember identity, not a pointer. */
+      pix->press_active = true;
+#ifdef RARCH_MOBILE
+      pix->press_dims = video_driver_get_ui_layer_dims(VIDEO_WINDOW_UI_MENU);
+#endif
+      pix->press_type = menu_state_get_ptr()->input_state.pointer.type;
+      pix->press_kind = hit ? hit->kind : PIX16_HIT_NONE;
+      pix->press_value = hit ? hit->value : 0;
+      if (hit && hit->kind != PIX16_HIT_SCROLL)
       {
-         size_t begin = menu_state_get_ptr()->entries.begin;
+         pix->scroll_pan = pix->press_type == MENU_POINTER_TOUCHSCREEN
+               && pix->track_kind == hit->kind;
+         /* A pan must start with the existing selection offset.
+          * A tap focuses the touched row on release. */
+         if (!pix->scroll_pan)
+            pix16_pointer_focus(pix, hit);
+      }
+      if (hit && (hit->kind == PIX16_HIT_SCROLL || pix->scroll_pan))
+      {
+         size_t begin, selection;
          int py = (int)y + pix->view_y;
          bool grabbed = py >= pix->scroll_thumb_y
                && py < pix->scroll_thumb_y + pix->scroll_thumb_h;
-         pix->scroll_bias = grabbed
-               ? (uint64_t)begin * (pix->scroll_track - pix->scroll_thumb_h)
-                 - (uint64_t)(pix->scroll_thumb_y - pix->scroll_top)
-                    * (pix->scroll_count - pix->scroll_rows) : 0;
-         pix->scroll_drag = pix->scroll_swallow = true;
+         pix->scroll_target = pix->scroll_pan ? hit->kind : (enum pix16_hit_kind)hit->value;
+         if (pix->scroll_target == PIX16_HIT_WIZARD)
+         {
+            begin = pix->wiz.top;
+            selection = pix->wiz.sel;
+         }
+         else if (pix->scroll_target == PIX16_HIT_ARCADE)
+         {
+            begin = pix->arcade_begin;
+            selection = pix->arcade_sel;
+         }
+         else if (pix->scroll_target == PIX16_HIT_MANAGE)
+         {
+            begin = pix->mg_begin;
+            selection = (size_t)pix->mg_sel;
+         }
+         else if (pix->scroll_target == PIX16_HIT_ORDER_ROW)
+         {
+            begin = pix->order_begin;
+            selection = (size_t)pix->order_sel;
+         }
+         else
+         {
+            begin = menu_state_get_ptr()->entries.begin;
+            selection = menu_state_get_ptr()->selection_ptr;
+         }
+         pix->scroll_origin = begin;
+         pix->scroll_origin_count = pix->scroll_count;
+         pix->scroll_origin_y = (pix->scroll_pan || grabbed) ? py : -1;
          pix->scroll_depth = pix16_stack_depth();
-         pix->scroll_offset = menu_state_get_ptr()->selection_ptr - begin;
+         pix->scroll_offset = selection - begin;
          if (pix->scroll_offset >= pix->scroll_rows) pix->scroll_offset = 0;
-         pix->scroll_grab = grabbed ? py - pix->scroll_thumb_y : pix->scroll_thumb_h / 2;
-         pix16_scroll_drag_to(pix, py);
+         if (!pix->scroll_pan)
+         {
+            pix->scroll_drag = pix->scroll_swallow = true;
+            if (grabbed)
+               pix->scroll_grab = py - pix->scroll_thumb_y;
+            else
+            {
+               /* A track press centres the thumb unless an endpoint
+                * clips it. Grab where the pointer actually landed. */
+               int top = py - pix->scroll_thumb_h / 2;
+               int last = pix->scroll_top + pix->scroll_track - pix->scroll_thumb_h;
+               if (top < pix->scroll_top)
+                  top = pix->scroll_top;
+               else if (top > last)
+                  top = last;
+               pix->scroll_grab = py - top;
+            }
+            pix16_scroll_drag_to(pix, py);
+         }
       }
-      else if (hit)
-         pix16_pointer_focus(pix, hit);
    }
    return 0;
 }
@@ -13089,7 +15525,37 @@ static int pix16_pointer_up(void *data, unsigned x, unsigned y, unsigned ptr,
 {
    pix16_t *pix = (pix16_t*)data;
    const pix16_rect_t *r;
+   const pix16_hit_t *hit;
+   bool pressed = pix && pix->press_active;
 
+   /* Input dispatch precedes layout. A release can arrive after rotation
+    * but before the next render has invalidated the old hit map. */
+   if (pressed && (pix->press_type != menu_state_get_ptr()->input_state.pointer.type
+#ifdef RARCH_MOBILE
+         || pix->press_dims != video_driver_get_ui_layer_dims(VIDEO_WINDOW_UI_MENU)
+#endif
+         ))
+   {
+      pix16_cancel_press(pix);
+      pix->scroll_swallow = false;
+      return 0;
+   }
+
+   /* The shared driver supplies the last held position for drags, even
+    * when the final movement never reached pix16_pointer_update. */
+   if (pressed && !pix->media_active && (pix->scroll_drag || pix->scroll_pan))
+   {
+      const menu_input_pointer_t *pointer = &menu_state_get_ptr()->input_state.pointer;
+      if ((pointer->flags & MENU_INP_PTR_FLG_DRAGGED)
+            && !(pointer->flags & MENU_INP_PTR_FLG_RESET)
+            && pointer->type != MENU_POINTER_DISABLED)
+      {
+         pix16_scroll_drag_to(pix, (int)y + pix->view_y);
+         pix->scroll_swallow = true;
+      }
+   }
+   if (pix)
+      pix->press_active = pix->scroll_pan = false;
    (void)ptr;
    (void)cbs;
    (void)entry;
@@ -13116,19 +15582,38 @@ static int pix16_pointer_up(void *data, unsigned x, unsigned y, unsigned ptr,
          pix16_boot_press(pix);
       return 0;
    }
-   if (!pix->empty_show || pix->screen_prompt
-         || pix16_hit_at(pix, (int)x + pix->view_x, (int)y + pix->view_y))
+   if (pressed && pix->press_kind == PIX16_HIT_ENTRY
+         && (gesture == MENU_INPUT_GESTURE_SWIPE_LEFT || gesture == MENU_INPUT_GESTURE_SWIPE_RIGHT)
+         && menu_state_get_ptr()->input_state.pointer.type == MENU_POINTER_TOUCHSCREEN
+         && !MENU_ENTRIES_NEEDS_REFRESH(menu_state_get_ptr())
+         && pix16_is_grid_view() && menu_state_get_ptr()->selection_ptr == pix->press_value
+         && pix16_grid_pos(pix, pix->press_value) < pix->grid_count)
    {
-      const pix16_hit_t *hit = pix16_hit_at(pix, (int)x + pix->view_x, (int)y + pix->view_y);
+      pix16_grid_step(pix, gesture == MENU_INPUT_GESTURE_SWIPE_LEFT
+            ? MENU_ACTION_SCROLL_DOWN : MENU_ACTION_SCROLL_UP);
+      return 0;
+   }
+   hit = pix16_hit_at(pix, (int)x + pix->view_x, (int)y + pix->view_y);
+   if (pressed && (hit ? hit->kind != pix->press_kind || hit->value != pix->press_value
+                       : pix->press_kind != PIX16_HIT_NONE))
+      return 0;
+   if (!pix->empty_show || pix->screen_prompt || hit)
+   {
       enum menu_action command = MENU_ACTION_OK;
       bool mouse = pix->pointer_type == MENU_POINTER_MOUSE;
       if (MENU_ENTRIES_NEEDS_REFRESH(menu_state_get_ptr())
             || !hit || (gesture != MENU_INPUT_GESTURE_TAP && gesture != MENU_INPUT_GESTURE_SHORT_PRESS)) return 0;
       if (hit->kind == PIX16_HIT_SCROLL) return 0;
       pix16_pointer_focus(pix, hit);
+      /* Picking a system must not also invoke Save. */
+      if (hit->kind == PIX16_HIT_ORDER_ROW)
+         return 0;
       if (hit->kind == PIX16_HIT_PAGE)
       {
-         menu_state_get_ptr()->selection_ptr = hit->value;
+         if (!pix16_selection_buf() || hit->value >= pix16_selection_buf()->size)
+            return 0;
+         pix16_select_entry(pix, hit->value);
+         pix16_clear_hits(pix);
          pix->flags |= PIX16_FLAG_FORCE_REDRAW;
          return 0;
       }
@@ -13136,14 +15621,14 @@ static int pix16_pointer_up(void *data, unsigned x, unsigned y, unsigned ptr,
       {
          pix->opt_back = false;
          pix16_switch_tab((int)hit->value);
-         pix->hit_count = 0;
+         pix16_clear_hits(pix);
          return 0;
       }
       if (hit->kind == PIX16_HIT_ACTION) command = (enum menu_action)hit->value;
       /* OK callbacks consume the path and label, as D-pad activation
        * does. A display-only entry leaves both disabled and can pass
        * a null playlist path to the display-list builder. */
-      pix16_get_entry(pix, menu_state_get_ptr()->selection_ptr, false);
+      pix16_get_entry(pix, menu_state_get_ptr()->selection_ptr);
       pix16_menu_entry_action(pix, &pix->entry, menu_state_get_ptr()->selection_ptr, command);
       pix->mouse_cursor = mouse;
       return 0;

@@ -34,6 +34,7 @@
 #include "../input_driver.h"
 
 #include "../connect/joypad_connection.h"
+#include "usb_hid_state.h"
 
 #include "../../tasks/tasks_internal.h"
 #include "../../verbosity.h"
@@ -45,7 +46,6 @@
 #define SC_CTRLMSG2 3
 
 #define CTL_MAX     128
-#define REPORT_MAX  64
 #define SCAN_US     250000
 
 typedef struct gekko_hid gekko_hid_t;
@@ -67,7 +67,6 @@ typedef struct gekko_hid_pad
    volatile uint32_t  ctl_type;  /* a queued control message, or SC_NONE */
    uint32_t           ctl_len;
    uint8_t            ctl[CTL_MAX];
-   uint8_t            report[REPORT_MAX];
 } gekko_hid_pad_t;
 
 /* A pad's reader either finishes first and leaves the pad to the
@@ -114,15 +113,19 @@ static void *reader(void *arg)
 {
    gekko_hid_pad_t *pad = (gekko_hid_pad_t*)arg;
    gekko_hid_t     *hid = pad->hid;
-   while (!retro_atomic_load_acquire_int(&pad->stop))
+   struct gk_usb_hid_reader *io = gk_usb_hid_reader_get();
+   while (io && !retro_atomic_load_acquire_int(&pad->stop))
    {
-      int n = gk_usb_intr(pad->id, pad->ep_in, pad->report, pad->in_size);
+      uint8_t *report;
+      int n = gk_usb_hid_read(io, pad->id, pad->ep_in, pad->in_size, &report);
       if (n < 0)
          break;
       if (n > 0)
          pad_connection_packet(&hid->connections[pad->slot], pad->slot,
-               pad->report, (uint32_t)n);
+               report, (uint32_t)n);
    }
+   if (io)
+      gk_usb_hid_reader_put(io);
    if (retro_atomic_cas_int(&pad->state, PAD_RUNNING, PAD_DONE))
       hid_wake(hid);
    else
@@ -291,8 +294,8 @@ static void pad_add(gekko_hid_t *hid, const gk_usb_dev_t *dev)
       if ((ep->address & 0x80) && !pad->ep_in)
       {
          pad->ep_in   = ep->address;
-         pad->in_size = ep->max_packet > REPORT_MAX ? REPORT_MAX
-            : ep->max_packet;
+         pad->in_size = ep->max_packet > GK_USB_HID_REPORT_MAX
+            ? GK_USB_HID_REPORT_MAX : ep->max_packet;
       }
       else if (!(ep->address & 0x80) && !pad->ep_out)
          pad->ep_out = ep->address;
@@ -486,22 +489,9 @@ static int16_t gekko_hid_joypad_axis(void *data,
       unsigned port, uint32_t joyaxis)
 {
    gekko_hid_t *hid = (gekko_hid_t*)data;
-   int16_t val;
    if (!hid || port >= MAX_USERS)
       return 0;
-   /* the sticks, then what a handler has past them: a DualShock 3's
-    * pressures */
-   if (AXIS_NEG_GET(joyaxis) < 16)
-   {
-      val = pad_connection_get_axis(&hid->connections[port], port, AXIS_NEG_GET(joyaxis));
-      return (val < 0) ? val : 0;
-   }
-   if (AXIS_POS_GET(joyaxis) < 16)
-   {
-      val = pad_connection_get_axis(&hid->connections[port], port, AXIS_POS_GET(joyaxis));
-      return (val > 0) ? val : 0;
-   }
-   return 0;
+   return usb_hid_bound_axis(&hid->connections[port], port, joyaxis);
 }
 
 static int16_t gekko_hid_joypad_state(void *data,
@@ -509,23 +499,11 @@ static int16_t gekko_hid_joypad_state(void *data,
       const uint32_t *joyaxes,
       unsigned port)
 {
-   unsigned i;
-   int16_t ret                       = 0;
-   uint16_t port_idx                 = joypad_info->joy_idx;
-
-   for (i = 0; i < RARCH_FIRST_CUSTOM_BIND; i++)
-   {
-      const uint64_t joykey  = joykeys[i];
-      const uint32_t joyaxis = joyaxes[i];
-      if (     (uint16_t)joykey != NO_BTN
-            && gekko_hid_joypad_button(data, port_idx, (uint16_t)joykey))
-         ret |= (1 << i);
-      else if (joyaxis != AXIS_NONE &&
-            ((float)abs(gekko_hid_joypad_axis(data, port_idx, joyaxis))
-             / 0x8000) > joypad_info->axis_threshold)
-         ret |= (1 << i);
-   }
-   return ret;
+   gekko_hid_t *hid = (gekko_hid_t*)data;
+   unsigned idx = joypad_info->joy_idx;
+   if (!hid || idx >= MAX_USERS)
+      return 0;
+   return usb_hid_bound_state(&hid->connections[idx], joypad_info, joykeys, joyaxes);
 }
 
 static bool gekko_hid_joypad_rumble(void *data, unsigned pad,

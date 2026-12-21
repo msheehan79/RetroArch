@@ -103,6 +103,7 @@ typedef char win32_dwm_timing_info_size_check[
 #include <wchar.h>
 
 #include <retro_miscellaneous.h>
+#include <compat/strl.h>
 #include <string/stdstring.h>
 #include <retro_atomic.h>
 #include <retro_timers.h>
@@ -142,7 +143,6 @@ typedef char win32_dwm_timing_info_size_check[
 #endif
 #include "../../runloop.h"
 #include "../../audio/audio_driver.h"
-#include "../../tasks/task_content.h"
 #include "../../tasks/tasks_internal.h"
 #include "../../core_info.h"
 #include "../../ui/drivers/ui_win32.h"
@@ -156,6 +156,9 @@ typedef char win32_dwm_timing_info_size_check[
 
 #ifdef HAVE_MENU
 #include "../../menu/menu_driver.h"
+#if !defined(__WINRT__)
+#include "win32_text_drop.h"
+#endif
 #endif
 
 #include <encodings/utf.h>
@@ -1204,7 +1207,7 @@ static LRESULT CALLBACK wnd_proc_common(
          }
          break;
       case WM_DROPFILES:
-         win32_drag_query_file(hwnd, wparam);
+         win32_drag_query_file(hwnd, wparam, NULL);
          DragFinish((HDROP)wparam);
          break;
       case WM_CHAR:
@@ -1340,43 +1343,13 @@ static LRESULT CALLBACK wnd_proc_common(
                (win32_browser_thread_data_t *)lparam;
             if (td)
             {
-               content_ctx_info_t content_info;
                settings_t      *settings = config_get_ptr();
                video_driver_state_t *video_st = video_state_get_ptr();
 
                switch (td->mode)
                {
                   case WIN32_BROWSER_MODE_LOAD_CORE:
-#ifdef HAVE_CORE_LOAD_CHECK
-                     if (task_content_warning_waits(td->path))
-                        break;
-#endif
-                     content_info.argc        = 0;
-                     content_info.argv        = NULL;
-                     content_info.args        = NULL;
-                     content_info.environ_get = NULL;
-                     if (task_push_load_new_core(
-                              td->path, NULL,
-                              &content_info,
-                              CORE_TYPE_PLAIN,
-                              NULL, NULL))
-                     {
-#ifdef HAVE_MENU
-                        /* Force the main menu to rebuild so that entries
-                         * which depend on a loaded core (Start Core for
-                         * contentless cores, Unload Core, etc.) appear
-                         * on the fly instead of only after the next
-                         * user-driven menu interaction. */
-                        struct menu_state *menu_st = menu_state_get_ptr();
-                        menu_st->flags            |=
-                              MENU_ST_FLAG_ENTRIES_NEED_REFRESH
-                            | MENU_ST_FLAG_PREVENT_POPULATE;
-#endif
-                     }
-#ifdef HAVE_CORE_LOAD_CHECK
-                     else
-                        task_content_park_core_load(td->path);
-#endif
+                     win32_load_core_from_gui(td->path);
                      break;
                   case WIN32_BROWSER_MODE_LOAD_CONTENT:
                      win32_load_content_from_gui(td->path);
@@ -1902,6 +1875,10 @@ LRESULT CALLBACK win32_window_proc(HWND hwnd, UINT message,
     * driver are the next driver's, and what the desktop sends a
     * window on its way out (its size, position, activation and focus)
     * is none of theirs. */
+#if defined(HAVE_MENU) && !defined(_XBOX) && !defined(__WINRT__)
+   if (message == WM_DESTROY)
+      win32_text_drop_sync(hwnd, false);
+#endif
    if (hwnd == win32_retiring_hwnd)
       return DefWindowProc(hwnd, message, wparam, lparam);
 
@@ -1913,6 +1890,10 @@ LRESULT CALLBACK win32_window_proc(HWND hwnd, UINT message,
    }
 #endif
 
+#if defined(HAVE_MENU) && !defined(_XBOX) && !defined(__WINRT__)
+   if (message == WM_CREATE)
+      win32_text_drop_sync(hwnd, true);
+#endif
    if (message == WIN32_WM_TEXT_ENTRY)
    {
       win32_ime_sync(hwnd);
@@ -2432,6 +2413,7 @@ static bool win32_window_create(void *data, unsigned style,
 
 #if defined(HAVE_VIDEO_WINDOWS) && !defined(__WINRT__)
 #define WIN32_VIDEO_WINDOW_CLASS "RetroArch Screen"
+#define WIN32_VIDEO_WINDOW_CLASS_W L"RetroArch Screen"
 /* The property an open one has */
 #define WIN32_VIDEO_WINDOW_OPEN  "RetroArch Screen open"
 #define WIN32_VIDEO_WINDOW_STYLE (WS_OVERLAPPEDWINDOW | WS_CLIPSIBLINGS \
@@ -3048,6 +3030,11 @@ bool win32_video_window_create(void *owner,
       const video_window_request_t *request, video_window_native_t *window)
 {
    char title[64];
+#ifdef LEGACY_WIN32
+   char *title_local;
+#else
+   wchar_t *title_local;
+#endif
    RECT rect, client;
    POINT origin;
    win32_video_window_t *state;
@@ -3092,15 +3079,22 @@ bool win32_video_window_create(void *owner,
    window->configured    = true;
 
    win32_video_window_place(&request->settings, NULL, &rect);
-   snprintf(title, sizeof(title), "RetroArch - Screen %u",
-         video_window_title_screen(request) + 1);
-   if (!(state->hwnd = CreateWindowEx(0, WIN32_VIDEO_WINDOW_CLASS, title,
-               state->fullscreen
-               ? WIN32_VIDEO_WINDOW_FULLSCREEN_STYLE
-               : WIN32_VIDEO_WINDOW_STYLE,
-               rect.left, rect.top,
-               rect.right - rect.left, rect.bottom - rect.top,
-               NULL, NULL, instance, NULL)))
+   video_window_title(request, title, sizeof(title));
+#ifdef LEGACY_WIN32
+   title_local = utf8_to_local_string_alloc(title);
+   state->hwnd = CreateWindowEx(0, WIN32_VIDEO_WINDOW_CLASS, title_local,
+#else
+   title_local = utf8_to_utf16_string_alloc(title);
+   state->hwnd = CreateWindowExW(0, WIN32_VIDEO_WINDOW_CLASS_W, title_local,
+#endif
+         state->fullscreen
+         ? WIN32_VIDEO_WINDOW_FULLSCREEN_STYLE
+         : WIN32_VIDEO_WINDOW_STYLE,
+         rect.left, rect.top,
+         rect.right - rect.left, rect.bottom - rect.top,
+         NULL, NULL, instance, NULL);
+   free(title_local);
+   if (!state->hwnd)
    {
       free(state);
       memset(window, 0, sizeof(*window));

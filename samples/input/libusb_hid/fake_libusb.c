@@ -78,17 +78,24 @@ static void flying_remove(int i) { flying[i] = flying[--nflying]; }
 static struct libusb_device devs[4];
 static struct fake_dev fds[4];
 
-struct libusb_device *fake_new_device(void)
+struct libusb_device *fake_new_device(unsigned short input_size, int input_only)
 {
    int i;
    for (i = 0; i < 4; i++)
       if (!devs[i].fd)
       {
          memset(&fds[i], 0, sizeof(fds[i]));
+         fds[i].input_size = input_size;
+         fds[i].input_only = input_only;
          devs[i].fd = &fds[i];
          return &devs[i];
       }
    return NULL;
+}
+
+void fake_omit_product(struct libusb_device *dev)
+{
+   dev->fd->no_product = 1;
 }
 
 void fake_plug(struct libusb_device *dev)
@@ -139,6 +146,11 @@ int fake_report(struct libusb_device *dev, const unsigned char *d, int len)
       struct libusb_transfer *t = flying[i];
       if (t->dev_handle->dev == dev && (t->endpoint & LIBUSB_ENDPOINT_IN))
       {
+         if (len < 0 || len > t->length)
+         {
+            pthread_mutex_unlock(&mtx);
+            return 0;
+         }
          memcpy(t->buffer, d, len);
          t->actual_length = len;
          memset(&e, 0, sizeof(e));
@@ -195,13 +207,23 @@ void fake_forget_devices(void) { memset(devs, 0, sizeof(devs)); }
 
 int LIBUSB_CALL libusb_init(libusb_context **ctx) { *ctx = (libusb_context*)&mtx; return 0; }
 void LIBUSB_CALL libusb_exit(libusb_context *ctx) { fake_stats.exits++; }
-int LIBUSB_CALL libusb_has_capability(uint32_t cap) { return 1; }
+static int scan_only, scan_error;
+
+void fake_scan_only(int fail_scan)
+{
+   scan_only = 1;
+   scan_error = fail_scan;
+}
+
+int LIBUSB_CALL libusb_has_capability(uint32_t cap) { return !scan_only; }
 
 int LIBUSB_CALL libusb_hotplug_register_callback(libusb_context *ctx,
       int events_mask, int flags, int vid, int pid, int dev_class,
       libusb_hotplug_callback_fn cb, void *user, libusb_hotplug_callback_handle *h)
 {
    int i;
+   if (scan_only)
+      return LIBUSB_ERROR_NOT_SUPPORTED;
    hp_cb = cb; hp_user = user; hp_registered = 1; *h = 1;
    /* LIBUSB_HOTPLUG_ENUMERATE: ARRIVED for attached devices, now. */
    for (i = 0; i < 4; i++)
@@ -218,14 +240,36 @@ void LIBUSB_CALL libusb_hotplug_deregister_callback(libusb_context *ctx,
    pthread_mutex_unlock(&mtx);
 }
 
-ssize_t LIBUSB_CALL libusb_get_device_list(libusb_context *ctx, libusb_device ***list) { *list = NULL; return 0; }
-void LIBUSB_CALL libusb_free_device_list(libusb_device **list, int unref) { }
+ssize_t LIBUSB_CALL libusb_get_device_list(libusb_context *ctx, libusb_device ***list)
+{
+   static libusb_device *attached[5];
+   int i, count = 0;
+   if (scan_error)
+      return LIBUSB_ERROR_IO;
+   for (i = 0; i < 4; i++)
+      if (devs[i].fd && devs[i].fd->present)
+         attached[count++] = &devs[i];
+   attached[count] = NULL;
+   *list = attached;
+   return count;
+}
+
+void LIBUSB_CALL libusb_free_device_list(libusb_device **list, int unref)
+{
+   if (list && unref)
+      fake_stats.lists_freed++;
+}
 
 int LIBUSB_CALL libusb_get_device_descriptor(libusb_device *dev,
       struct libusb_device_descriptor *desc)
 {
+   pthread_mutex_lock(&mtx);
+   fake_stats.descriptor_reads++;
+   pthread_mutex_unlock(&mtx);
    memset(desc, 0, sizeof(*desc));
-   desc->idVendor = 0x1234; desc->idProduct = 0x5678; desc->iProduct = 1;
+   desc->idVendor = 0x1234; desc->idProduct = 0x5678;
+   desc->iProduct = dev->fd->no_product ? 0 : 1;
+   desc->iManufacturer = 2;
    return 0;
 }
 
@@ -237,9 +281,12 @@ static struct libusb_config_descriptor cfg;
 int LIBUSB_CALL libusb_get_config_descriptor(libusb_device *dev, uint8_t idx,
       struct libusb_config_descriptor **config)
 {
-   eps[0].bEndpointAddress = 0x81; eps[0].bmAttributes = LIBUSB_TRANSFER_TYPE_INTERRUPT; eps[0].wMaxPacketSize = 64;
+   pthread_mutex_lock(&mtx);
+   fake_stats.config_reads++;
+   pthread_mutex_unlock(&mtx);
+   eps[0].bEndpointAddress = 0x81; eps[0].bmAttributes = LIBUSB_TRANSFER_TYPE_INTERRUPT; eps[0].wMaxPacketSize = dev->fd->input_size;
    eps[1].bEndpointAddress = 0x02; eps[1].bmAttributes = LIBUSB_TRANSFER_TYPE_INTERRUPT; eps[1].wMaxPacketSize = 64;
-   alt.bInterfaceNumber = 0; alt.bNumEndpoints = 2; alt.endpoint = eps;
+   alt.bInterfaceNumber = 0; alt.bNumEndpoints = dev->fd->input_only ? 1 : 2; alt.endpoint = eps;
    iface.altsetting = &alt; iface.num_altsetting = 1;
    cfg.bNumInterfaces = 1; cfg.interface = &iface;
    *config = &cfg;
@@ -264,6 +311,12 @@ void LIBUSB_CALL libusb_close(libusb_device_handle *h)
 int LIBUSB_CALL libusb_get_string_descriptor_ascii(libusb_device_handle *h,
       uint8_t idx, unsigned char *data, int length)
 {
+   if (idx == 2)
+   {
+      pthread_mutex_lock(&mtx);
+      fake_stats.manufacturer_reads++;
+      pthread_mutex_unlock(&mtx);
+   }
    strncpy((char*)data, "FakePad", length);
    return 7;
 }
@@ -320,7 +373,11 @@ int LIBUSB_CALL libusb_submit_transfer(struct libusb_transfer *t)
    if (!(t->endpoint & LIBUSB_ENDPOINT_IN))
    {
       int n = fake_stats.nsent < 16 ? fake_stats.nsent++ : 15;
-      memcpy(fake_stats.sent[n], t->buffer, t->length < 8 ? t->length : 8);
+      if (t->length > 0)
+      {
+         fake_stats.sent[n][0] = t->buffer[0];
+         fake_stats.sent[n][1] = t->buffer[t->length - 1];
+      }
       fake_stats.nout++;
       if (fake_stats.nlog < 16384 && t->length >= 2)
       {

@@ -27,15 +27,29 @@
  * rematrixing, no block switching: everything an encoder may leave
  * out, left out. */
 
+/*
+ * What it implements: AC-3 encoding with long transforms, D15 exponents
+ * and frame CRCs.
+ *
+ * What it does not implement: coupling, rematrixing, block switching or
+ * E-AC-3 encoding.
+ */
+
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <limits.h>
 
+#include <retro_inline.h>
 #include <formats/rac3.h>
 #include "rac3_tables.h"
 
 #define RAC3_PI 3.14159265358979323846
 #define ENC_NCH_MAX 5
+#define ENC_FULL_BINS 253u /* chbwcod 60 */
+#define ENC_LFE_BINS 7u
+#define ENC_MDCT_ROWS ((ENC_FULL_BINS + 3u) & ~3u)
+#define ENC_LFE_ROWS ((ENC_LFE_BINS + 3u) & ~3u)
 
 /* ---- bit writer ---------------------------------------------------- */
 
@@ -46,55 +60,63 @@ typedef struct
    size_t   bit;
 } rac3_bw_t;
 
+/* Fields are at most 16 bits, so an unaligned field touches at most
+ * three bytes. The packet starts cleared, including reserved groups. */
+static void rac3_store_bits(rac3_bw_t *w, size_t bit, unsigned v, unsigned n)
+{
+   size_t byte = bit >> 3;
+   unsigned end = (unsigned)(bit & 7) + n;
+   uint32_t value = (uint32_t)(v & ((1u << n) - 1)) << (24 - end);
+   /* The final 18 bits are reserved for flags and CRC2. Even the
+    * last valid field therefore has a three-byte window. Bits
+    * outside the field are zero and leave adjacent fields intact. */
+   if (byte + 2 >= w->cap) return;
+   w->p[byte]     |= (uint8_t)(value >> 16);
+   w->p[byte + 1] |= (uint8_t)(value >> 8);
+   w->p[byte + 2] |= (uint8_t)value;
+}
+
 static void bw_put(rac3_bw_t *w, unsigned v, unsigned n)
 {
-   /* n bits of v, MSB first, into the byte stream; past cap the bits
-    * are counted and not stored. Bytes are cleared as they are
-    * entered, so a buffer need not be zeroed first. */
-   while (n)
-   {
-      size_t   byte = w->bit >> 3;
-      unsigned off  = (unsigned)(w->bit & 7);
-      unsigned room = 8 - off;
-      unsigned take = n < room ? n : room;
-      unsigned bits = (v >> (n - take)) & ((1u << take) - 1u);
-      if (byte < w->cap)
-      {
-         if (off == 0) w->p[byte] = 0;
-         w->p[byte] |= (uint8_t)(bits << (room - take));
-      }
-      w->bit += take;
-      n      -= take;
-   }
+   if (w->p) rac3_store_bits(w, w->bit, v, n);
+   w->bit += n;
 }
 
 /* ---- the encoder --------------------------------------------------- */
 
 struct rac3_encoder
 {
-   unsigned fscod, rate, kbps, frmsizecod_even;
+   unsigned fscod, kbps, frmsizecod_even;
+   long     size_acc;              /* which of the two this frame takes */
+   int16_t block_budget[2]; /* per-block mantissa bits, or -1 if impossible */
    unsigned acmod, lfeon, nfchans, nchans;
-   uint32_t layout;
    unsigned slot[ENC_NCH_MAX];     /* stream channel -> input slot */
    unsigned lfe_slot;
    unsigned words_even, words_odd; /* 44.1 kHz: the two sizes */
-   long     size_acc;              /* which of the two this frame takes */
-   /* the previous frame's last 256 samples per stream channel (+LFE) */
-   float    prev[ENC_NCH_MAX + 1][256];
-   /* per block per channel: coefficients, exponents, mantissas */
-   float    coef[6][ENC_NCH_MAX + 1][256];
-   uint8_t  exps[ENC_NCH_MAX + 1][256];   /* the frame's shared exponents */
-   uint8_t  bap[ENC_NCH_MAX + 1][256];
-   unsigned endmant[ENC_NCH_MAX];
+   /* All transforms finish before exponent selection and bit allocation. */
+   union
+   {
+      float x[1024];
+      struct
+      {
+         uint8_t  exps[ENC_NCH_MAX + 1][256];   /* the frame's shared exponents */
+         /* Band scratch expires before the cost table is built. */
+         union
+         {
+            struct
+            {
+               int bndpsd[50], excite[50];
+            } bands;
+            uint64_t cost[192];
+            uint8_t bap[ENC_NCH_MAX + 1][256];
+         } work;
+         int mask[ENC_NCH_MAX + 1][50];
+      } alloc;
+   } scratch;
    float    window512[512];
-   float    x[512];            /* the windowed block, here rather than on a small stack */
-   /* the block's mantissas, queued then written (see write_mantissas) */
-   uint8_t  mq_bap[ENC_NCH_MAX * 256 + 7];
-   uint16_t mq_code[ENC_NCH_MAX * 256 + 7];
-   unsigned mq_n;
-   rac3_bw_t *w;
-   /* allocation scratch */
-   int      psd[256], bndpsd[50], excite[50], mask[50];
+   /* Overlap and coefficients follow the encoder in one allocation. */
+   float *prev;
+   float *coef;
 };
 
 static const uint8_t enc_nfchans[8] = { 2, 1, 2, 3, 3, 4, 4, 5 };
@@ -105,7 +127,6 @@ typedef struct
 {
    unsigned acmod, lfeon, nfchans, nchans, lfe_slot;
    unsigned slot[ENC_NCH_MAX];
-   uint32_t layout;
 } enc_layout_t;
 
 static bool enc_layout(enc_layout_t *e, uint32_t layout)
@@ -133,7 +154,6 @@ static bool enc_layout(enc_layout_t *e, uint32_t layout)
    e->lfe_slot = lfe ? slot_of_bit[3] : 0;
    e->nfchans  = enc_nfchans[e->acmod];
    e->nchans   = n;
-   e->layout   = layout;
    return true;
 }
 
@@ -145,6 +165,9 @@ int rac3_layout_acmod(uint32_t layout)
    return (int)l.acmod;
 }
 
+static size_t pack_frame(rac3_encoder_t *e, rac3_bw_t *w, unsigned csnroffst,
+      unsigned fsnroffst, unsigned frmsizecod, bool silent);
+
 rac3_encoder_t *rac3_encoder_new(unsigned rate, uint32_t layout, unsigned kbps)
 {
    static const uint16_t rates[19] = { 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640 };
@@ -153,16 +176,21 @@ rac3_encoder_t *rac3_encoder_new(unsigned rate, uint32_t layout, unsigned kbps)
    for (i = 0; i < 19; i++) if (rates[i] == kbps) code = i;
    if (code == 19) return NULL;
    if (rate != 48000 && rate != 44100 && rate != 32000) return NULL;
-   e = (rac3_encoder_t*)calloc(1, sizeof(*e));
-   if (!e) return NULL;
    {
-      enc_layout_t l;
-      if (!enc_layout(&l, layout)) { free(e); return NULL; }
+      enc_layout_t l = {0};
+      unsigned rows;
+      if (!enc_layout(&l, layout)) return NULL;
+      /* The paired transform writes complete groups of four bins. */
+      rows = l.nfchans * ENC_MDCT_ROWS + l.lfeon * ENC_LFE_ROWS;
+      e = (rac3_encoder_t*)calloc(1, sizeof(*e)
+            + (l.nchans * 256u + 6u * rows) * sizeof(float));
+      if (!e) return NULL;
+      e->prev = (float*)(e + 1);
+      e->coef = e->prev + l.nchans * 256u;
       e->acmod = l.acmod; e->lfeon = l.lfeon; e->nfchans = l.nfchans;
-      e->nchans = l.nchans; e->lfe_slot = l.lfe_slot; e->layout = l.layout;
+      e->nchans = l.nchans; e->lfe_slot = l.lfe_slot;
       memcpy(e->slot, l.slot, sizeof(e->slot));
    }
-   e->rate  = rate;
    e->kbps  = kbps;
    e->fscod = rate == 48000 ? 0 : rate == 44100 ? 1 : 2;
    e->frmsizecod_even = code * 2;
@@ -177,8 +205,29 @@ rac3_encoder_t *rac3_encoder_new(unsigned rate, uint32_t layout, unsigned kbps)
       e->window512[i]       = rac3_window[i];
       e->window512[511 - i] = rac3_window[i];
    }
-   for (i = 0; i < ENC_NCH_MAX; i++) e->endmant[i] = 253;   /* chbwcod 60 */
+   /* Layout and D15 fix the non-mantissa widths even when 44.1 kHz
+    * alternates frame sizes. Include auxdatae, crcrsv and CRC2. */
+   {
+      rac3_bw_t w = {0};
+      unsigned fixed = (unsigned)pack_frame(e, &w, 0, 0, e->frmsizecod_even, true) + 18;
+      /* All six blocks share an allocation. Even the largest frame
+       * (3840 bytes) has at most 5120 bits per block. */
+      for (i = 0; i < 2; i++)
+      {
+         unsigned bits = (i ? e->words_odd : e->words_even) * 16u;
+         e->block_budget[i] = bits < fixed ? -1 : (int16_t)((bits - fixed) / 6);
+      }
+   }
    return e;
+}
+
+void rac3_encoder_reset(rac3_encoder_t *e)
+{
+   if (!e)
+      return;
+   /* The remaining work buffers are overwritten for each frame. */
+   e->size_acc = 0;
+   memset(e->prev, 0, e->nchans * 256u * sizeof(float));
 }
 
 void rac3_encoder_free(rac3_encoder_t *e)
@@ -195,51 +244,115 @@ size_t rac3_encoder_frame_bytes(const rac3_encoder_t *e)
 
 /* XD[k] = -2/N sum x[n] cos(2 pi/(4N) (2n+1)(2k+1) + pi/4 (2k+1)), the
  * long transform (alpha = 0), on a 512-sample windowed block. A
- * direct sum against a full table of the cosines, 256 rows of 512,
- * built once: a plain dot product per output, which the compiler
- * vectorises, at 512 KiB of memory the process pays once. */
-static float mdct_cos[256][512];
+ * direct sum against the cosine rows needed by the coded bandwidth,
+ * rounded up to a multiple of four for the inner loop. */
+static float mdct_cos[ENC_MDCT_ROWS][512];
 static bool  mdct_cos_have = false;
 
-static void mdct512(const float *x, float *X)
+static void rac3_mdct_init(void)
 {
    unsigned n, k;
    if (!mdct_cos_have)
    {
-      for (k = 0; k < 256; k++)
+      for (k = 0; k < ENC_MDCT_ROWS; k++)
          for (n = 0; n < 512; n++)
             mdct_cos[k][n] = (float)(-2.0 / 512.0 * cos(2.0 * RAC3_PI / 2048.0 * (double)((2 * n + 1) * (2 * k + 1))
                   + RAC3_PI / 4.0 * (double)(2 * k + 1)));
       mdct_cos_have = true;
    }
-   for (k = 0; k < 256; k++)
+}
+
+static void mdct512(const float *x, float *X, float *Y, unsigned bins)
+{
+   unsigned n, k;
+   /* Share four rows across two blocks without changing the order
+    * of the four partial sums for each coefficient. */
+   for (k = 0; k < bins; k += 4)
    {
-      const float *c = mdct_cos[k];
-      /* four partial sums: the compiler may not reorder a float sum,
-       * so the independence is written out for it */
-      float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+      const float *row0 = mdct_cos[k];
+      const float *row1 = mdct_cos[k + 1];
+      const float *row2 = mdct_cos[k + 2];
+      const float *row3 = mdct_cos[k + 3];
+#if defined(__clang__)
+      /* Keep adjacent samples together. Clang otherwise packs pairs
+       * across rows with scalar loads and shuffles for every sample. */
+      typedef float float4_t __attribute__((vector_size(16)));
+      float4_t sum0 = {0}, sum1 = {0}, sum2 = {0}, sum3 = {0};
+      float4_t other0 = {0}, other1 = {0}, other2 = {0}, other3 = {0};
+#pragma clang loop unroll_count(2)
       for (n = 0; n < 512; n += 4)
       {
-         a0 += x[n]     * c[n];
-         a1 += x[n + 1] * c[n + 1];
-         a2 += x[n + 2] * c[n + 2];
-         a3 += x[n + 3] * c[n + 3];
+         float4_t samples, next, first, second, third, fourth;
+         memcpy(&samples, x + n, sizeof(samples));
+         memcpy(&next, x + 512 + n, sizeof(next));
+         memcpy(&first, row0 + n, sizeof(first));
+         memcpy(&second, row1 + n, sizeof(second));
+         memcpy(&third, row2 + n, sizeof(third));
+         memcpy(&fourth, row3 + n, sizeof(fourth));
+         sum0 += samples * first;
+         other0 += next * first;
+         sum1 += samples * second;
+         other1 += next * second;
+         sum2 += samples * third;
+         other2 += next * third;
+         sum3 += samples * fourth;
+         other3 += next * fourth;
       }
-      X[k] = (a0 + a1) + (a2 + a3);
+#else
+      float sum0[4] = {0}, sum1[4] = {0}, sum2[4] = {0}, sum3[4] = {0};
+      float other0[4] = {0}, other1[4] = {0}, other2[4] = {0}, other3[4] = {0};
+      unsigned lane;
+      /* Keep the four lanes together. Early unrolling makes GCC 13
+       * shuffle samples across iterations at -O3. */
+      for (n = 0; n < 512; n += 4)
+#if defined(__GNUC__) && __GNUC__ >= 8
+#pragma GCC unroll 1
+#endif
+         for (lane = 0; lane < 4; lane++)
+         {
+            sum0[lane] += x[n + lane] * row0[n + lane];
+            other0[lane] += x[512 + n + lane] * row0[n + lane];
+            sum1[lane] += x[n + lane] * row1[n + lane];
+            other1[lane] += x[512 + n + lane] * row1[n + lane];
+            sum2[lane] += x[n + lane] * row2[n + lane];
+            other2[lane] += x[512 + n + lane] * row2[n + lane];
+            sum3[lane] += x[n + lane] * row3[n + lane];
+            other3[lane] += x[512 + n + lane] * row3[n + lane];
+         }
+#endif
+      X[k]     = (sum0[0] + sum0[1]) + (sum0[2] + sum0[3]);
+      X[k + 1] = (sum1[0] + sum1[1]) + (sum1[2] + sum1[3]);
+      X[k + 2] = (sum2[0] + sum2[1]) + (sum2[2] + sum2[3]);
+      X[k + 3] = (sum3[0] + sum3[1]) + (sum3[2] + sum3[3]);
+      Y[k]     = (other0[0] + other0[1]) + (other0[2] + other0[3]);
+      Y[k + 1] = (other1[0] + other1[1]) + (other1[2] + other1[3]);
+      Y[k + 2] = (other2[0] + other2[1]) + (other2[2] + other2[3]);
+      Y[k + 3] = (other3[0] + other3[1]) + (other3[2] + other3[3]);
    }
 }
 
 /* ---- 8.2.7 / 8.2.10: exponents ----------------------------------------- */
 
-static unsigned exponent_of(float c)
+static unsigned rac3_peak_exponent(float peak)
 {
-   /* leading zeros of |c| as a fraction: the e with |c| 2^e in [0.5, 1) */
-   int e;
-   float a = (float)fabs((double)c);
-   if (a < 1e-9f) return 24;
-   e = 0;
-   while (a < 0.5f && e < 24) { a *= 2.0f; e++; }
-   return (unsigned)e;
+   /* Scale the 24 exponent steps to bits 24..1. Bit zero represents
+    * every smaller value and keeps the leading-zero count defined. */
+#if (defined(__GNUC__) || defined(__clang__)) && INT_MAX >= 16777216
+   unsigned value = (unsigned)(int)(peak * 33554432.0f) | 1u;
+   return (unsigned)__builtin_clz(value) - (sizeof(unsigned) * CHAR_BIT - 25);
+#else
+   unsigned exponent = 0;
+   while (peak < 0.5f && exponent < 24) { peak *= 2.0f; exponent++; }
+   return exponent;
+#endif
+}
+
+/* Six consecutive blocks per channel, with the short LFE rows
+ * immediately after the active full-band channels. */
+static float *rac3_channel_coef(const rac3_encoder_t *e, unsigned ch)
+{
+   unsigned slot = ch == ENC_NCH_MAX ? e->nfchans : ch;
+   return e->coef + slot * 6u * ENC_MDCT_ROWS;
 }
 
 /* The frame's shared exponent per bin is the smallest over the six
@@ -247,19 +360,35 @@ static unsigned exponent_of(float c)
  * exps[0] within 4 bits and every step within +/-2, by lowering
  * exponents (a lower exponent only costs mantissa precision, never
  * legality). */
-static void frame_exponents(rac3_encoder_t *e, unsigned ch, unsigned nmant)
+static void frame_exponents(rac3_encoder_t *e, unsigned ch, unsigned nmant, bool silent)
 {
    unsigned blk, i;
-   uint8_t *ex = e->exps[ch];
-   for (i = 0; i < nmant; i++)
+   size_t rows = ch == ENC_NCH_MAX ? ENC_LFE_ROWS : ENC_MDCT_ROWS;
+   const float *coef = rac3_channel_coef(e, ch);
+   uint8_t *ex = e->scratch.alloc.exps[ch];
+   if (silent)
    {
-      unsigned m = 24;
-      for (blk = 0; blk < 6; blk++)
+      /* Silence starts at 24 everywhere. The DC cap and maximum
+       * step of two produce the same ramp for all channels. */
+      static const uint8_t ramp[] = {15, 17, 19, 21, 23};
+      memcpy(ex, ramp, sizeof(ramp));
+      memset(ex + sizeof(ramp), 24, nmant - sizeof(ramp));
+      return;
+   }
+   else
+   {
+      for (i = 0; i < nmant; i++)
       {
-         unsigned v = exponent_of(e->coef[blk][ch][i]);
-         if (v < m) m = v;
+         float peak = 0.0f;
+         for (blk = 0; blk < 6; blk++)
+         {
+            float v = (float)fabs((double)coef[blk * rows + i]);
+            /* Larger magnitudes already select exponent zero. */
+            v = v < 0.5f ? v : 0.5f;
+            if (v > peak) peak = v;
+         }
+         ex[i] = (uint8_t)rac3_peak_exponent(peak);
       }
-      ex[i] = (uint8_t)m;
    }
    if (ex[0] > 15) ex[0] = 15;
    for (i = 1; i < nmant; i++)
@@ -304,36 +433,41 @@ static int enc_calc_lowcomp(int a, int b0, int b1, int bin)
 #define ENC_FLOORCOD 4
 #define ENC_FGAINCOD 4
 
-static void allocate(rac3_encoder_t *e, const uint8_t *exps, unsigned start, unsigned end,
-      unsigned csnroffst, unsigned fsnroffst, uint8_t *bap)
+static int rac3_bin_psd(uint8_t exponent)
 {
-   int *psd = e->psd, *bndpsd = e->bndpsd, *excite = e->excite, *mask = e->mask;
+   return 3072 - ((int)exponent << 7);
+}
+
+/* Exponents and masking thresholds are fixed for the entire SNR search. */
+static void rac3_prepare_mask(rac3_encoder_t *e, unsigned ch, unsigned end)
+{
+   const uint8_t *exps = e->scratch.alloc.exps[ch];
+   int *bndpsd = e->scratch.alloc.work.bands.bndpsd;
+   int *excite = e->scratch.alloc.work.bands.excite;
+   int *mask = e->scratch.alloc.mask[ch];
    int sdecay = rac3_slowdec[ENC_SDCYCOD], fdecay = rac3_fastdec[ENC_FDCYCOD];
    int sgain = rac3_slowgain[ENC_SGAINCOD], dbknee = rac3_dbpbtab[ENC_DBPBCOD];
-   int floor_ = rac3_floortab[ENC_FLOORCOD], fgain = rac3_fastgain[ENC_FGAINCOD];
-   int snroffset = ((((int)csnroffst - 15) * 16) + (int)fsnroffst) * 4;
+   int fgain = rac3_fastgain[ENC_FGAINCOD];
    int fastleak = 0, slowleak = 0, lowcomp = 0;
-   unsigned bin, j, kk, bndstrt, bndend, begin, lastbin;
+   unsigned bin, j = 0, bndend, begin, lastbin;
 
-   if (csnroffst == 0 && fsnroffst == 0)
+   /* Both bandwidths end at band boundaries (7 and 253 bins).
+    * The first 28 bands have one bin each, including all LFE bins. */
+   if (end == ENC_LFE_BINS)
+      for (; j < ENC_LFE_BINS; j++)
+         bndpsd[j] = rac3_bin_psd(exps[j]);
+   else
+      for (; j < 28; j++)
+         bndpsd[j] = rac3_bin_psd(exps[j]);
+   for (bndend = j; j < end; bndend++)
    {
-      memset(bap + start, 0, end - start);
-      return;
+      int psd;
+      lastbin = rac3_bndtab[bndend + 1];
+      psd = rac3_bin_psd(exps[j++]);
+      while (j < lastbin)
+         psd = enc_logadd(psd, rac3_bin_psd(exps[j++]));
+      bndpsd[bndend] = psd;
    }
-   for (bin = start; bin < end; bin++)
-      psd[bin] = 3072 - ((int)exps[bin] << 7);
-   j = start; kk = rac3_masktab[start];
-   do
-   {
-      unsigned i;
-      lastbin = rac3_bndtab[kk] + rac3_bndsz[kk];
-      if (lastbin > end) lastbin = end;
-      bndpsd[kk] = psd[j]; j++;
-      for (i = j; i < lastbin; i++) { bndpsd[kk] = enc_logadd(bndpsd[kk], psd[j]); j++; }
-      kk++;
-   } while (end > lastbin);
-   bndstrt = rac3_masktab[start];
-   bndend  = rac3_masktab[end - 1] + 1;
    {
       lowcomp = enc_calc_lowcomp(lowcomp, bndpsd[0], bndpsd[1], 0);
       excite[0] = bndpsd[0] - fgain - lowcomp;
@@ -366,37 +500,102 @@ static void allocate(rac3_encoder_t *e, const uint8_t *exps, unsigned start, uns
       slowleak -= sdecay; if (slowleak < bndpsd[bin] - sgain) slowleak = bndpsd[bin] - sgain;
       excite[bin] = fastleak > slowleak ? fastleak : slowleak;
    }
-   for (bin = bndstrt; bin < bndend; bin++)
+   for (bin = 0; bin < bndend; bin++)
    {
       int m;
       if (bndpsd[bin] < dbknee) excite[bin] += (dbknee - bndpsd[bin]) >> 2;
       m = (int)rac3_hth[e->fscod][bin];
-      mask[bin] = excite[bin] > m ? excite[bin] : m;
+      /* Fold the fixed part of the SNR offset into each band once. */
+      mask[bin] = (excite[bin] > m ? excite[bin] : m)
+            + 15 * 16 * 4 - rac3_floortab[ENC_FLOORCOD];
    }
+}
+
+/* A block has at most 5 * 253 + 7 mantissas. Four 16-bit fields
+ * hold the direct bit cost (at most 20352) and the counts for the
+ * three grouped codes. No field can carry into its neighbour. */
+static const uint64_t rac3_mantissa_cost[16] = {
+   0, (uint64_t)1 << 16, (uint64_t)1 << 32, 3, (uint64_t)1 << 48, 4,
+   5, 6, 7, 8, 9, 10, 11, 12, 14, 16
+};
+
+static int rac3_band_base(int mask, int offset)
+{
+   int floor_ = rac3_floortab[ENC_FLOORCOD];
+   int m = mask - offset;
+   if (m < 0) m = 0;
+   return (3072 - floor_ - (m & 0x1fe0)) >> 5;
+}
+
+static uint64_t rac3_apply_snr(rac3_encoder_t *e, unsigned ch, unsigned end,
+      unsigned snr, bool trial)
+{
+   uint64_t cost = 0;
+   const int *mask = e->scratch.alloc.mask[ch];
+   const uint8_t *exps = e->scratch.alloc.exps[ch];
+   uint8_t *bap = e->scratch.alloc.work.bap[ch];
+   const int max_base = rac3_band_base(0, 0);
+   int offset = (int)snr * 4;
+   unsigned i = 0, j = 0;
+
+   if (!snr)
    {
-      unsigned i = start;
-      j = rac3_masktab[start];
-      do
+      if (!trial) memset(bap, 0, end);
+      return 0;
+   }
+   /* The first 28 allocation bands contain one bin each. During
+    * the SNR search each needs just one cost lookup. */
+   if (trial)
+   {
+      unsigned stop = end < 28 ? end : 28;
+      for (; i < stop; i++)
       {
-         unsigned c;
-         lastbin = rac3_bndtab[j] + rac3_bndsz[j];
-         if (lastbin > end) lastbin = end;
-         mask[j] -= snroffset;
-         mask[j] -= floor_;
-         if (mask[j] < 0) mask[j] = 0;
-         mask[j] &= 0x1fe0;
-         mask[j] += floor_;
-         for (c = i; c < lastbin; c++)
+         int address = rac3_band_base(mask[i], offset) - 4 * (int)exps[i];
+         if (address < 0) address = 0;
+         cost += e->scratch.alloc.work.cost[max_base - address];
+      }
+      if (i == end) return cost;
+      j = i;
+   }
+   /* The next band boundary is the exclusive end of this band.
+    * Both LFE and full-band input end on complete bands. */
+   do
+   {
+      unsigned lastbin = rac3_bndtab[j + 1];
+      int m = rac3_band_base(mask[j], offset);
+      /* Each exponent step subtracts 128 from the PSD, exactly four
+       * allocation table entries after the five-bit shift. */
+      if (trial)
+      {
+         /* The base cannot exceed 3072 / 32. Nonpositive bases
+          * can only produce BAP 0. For positive bases the index is
+          * at most 95 + 4 * 24, including the largest exponent. */
+         if (m <= 0)
+            i = lastbin;
+         else
          {
-            int address = (psd[i] - mask[j]) >> 5;
+            const uint64_t *base = e->scratch.alloc.work.cost + (max_base - m);
+            /* After the single-bin bands, Table 7.12 uses widths
+             * 3, 6, 12 and 24. The 253-bin bandwidth ends on a
+             * band boundary, so no partial triplet remains. */
+            for (; i < lastbin; i += 3)
+               cost += base[4u * exps[i]] + base[4u * exps[i + 1]]
+                     + base[4u * exps[i + 2]];
+         }
+      }
+      else
+      {
+         for (; i < lastbin; i++)
+         {
+            int address = m - 4 * (int)exps[i];
             if (address < 0) address = 0;
             if (address > 63) address = 63;
             bap[i] = rac3_baptab[address];
-            i++;
          }
-         j++;
-      } while (end > lastbin);
-   }
+      }
+      j++;
+   } while (i < end);
+   return cost;
 }
 
 /* ---- 7.3 forward: quantisation and packing --------------------------- */
@@ -405,264 +604,447 @@ static unsigned sym_code(float m, unsigned levels)
 {
    /* inverse of (2c + 1 - L) / L: c = (m L + L - 1) / 2, rounded */
    float c = (m * (float)levels + (float)levels - 1.0f) * 0.5f;
-   int q = (int)floor((double)c + 0.5);
-   if (q < 0) q = 0;
-   if (q >= (int)levels) q = (int)levels - 1;
-   return (unsigned)q;
+   double rounded = (double)c + 0.5;
+   /* Truncation equals floor after clamping to nonnegative codes. */
+   if (!(rounded > 0)) return 0;
+   if (rounded >= levels) return levels - 1;
+   return (unsigned)(int)rounded;
 }
 
-/* A block's mantissas are collected first, then written: a grouped
- * codeword (bap 1, 2 and 4, 7.3.5) sits in the stream where the
- * FIRST mantissa of its group is, so the later members must be
- * known before it can be written. The groups run across channels
- * within the block and the block's last, partial ones are padded
- * with zero codes. */
-static unsigned mantissa_code(unsigned bap, float m)
+static unsigned rac3_signed_code(unsigned bits, float m)
 {
-   switch (bap)
+   int lim = 1 << (bits - 1);
+   double scaled = (double)m * (double)lim + 0.5;
+   int q;
+   if (scaled >= lim) q = lim - 1;
+   else if (!(scaled > -lim)) q = -lim;
+   else
    {
-      case 1: return sym_code(m, 3);
-      case 2: return sym_code(m, 5);
-      case 3: return sym_code(m, 7);
-      case 4: return sym_code(m, 11);
-      case 5: return sym_code(m, 15);
-      default:
-      {
-         unsigned bits = rac3_bap_bits[bap];
-         int lim = 1 << (bits - 1);
-         int q = (int)floor((double)m * (double)lim + 0.5);
-         if (q >= lim) q = lim - 1;
-         if (q < -lim) q = -lim;
-         return (unsigned)q & ((1u << bits) - 1);
-      }
+      q = (int)scaled;
+      if (q > scaled) q--;
+   }
+   return (unsigned)q & ((1u << bits) - 1);
+}
+
+/* Grouped codes occupy the position of their first mantissa. Reserve
+ * zero bits there, then fill only that field when the group completes.
+ * Groups span channels and are zero-padded at the end of each block. */
+typedef struct rac3_group
+{
+   size_t bit;
+   unsigned code, left;
+} rac3_group_t;
+
+static void rac3_write_group(rac3_bw_t *w, rac3_group_t *g,
+      unsigned code, unsigned radix, unsigned count, unsigned bits)
+{
+   if (!g->left)
+   {
+      g->bit = w->bit;
+      g->code = code;
+      g->left = count - 1;
+      w->bit += bits;
+   }
+   else
+   {
+      g->code = g->code * radix + code;
+      if (!--g->left)
+         rac3_store_bits(w, g->bit, g->code, bits);
    }
 }
 
-static void queue_mantissa(rac3_encoder_t *e, unsigned bap, float m)
+/* Zero maps to the midpoint of each symmetric quantizer. Signed
+ * mantissas are already zero in the cleared frame. Keep the same
+ * group state across channel boundaries as for live input. */
+static void rac3_write_silence(rac3_bw_t *w, rac3_group_t *groups,
+      const uint8_t *bap, unsigned end)
 {
-   if (!bap) return;
-   e->mq_bap[e->mq_n]  = (uint8_t)bap;
-   e->mq_code[e->mq_n] = (uint16_t)mantissa_code(bap, m);
-   e->mq_n++;
+   unsigned i;
+   for (i = 0; i < end; i++)
+      switch (bap[i])
+      {
+         case 0: break;
+         case 1: rac3_write_group(w, &groups[0], 1, 3, 3, 5); break;
+         case 2: rac3_write_group(w, &groups[1], 2, 5, 3, 7); break;
+         case 3: bw_put(w, 3, 3); break;
+         case 4: rac3_write_group(w, &groups[2], 5, 11, 2, 7); break;
+         case 5: bw_put(w, 7, 4); break;
+         default: w->bit += rac3_bap_bits[bap[i]]; break;
+      }
 }
 
-static void write_mantissas(rac3_encoder_t *e)
+static void rac3_write_channel(const rac3_encoder_t *e, rac3_bw_t *w,
+      rac3_group_t *groups, unsigned blk, unsigned ch, unsigned end)
 {
-   rac3_bw_t *w = e->w;
-   unsigned i, left1 = 0, left2 = 0, left4 = 0;
-   for (i = 0; i < e->mq_n; i++)
+   unsigned i;
+   unsigned rows = ch == ENC_NCH_MAX ? ENC_LFE_ROWS : ENC_MDCT_ROWS;
+   const float *coef = rac3_channel_coef(e, ch) + blk * rows;
+   for (i = 0; i < end; i++)
    {
-      unsigned bap = e->mq_bap[i];
+      unsigned bap = e->scratch.alloc.work.bap[ch][i];
+      unsigned bits, code;
+      float m;
+      if (!bap) continue;
+      /* frame_exponents bounds the shift to 0..24. */
+      m = coef[i] * (float)(1u << e->scratch.alloc.exps[ch][i]);
       switch (bap)
       {
-         case 1: case 2: case 4:
-         {
-            unsigned *left = bap == 1 ? &left1 : bap == 2 ? &left2 : &left4;
-            if (*left) { (*left)--; break; }
-            {
-               unsigned n = bap == 4 ? 2 : 3, radix = bap == 1 ? 3 : bap == 2 ? 5 : 11;
-               unsigned bits = bap == 1 ? 5 : 7;
-               unsigned got = 0, v = 0, j;
-               for (j = i; j < e->mq_n && got < n; j++)
-                  if (e->mq_bap[j] == bap) { v = v * radix + e->mq_code[j]; got++; }
-               while (got < n) { v = v * radix; got++; }
-               bw_put(w, v, bits);
-               *left = n - 1;
-            }
+         case 1:
+            rac3_write_group(w, &groups[0], sym_code(m, 3), 3, 3, 5);
+            continue;
+         case 2:
+            rac3_write_group(w, &groups[1], sym_code(m, 5), 5, 3, 7);
+            continue;
+         case 3:
+            code = sym_code(m, 7);
+            bits = 3;
             break;
-         }
+         case 4:
+            rac3_write_group(w, &groups[2], sym_code(m, 11), 11, 2, 7);
+            continue;
+         case 5:
+            code = sym_code(m, 15);
+            bits = 4;
+            break;
          default:
-            bw_put(w, e->mq_code[i], bap == 3 ? 3 : bap == 5 ? 4 : rac3_bap_bits[bap]);
+            bits = rac3_bap_bits[bap];
+            code = rac3_signed_code(bits, m);
             break;
       }
+      bw_put(w, code, bits);
    }
-   e->mq_n = 0;
 }
 
-/* D15 exponents: exps[0] absolute (4 bits), then groups of three
- * differentials mapped +2 into a 7-bit value 25 a + 5 b + c. */
-static void put_exponents(rac3_bw_t *w, const uint8_t *exps, unsigned nmant, bool absexp_4bit)
+static void put_exponents(rac3_bw_t *w, const uint8_t *exps, unsigned nmant)
 {
-   unsigned ngrps = (nmant - 1) / 3, g, prev;
-   if (absexp_4bit) bw_put(w, exps[0], 4);
-   prev = exps[0];
-   for (g = 0; g < ngrps; g++)
+   unsigned i;
+   unsigned prev = exps[0];
+   size_t bit = w->bit;
+   w->bit += 4 + 7 * ((nmant - 1) / 3);
+   if (!w->p) return;
+   rac3_store_bits(w, bit, prev, 4);
+   bit += 4;
+   /* frame_exponents limits D15 steps to [-2, 2]. For three steps
+    * biased by two, expand 25*a + 5*b + c to use each exponent once.
+    * Both channel types have an even number of seven-bit groups. */
+   for (i = 6; i < nmant; i += 6, bit += 14)
    {
-      unsigned v = 0, i;
-      for (i = 0; i < 3; i++)
-      {
-         unsigned idx = 1 + g * 3 + i;
-         unsigned cur = idx < nmant ? exps[idx] : prev;
-         int d = (int)cur - (int)prev + 2;
-         if (d < 0) d = 0;
-         if (d > 4) d = 4;
-         v = v * 5 + (unsigned)d;
-         prev = cur;
-      }
-      bw_put(w, v, 7);
+      unsigned mid = exps[i - 3];
+      unsigned last = exps[i];
+      unsigned hi = 62u + 20u * exps[i - 5] + 4u * exps[i - 4]
+            + mid - 25u * prev;
+      unsigned lo = 62u + 20u * exps[i - 2] + 4u * exps[i - 1]
+            + last - 25u * mid;
+      rac3_store_bits(w, bit, (hi << 7) | lo, 14);
+      prev = last;
    }
 }
 
 /* ---- the frame ------------------------------------------------------- */
 
-/* Packs the frame into w with the given SNR offset; the mantissas are
- * quantised on the way. Returns the bits used. */
-static size_t pack_frame(rac3_encoder_t *e, rac3_bw_t *w, unsigned csnroffst, unsigned fsnroffst, unsigned frmsizecod)
+/* All six blocks reuse the same bit allocation. Grouped mantissas
+ * span channels (including LFE) but restart at each block boundary. */
+static bool rac3_block_fits(rac3_encoder_t *e, unsigned snr,
+      unsigned channels, unsigned budget)
+{
+   uint64_t cost = 0;
+   unsigned ch;
+   for (ch = 0; ch < channels; ch++)
+   {
+      cost += rac3_apply_snr(e, ch, ENC_FULL_BINS, snr, true);
+      /* Direct bits alone can reject a trial before counting groups
+       * or evaluating the remaining channels. */
+      if ((cost & 0xffff) > budget)
+         return false;
+   }
+   /* Scale identical silent channels before rounding grouped codes. */
+   if (channels < e->nfchans)
+      cost *= e->nfchans;
+   if (e->lfeon)
+      cost += rac3_apply_snr(e, ENC_NCH_MAX, ENC_LFE_BINS, snr, true);
+
+   return (unsigned)(cost & 0xffff)
+        + 5 * ((((unsigned)(cost >> 16) & 0xffff) + 2) / 3)
+        + 7 * ((((unsigned)(cost >> 32) & 0xffff) + 2) / 3)
+        + 7 * (((unsigned)(cost >> 48) + 1) / 2) <= budget;
+}
+
+/* A count-only writer measures the fixed fields without mantissas. */
+static size_t pack_frame(rac3_encoder_t *e, rac3_bw_t *w, unsigned csnroffst,
+      unsigned fsnroffst, unsigned frmsizecod, bool silent)
 {
    unsigned blk, ch, i;
-   e->w = w;
-   w->bit = 0;
-   /* syncinfo: crc1 filled in later */
-   bw_put(w, 0x0B77, 16);
-   bw_put(w, 0, 16);
-   bw_put(w, e->fscod, 2);
-   bw_put(w, frmsizecod, 6);
-   /* bsi */
-   bw_put(w, 8, 5);              /* bsid */
-   bw_put(w, 0, 3);              /* bsmod: complete main */
-   bw_put(w, e->acmod, 3);
-   if ((e->acmod & 1) && e->acmod != 1) bw_put(w, 0, 2);   /* cmixlev -3 dB */
-   if (e->acmod & 4) bw_put(w, 0, 2);                        /* surmixlev -3 dB */
-   if (e->acmod == 2) bw_put(w, 0, 2);                       /* dsurmod */
-   bw_put(w, e->lfeon, 1);
-   bw_put(w, 31, 5);             /* dialnorm: -31 dB, no attenuation in decoders that apply it */
-   bw_put(w, 0, 1);              /* compre */
-   bw_put(w, 0, 1);              /* langcode */
-   bw_put(w, 0, 1);              /* audprodie */
-   if (e->acmod == 0)
+   unsigned ends[ENC_NCH_MAX];
+   /* Reuse headers are all zero. Per channel: blksw, dithflag,
+    * two exponent bits. Fixed flags: dynrnge, cplstre, baie,
+    * snroffste, deltbaie and skiple. */
+   unsigned reuse_bits = 4 * e->nfchans + 6 + (e->acmod == 0)
+         + (e->acmod == 2) + e->lfeon;
+   /* The first six bytes are aligned. CRC1 stays clear until the
+    * packet is complete. A null writer only measures field widths. */
+   if (w->p && w->cap >= 6)
    {
-      bw_put(w, 31, 5);
-      bw_put(w, 0, 3);
+      w->p[0] = 0x0b;
+      w->p[1] = 0x77;
+      w->p[4] = (uint8_t)((e->fscod << 6) | frmsizecod);
+      w->p[5] = 8 << 3; /* bsid 8, bsmod complete main */
    }
-   bw_put(w, 0, 1);              /* copyrightb */
-   bw_put(w, 1, 1);              /* origbs */
-   bw_put(w, 0, 1);              /* timecod1e */
-   bw_put(w, 0, 1);              /* timecod2e */
-   bw_put(w, 0, 1);              /* addbsie */
+   w->bit = 48;
+   bw_put(w, e->acmod, 3);
+   if ((e->acmod & 1) && e->acmod != 1) w->bit += 2;   /* cmixlev -3 dB */
+   if (e->acmod & 4) w->bit += 2;                        /* surmixlev -3 dB */
+   if (e->acmod == 2) w->bit += 2;                       /* dsurmod */
+   /* dialnorm -31 dB, no compression, language or production info. */
+   bw_put(w, (e->lfeon << 5) | 31, 6);
+   w->bit += 3;
+   if (e->acmod == 0)
+      bw_put(w, 31 << 3, 8);
+   /* copyrightb, origbs, timecod1e, timecod2e, addbsie */
+   bw_put(w, 8, 5);
+
+   /* Block zero sets the parameters reused by the other five.
+    * The packet starts cleared, including blksw, dithflag and dynrnge. */
+   w->bit += 2 * e->nfchans + 1 + (e->acmod == 0);
+   bw_put(w, 2, 2);                         /* coupling strategy off */
+   if (e->acmod == 2)
+      bw_put(w, 16, 5);                     /* rematrixing off */
+   for (ch = 0; ch < e->nfchans; ch++) bw_put(w, 1, 2); /* D15 */
+   if (e->lfeon) bw_put(w, 1, 1);
+   for (ch = 0; ch < e->nfchans; ch++) bw_put(w, 60, 6);   /* chbwcod */
+   for (ch = 0; ch < e->nfchans; ch++)
+   {
+      put_exponents(w, e->scratch.alloc.exps[silent ? 0 : ch], ENC_FULL_BINS);
+      w->bit += 2;                     /* gainrng is already zero */
+   }
+   if (e->lfeon)
+      put_exponents(w, e->scratch.alloc.exps[ENC_NCH_MAX], ENC_LFE_BINS);
+   /* Bit allocation parameters bracketed by baie and snroffste. */
+   bw_put(w, (1u << 12) | (ENC_SDCYCOD << 10) | (ENC_FDCYCOD << 8)
+         | (ENC_SGAINCOD << 6) | (ENC_DBPBCOD << 4)
+         | (ENC_FLOORCOD << 1) | 1u, 13);
+   bw_put(w, csnroffst, 6);
+   for (ch = 0; ch < e->nfchans + e->lfeon; ch++)
+      bw_put(w, (fsnroffst << 3) | ENC_FGAINCOD, 7);
+   w->bit += 2;                             /* deltbaie, skiple */
+
+   if (!w->p)
+      return w->bit + 5 * reuse_bits;
+
+   /* The allocation applies to all six blocks. Skip the trailing
+    * bins with no mantissa once per channel. */
+   for (ch = 0; ch < (silent ? 1u : e->nfchans); ch++)
+   {
+      unsigned end = ENC_FULL_BINS;
+      const uint8_t *bap = e->scratch.alloc.work.bap[ch];
+      while (end && !bap[end - 1])
+      {
+         if (end >= 8)
+         {
+            uint64_t tail;
+            memcpy(&tail, bap + end - 8, sizeof(tail));
+            if (!tail)
+            {
+               end -= 8;
+               continue;
+            }
+         }
+         end--;
+      }
+      ends[ch] = end;
+   }
 
    for (blk = 0; blk < 6; blk++)
    {
-      for (ch = 0; ch < e->nfchans; ch++) bw_put(w, 0, 1);   /* blksw */
-      for (ch = 0; ch < e->nfchans; ch++) bw_put(w, 0, 1);   /* dithflag: off */
-      bw_put(w, 0, 1);                                        /* dynrnge */
-      if (e->acmod == 0) bw_put(w, 0, 1);
-      /* coupling: block 0 says off, later blocks reuse */
-      if (blk == 0) { bw_put(w, 1, 1); bw_put(w, 0, 1); }
-      else bw_put(w, 0, 1);
-      if (e->acmod == 2)
+      rac3_group_t groups[3] = {{0}};
+      if (blk) w->bit += reuse_bits;
+      if (silent)
       {
-         if (blk == 0) { bw_put(w, 1, 1); for (i = 0; i < 4; i++) bw_put(w, 0, 1); }
-         else bw_put(w, 0, 1);
-      }
-      /* exponent strategy: D15 in block 0, reuse after */
-      for (ch = 0; ch < e->nfchans; ch++) bw_put(w, blk == 0 ? 1 : 0, 2);
-      if (e->lfeon) bw_put(w, blk == 0 ? 1 : 0, 1);
-      if (blk == 0)
-      {
-         for (ch = 0; ch < e->nfchans; ch++) bw_put(w, 60, 6);   /* chbwcod */
          for (ch = 0; ch < e->nfchans; ch++)
-         {
-            put_exponents(w, e->exps[ch], e->endmant[ch], true);
-            bw_put(w, 0, 2);                                     /* gainrng */
-         }
+            rac3_write_silence(w, groups, e->scratch.alloc.work.bap[0], ends[0]);
          if (e->lfeon)
-            put_exponents(w, e->exps[ENC_NCH_MAX], 7, true);
-      }
-      /* bit allocation parameters and SNR offsets: block 0 only */
-      if (blk == 0)
-      {
-         bw_put(w, 1, 1);
-         bw_put(w, ENC_SDCYCOD, 2); bw_put(w, ENC_FDCYCOD, 2); bw_put(w, ENC_SGAINCOD, 2);
-         bw_put(w, ENC_DBPBCOD, 2); bw_put(w, ENC_FLOORCOD, 3);
-         bw_put(w, 1, 1);
-         bw_put(w, csnroffst, 6);
-         for (ch = 0; ch < e->nfchans; ch++) { bw_put(w, fsnroffst, 4); bw_put(w, ENC_FGAINCOD, 3); }
-         if (e->lfeon) { bw_put(w, fsnroffst, 4); bw_put(w, ENC_FGAINCOD, 3); }
+            rac3_write_silence(w, groups, e->scratch.alloc.work.bap[ENC_NCH_MAX], ENC_LFE_BINS);
       }
       else
       {
-         bw_put(w, 0, 1);
-         bw_put(w, 0, 1);
+         for (ch = 0; ch < e->nfchans; ch++)
+            rac3_write_channel(e, w, groups, blk, ch, ends[ch]);
+         if (e->lfeon)
+            rac3_write_channel(e, w, groups, blk, ENC_NCH_MAX, ENC_LFE_BINS);
       }
-      bw_put(w, 0, 1);            /* deltbaie */
-      bw_put(w, 0, 1);            /* skiple */
-      /* mantissas */
-      e->mq_n = 0;
-      for (ch = 0; ch < e->nfchans; ch++)
-         for (i = 0; i < e->endmant[ch]; i++)
-            queue_mantissa(e, e->bap[ch][i], (float)ldexp((double)e->coef[blk][ch][i], (int)e->exps[ch][i]));
-      if (e->lfeon)
-         for (i = 0; i < 7; i++)
-            queue_mantissa(e, e->bap[ENC_NCH_MAX][i], (float)ldexp((double)e->coef[blk][ENC_NCH_MAX][i], (int)e->exps[ENC_NCH_MAX][i]));
-      write_mantissas(e);
+      for (i = 0; i < 3; i++)
+      {
+         rac3_group_t *g = &groups[i];
+         if (!g->left) continue;
+         while (g->left)
+         {
+            g->code *= i == 0 ? 3 : i == 1 ? 5 : 11;
+            g->left--;
+         }
+         rac3_store_bits(w, g->bit, g->code, i == 0 ? 5 : 7);
+      }
    }
    /* auxdata: auxdatae = 0 is the last bit before errorcheck; the
     * caller pads the auxbits to put it and crc2 at the end */
    return w->bit;
 }
 
-/* crc1 such that the CRC over the first five eighths, crc1 field
- * included, is zero: X with CRC(X || rest) = 0. CRC(X || 0^n) is
- * linear in X, so its 16 columns come from the unit vectors and the
- * system is solved over GF(2). */
+/* AC-3 CRC1 precedes the bytes it covers. Walk those bytes backwards
+ * from the required final remainder of zero. The low bit tells us
+ * whether the forward step applied the polynomial (0x8005). Undo
+ * the shift and feedback, then undo the byte XOR. Two more zero
+ * bytes undo the shifts for the CRC1 field itself. */
 static uint16_t solve_crc1(const uint8_t *rest, size_t n)
 {
-   uint16_t target = rac3_crc16(rest, n);   /* CRC(0^2 || rest) = CRC(rest) */
-   uint16_t col[16];
-   unsigned i, r, c;
-   uint16_t x = 0;
-   /* columns: CRC(e_i || 0^n): run the unit vector then n zero bytes */
-   for (i = 0; i < 16; i++)
+   /* Combine the two independent nibble contributions to one byte
+    * of reverse CRC feedback (four and eight polynomial steps). */
+   static const uint16_t step4[16] = {
+      0x0000, 0x7801, 0xf002, 0x8803, 0x6001, 0x1800, 0x9003, 0xe802,
+      0xc002, 0xb803, 0x3000, 0x4801, 0xa003, 0xd802, 0x5001, 0x2800
+   };
+   static const uint16_t step8[16] = {
+      0x0000, 0x7f81, 0xff02, 0x8083, 0x7e01, 0x0180, 0x8103, 0xfe82,
+      0xfc02, 0x8383, 0x0300, 0x7c81, 0x8203, 0xfd82, 0x7d01, 0x0280
+   };
+   uint16_t crc = 0;
+   size_t i;
+   for (i = n + 2; i > 0; i--)
    {
-      uint16_t crc = (uint16_t)(1u << (15 - i));   /* the two bytes with bit i set, as the CRC state after them (init 0, no xor) */
-      size_t z;
-      /* CRC state after feeding the two bytes with only bit i set is
-       * those bytes shifted through the polynomial: feed them */
-      uint8_t two[2];
-      two[0] = (uint8_t)((1u << (15 - i)) >> 8);
-      two[1] = (uint8_t)(1u << (15 - i));
-      crc = rac3_crc16(two, 2);
-      for (z = 0; z < n; z++)
-      {
-         unsigned k;
-         crc ^= 0;
-         for (k = 0; k < 8; k++)
-            crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x8005u) : (uint16_t)(crc << 1);
-      }
-      col[i] = crc;
+      crc = (uint16_t)((crc >> 8) ^ step4[(crc >> 4) & 15] ^ step8[crc & 15]);
+      if (i > 2)
+         crc ^= (uint16_t)(rest[i - 3] << 8);
    }
-   /* solve M x = target by Gaussian elimination: rows are bit
-    * positions of the CRC, unknowns the bits of X */
+   return crc;
+}
+
+static size_t rac3_pack_coefficients(rac3_encoder_t *e, uint8_t *out,
+      unsigned words, unsigned frmsizecod, bool silent)
+{
+   size_t frame_bytes = words * 2;
+   size_t frame_bits = frame_bytes * 8;
+   size_t used;
+   int block_budget = e->block_budget[frmsizecod & 1];
+   const unsigned max_base = (unsigned)rac3_band_base(0, 0);
+   unsigned ch, lo, hi, best_snr = 0;
+   /* Pack every silent full-band channel from channel zero. */
+   unsigned channels = silent ? 1 : e->nfchans;
+   rac3_bw_t w;
+
+   if (block_budget < 0) return 0;
+
+   /* exponents for the frame */
+   for (ch = 0; ch < channels; ch++) frame_exponents(e, ch, ENC_FULL_BINS, silent);
+   if (e->lfeon) frame_exponents(e, ENC_NCH_MAX, ENC_LFE_BINS, silent);
+
+   /* the SNR offset: the largest that fits, by bisection on the
+    * combined (csnroffst, fsnroffst) in 0..1023 */
+   for (ch = 0; ch < channels; ch++)
+      rac3_prepare_mask(e, ch, ENC_FULL_BINS);
+   if (e->lfeon) rac3_prepare_mask(e, ENC_NCH_MAX, ENC_LFE_BINS);
+   /* Reverse the address table so exponent steps are positive.
+    * A zero mask gives the largest base (80 at the selected floor).
+    * Pad the other end for the maximum exponent offset of 4 * 24. */
+   for (lo = 0; lo < max_base; lo++)
+      e->scratch.alloc.work.cost[lo] = rac3_mantissa_cost[
+            rac3_baptab[lo < max_base - 63 ? 63 : max_base - lo]];
+   memset(e->scratch.alloc.work.cost + max_base, 0, 96 * sizeof(uint64_t));
+   lo = 0; hi = 1023;
+   while (lo <= hi)
    {
-      uint32_t rows[16];   /* each: 16 coefficient bits | rhs bit at 16 */
-      for (r = 0; r < 16; r++)
+      unsigned mid = (lo + hi) / 2;
+      if (rac3_block_fits(e, mid, channels, (unsigned)block_budget))
       {
-         rows[r] = 0;
-         for (c = 0; c < 16; c++)
-            if (col[c] & (1u << (15 - r))) rows[r] |= 1u << c;
-         if (target & (1u << (15 - r))) rows[r] |= 1u << 16;
+         best_snr = mid;
+         lo = mid + 1;
       }
-      for (c = 0; c < 16; c++)
-      {
-         unsigned piv = 16;
-         for (r = c; r < 16; r++) if (rows[r] & (1u << c)) { piv = r; break; }
-         if (piv == 16) continue;
-         if (piv != c) { uint32_t t = rows[c]; rows[c] = rows[piv]; rows[piv] = t; }
-         for (r = 0; r < 16; r++)
-            if (r != c && (rows[r] & (1u << c))) rows[r] ^= rows[c];
-      }
-      for (c = 0; c < 16; c++)
-         if (rows[c] & (1u << 16)) x |= (uint16_t)(1u << (15 - c));
+      else { if (mid == 0) break; hi = mid - 1; }
    }
-   return x;
+   /* the final pack, for real */
+   {
+      unsigned cs = best_snr >> 4, fs = best_snr & 15;
+      for (ch = 0; ch < channels; ch++) rac3_apply_snr(e, ch, ENC_FULL_BINS, best_snr, false);
+      if (e->lfeon) rac3_apply_snr(e, ENC_NCH_MAX, ENC_LFE_BINS, best_snr, false);
+      memset(out, 0, frame_bytes);
+      w.p = out; w.cap = frame_bytes;
+      used = pack_frame(e, &w, cs, fs, frmsizecod, silent);
+      if (used > frame_bits - 18) return 0;
+   }
+   /* crc1 over the first five eighths (7.10.1), crc2 over the rest */
+   {
+      size_t five_eighths = ((words >> 1) + (words >> 3)) * 2;
+      uint16_t c1 = solve_crc1(out + 4, five_eighths - 4);
+      uint16_t c2;
+      out[2] = (uint8_t)(c1 >> 8);
+      out[3] = (uint8_t)c1;
+      c2 = rac3_crc16(out + five_eighths, frame_bytes - 2 - five_eighths);
+      out[frame_bytes - 2] = (uint8_t)(c2 >> 8);
+      out[frame_bytes - 1] = (uint8_t)c2;
+   }
+   return frame_bytes;
+}
+
+size_t rac3_encoder_probe(rac3_encoder_t *e, uint8_t *out, size_t cap)
+{
+   if (!e || !out || cap < e->words_even * 2u)
+      return 0;
+   if (e->block_budget[0] < 0)
+      return 0;
+   /* Silence with zero history has zero coefficients. Warm the table
+    * before live input, leaving overlap and frame-size phase untouched. */
+   rac3_mdct_init();
+   return rac3_pack_coefficients(e, out, e->words_even, e->frmsizecod_even, true);
+}
+
+/* These arrays occupy disjoint encoder storage. The input pair is
+ * borrowed from the caller only for this transform. */
+#if defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER)
+#define RAC3_RESTRICT __restrict
+#else
+#define RAC3_RESTRICT
+#endif
+static INLINE void rac3_window_pair(float *RAC3_RESTRICT x,
+      float *RAC3_RESTRICT prev, const float *window,
+      const float *pair, unsigned stride)
+{
+   unsigned i;
+   for (i = 0; i < 256; i++)
+   {
+      float low = window[i];
+      float high = window[256 + i];
+      float first = pair[i * stride];
+      float second = pair[(256 + i) * stride];
+      x[i]       = prev[i] * low;
+      x[256 + i] = first * high;
+      x[512 + i] = first * low;
+      x[768 + i] = second * high;
+      prev[i]    = second;
+   }
+}
+#undef RAC3_RESTRICT
+
+/* Keep the stride variants out of the transform loop. GCC otherwise
+ * duplicates them when splitting full-band and LFE processing. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void rac3_window_input(float *x, float *prev, const float *window,
+      const float *pair, unsigned stride)
+{
+   /* Constant strides let the compiler vectorize interleaved loads. */
+   switch (stride)
+   {
+      case 1: rac3_window_pair(x, prev, window, pair, 1); break;
+      case 2: rac3_window_pair(x, prev, window, pair, 2); break;
+      case 3: rac3_window_pair(x, prev, window, pair, 3); break;
+      case 4: rac3_window_pair(x, prev, window, pair, 4); break;
+      case 5: rac3_window_pair(x, prev, window, pair, 5); break;
+      case 6: rac3_window_pair(x, prev, window, pair, 6); break;
+      default: rac3_window_pair(x, prev, window, pair, stride); break;
+   }
 }
 
 size_t rac3_encode_frame(rac3_encoder_t *e, const float *in, uint8_t *out, size_t cap)
 {
-   unsigned blk, ch, i, words, frmsizecod;
-   size_t   frame_bytes, frame_bits, used;
-   unsigned lo, hi, best_snr = 0;
-   rac3_bw_t w;
+   unsigned blk, ch, words, frmsizecod;
    float *x;
 
    if (!e || !in || !out)
@@ -679,72 +1061,32 @@ size_t rac3_encode_frame(rac3_encoder_t *e, const float *in, uint8_t *out, size_
       words = e->words_even;
       frmsizecod = e->frmsizecod_even;
    }
-   frame_bytes = words * 2;
-   frame_bits  = frame_bytes * 8;
-   if (cap < frame_bytes)
+   /* Skip the transforms only when even the largest frame cannot
+    * fit the fixed fields. A short 44.1 kHz frame may still need
+    * to supply overlap for a longer frame that follows. */
+   if (cap < words * 2u || e->block_budget[1] < 0)
       return 0;
 
    /* the transforms: block b covers prev's last 256 and the new 256 */
-   x = e->x;
+   rac3_mdct_init();
+   x = e->scratch.x;
    for (ch = 0; ch < e->nfchans + e->lfeon; ch++)
    {
       unsigned sch  = ch < e->nfchans ? ch : ENC_NCH_MAX;
       unsigned slot = ch < e->nfchans ? e->slot[ch] : e->lfe_slot;
-      for (blk = 0; blk < 6; blk++)
+      float *prev = e->prev + ch * 256u;
+      float *coef = rac3_channel_coef(e, sch);
+      unsigned stride = e->nchans;
+      unsigned rows = sch == ENC_NCH_MAX ? ENC_LFE_ROWS : ENC_MDCT_ROWS;
+      /* Keep the second half of each pair as overlap for the next
+       * pair, including the first pair of the following frame. */
+      for (blk = 0; blk < 6; blk += 2)
       {
-         for (i = 0; i < 256; i++)
-         {
-            x[i]       = (blk == 0 ? e->prev[sch][i] : in[((blk - 1) * 256 + i) * e->nchans + slot]) * e->window512[i];
-            x[256 + i] = in[(blk * 256 + i) * e->nchans + slot] * e->window512[256 + i];
-         }
-         mdct512(x, e->coef[blk][sch]);
+         const float *pair = in + slot + blk * 256 * stride;
+         rac3_window_input(x, prev, e->window512, pair, stride);
+         mdct512(x, coef + blk * rows, coef + (blk + 1) * rows,
+               ch < e->nfchans ? ENC_FULL_BINS : ENC_LFE_BINS);
       }
-      for (i = 0; i < 256; i++)
-         e->prev[sch][i] = in[(5 * 256 + i) * e->nchans + slot];
    }
-   /* exponents for the frame */
-   for (ch = 0; ch < e->nfchans; ch++) frame_exponents(e, ch, e->endmant[ch]);
-   if (e->lfeon) frame_exponents(e, ENC_NCH_MAX, 7);
-
-   /* the SNR offset: the largest that fits, by bisection on the
-    * combined (csnroffst, fsnroffst) in 0..1023 */
-   lo = 0; hi = 1023;
-   while (lo <= hi)
-   {
-      unsigned mid = (lo + hi) / 2;
-      unsigned cs = mid >> 4, fs = mid & 15;
-      for (ch = 0; ch < e->nfchans; ch++) allocate(e, e->exps[ch], 0, e->endmant[ch], cs, fs, e->bap[ch]);
-      if (e->lfeon) allocate(e, e->exps[ENC_NCH_MAX], 0, 7, cs, fs, e->bap[ENC_NCH_MAX]);
-      w.p = NULL; w.cap = 0;
-      used = pack_frame(e, &w, cs, fs, frmsizecod) + 1 + 1 + 16;   /* + auxdatae + crcrsv + crc2 */
-      if (used <= frame_bits) { best_snr = mid; lo = mid + 1; }
-      else { if (mid == 0) break; hi = mid - 1; }
-   }
-   /* the final pack, for real */
-   {
-      unsigned cs = best_snr >> 4, fs = best_snr & 15;
-      size_t pad;
-      for (ch = 0; ch < e->nfchans; ch++) allocate(e, e->exps[ch], 0, e->endmant[ch], cs, fs, e->bap[ch]);
-      if (e->lfeon) allocate(e, e->exps[ENC_NCH_MAX], 0, 7, cs, fs, e->bap[ENC_NCH_MAX]);
-      memset(out, 0, frame_bytes);
-      w.p = out; w.cap = frame_bytes;
-      used = pack_frame(e, &w, cs, fs, frmsizecod);
-      /* auxbits to fill, then auxdatae, crcrsv, crc2 */
-      pad = frame_bits - 18 - used;
-      while (pad--) bw_put(&w, 0, 1);
-      bw_put(&w, 0, 1);      /* auxdatae */
-      bw_put(&w, 0, 1);      /* crcrsv */
-   }
-   /* crc1 over the first five eighths (7.10.1), crc2 over the rest */
-   {
-      size_t five_eighths = ((words >> 1) + (words >> 3)) * 2;
-      uint16_t c1 = solve_crc1(out + 4, five_eighths - 4);
-      uint16_t c2;
-      out[2] = (uint8_t)(c1 >> 8);
-      out[3] = (uint8_t)c1;
-      c2 = rac3_crc16(out + five_eighths, frame_bytes - 2 - five_eighths);
-      out[frame_bytes - 2] = (uint8_t)(c2 >> 8);
-      out[frame_bytes - 1] = (uint8_t)c2;
-   }
-   return frame_bytes;
+   return rac3_pack_coefficients(e, out, words, frmsizecod, false);
 }

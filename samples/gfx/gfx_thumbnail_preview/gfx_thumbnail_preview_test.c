@@ -148,6 +148,8 @@ static void run(const char *path, const char *label, int expect_video)
             check(label, "P1 no stall past the bound",
                   worst_gap_us <= (int64_t)atoi(ms) * 1000);
       }
+      if (pace_hz > 0 && image_texture_get_type(path) == IMAGE_TYPE_GIF)
+         check(label, "GIF advances beyond its first frame", hp.texture_uploads > 1);
       /* The frames above are the measurement window; whether the
        * first picture has landed by then is a matter of how loaded
        * the worker is - under a sanitizer, with other fixtures' jobs
@@ -316,6 +318,7 @@ static void run(const char *path, const char *label, int expect_video)
    }
    if (getenv("TRANSPORT_SEEK") && th.anim_sess)
    {
+      gfx_thumbnail_t still = {0};
       retro_time_t seek_now = cpu_features_get_time_usec();
       int uploads = hp.texture_uploads;
       int tick;
@@ -338,7 +341,9 @@ static void run(const char *path, const char *label, int expect_video)
       for (tick = 0; tick < 2000 && th.anim_sess
             && ((gfx_anim_preview_t*)th.anim_sess)->seeking; tick++)
       {
-         gfx_thumbnail_animate(&th, seek_now + 1000 + tick * 1000);
+         /* A still first slot and absent second must not stall the icon. */
+         gfx_thumbnail_animate_group(&still, NULL, &th,
+               seek_now + 1000 + tick * 1000);
          retro_sleep(1);
       }
       check(label, "latest seek presents and commits", th.anim_sess

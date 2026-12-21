@@ -93,6 +93,10 @@ static bool media_folder_drive(struct menu_state *menu_st,
       }
       return false;
    }
+#ifdef TEST_MATERIALUI
+   if (getenv("MEDIA_TEST_FOLDER_KEYBOARD") && !menu_input_dialog_start_search())
+      return false;
+#endif
    for (tick = 0; tick < 16000; tick++)
    {
       int status;
@@ -156,6 +160,21 @@ static bool media_folder_drive(struct menu_state *menu_st,
          retro_sleep(1);
       }
    }
+
+#ifdef TEST_MATERIALUI
+   /* Check the natural endpoint before the manual Previous File test. */
+   if (getenv("MEDIA_TEST_FOLDER_KEYBOARD"))
+   {
+      if (!menu_input_dialog_get_display_kb())
+         return false;
+      menu_input_dialog_end();
+      draw(menu_st);
+      if (!shown(viewer) || media->queue != identity
+            || menu_st->selection_ptr != 0 || stage(viewer) != 2)
+         return false;
+      puts("folder playback: closing the keyboard preserves the final movie and queue");
+   }
+#endif
 
    if (getenv("MEDIA_TEST_CADENCE"))
    {
@@ -347,6 +366,15 @@ static bool media_folder_drive(struct menu_state *menu_st,
       if (tick == 1000) return false;
       stack = MENU_LIST_GET(menu_st->entries.list, 0);
       valid = playing.state(playing.user, menu_st->current_time_us, &state);
+#ifdef TEST_MATERIALUI
+      entries = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
+      if (!entries || stage(viewer) != 3) return false;
+      for (selected = 0; selected < entries->size; selected++)
+         if (string_is_equal(entries->list[selected].path,
+                  materialui_browser_name((materialui_handle_t*)viewer)))
+            break;
+      if (selected == entries->size) return false;
+#endif
       if (stack->size != depth || menu_st->selection_ptr != selected
             || !shown(viewer) || media->settings_open || !valid || state.paused
             || state.position_us <= position)
@@ -368,6 +396,16 @@ static bool media_folder_drive(struct menu_state *menu_st,
       draw(menu_st);
       if (shown(viewer) || !playing.state(playing.user, menu_st->current_time_us, &state) || !state.paused)
          return false;
+#ifdef TEST_MATERIALUI
+      position = state.position_us;
+      materialui_reset_media_context((materialui_handle_t*)viewer);
+      gfx_thumbnail_reset(((materialui_handle_t*)viewer)->browser_thumbnail);
+      if (!media->resume_path || !media->resume.paused)
+      {
+         puts("fullscreen settings: lost paused preview during reset");
+         return false;
+      }
+#endif
       if (action_cancel_pop_default(NULL, NULL, 0, 0) != 0)
          return false;
       for (tick = 0; tick < 1000; tick++)
@@ -376,7 +414,16 @@ static bool media_folder_drive(struct menu_state *menu_st,
          menu_driver_iterate(menu_st, disp_get_ptr(), anim_get_ptr(),
                config_get_ptr(), MENU_ACTION_NOOP, menu_st->current_time_us);
          draw(menu_st);
+#ifdef TEST_MATERIALUI
+         if (!media->settings_open && shown(viewer) && !media->resume_path
+               && playing.state(playing.user, menu_st->current_time_us, &state)
+               && !state.seeking && state.paused
+               && state.position_us >= position - 100000
+               && state.position_us <= position + 100000)
+            break;
+#else
          if (!media->settings_open && shown(viewer)) break;
+#endif
          retro_sleep(1);
       }
       if (tick == 1000) return false;

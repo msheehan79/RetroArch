@@ -53,7 +53,6 @@ typedef struct
    retro_atomic_int_t word;
    /* Of the active transaction; written while CLAIMING, read once
     * ACTIVE is seen, and only trusted if the word is unchanged. */
-   retro_atomic_int_t name_hash;
    retro_atomic_int_t waiter;
    /* Cached result of play_feature_delivery_enabled_internal():
     * -1 = not yet known, 0 = disabled, 1 = enabled.  Queried
@@ -66,7 +65,6 @@ typedef struct
 static play_feature_delivery_state_t play_feature_delivery_state = {
    RETRO_ATOMIC_INT_INITIALIZER(PLAY_FEATURE_DELIVERY_IDLE
          << PFD_STATUS_SHIFT),       /* word */
-   RETRO_ATOMIC_INT_INITIALIZER(0),  /* name_hash */
    RETRO_ATOMIC_INT_INITIALIZER(0),  /* waiter */
    RETRO_ATOMIC_INT_INITIALIZER(-1), /* enabled_cached */
 };
@@ -76,18 +74,6 @@ static play_feature_delivery_state_t* play_feature_delivery_get_state(void)
    return &play_feature_delivery_state;
 }
 
-/* FNV-1a */
-static int play_feature_delivery_name_hash(const char *s)
-{
-   uint32_t h = 2166136261u;
-   while (*s)
-   {
-      h ^= (unsigned char)*s++;
-      h *= 16777619u;
-   }
-   return (int)(h & 0x7FFFFFFF);
-}
-
 /**********************/
 /* JNI Native Methods */
 /**********************/
@@ -95,23 +81,12 @@ static int play_feature_delivery_name_hash(const char *s)
 /*
  * Class:     com_retroarch_browser_retroactivity_RetroActivityCommon
  * Method:    coreInstallInitiated
- * Signature: (Ljava/lang/String;Z)V
+ * Signature: (IZ)V
  */
 JNIEXPORT void JNICALL Java_com_retroarch_browser_retroactivity_RetroActivityCommon_coreInstallInitiated
-      (JNIEnv *env, jobject this_obj, jstring core_name, jboolean successful)
+      (JNIEnv *env, jobject this_obj, jint generation, jboolean successful)
 {
    play_feature_delivery_state_t* state = play_feature_delivery_get_state();
-   const char *core_name_c;
-   int hash;
-
-   /* Only update status if an install is active */
-   if (!(retro_atomic_load_acquire_int(&state->word) & PFD_ACTIVE))
-      return;
-
-   if (!(core_name_c = (*env)->GetStringUTFChars(env, core_name, NULL)))
-      return;
-   hash = play_feature_delivery_name_hash(core_name_c);
-   (*env)->ReleaseStringUTFChars(env, core_name, core_name_c);
 
    for (;;)
    {
@@ -119,9 +94,8 @@ JNIEXPORT void JNICALL Java_com_retroarch_browser_retroactivity_RetroActivityCom
       int nw;
       int w = retro_atomic_load_acquire_int(&state->word);
 
-      /* Ensure that status update is for the correct core */
-      if (     !(w & PFD_ACTIVE)
-            || retro_atomic_load_relaxed_int(&state->name_hash) != hash)
+      /* A later request may be for the same core. */
+      if (!(w & PFD_ACTIVE) || (w & PFD_GEN_MASK) != generation)
          return;
       waiter = (uint32_t)retro_atomic_load_relaxed_int(&state->waiter);
       nw     = w & ~PFD_STATUS_MASK;
@@ -141,28 +115,15 @@ JNIEXPORT void JNICALL Java_com_retroarch_browser_retroactivity_RetroActivityCom
 /*
  * Class:     com_retroarch_browser_retroactivity_RetroActivityCommon
  * Method:    coreInstallStatusChanged
- * Signature: ([Ljava/lang/String;IJJ)V
+ * Signature: (IJJ)V
  */
 JNIEXPORT void JNICALL Java_com_retroarch_browser_retroactivity_RetroActivityCommon_coreInstallStatusChanged
-      (JNIEnv *env, jobject thisObj, jobjectArray core_names, jint status, jlong bytes_downloaded, jlong total_bytes_to_download)
+      (JNIEnv *env, jobject thisObj, jint status, jlong bytes_downloaded, jlong total_bytes_to_download)
 {
    play_feature_delivery_state_t* state = play_feature_delivery_get_state();
    unsigned progress                    = 100;
    enum play_feature_delivery_install_status last_status;
    bool active                          = true;
-
-   /* Note: core_names is a list of cores that
-    * are currently installing. We should check
-    * that the active core is in this list
-    * before updating the status, but if multiple
-    * installs are queued then it seems dubious
-    * to filter like this - i.e. is it possible
-    * for an entry to drop off the queue before
-    * the entire transaction is complete? If so,
-    * then we may risk 'missing' the final status
-    * update...
-    * We therefore just monitor the transaction
-    * as a whole, and disregard core names... */
 
    /* Determine download progress */
    if (total_bytes_to_download > 0)
@@ -288,56 +249,73 @@ struct string_list *play_feature_delivery_available_cores(void)
    struct android_app *app       = (struct android_app*)g_android;
    struct string_list *core_list = string_list_new();
    union string_list_elem_attr attr;
-   jobjectArray available_cores;
+   jobjectArray available_cores  = NULL;
    jsize num_cores;
-   size_t i;
+   jsize i;
 
    attr.i = 0;
 
-   if (!env ||
-       !app ||
-       !app->getAvailableCores ||
-       !core_list)
+   if (!env || !app || !app->getAvailableCores || !core_list)
       goto error;
 
-   /* Get list of available cores */
    CALL_OBJ_METHOD(env, available_cores, app->activity->clazz,
          app->getAvailableCores);
+   if (!available_cores)
+      goto error;
+
    num_cores = (*env)->GetArrayLength(env, available_cores);
+   if ((size_t)num_cores > core_list->cap &&
+       !string_list_capacity(core_list, num_cores))
+      goto error;
 
    for (i = 0; i < num_cores; i++)
    {
-      /* Extract element of available cores array */
-      jstring core_name_jni = (jstring)
-            ((*env)->GetObjectArrayElement(env, available_cores, i));
-      const char *core_name = NULL;
+      static const char suffix[] = "_libretro_android.so";
+      jstring name = (jstring)(*env)->GetObjectArrayElement(
+            env, available_cores, i);
+      const char *core_name;
+      size_t len;
+      char *core_file;
 
-      /* Convert Java-style string to a proper char array */
-      core_name = (*env)->GetStringUTFChars(env, core_name_jni, NULL);
-
-      if (core_name && *core_name)
+      if (!name)
       {
-         char core_file[256];
-         /* Generate core file name */
-         size_t _len = strlcpy(core_file, core_name, sizeof(core_file));
-         strlcpy_lit(core_file       + _len,
-               "_libretro_android.so",
-               sizeof(core_file) - _len);
-         /* Add entry to list */
-         if (*core_file)
-            string_list_append(core_list, core_file, attr);
+         JNI_EXCEPTION(env);
+         goto error;
       }
 
-      /* Must always 'release' the converted string */
-      (*env)->ReleaseStringUTFChars(env, core_name_jni, core_name);
+      core_name = (*env)->GetStringUTFChars(env, name, NULL);
+      if (!core_name)
+      {
+         (*env)->DeleteLocalRef(env, name);
+         JNI_EXCEPTION(env);
+         goto error;
+      }
+
+      /* Only the list owns bytes beyond ReleaseStringUTFChars. */
+      len       = strlen(core_name);
+      core_file = len && len <= SIZE_MAX - sizeof(suffix)
+            ? string_list_append_alloc(core_list, len + sizeof(suffix) - 1, attr)
+            : NULL;
+      if (core_file)
+      {
+         memcpy(core_file, core_name, len);
+         memcpy(core_file + len, suffix, sizeof(suffix));
+      }
+      (*env)->ReleaseStringUTFChars(env, name, core_name);
+      (*env)->DeleteLocalRef(env, name);
+      if (len && !core_file)
+         goto error;
    }
 
-   if (core_list->size < 1)
+   if (!core_list->size)
       goto error;
 
+   (*env)->DeleteLocalRef(env, available_cores);
    return core_list;
 
 error:
+   if (available_cores)
+      (*env)->DeleteLocalRef(env, available_cores);
    if (core_list)
       string_list_free(core_list);
 
@@ -350,55 +328,39 @@ bool play_feature_delivery_core_installed(const char *core_file)
 {
    JNIEnv *env             = jni_thread_getenv();
    struct android_app *app = (struct android_app*)g_android;
-   jobjectArray installed_cores;
-   jsize num_cores;
+   jstring name;
+   jboolean installed;
    char core_name[256];
-   size_t i;
+   const unsigned char *p;
 
-   core_name[0] = '\0';
-
-   if (!env ||
-       !app ||
-       !app->getInstalledCores)
+   if (!env || !app || !app->isCoreInstalled ||
+       !play_feature_delivery_get_core_name(
+          core_file, core_name, sizeof(core_name)) || !*core_name)
       return false;
 
-   /* Extract core name */
-   if (!play_feature_delivery_get_core_name(
-         core_file, core_name, sizeof(core_name)))
-      return false;
+   /* Play module names are ASCII. Never pass arbitrary filename
+    * bytes to NewStringUTF, which requires modified UTF-8. */
+   for (p = (const unsigned char*)core_name; *p; p++)
+      if (*p > 127)
+         return false;
 
-   /* Get list of installed cores */
-   CALL_OBJ_METHOD(env, installed_cores, app->activity->clazz,
-         app->getInstalledCores);
-   num_cores = (*env)->GetArrayLength(env, installed_cores);
-
-   for (i = 0; i < num_cores; i++)
+   name = (*env)->NewStringUTF(env, core_name);
+   if (!name)
    {
-      /* Extract element of installed cores array */
-      jstring installed_core_name_jni = (jstring)
-            ((*env)->GetObjectArrayElement(env, installed_cores, i));
-      const char *installed_core_name = NULL;
-
-      /* Convert Java-style string to a proper char array */
-      installed_core_name = (*env)->GetStringUTFChars(
-            env, installed_core_name_jni, NULL);
-
-      /* Check for a match */
-      if (  (installed_core_name && *installed_core_name)
-          && string_is_equal(core_name, installed_core_name))
-      {
-         /* Must always 'release' the converted string */
-         (*env)->ReleaseStringUTFChars(env,
-               installed_core_name_jni, installed_core_name);
-         return true;
-      }
-
-      /* Must always 'release' the converted string */
-      (*env)->ReleaseStringUTFChars(env,
-            installed_core_name_jni, installed_core_name);
+      JNI_EXCEPTION(env);
+      return false;
    }
 
-   return false;
+   installed = (*env)->CallBooleanMethod(env, app->activity->clazz,
+         app->isCoreInstalled, name);
+   (*env)->DeleteLocalRef(env, name);
+   if ((*env)->ExceptionCheck(env))
+   {
+      (*env)->ExceptionDescribe(env);
+      (*env)->ExceptionClear(env);
+      return false;
+   }
+   return installed == JNI_TRUE;
 }
 
 /* Fetches last recorded status of the most
@@ -436,7 +398,7 @@ bool play_feature_delivery_download(const char *core_file, uint32_t waiter)
    play_feature_delivery_state_t* state = play_feature_delivery_get_state();
    JNIEnv *env                          = jni_thread_getenv();
    struct android_app *app              = (struct android_app*)g_android;
-   bool ret                             = false;
+   int generation;
    char core_name[256];
    jstring core_name_jni;
 
@@ -460,35 +422,33 @@ bool play_feature_delivery_download(const char *core_file, uint32_t waiter)
    {
       int w = retro_atomic_load_acquire_int(&state->word);
       if (w & (PFD_ACTIVE | PFD_CLAIMING))
-         break;
+         return false;
       if (retro_atomic_cas_int(&state->word, w, w | PFD_CLAIMING))
       {
-         retro_atomic_store_relaxed_int(&state->name_hash,
-               play_feature_delivery_name_hash(core_name));
+         generation = (int)(((unsigned)w + PFD_GEN_ONE) & PFD_GEN_MASK);
          retro_atomic_store_relaxed_int(&state->waiter, (int)waiter);
          retro_atomic_store_release_int(&state->word,
-               (int)(((unsigned)w + PFD_GEN_ONE) & PFD_GEN_MASK)
-               | PFD_ACTIVE
+               generation | PFD_ACTIVE
                | (PLAY_FEATURE_DELIVERY_PENDING << PFD_STATUS_SHIFT));
-         ret = true;
          break;
       }
    }
 
-   if (ret)
+   core_name_jni = (*env)->NewStringUTF(env, core_name);
+   if (core_name_jni)
    {
-      /* Convert core name to a Java-style string */
-      core_name_jni = (*env)->NewStringUTF(env, core_name);
-
-      /* Request download */
-      CALL_VOID_METHOD_PARAM(env, app->activity->clazz,
-            app->downloadCore, core_name_jni);
-
-      /* Free core_name_jni reference */
+      (*env)->CallVoidMethod(env, app->activity->clazz,
+            app->downloadCore, core_name_jni, generation);
       (*env)->DeleteLocalRef(env, core_name_jni);
+      if (!(*env)->ExceptionCheck(env))
+         return true;
    }
 
-   return ret;
+   /* No initiation callback is guaranteed if dispatch failed. */
+   JNI_EXCEPTION(env);
+   Java_com_retroarch_browser_retroactivity_RetroActivityCommon_coreInstallInitiated(
+         env, NULL, generation, JNI_FALSE);
+   return false;
 }
 
 /* Deletes specified core.

@@ -100,6 +100,19 @@ static void wave(const char *form, unsigned tag, unsigned sub)
    put("data", 4); put32(8); fill(0, 8);
 }
 
+static void wave64(const char *magic)
+{
+   wave("WAVE", 1, 0);
+   memmove(cur->d + 48, cur->d + 12, cur->n - 12);
+   cur->n += 36;
+   memcpy(cur->d, magic, 4); memset(cur->d + 4, 0xFF, 4);
+   memset(cur->d + 12, 0, 36); memcpy(cur->d + 12, "ds64", 4);
+   cur->d[16] = 28;
+   cur->d[20] = (uint8_t)(cur->n - 8);
+   cur->d[28] = 8;
+   memset(cur->d + cur->n - 12, 0xFF, 4);
+}
+
 /* MPEG-1 layer III, 128 kb/s, 44.1 kHz: 417 bytes a frame */
 static void mp3_frame(void) { put("\xFF\xFB\x90\x00", 4); fill(0, 413); }
 /* ADTS, AAC-LC, 44.1 kHz stereo, 100 bytes a frame */
@@ -123,7 +136,13 @@ static void build(void)
                                     0xA6,0xD9,0x00,0xAA,0x00,0x62,0xCE,0x6C };
    add("WAVE PCM", AUDIO_TYPE_WAV);              wave("WAVE", 1, 0);
    add("WAVE float", AUDIO_TYPE_WAV);            wave("WAVE", 3, 0);
+   add("WAVE MS ADPCM", AUDIO_TYPE_WAV);         wave("WAVE", 2, 0);
+   add("WAVE IMA ADPCM", AUDIO_TYPE_WAV);        wave("WAVE", 17, 0);
+   add("WAVE A-law", AUDIO_TYPE_WAV);            wave("WAVE", 6, 0);
+   add("WAVE mu-law", AUDIO_TYPE_WAV);           wave("WAVE", 7, 0);
    add("WAVE extensible PCM", AUDIO_TYPE_WAV);   wave("WAVE", 0xFFFE, 1);
+   add("RF64 PCM", AUDIO_TYPE_WAV);              wave64("RF64");
+   add("BW64 PCM", AUDIO_TYPE_WAV);              wave64("BW64");
    add("WAVE WMA2", AUDIO_TYPE_WMA);             wave("WAVE", 0x0161, 0);
    add("xWMA", AUDIO_TYPE_WMA);                  wave("XWMA", 0x0161, 0);
    add("WAVE MP3, not an arm's", AUDIO_TYPE_NONE); wave("WAVE", 0x0055, 0);
@@ -191,11 +210,45 @@ static void harden(const struct fx *f)
       }
 }
 
+/* Every G.711 code, with a resident prefix ending mid-stereo-frame. */
+static void check_g711(unsigned tag)
+{
+   static struct fx file;
+   static float out[256];
+   int16_t pcm[256];
+   unsigned i;
+   size_t got = 0;
+   void *ctx = audio_transfer_new(AUDIO_TYPE_WAV);
+   cur = &file;
+   cur->n = 0;
+   put("RIFF", 4); put32(36 + 256); put("WAVEfmt ", 8);
+   put32(16); put16(tag); put16(2); put32(8000); put32(16000);
+   put16(2); put16(8); put("data", 4); put32(256);
+   for (i = 0; i < 256; i++)
+      put8(i);
+   audio_transfer_set_buffer_ptr(ctx, AUDIO_TYPE_WAV, file.d, file.n);
+   CHECK(audio_transfer_start(ctx, AUDIO_TYPE_WAV));
+   CHECK(audio_transfer_read_s16(ctx, AUDIO_TYPE_WAV, pcm, 128, &got) >= 0
+         && got == 128);
+   CHECK(audio_transfer_seek(ctx, AUDIO_TYPE_WAV, 0));
+   audio_transfer_set_avail(ctx, AUDIO_TYPE_WAV, 44 + 127);
+   CHECK(audio_transfer_read_f32(ctx, AUDIO_TYPE_WAV, out, 128, &got) >= 0
+         && got == 63);
+   audio_transfer_set_avail(ctx, AUDIO_TYPE_WAV, file.n);
+   CHECK(audio_transfer_read_f32(ctx, AUDIO_TYPE_WAV, out + 126, 65, &got) >= 0
+         && got == 65);
+   for (i = 0; i < 256; i++)
+      CHECK(out[i] == pcm[i] * (1.0f / 32768.0f));
+   audio_transfer_free(ctx, AUDIO_TYPE_WAV);
+}
+
 static int run_checks(void)
 {
    const int32_t (*f)[2];
    unsigned i;
 
+   check_g711(6);
+   check_g711(7);
    build();
    for (i = 0; i < nfx; i++)
    {

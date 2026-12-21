@@ -165,7 +165,8 @@ static void frame24(const char *id, const uint8_t *data, size_t len, unsigned fl
 /* ---------------------------------------------------------------- */
 
 static struct fx fx_v23, fx_v24, fx_v22, fx_v1, fx_v2v1, fx_flac, fx_flac_id3,
-                 fx_ea3, fx_ogg, fx_opus, fx_oggflac, fx_wav, fx_mp4, fx_qt, fx_asf;
+                 fx_ea3, fx_ogg, fx_opus, fx_oggflac, fx_wav, fx_mp4, fx_qt, fx_asf,
+                 fx_ape, fx_ape_v1;
 static char      ogg_title[300];
 
 static void build_v23(void)
@@ -291,6 +292,64 @@ static void build_v2v1(void)
    id3v1();
 }
 
+/* APE: items, then a footer, a v2 header before them where @header */
+static void ape_item(const char *key, unsigned flags, const void *v, size_t n)
+{
+   put32le((uint32_t)n); put32le(flags); puts_(key); put8(0); put(v, n);
+}
+
+static void ape_tag(int header, int lyrics)
+{
+   size_t   at = cur->n, items;
+   uint32_t size;
+   static const uint8_t frame[4] = { 0xff, 0xfb, 0x90, 0x64 };
+   if (header)
+      fill(0, 32);
+   items = cur->n;
+   ape_item("Title", 0, "Ape Title", 9);
+   ape_item("artist", 0, "First\0Second", 12);   /* a list: the first */
+   ape_item("Cover Art (Front)", 2, frame, 4);   /* binary: never text */
+   ape_item("Album", 4, "http://x/", 9);         /* a link: likewise */
+   ape_item("Album", 0, "Ape Alb\xc3\xbcm", 10);
+   ape_item("YEAR", 0, "2003", 4);
+   ape_item("Track", 0, "4/9", 3);
+   ape_item("Disc", 0, "1", 1);
+   size = (uint32_t)(cur->n - items + 32);
+   puts_("APETAGEX"); put32le(header ? 2000 : 1000); put32le(size);
+   put32le(8); put32le(header ? 0x80000000u : 0); fill(0, 8);
+   if (header)
+   {
+      memcpy(cur->d + at, "APETAGEX", 8);
+      set32le(at + 8, 2000); set32le(at + 12, size); set32le(at + 16, 8);
+      set32le(at + 20, 0xa0000000u);
+   }
+   if (lyrics)
+   {
+      puts_("LYRICSBEGIN"); puts_("IND00002"); puts_("10");
+      puts_("000021LYRICS200");
+   }
+}
+
+static void build_ape(void)
+{
+   cur = &fx_ape; cur->name = "APE v2";
+   put8(0xff); put8(0xfb); fill(0x55, 100);
+   ape_tag(1, 0);
+}
+
+/* APE v1 behind Lyrics3 and an ID3v1 tag, which wins where it has a
+ * value */
+static void build_ape_v1(void)
+{
+   cur = &fx_ape_v1; cur->name = "APE v1, Lyrics3, ID3v1";
+   put8(0xff); put8(0xfb); fill(0x55, 100);
+   ape_tag(0, 1);
+   id3v1();
+   memset(cur->d + cur->n - 128 + 33, 0, 30);   /* no artist */
+   memset(cur->d + cur->n - 128 + 63, 0, 30);   /* no album */
+   cur->d[cur->n - 3] = 'x';                    /* 1.0: no track */
+}
+
 static void comment(const char *c)
 {
    put32le((uint32_t)strlen(c));
@@ -397,7 +456,7 @@ static void build_ogg(void)
    {
       uint8_t rest[300];
       memcpy(rest, pkt + 255, n - 255);
-      memcpy(rest + n - 255, "\x05vor", 4);
+      memcpy(rest + (n - 255), "\x05vor", 4);
       ogg_page(0x1234, 0x01, 2, lace, 2, rest, n - 255 + 4);
    }
 
@@ -570,6 +629,46 @@ static void expect(const struct fx *f, enum rtags_field field, const char *want)
    }
 }
 
+/* Oversized decimal text must not wrap into a genre on 32-bit long. */
+static void numeric_genres(void)
+{
+   static const struct { const char *input; const char *output; } cases[] = {
+      { "0", "Blues" }, { "17", "Rock" }, { "(17)", "Rock" },
+      { " +17", "Rock" }, { "(-0)", "Blues" },
+      { "00000000000000000000000017", "Rock" }, { "17tail", "Rock" },
+      { "191", "Psybient" }, { "192", "192" }, { "-17", "-17" },
+      { "2147483647", "2147483647" }, { "2147483648", "2147483648" },
+      { "-2147483648", "-2147483648" }, { "2684354559", "2684354559" },
+      { "21474836480", "21474836480" },
+      { "214748364817", "214748364817" },
+      { "(214748364817)", "(214748364817)" },
+      { "-214748364817", "-214748364817" },
+      { "999999999999999999999999999", "999999999999999999999999999" }
+   };
+   static struct fx fixture;
+   size_t i;
+   unsigned version;
+   uint8_t encoded[128];
+   for (version = 2; version <= 4; version++)
+      for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+      {
+         cur = &fixture;
+         fixture.name = "numeric ID3 genre";
+         fixture.n = frames_n = 0;
+         if (version < 4)
+            tframe_s(version == 2, version == 2 ? "TCO" : "TCON", cases[i].input);
+         else
+         {
+            size_t len = strlen(cases[i].input);
+            encoded[0] = 0;
+            memcpy(encoded + 1, cases[i].input, len);
+            frame24("TCON", encoded, len + 1, 0);
+         }
+         id3_tag(version, 0, 0, 0);
+         expect(&fixture, RTAGS_GENRE, cases[i].output);
+      }
+}
+
 static void expect_all(const struct fx *f, const char *const want[RTAGS_FIELDS])
 {
    int k;
@@ -621,13 +720,16 @@ static int run_checks(void)
    static const char *const qt[]   = { "QT Title", "QT Artist", "QT Album", "", "5", "", "" };
    static const char *const ea3[]  = { "Oma", "Sony", "", "", "", "", "" };
    static const char *const asf[]  = { "Wma T\xc3\xaftle", "Wma Art", "Wma Album", "", "5", "", "1995" };
+   static const char *const ape[]  = { "Ape Title", "First", "Ape Alb\xc3\xbcm", "", "4/9", "1", "2003" };
+   static const char *const ape1[] = { "Old Title", "First", "Ape Alb\xc3\xbcm", "Rock", "4/9", "1", "1987" };
    const char *ogg[RTAGS_FIELDS];
-   struct fx  *all[15];
+   struct fx  *all[17];
    char        small[4];
    size_t      i;
 
    build_v23(); build_v24(); build_v22(); build_v1(); build_v2v1();
    build_flac(); build_ea3(); build_ogg(); build_wav(); build_mp4(); build_asf();
+   build_ape(); build_ape_v1();
 
    expect_all(&fx_v23, v23);
    expect_all(&fx_v24, v24);
@@ -649,6 +751,8 @@ static int run_checks(void)
    expect_all(&fx_qt, qt);
    expect_all(&fx_asf, asf);
    expect_all(&fx_ea3, ea3);
+   expect_all(&fx_ape, ape);
+   expect_all(&fx_ape_v1, ape1);
 
    /* a value cut where it no longer fits, never inside a character */
    CHECK(rtags_get(fx_v24.d, fx_v24.n, RTAGS_TITLE, small, 4) == 3 && !strcmp(small, "T\xc3\xaf"));
@@ -658,6 +762,8 @@ static int run_checks(void)
    CHECK(rtags_get(NULL, 0, RTAGS_TITLE, small, 4) == 0 && !small[0]);
    CHECK(rtags_get(fx_v24.d, fx_v24.n, RTAGS_FIELDS, small, 4) == 0 && !small[0]);
 
+   numeric_genres();
+
    CHECK(!strcmp(rtags_genre_name(0), "Blues"));
    CHECK(!strcmp(rtags_genre_name(191), "Psybient"));
    CHECK(rtags_genre_name(192) == NULL);
@@ -666,7 +772,8 @@ static int run_checks(void)
    all[4] = &fx_v2v1; all[5] = &fx_flac; all[6] = &fx_flac_id3; all[7] = &fx_ogg;
    all[8] = &fx_opus; all[9] = &fx_oggflac; all[10] = &fx_wav; all[11] = &fx_mp4;
    all[12] = &fx_qt; all[13] = &fx_asf; all[14] = &fx_ea3;
-   for (i = 0; i < 15; i++)
+   all[15] = &fx_ape; all[16] = &fx_ape_v1;
+   for (i = 0; i < 17; i++)
       harden(all[i]);
 
    if (failures)
@@ -674,7 +781,7 @@ static int run_checks(void)
       fprintf(stderr, "rtags_test: %d check(s) failed\n", failures);
       return 1;
    }
-   printf("rtags_test: ok (15 files, every prefix and byte corrupted)\n");
+   printf("rtags_test: ok (17 files, every prefix and byte corrupted)\n");
    return 0;
 }
 

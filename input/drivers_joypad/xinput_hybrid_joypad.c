@@ -55,6 +55,7 @@
 #include <queues/task_queue.h>
 
 #include "dinput_joypad.h"
+#include "../common/win_raw_device_list.h"
 
 #ifndef __XINPUT_JOYPAD_H
 #define __XINPUT_JOYPAD_H
@@ -463,37 +464,33 @@ typedef struct
    int8_t is_ig;   /* -1 = not yet checked, 0 = no, 1 = yes */
 } dinput_hid_dev_cache_entry_t;
 
-static void dinput_hid_dev_cache_build(struct dinput_enum_job *job)
+#define DINPUT_LOCAL_DEVICES 32
+
+static void dinput_hid_dev_cache_build(struct dinput_enum_job *job,
+      dinput_hid_dev_cache_entry_t *local_hid)
 {
+   RAWINPUTDEVICELIST local_raw[DINPUT_LOCAL_DEVICES];
+   PRAWINPUTDEVICELIST raw_devs;
+   dinput_hid_dev_cache_entry_t *hid = local_hid;
+   UINT num_raw_devs;
    unsigned i;
-   unsigned num_raw_devs              = 0;
-   PRAWINPUTDEVICELIST raw_devs       = NULL;
-   dinput_hid_dev_cache_entry_t *hid  = NULL;
 
    job->hid_cache     = NULL;
    job->hid_cache_cnt = 0;
 
-   /* Go through RAWINPUT (WinXP and later) to find HID devices. */
-   if ((GetRawInputDeviceList(NULL, &num_raw_devs,
-               sizeof(RAWINPUTDEVICELIST)) == (UINT)-1) || (!num_raw_devs))
+   raw_devs = win_raw_device_list_read(local_raw, ARRAY_SIZE(local_raw),
+         &num_raw_devs);
+   if (!raw_devs)
       return;
-
-   if (!(raw_devs = (PRAWINPUTDEVICELIST)
-         malloc(sizeof(RAWINPUTDEVICELIST) * num_raw_devs)))
-      return;
-
-   if (GetRawInputDeviceList(raw_devs, &num_raw_devs,
-            sizeof(RAWINPUTDEVICELIST)) == (UINT)-1)
+   if (!num_raw_devs)
+      goto done;
+   if (num_raw_devs > DINPUT_LOCAL_DEVICES)
    {
-      free(raw_devs);
-      return;
-   }
-
-   if (!(hid = (dinput_hid_dev_cache_entry_t*)
-         malloc(sizeof(*hid) * num_raw_devs)))
-   {
-      free(raw_devs);
-      return;
+      if (num_raw_devs > (size_t)-1 / sizeof(*hid))
+         goto done;
+      if (!(hid = (dinput_hid_dev_cache_entry_t*)
+               malloc(num_raw_devs * sizeof(*hid))))
+         goto done;
    }
 
    for (i = 0; i < num_raw_devs; i++)
@@ -514,13 +511,17 @@ static void dinput_hid_dev_cache_build(struct dinput_enum_job *job)
       }
    }
 
-   free(raw_devs);
    job->hid_cache = hid;
+done:
+   if (raw_devs != local_raw)
+      free(raw_devs);
 }
 
-static void dinput_hid_dev_cache_free(struct dinput_enum_job *job)
+static void dinput_hid_dev_cache_free(struct dinput_enum_job *job,
+      dinput_hid_dev_cache_entry_t *local_hid)
 {
-   free(job->hid_cache);
+   if (job->hid_cache != local_hid)
+      free(job->hid_cache);
    job->hid_cache     = NULL;
    job->hid_cache_cnt = 0;
 }
@@ -530,22 +531,39 @@ static void dinput_hid_dev_cache_free(struct dinput_enum_job *job)
  * information can not be found from DirectInput). */
 static bool dinput_hid_dev_cache_is_ig(dinput_hid_dev_cache_entry_t *e)
 {
-   UINT name_size = 0;
-   char *dev_name = NULL;
+   char path[MAX_PATH];
+   char *dev_name = path;
+   UINT capacity  = sizeof(path);
+   UINT name_size = capacity;
+   UINT result;
 
    if (e->is_ig >= 0)
       return (e->is_ig == 1);
 
    e->is_ig = 0;
-   if (   (GetRawInputDeviceInfoA(e->hDevice,
-           RIDI_DEVICENAME, NULL, &name_size) != ((UINT)-1))
-       && ((dev_name = (char*)malloc(name_size)) != NULL)
-       && (GetRawInputDeviceInfoA(e->hDevice,
-           RIDI_DEVICENAME, dev_name, &name_size) != ((UINT)-1))
-       && win_pad_path_is_xinput(dev_name))
-      e->is_ig = 1;
+   result = GetRawInputDeviceInfoA(e->hDevice, RIDI_DEVICENAME,
+         dev_name, &name_size);
+   if (result == (UINT)-1)
+   {
+      /* Device paths can exceed MAX_PATH. Ask for the full size
+       * independently of the size left by a failed read. */
+      name_size = 0;
+      if (GetRawInputDeviceInfoA(e->hDevice, RIDI_DEVICENAME,
+               NULL, &name_size) == (UINT)-1 || name_size <= capacity)
+         return false;
+      capacity = name_size;
+      if (!(dev_name = (char*)malloc(capacity)))
+         return false;
+      result = GetRawInputDeviceInfoA(e->hDevice, RIDI_DEVICENAME,
+            dev_name, &name_size);
+   }
 
-   if (dev_name)
+   if (result && result != (UINT)-1)
+   {
+      dev_name[capacity - 1] = '\0';
+      e->is_ig = win_pad_path_is_xinput(dev_name);
+   }
+   if (dev_name != path)
       free(dev_name);
    return (e->is_ig == 1);
 }
@@ -622,11 +640,6 @@ static BOOL CALLBACK enum_joypad_cb_hybrid(
 #endif
       return DIENUM_CONTINUE;
 
-   pad->joy_name          =
-      strdup((const char*)inst->tszProductName);
-   pad->joy_friendly_name =
-      strdup((const char*)inst->tszInstanceName);
-
    pad->vid = inst->guidProduct.Data1 & 0xFFFF;
    pad->pid = inst->guidProduct.Data1 >> 16;
 
@@ -647,8 +660,6 @@ static BOOL CALLBACK enum_joypad_cb_hybrid(
          || dinput_pad_is_link(job->pads, job->cnt, pad->link_addr))
    {
       IDirectInputDevice8_Release(dev);
-      free(pad->joy_name);
-      free(pad->joy_friendly_name);
       memset(pad, 0, sizeof(*pad));
       return DIENUM_CONTINUE;
    }
@@ -664,6 +675,8 @@ static BOOL CALLBACK enum_joypad_cb_hybrid(
    dinput_create_rumble_effects(pad, dev);
 
 enum_iteration_done:
+   /* Only accepted pads outlive the enumeration callback. */
+   dinput_pad_copy_names(pad, inst);
    pad->joypad = dev;
    job->cnt++;
    return DIENUM_CONTINUE;
@@ -677,12 +690,13 @@ static void dinput_enum_hybrid_run(struct dinput_enum_job *job)
     * can stall for seconds if a device driver stack (e.g. Bluetooth)
     * is still coming up after a fresh boot - which is exactly why
     * this runs on the task queue instead of blocking startup. */
-   dinput_hid_dev_cache_build(job);
+   dinput_hid_dev_cache_entry_t local_hid[DINPUT_LOCAL_DEVICES];
+   dinput_hid_dev_cache_build(job, local_hid);
 
    IDirectInput8_EnumDevices(job->ctx, DI8DEVCLASS_GAMECTRL,
          enum_joypad_cb_hybrid, job, DIEDFL_ATTACHEDONLY);
 
-   dinput_hid_dev_cache_free(job);
+   dinput_hid_dev_cache_free(job, local_hid);
 }
 
 /* Main thread: fire autoconfiguration for the published pads (both

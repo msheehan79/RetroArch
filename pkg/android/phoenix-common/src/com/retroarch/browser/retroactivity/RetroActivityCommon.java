@@ -33,6 +33,8 @@ import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbDeviceConnection;
 import android.hardware.usb.UsbManager;
 import android.media.AudioAttributes;
+import android.media.AudioDeviceInfo;
+import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Bundle;
@@ -76,12 +78,213 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 
 /**
  * Class which provides common methods for RetroActivity related classes.
  */
 public class RetroActivityCommon extends NativeActivity
 {
+   @SuppressWarnings("deprecation")
+   private android.text.ClipboardManager clipboard;
+
+   /* Keep ClipData references out of the legacy Activity's verifier path. */
+   private static class ClipboardUris
+   {
+      private static android.content.ClipData primary(RetroActivityCommon activity)
+      {
+         android.content.ClipboardManager manager =
+               (android.content.ClipboardManager)activity.clipboard;
+         return manager != null ? manager.getPrimaryClip() : null;
+      }
+
+      static Uri first(RetroActivityCommon activity)
+      {
+         android.content.ClipData clip = primary(activity);
+         return clip != null && clip.getItemCount() == 1 ? clip.getItemAt(0).getUri() : null;
+      }
+
+      /* Snapshot removable mounts once per paste, only when needed. A
+       * cloned filesystem can give two mounted drives the same UUID. */
+      private Map<String, File> removable;
+
+      private static class MountedVolumes
+      {
+         static void collect(RetroActivityCommon activity, Map<String, File> roots)
+         {
+            try
+            {
+               StorageManager manager = (StorageManager)activity.getSystemService(Context.STORAGE_SERVICE);
+               if (manager == null)
+                  return;
+               for (StorageVolume volume : manager.getStorageVolumes())
+               {
+                  if (volume == null || !volume.isRemovable() || volume.isPrimary())
+                     continue;
+                  String uuid = volume.getUuid();
+                  File root = volume.getDirectory();
+                  if (uuid == null || uuid.isEmpty() || root == null || !root.isAbsolute())
+                     continue;
+                  String key = uuid.toLowerCase(Locale.ROOT);
+                  roots.put(key, roots.containsKey(key) ? null : root);
+               }
+            }
+            catch (RuntimeException e)
+            {
+               /* A mount changed during enumeration. Do not use partial results. */
+               roots.clear();
+            }
+         }
+      }
+
+      /* Only Android's external storage provider uses this mapping.
+       * Build a candidate for comparison with existing Tiles rows without
+       * querying the provider, resolving symlinks or opening the document. */
+      @SuppressWarnings("deprecation")
+      private String localPath(RetroActivityCommon activity, Uri uri)
+      {
+         String host = uri.getAuthority();
+         if ("file".equals(uri.getScheme()))
+            return host == null || host.isEmpty() || "localhost".equalsIgnoreCase(host)
+                  ? uri.getPath() : null;
+         if (!"content".equals(uri.getScheme()) ||
+               !"com.android.externalstorage.documents".equals(host))
+            return null;
+
+         List<String> parts = uri.getPathSegments();
+         String id;
+         if (parts.size() == 2 && "document".equals(parts.get(0)))
+            id = parts.get(1);
+         else if (parts.size() == 4 && "tree".equals(parts.get(0)) &&
+               "document".equals(parts.get(2)))
+         {
+            String tree = parts.get(1);
+            id = parts.get(3);
+            int colon = tree.indexOf(':');
+            if (colon <= 0 || !id.startsWith(colon == tree.length() - 1 ? tree : tree + "/"))
+               return null;
+         }
+         else
+            return null;
+         int separator = id.indexOf(':');
+         if (separator <= 0)
+            return null;
+         String volume = id.substring(0, separator);
+         String relative = id.substring(separator + 1);
+         for (String part : relative.split("/", -1))
+            if (part.isEmpty() || ".".equals(part) || "..".equals(part))
+               return null;
+         File root;
+         if ("primary".equals(volume))
+            root = Environment.getExternalStorageDirectory();
+         else
+         {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R)
+               return null;
+            if (removable == null)
+            {
+               removable = new HashMap<String, File>();
+               MountedVolumes.collect(activity, removable);
+            }
+            root = removable.get(volume.toLowerCase(Locale.ROOT));
+         }
+         return root == null ? null : new File(root, relative).getAbsolutePath();
+      }
+
+      static byte[] files(RetroActivityCommon activity) throws java.io.IOException
+      {
+         android.content.ClipData clip = primary(activity);
+         if (clip == null)
+            return null;
+         ClipboardUris resolver = new ClipboardUris();
+         StringBuilder paths = new StringBuilder();
+         for (int i = 0; i < clip.getItemCount(); i++)
+         {
+            Uri uri = clip.getItemAt(i).getUri();
+            if (uri == null)
+               continue;
+            String path = resolver.localPath(activity, uri);
+            /* An empty native result suppresses text coercion for provider
+             * URIs. Only a text-only clipboard should use the text reader. */
+            if (path == null || !path.startsWith("/") || path.indexOf('\0') >= 0 ||
+                  path.indexOf('\r') >= 0 || path.indexOf('\n') >= 0)
+               return new byte[0];
+            if (paths.length() != 0)
+               paths.append('\n');
+            paths.append(path);
+         }
+         return paths.length() == 0 ? null : paths.toString().getBytes("UTF-8");
+      }
+   }
+
+   public byte[] readClipboardFiles() throws java.io.IOException
+   {
+      return Build.VERSION.SDK_INT >= 11 ? ClipboardUris.files(this) : null;
+   }
+
+   public byte[] readClipboardFile() throws java.io.IOException
+   {
+      Uri uri = Build.VERSION.SDK_INT >= 11 ? ClipboardUris.first(this) : null;
+      if (uri == null || !"file".equals(uri.getScheme()) || uri.getPath() == null)
+         return null;
+      return uri.getPath().getBytes("UTF-8");
+   }
+
+   public int[] readClipboardImage() throws java.io.IOException
+   {
+      Uri uri = Build.VERSION.SDK_INT >= 11 ? ClipboardUris.first(this) : null;
+      if (uri == null || !"content".equals(uri.getScheme()))
+         return null;
+      android.graphics.BitmapFactory.Options options = new android.graphics.BitmapFactory.Options();
+      options.inJustDecodeBounds = true;
+      java.io.InputStream stream = getContentResolver().openInputStream(uri);
+      if (stream == null)
+         return null;
+      try
+      {
+         android.graphics.BitmapFactory.decodeStream(stream, null, options);
+      }
+      finally { stream.close(); }
+      if (options.outWidth <= 0 || options.outHeight <= 0 ||
+            (long)options.outWidth * options.outHeight > 64L * 1024 * 1024)
+         return null;
+      options.inJustDecodeBounds = false;
+      options.inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888;
+      stream = getContentResolver().openInputStream(uri);
+      if (stream == null)
+         return null;
+      android.graphics.Bitmap bitmap;
+      try { bitmap = android.graphics.BitmapFactory.decodeStream(stream, null, options); }
+      finally { stream.close(); }
+      if (bitmap == null)
+         return null;
+      try
+      {
+         int w = bitmap.getWidth(), h = bitmap.getHeight();
+         if ((long)w * h > 64L * 1024 * 1024)
+            return null;
+         int[] pixels = new int[2 + w * h];
+         pixels[0] = w;
+         pixels[1] = h;
+         bitmap.getPixels(pixels, 2, w, 0, 0, w, h);
+         return pixels;
+      }
+      finally { bitmap.recycle(); }
+   }
+
+   @SuppressWarnings("deprecation")
+   public byte[] readClipboardText() throws java.io.UnsupportedEncodingException
+   {
+      CharSequence text = clipboard.getText();
+      return text == null ? null : text.toString().getBytes("UTF-8");
+   }
+
+   @SuppressWarnings("deprecation")
+   public void writeClipboardText(byte[] text) throws java.io.UnsupportedEncodingException
+   {
+      clipboard.setText(new String(text, "UTF-8"));
+   }
+
   static {
     System.loadLibrary("retroarch-activity");
   }
@@ -258,6 +461,7 @@ public class RetroActivityCommon extends NativeActivity
     setVolumeControlStream(AudioManager.STREAM_MUSIC);
 
     PlayCoreManager.getInstance().onCreate(this);
+    clipboard = (android.text.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
     super.onCreate(savedInstanceState);
     if (Build.VERSION.SDK_INT >= 17)
       secondDisplay = new SecondDisplayController(this);
@@ -299,6 +503,70 @@ public class RetroActivityCommon extends NativeActivity
     closeAllUsbConnections();
     PlayCoreManager.getInstance().onDestroy();
     super.onDestroy();
+  }
+
+  @TargetApi(30)
+  @SuppressWarnings("deprecation")
+  private String getScopedStoragePath()
+  {
+    try
+    {
+      if (Environment.isExternalStorageManager())
+        return null;
+    }
+    catch (RuntimeException e)
+    {
+      Log.w("RetroActivityCommon", "Cannot check all-files access", e);
+    }
+
+    File[] dirs = getExternalMediaDirs();
+    if (dirs == null || dirs.length == 0 || dirs[0] == null)
+      return null;
+    File dir = dirs[0];
+    try
+    {
+      dir.mkdirs();
+    }
+    catch (RuntimeException e)
+    {
+      // Keep the path. Native code checks writability separately.
+      Log.w("RetroActivityCommon", "Cannot create media directory", e);
+    }
+    return dir.getAbsolutePath();
+  }
+
+  public String getExternalFilesPath()
+  {
+    File dir = getExternalFilesDir(null);
+    return dir == null ? null : dir.getAbsolutePath();
+  }
+
+  public String getInternalFilesPath()
+  {
+    File dir = getFilesDir();
+    return dir == null ? null : dir.getAbsolutePath();
+  }
+
+  /** Shared storage for launches without an SDCARD override. */
+  @SuppressWarnings("deprecation")
+  public String getSharedStoragePath()
+  {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+    {
+      try
+      {
+        String path = getScopedStoragePath();
+        if (path != null && !path.isEmpty())
+          return path;
+      }
+      catch (RuntimeException e)
+      {
+        Log.w("RetroActivityCommon", "External media directory unavailable", e);
+      }
+    }
+
+    File root = Environment.getExternalStorageDirectory();
+    return root == null ? null : root.getAbsolutePath();
   }
 
   /** Current storage permission state for this SDK level. */
@@ -583,12 +851,31 @@ public class RetroActivityCommon extends NativeActivity
     }
   }
 
+  private static final long[] RUMBLE_LOOP = {0, 1000};
+  private static final long[] RUMBLE_PULSE = {0, 16};
+
+  /* Keep VibrationEffect out of class initialization before API 26. */
+  @TargetApi(26)
+  private static final class RumbleEffects
+  {
+    private static final AtomicReferenceArray<VibrationEffect> loops =
+        new AtomicReferenceArray<VibrationEffect>(256);
+
+    static VibrationEffect loop(int amplitude)
+    {
+      VibrationEffect effect = loops.get(amplitude);
+      if (effect == null)
+      {
+        effect = VibrationEffect.createWaveform(RUMBLE_LOOP, new int[]{0, amplitude}, 0);
+        loops.set(amplitude, effect);
+      }
+      return effect;
+    }
+  }
+
   public void doVibrate(int id, int effect, int strength, int oneShot)
   {
     Vibrator vibrator = null;
-    int repeat = 0;
-    long[] pattern = {0, 16};
-    int[] strengths = {0, strength};
 
     if (Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.JELLY_BEAN) {
       if (id == -1)
@@ -610,15 +897,13 @@ public class RetroActivityCommon extends NativeActivity
       return;
     }
 
-    if (oneShot > 0)
-      repeat = -1;
-    else
-      pattern[1] = 1000;
-
     if (Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-      vibrator.vibrate(VibrationEffect.createWaveform(pattern, strengths, repeat), vibrateAttrs());
-    }else{
-      vibrator.vibrate(pattern, repeat);
+      VibrationEffect vibration = oneShot > 0
+          ? VibrationEffect.createWaveform(RUMBLE_PULSE, new int[]{0, strength}, -1)
+          : RumbleEffects.loop(strength);
+      vibrator.vibrate(vibration, vibrateAttrs());
+    } else {
+      vibrator.vibrate(oneShot > 0 ? RUMBLE_PULSE : RUMBLE_LOOP, oneShot > 0 ? -1 : 0);
     }
   }
 
@@ -636,10 +921,20 @@ public class RetroActivityCommon extends NativeActivity
    * @param id             InputDevice ID of the controller
    * @param strongStrength  Large / low-frequency motor amplitude (0–255)
    * @param weakStrength    Small / high-frequency motor amplitude (0–255)
-   * @param unused          Reserved; always pass 0
    */
-  public void doVibrateJoypad(int id, int strongStrength, int weakStrength, int unused)
+  public void doVibrateJoypad(int id, int strongStrength, int weakStrength)
   {
+    /* USB DS4 and DualSense controllers may expose only one vibrator. */
+    try
+    {
+      if (doVibrateUSB(id, strongStrength, weakStrength))
+        return;
+    }
+    catch (RuntimeException e)
+    {
+      Log.w("RetroActivity", "USB rumble failed, trying platform vibrators", e);
+    }
+
     /* Android 12+ (API 31): attempt the multi-vibrator path. */
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
     {
@@ -718,10 +1013,7 @@ public class RetroActivityCommon extends NativeActivity
         return true;
       }
 
-      long[] timings = {0, 1000};
-      int[]  amps    = {0, singleStrength};
-      singleVibrator.vibrate(
-          VibrationEffect.createWaveform(timings, amps, 0), vibrateAttrs());
+      singleVibrator.vibrate(RumbleEffects.loop(singleStrength), vibrateAttrs());
       return true;
     }
 
@@ -733,11 +1025,8 @@ public class RetroActivityCommon extends NativeActivity
     }
 
     /* Drive both motors with independent looping waveforms. */
-    long[]          timings     = {0, 1000};
-    VibrationEffect strongEffect = VibrationEffect.createWaveform(
-        timings, new int[]{0, strongStrength}, 0);
-    VibrationEffect weakEffect   = VibrationEffect.createWaveform(
-        timings, new int[]{0, weakStrength},   0);
+    VibrationEffect strongEffect = RumbleEffects.loop(strongStrength);
+    VibrationEffect weakEffect   = RumbleEffects.loop(weakStrength);
 
     CombinedVibration combined = CombinedVibration.startParallel()
         .addVibrator(vibratorIds[0], strongEffect)
@@ -752,8 +1041,6 @@ public class RetroActivityCommon extends NativeActivity
    * Sends a dual-motor rumble report to a USB HID controller.
    *
    * Called from the native JNI thread during the rumble update cycle.
-   * Returns true if the USB HID report was successfully sent so the C
-   * caller can skip the VibratorManager fallback path.
    * Returns false if the device is not a supported USB HID target,
    * permission has not yet been granted, or the transfer failed.
    *
@@ -762,7 +1049,7 @@ public class RetroActivityCommon extends NativeActivity
    * @param weak      Small/high-frequency motor amplitude (0–255)
    * @return true if the HID report was sent successfully
    */
-  public boolean doVibrateUSB(int deviceId, int strong, int weak)
+  private boolean doVibrateUSB(int deviceId, int strong, int weak)
   {
     UsbDevice usbDevice = findUsbDeviceForInputDevice(deviceId);
     if (usbDevice == null)
@@ -985,6 +1272,12 @@ public class RetroActivityCommon extends NativeActivity
     requestPermissionForConnectedSonyControllers();
   }
 
+  public boolean isAlphabeticKeyboard(int deviceId)
+  {
+    InputDevice device = InputDevice.getDevice(deviceId);
+    return device != null && device.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC;
+  }
+
   public void onInputDeviceChanged(int deviceId)
   {
     /* The vibrator topology can change with the device. */
@@ -1013,13 +1306,23 @@ public class RetroActivityCommon extends NativeActivity
       JoypadVibrators.remove(deviceId);
   }
 
+  /* The synchronous OUT transfer borrows the calling thread's report
+   * until it returns. Both formats overwrite the same four bytes. */
+  private static final ThreadLocal<byte[]> usbRumbleReport = new ThreadLocal<byte[]>()
+  {
+    @Override protected byte[] initialValue()
+    {
+      return new byte[48];
+    }
+  };
+
   /**
    * DS4 USB rumble: 48-byte HID SET_REPORT (class request).
    * Report ID 0x05; rumble bytes at offsets 3 (right/weak) and 4 (left/strong).
    */
   private boolean sendDs4Rumble(UsbDeviceConnection conn, int strong, int weak)
   {
-    byte[] report = new byte[48];
+    byte[] report = usbRumbleReport.get();
     report[0] = 0x05;                   /* Report ID */
     report[1] = 0x01;                   /* Flags: enable rumble */
     report[3] = (byte)(weak   & 0xFF);  /* Right motor (weak / high-freq) */
@@ -1041,7 +1344,7 @@ public class RetroActivityCommon extends NativeActivity
    */
   private boolean sendDualSenseRumble(UsbDeviceConnection conn, int strong, int weak)
   {
-    byte[] report = new byte[48];
+    byte[] report = usbRumbleReport.get();
     report[0] = 0x02;                   /* Report ID */
     report[1] = (byte)0xFF;             /* Enable compatible rumble */
     report[3] = (byte)(weak   & 0xFF);  /* Right motor */
@@ -1132,58 +1435,52 @@ public class RetroActivityCommon extends NativeActivity
       finish();
   }
 
-  public int getVolumeCount()
+  /** Use one volume list so a mount change cannot shift indices mid-read. */
+  public String[] getVolumePaths()
   {
-    int ret = 0;
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R)
+      return null;
 
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-      StorageManager storageManager = (StorageManager) getApplicationContext().getSystemService(Context.STORAGE_SERVICE);
-      List<StorageVolume> storageVolumeList = storageManager.getStorageVolumes();
+    StorageManager manager = (StorageManager)getApplicationContext()
+        .getSystemService(Context.STORAGE_SERVICE);
+    if (manager == null)
+      return null;
+    List<StorageVolume> volumes = manager.getStorageVolumes();
+    if (volumes == null || volumes.isEmpty())
+      return null;
 
-      for (int i = 0; i < storageVolumeList.size(); i++) {
-        ret++;
+    String[] paths = new String[volumes.size()];
+    for (int i = 0; i < paths.length; i++)
+    {
+      try
+      {
+        StorageVolume volume = volumes.get(i);
+        File dir = volume == null ? null : volume.getDirectory();
+        if (dir != null)
+          paths[i] = dir.getPath();
       }
-      Log.i("RetroActivity", "volume count: " + ret);
-    }
-
-    return (int)ret;
-  }
-
-  public String getVolumePath(String input)
-  {
-    String ret = "";
-
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-      int index = Integer.valueOf(input);
-      int j = 0;
-
-      StorageManager storageManager = (StorageManager) getApplicationContext().getSystemService(Context.STORAGE_SERVICE);
-      List<StorageVolume> storageVolumeList = storageManager.getStorageVolumes();
-
-      for (int i = 0; i < storageVolumeList.size(); i++) {
-        if (i == j) {
-          ret = String.valueOf(storageVolumeList.get(index).getDirectory());
-        }
+      catch (RuntimeException e)
+      {
+        Log.w("RetroActivityCommon", "Storage volume unavailable", e);
       }
-      Log.i("RetroActivity", "volume path: " + ret);
     }
-
-    return ret;
+    return paths;
   }
 
   public String[] getPersistedSafTrees()
   {
     if (Build.VERSION.SDK_INT >= 19)
     {
-      List<android.content.UriPermission> uriPermissions = getContentResolver().getPersistedUriPermissions();
-      List<String> trees = new ArrayList<>();
-      for (android.content.UriPermission uriPermission : uriPermissions)
+      List<android.content.UriPermission> permissions =
+          getContentResolver().getPersistedUriPermissions();
+      String[] trees = new String[permissions.size()];
+      for (int i = 0; i < trees.length; i++)
       {
-        Uri uri = uriPermission.getUri();
+        Uri uri = permissions.get(i).getUri();
         if (uri != null)
-          trees.add(uri.toString());
+          trees[i] = uri.toString();
       }
-      return trees.toArray(new String[0]);
+      return trees;
     }
     else
       return new String[0];
@@ -1255,12 +1552,13 @@ public class RetroActivityCommon extends NativeActivity
 
   public String getUserLanguageString()
   {
-    String lang = Locale.getDefault().getLanguage();
-    String country = Locale.getDefault().getCountry();
+    final Locale locale = Locale.getDefault();
+    final String lang = locale.getLanguage();
 
     if (lang.length() == 0)
       return "en";
 
+    final String country = locale.getCountry();
     if (country.length() == 0)
       return lang;
 
@@ -1333,21 +1631,6 @@ public class RetroActivityCommon extends NativeActivity
     return supported;
   }
 
-  public int getBatteryLevel()
-  {
-    IntentFilter ifilter = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
-    // This doesn't actually register anything (or need to) because we know this particular intent is sticky and we do not specify a BroadcastReceiver anyway
-    Intent batteryStatus = registerReceiver(null, ifilter);
-    int level = batteryStatus.getIntExtra(BatteryManager.EXTRA_LEVEL, 0);
-    int scale = batteryStatus.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
-
-    float percent = ((float)level / (float)scale) * 100.0f;
-
-    Log.i("RetroActivity", "battery: level = " + level + ", scale = " + scale + ", percent = " + percent);
-
-    return (int)percent;
-  }
-
   /**
    * The refresh rate the screen is actually running at, in Hz, or 0
    * if it cannot be determined.
@@ -1369,7 +1652,7 @@ public class RetroActivityCommon extends NativeActivity
    */
   /**
    * The display modes the screen supports, packed for JNI as
-   * {id, width, height, millihertz} per mode.
+   * the current id followed by {id, packed size, millihertz} per mode.
    *
    * Mode enumeration is API 23: Display.getSupportedModes() and
    * Display.Mode both arrived in Marshmallow, and nothing before it
@@ -1387,7 +1670,7 @@ public class RetroActivityCommon extends NativeActivity
    * Returns null when nothing can be determined.
    */
   @SuppressWarnings("deprecation")
-  public int[] getDisplayModes()
+  public int[] getDisplayModeSnapshot()
   {
     try
     {
@@ -1402,16 +1685,18 @@ public class RetroActivityCommon extends NativeActivity
 
         if (modes != null && modes.length > 0)
         {
-          int[] packed = new int[modes.length * 4];
+          int[] packed = new int[1 + modes.length * 3];
 
           for (int i = 0; i < modes.length; i++)
           {
-            packed[i * 4]     = modes[i].getModeId();
-            packed[i * 4 + 1] = modes[i].getPhysicalWidth();
-            packed[i * 4 + 2] = modes[i].getPhysicalHeight();
-            packed[i * 4 + 3] = Math.round(modes[i].getRefreshRate() * 1000.0f);
+            Display.Mode mode = modes[i];
+            int offset = 1 + i * 3;
+            packed[offset]     = mode.getModeId();
+            packed[offset + 1] = packDisplaySize(mode.getPhysicalWidth(), mode.getPhysicalHeight());
+            packed[offset + 2] = Math.round(mode.getRefreshRate() * 1000.0f);
           }
 
+          packed[0] = modes.length == 1 ? packed[1] : getCurrentDisplayModeId(display);
           return packed;
         }
       }
@@ -1430,15 +1715,56 @@ public class RetroActivityCommon extends NativeActivity
           return null;
 
         return new int[] {
-          0, size.x, size.y,
+          0, 0, packDisplaySize(size.x, size.y),
           Math.round(display.getRefreshRate() * 1000.0f)
         };
       }
     }
     catch (Exception e)
     {
-      Log.w("RetroActivityCommon", "getDisplayModes failed: " + e.getMessage());
+      Log.w("RetroActivityCommon", "getDisplayModeSnapshot failed: " + e.getMessage());
       return null;
+    }
+  }
+
+  /* Match VIDEO_SCALE_PACK, including its unsigned clamp. */
+  private static int packDisplaySize(int width, int height)
+  {
+    return ((width & ~0xffff) != 0 ? 0xffff0000 : width << 16)
+        | ((height & ~0xffff) != 0 ? 0xffff : height);
+  }
+
+  /** Android's app density includes the user's display size setting. */
+  public int getDisplayDensityDpi()
+  {
+    return getResources().getDisplayMetrics().densityDpi;
+  }
+
+  /** Width and height in the upper 16 bits each, millihertz in the low 32.
+   * Zero asks native code to use the mode list fallback. */
+  public long getCurrentDisplayInfo()
+  {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M)
+      return 0;
+
+    try
+    {
+      Display display = getActiveDisplay();
+      Display.Mode mode = display != null ? display.getMode() : null;
+      if (mode == null)
+        return 0;
+
+      int width = mode.getPhysicalWidth();
+      int height = mode.getPhysicalHeight();
+      if (width <= 0 || height <= 0 || width > 0xffff || height > 0xffff)
+        return 0;
+
+      return ((long)width << 48) | ((long)height << 32)
+          | (Math.round(mode.getRefreshRate() * 1000.0f) & 0xffffffffL);
+    }
+    catch (Exception e)
+    {
+      return 0;
     }
   }
 
@@ -1456,6 +1782,19 @@ public class RetroActivityCommon extends NativeActivity
       if (display == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M)
         return 0;
 
+      return getCurrentDisplayModeId(display);
+    }
+    catch (Exception e)
+    {
+      return 0;
+    }
+  }
+
+  @TargetApi(23)
+  private static int getCurrentDisplayModeId(Display display)
+  {
+    try
+    {
       Display.Mode mode = display.getMode();
       return (mode != null) ? mode.getModeId() : 0;
     }
@@ -1618,6 +1957,14 @@ public class RetroActivityCommon extends NativeActivity
     return display;
   }
 
+  /** The versioned feature query is available from Android 7.0. */
+  public boolean hasVulkan11()
+  {
+    return Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
+        && getPackageManager().hasSystemFeature(
+            android.content.pm.PackageManager.FEATURE_VULKAN_HARDWARE_VERSION, 0x00401000);
+  }
+
   /**
    * The display's peak luminance in nits, as its HDR capabilities
    * report it (API 24); 0 where the display reports none or is not HDR.
@@ -1664,29 +2011,277 @@ public class RetroActivityCommon extends NativeActivity
     }
   }
 
-  public int getPowerstate()
+  /** Keep the order in sync with android_env_launch_paths. */
+  public String[] getLaunchPaths(Intent intent)
   {
-    IntentFilter ifilter = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
-    // This doesn't actually register anything (or need to) because we know this particular intent is sticky and we do not specify a BroadcastReceiver anyway
-    Intent batteryStatus = registerReceiver(null, ifilter);
-    int status = batteryStatus.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
-    boolean hasBattery = batteryStatus.getBooleanExtra(BatteryManager.EXTRA_PRESENT, false);
-    boolean isCharging = (status == BatteryManager.BATTERY_STATUS_CHARGING);
-    boolean isCharged = (status == BatteryManager.BATTERY_STATUS_FULL);
-    int powerstate = FRONTEND_POWERSTATE_NONE;
+    String config = intent.getStringExtra("CONFIGFILE");
+    String core = intent.getStringExtra("LIBRETRO");
+    String content = intent.getStringExtra("ROM");
+    String shared = intent.getStringExtra("SDCARD");
+    String apk = intent.getStringExtra("APK");
+    String external = intent.getStringExtra("EXTERNAL");
+    String data = intent.getStringExtra("DATADIR");
+    if (config == null && core == null && content == null && shared == null
+          && apk == null && external == null && data == null)
+      return null;
+    return new String[] {config, core, content, shared, apk, external, data};
+  }
 
-    if (isCharged)
+  public String getVersionCodeExtra(Intent intent)
+  {
+    return intent.getStringExtra("VERSIONCODE");
+  }
+
+  @SuppressWarnings("deprecation")
+  public int getInstalledVersionCode()
+  {
+    try
+    {
+      return getPackageManager().getPackageInfo(getPackageName(), 0).versionCode;
+    }
+    catch (android.content.pm.PackageManager.NameNotFoundException e)
+    {
+      return 0;
+    }
+  }
+
+  public boolean isInputDevicePresent(int id)
+  {
+    return InputDevice.getDevice(id) != null;
+  }
+
+  public InputDevice lookupInputDevice(int id)
+  {
+    return InputDevice.getDevice(id);
+  }
+
+  @TargetApi(19)
+  private static boolean keyboardIdDiffers(int id, int vendor, int product)
+  {
+    InputDevice device = InputDevice.getDevice(id);
+    return device != null && (device.getVendorId() != vendor || device.getProductId() != product);
+  }
+
+  /** Missing devices block registration until their removal is processed. */
+  public boolean keyboardIdsDiffer(int first, int second, int vendor, int product)
+  {
+    // Before KitKat all keyboards have the same implicit zero IDs.
+    return Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT
+        && keyboardIdDiffers(first, vendor, product)
+        && (second == first || keyboardIdDiffers(second, vendor, product));
+  }
+
+  public String lookupInputDeviceName(int id)
+  {
+    InputDevice device = InputDevice.getDevice(id);
+    return device == null ? null : device.getName();
+  }
+
+  public String getInputDeviceName(InputDevice device)
+  {
+    return device.getName();
+  }
+
+  /** Called on KitKat and later. Keep both IDs from the same device as the name. */
+  @TargetApi(19)
+  public long getInputDeviceHardwareIds(InputDevice device)
+  {
+    return ((long)device.getVendorId() << 32) | (device.getProductId() & 0xffffffffL);
+  }
+
+  /** Only controller IMEs override the pad name during hotplug. */
+  public String getControllerIme(Intent intent)
+  {
+    String ime = intent != null ? intent.getStringExtra("IME") : null;
+    if (ime == null || ime.isEmpty())
+      ime = Settings.Secure.getString(getContentResolver(), Settings.Secure.DEFAULT_INPUT_METHOD);
+
+    if (ime != null && (ime.contains("net.obsidianx.android.mogaime")
+          || ime.contains("com.ccpcreations.android.WiiUseAndroid")
+          || ime.contains("com.hexad.bluezime")))
+      return ime;
+    return null;
+  }
+
+  /* Accept the positive decimal prefix that native atoi used for launch extras. */
+  private static int audioDefault(String text, int fallback)
+  {
+    if (text == null)
+      return fallback;
+
+    int i = 0;
+    int value = 0;
+    while (i < text.length() && text.charAt(i) <= ' ')
+      i++;
+    if (i < text.length() && text.charAt(i) == '+')
+      i++;
+    while (i < text.length())
+    {
+      int digit = text.charAt(i++) - '0';
+      if (digit < 0 || digit > 9)
+        break;
+      if (value > (Integer.MAX_VALUE - digit) / 10)
+        return fallback;
+      value = value * 10 + digit;
+    }
+    return value > 0 ? value : fallback;
+  }
+
+  private static int audioExtra(Intent intent, String key, int fallback)
+  {
+    try
+    {
+      return audioDefault(intent.getStringExtra(key), fallback);
+    }
+    catch (RuntimeException e)
+    {
+      return fallback;
+    }
+  }
+
+  @TargetApi(17)
+  private static int audioProperty(AudioManager manager, String key, int fallback)
+  {
+    try
+    {
+      return audioDefault(manager.getProperty(key), fallback);
+    }
+    catch (RuntimeException e)
+    {
+      return fallback;
+    }
+  }
+
+  /** Sample rate in the high word, frames per buffer in the low word. */
+  public long getAudioDefaults(Intent intent, int rate, int frames)
+  {
+    if (intent != null)
+    {
+      rate = audioExtra(intent, "AUDIO_RATE", rate);
+      frames = audioExtra(intent, "AUDIO_FRAMES", frames);
+    }
+
+    if ((rate <= 0 || frames <= 0) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1)
+    {
+      try
+      {
+        AudioManager manager = (AudioManager)getSystemService(Context.AUDIO_SERVICE);
+        if (manager != null)
+        {
+          if (rate <= 0)
+            rate = audioProperty(manager, AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE, rate);
+          if (frames <= 0)
+            frames = audioProperty(manager, AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER, frames);
+        }
+      }
+      catch (RuntimeException e)
+      {
+        Log.w("RetroActivityCommon", "Audio defaults unavailable", e);
+      }
+    }
+    return ((long)rate << 32) | (frames & 0xffffffffL);
+  }
+
+  /* Keep AudioDeviceInfo out of JNI signatures on pre-M devices. */
+  @TargetApi(23)
+  private static final class AudioOutputs
+  {
+    static AudioDeviceInfo[] devices(Context context)
+    {
+      AudioManager manager = (AudioManager)context.getSystemService(Context.AUDIO_SERVICE);
+      return manager == null ? null : manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+    }
+
+    static long info(Object device)
+    {
+      AudioDeviceInfo output = (AudioDeviceInfo)device;
+      int id = output.getId();
+      return id > 0 ? ((long)id << 32) | (output.getType() & 0xffffffffL) : 0;
+    }
+
+    static String name(Object device)
+    {
+      CharSequence name = ((AudioDeviceInfo)device).getProductName();
+      // Native uses the same fallback for null and empty product names.
+      return name == null || name.length() == 0 ? null : name.toString();
+    }
+
+    static long caps(Context context, int id)
+    {
+      AudioDeviceInfo[] outputs = devices(context);
+      if (outputs != null)
+      {
+        for (AudioDeviceInfo output : outputs)
+        {
+          if (output == null || output.getId() != id)
+            continue;
+
+          int maxChannels = 0;
+          int[] counts = output.getChannelCounts();
+          if (counts != null)
+            for (int count : counts)
+              maxChannels = Math.max(maxChannels, count);
+
+          long caps = (long)maxChannels << 1;
+          int[] encodings = output.getEncodings();
+          if (encodings != null)
+            for (int encoding : encodings)
+              if (encoding == AudioFormat.ENCODING_AC3)
+                return caps | 1;
+          return caps;
+        }
+      }
+      return -1;
+    }
+  }
+
+  public Object[] getAudioOutputs()
+  {
+    return Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? AudioOutputs.devices(this) : null;
+  }
+
+  /** Device ID in the high word and type in the low word. */
+  public long getAudioOutputInfo(Object device)
+  {
+    return AudioOutputs.info(device);
+  }
+
+  public String getAudioOutputName(Object device)
+  {
+    return AudioOutputs.name(device);
+  }
+
+  /** Maximum channel count shifted left one, AC-3 in bit zero, or -1 if absent. */
+  public long getAudioDeviceCaps(int id)
+  {
+    return Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? AudioOutputs.caps(this, id) : -1;
+  }
+
+  private static final IntentFilter BATTERY_FILTER =
+      new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
+
+  /** Power state in the high byte, battery percentage in the low byte. */
+  public int getBatteryStatus()
+  {
+    Intent battery = registerReceiver(null, BATTERY_FILTER);
+    if (battery == null)
+      return FRONTEND_POWERSTATE_NONE;
+
+    int status = battery.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+    int powerstate;
+    if (status == BatteryManager.BATTERY_STATUS_FULL)
       powerstate = FRONTEND_POWERSTATE_CHARGED;
-    else if (isCharging)
+    else if (status == BatteryManager.BATTERY_STATUS_CHARGING)
       powerstate = FRONTEND_POWERSTATE_CHARGING;
-    else if (!hasBattery)
+    else if (!battery.getBooleanExtra(BatteryManager.EXTRA_PRESENT, false))
       powerstate = FRONTEND_POWERSTATE_NO_SOURCE;
     else
       powerstate = FRONTEND_POWERSTATE_ON_POWER_SOURCE;
 
-    Log.i("RetroActivity", "power state = " + powerstate);
-
-    return powerstate;
+    int level = battery.getIntExtra(BatteryManager.EXTRA_LEVEL, 0);
+    int scale = battery.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+    int percent = scale > 0 ? (int)((float)level / scale * 100.0f) : 0;
+    return (powerstate << 8) | Math.max(0, Math.min(100, percent));
   }
 
   public boolean isAndroidTV()
@@ -1766,48 +2361,34 @@ public class RetroActivityCommon extends NativeActivity
       return new String[0];
     }
 
-    String[] returnVal = getResources().getStringArray(id);
-    Log.i("RetroActivity", "getAvailableCores: " + Arrays.toString(returnVal));
-    return returnVal;
+    return getResources().getStringArray(id);
   }
 
-  /**
-   * Gets the list of cores that are currently installed as Dynamic Feature Modules.
-   *
-   * @return the list of installed cores
-   */
-  public String[] getInstalledCores() {
-    String[] modules = PlayCoreManager.getInstance().getInstalledModules();
-    List<String> cores = new ArrayList<>();
-    List<String> availableCores = Arrays.asList(getAvailableCores());
+  public boolean isCoreInstalled(String coreName) {
+    // Module names collapse dashes to underscores. Only accept the canonical core name.
+    String moduleName = sanitizeCoreName(coreName);
+    if (!PlayCoreManager.getInstance().isModuleInstalled(moduleName)
+          || !coreName.equals(unsanitizeCoreName(moduleName)))
+      return false;
 
     SharedPreferences prefs = UserPreferences.getPreferences(this);
-
-    for(int i = 0; i < modules.length; i++) {
-      String coreName = unsanitizeCoreName(modules[i]);
-      if(!prefs.getBoolean("core_deleted_" + coreName, false)
-              && availableCores.contains(coreName)) {
-        cores.add(coreName);
-      }
-    }
-
-    String[] returnVal = cores.toArray(new String[0]);
-    Log.i("RetroActivity", "getInstalledCores: " + Arrays.toString(returnVal));
-    return returnVal;
+    return !prefs.getBoolean("core_deleted_" + coreName, false)
+          && Arrays.asList(getAvailableCores()).contains(coreName);
   }
 
   /**
    * Asks the system to download a core.
    *
    * @param coreName Name of the core to install
+   * @param generation Native download identifier to return with the result.
    */
-  public void downloadCore(final String coreName) {
+  public void downloadCore(final String coreName, final int generation) {
     Log.i("RetroActivity", "downloadCore: " + coreName);
 
     SharedPreferences prefs = UserPreferences.getPreferences(this);
     prefs.edit().remove("core_deleted_" + coreName).apply();
 
-    PlayCoreManager.getInstance().downloadCore(coreName);
+    PlayCoreManager.getInstance().downloadCore(coreName, generation);
   }
 
   /**
@@ -2033,21 +2614,20 @@ public class RetroActivityCommon extends NativeActivity
   /**
    * Called when a core install is initiated.
    *
-   * @param coreName Name of the core that the install is initiated for.
+   * @param generation Native download identifier.
    * @param successful true if success, false if failure
    */
-  public native void coreInstallInitiated(String coreName, boolean successful);
+  public native void coreInstallInitiated(int generation, boolean successful);
 
   /**
    * Called when the status of a core install has changed.
    *
-   * @param coreNames Names of all cores that are currently being downloaded.
    * @param status One of INSTALL_STATUS_DOWNLOADING, INSTALL_STATUS_INSTALLING,
    *               INSTALL_STATUS_INSTALLED, or INSTALL_STATUS_FAILED
    * @param bytesDownloaded Number of bytes downloaded.
    * @param totalBytesToDownload Total number of bytes to download.
    */
-  public native void coreInstallStatusChanged(String[] coreNames, int status, long bytesDownloaded, long totalBytesToDownload);
+  public native void coreInstallStatusChanged(int status, long bytesDownloaded, long totalBytesToDownload);
 
   /**
    * Called when the user grants access to a Storage Access Framework tree.
@@ -2068,7 +2648,12 @@ public class RetroActivityCommon extends NativeActivity
    * @param text     Current text, or null to cancel (keyboard dismissed).
    * @param finished true when the user confirmed (Done/Enter) or cancelled.
    */
-  public native void onSystemKeyboardInput(String text, boolean finished);
+  public void onSystemKeyboardInput(String text, boolean finished) {
+    // Pass the immutable string's UTF-16 length with the edit to avoid a JNI lookup.
+    postSystemKeyboardInput(text, text != null ? text.length() : 0, finished);
+  }
+
+  private native void postSystemKeyboardInput(String text, int units, boolean finished);
 
   /**
    * Tells the native input driver that Android removed an input device.

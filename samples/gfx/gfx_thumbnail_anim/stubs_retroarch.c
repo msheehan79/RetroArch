@@ -11,9 +11,11 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <queues/task_queue.h>
 #include <stdbool.h>
 
 #include "../../../gfx/video_defines.h"
+#include "../../../paths.h"
 #include <formats/image.h>
 
 extern int      gt_uploads;
@@ -154,6 +156,11 @@ static gt_post_node_t *gt_post_head, *gt_post_tail;
 /* The stub video thread lends nothing: no records to ask about */
 bool video_thread_lend_ready(int idx) { (void)idx; return true; }
 
+uintptr_t video_thread_run_blocking(uintptr_t (*func)(void*), void *data)
+{
+   return func(data);
+}
+
 bool video_thread_async_post(void *node)
 {
    gt_post_node_t *n = (gt_post_node_t*)node;
@@ -200,7 +207,8 @@ bool video_driver_get_viewport_info(void *vp) { (void)vp; return false; }
 /* --- inert frontend surface --- */
 typedef struct { char pad[65536]; } gt_blob_t;
 static gt_blob_t gt_blob;
-void *config_get_ptr(void)        { return &gt_blob; }
+void *gt_settings;
+void *config_get_ptr(void)        { return gt_settings ? gt_settings : &gt_blob; }
 /* The turn lane points this at a display with a driver */
 void *gt_disp;
 void *disp_get_ptr(void)          { return gt_disp ? gt_disp : &gt_blob; }
@@ -213,25 +221,29 @@ int  gt_content_switching;
 int  gt_content_loaded;
 bool runloop_is_content_switching(void) { return gt_content_switching != 0; }
 bool runloop_content_loaded(void)       { return gt_content_loaded    != 0; }
-void dir_set(int t, const char *p) { (void)t; (void)p; }
+void dir_set(enum rarch_dir_type t, const char *p) { (void)t; (void)p; }
 /* The configured savestate folder the state preview starts from */
 static char gt_dir_savestate[1];
-char *dir_get_ptr(int t) { (void)t; return gt_dir_savestate; }
+char *dir_get_ptr(enum rarch_dir_type t) { (void)t; return gt_dir_savestate; }
 void runloop_path_set_redirect(void *a, const char *b, const char *c)
 { (void)a; (void)b; (void)c; }
 const char *msg_hash_to_str(unsigned id) { (void)id; return ""; }
-bool gfx_animation_push(void *e) { (void)e; return true; }
-bool gfx_animation_kill_by_tag(uintptr_t *t) { (void)t; return true; }
+/* Animation queue stubs live with the fade lifecycle test. */
 float gfx_display_rotate_z(void *a, void *b) { (void)a; (void)b; return 0.0f; }
 unsigned gfx_display_texture_filter(void) { return 0; }
-bool path_is_media_type(const char *path) { (void)path; return false; }
+enum rarch_content_type path_is_media_type_ext(const char *path, const char *ext)
+{
+   return path && image_texture_get_type_ext(ext) == IMAGE_TYPE_WEBP
+         ? RARCH_CONTENT_IMAGE : RARCH_CONTENT_NONE;
+}
 void *playlist_get_cached(void) { return NULL; }
 const char *playlist_get_conf_path(void *p) { (void)p; return NULL; }
 const char *playlist_get_db_name(void *p, size_t i)
 { (void)p; (void)i; return NULL; }
+void *gt_playlist_entry;
 void playlist_get_index(void *p, size_t i, void **e)
-{ (void)p; (void)i; *e = NULL; }
-size_t playlist_get_size(void *p) { (void)p; return 0; }
+{ *e = i == 0 && p == gt_playlist_entry ? p : NULL; }
+size_t playlist_get_size(void *p) { return p && p == gt_playlist_entry ? 1 : 0; }
 unsigned playlist_get_thumbnail_mode(void *p, unsigned t)
 { (void)p; (void)t; return 0; }
 bool task_image_detach_video_stream(void *t, void **s, int *ty,
@@ -240,6 +252,8 @@ bool task_image_detach_video_stream(void *t, void **s, int *ty,
 /* No task, no verdict: the real accessor answers -1 (unknown) for
  * anything that is not a completed PNG image task, and unknown is
  * exactly what sends the open down its historical file probe. */
+void RARCH_LOG(const char *fmt, ...) { (void)fmt; }
+size_t task_image_source_size(retro_task_t *task) { (void)task; return 0; }
 int task_image_png_probe(void *t) { (void)t; return -1; }
 
 bool task_push_image_load(const char *a, bool b, unsigned c, unsigned d,
@@ -260,16 +274,18 @@ bool task_image_set_tag(void *task, uint64_t *tag)
 
 /* Lane 14 captures the still load's callback and user data, to run
  * the upload itself; without the capture there is no task queue. */
-void (*gt_still_cb)(void *task, void *data, void *user, const char *err);
+retro_task_callback_t gt_still_cb;
 void *gt_still_ud;
+const char *gt_still_path;
 int   gt_still_capture;
 bool task_push_image_load_ex(const char *a, unsigned b, unsigned c,
-      unsigned d, void *e, void *f)
+      unsigned d, retro_task_callback_t e, void *f)
 {
    (void)a; (void)b; (void)c; (void)d;
    if (!gt_still_capture)
       return false;
-   gt_still_cb = (void (*)(void*, void*, void*, const char*))e;
+   gt_still_path = a;
+   gt_still_cb = e;
    gt_still_ud = f;
    return true;
 }

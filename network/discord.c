@@ -80,7 +80,9 @@
 #endif
 
 #include "discord.h"
+#include "discord_icons.h"
 
+#define DISCORD_XMB_URL "https://raw.githubusercontent.com/libretro/retroarch-assets/master/xmb"
 #define CDN_URL "https://cdn.discordapp.com/avatars"
 
 /* ======================================================================== */
@@ -135,11 +137,12 @@ struct discord_frame
    char message[DISCORD_MAX_RPC_FRAMESIZE - sizeof(struct discord_frame_header)];
 };
 
-/* Queued outbound messages (presence update, subscribe, respond). */
-struct discord_queued_msg
+/* Queued outbound messages (presence update, subscribe, respond), laid
+ * out as the pipe sends them so they are written where they are built. */
+struct discord_out_frame
 {
-   size_t length;
-   char buffer[16384];
+   struct discord_frame_header hdr;
+   char message[16384];
 };
 
 /* Join-request queue entry */
@@ -175,7 +178,11 @@ struct discord_rpc
    int  last_error_code;
    char last_error_message[256];
 
-   struct discord_frame send_frame;
+   /* Inbound frames, parsed in place; also the handshake, which is
+    * sent before any frame arrives. */
+   struct discord_frame frame;
+   /* Bytes of the inbound frame received so far */
+   size_t frame_fill;
 };
 
 /* ------------------------------------------------------------------------ */
@@ -212,11 +219,11 @@ static bool discord_was_spectate_game     = false;
 
 /* Pending presence update. Only the most recent one matters; we just keep one
  * slot and overwrite it. */
-static struct discord_queued_msg *discord_queued_presence;
+static struct discord_out_frame *discord_queued_presence;
 
 /* Send queue (subscribe / unsubscribe / respond commands). Single-threaded, so
  * it is just a wraparound ring buffer with a pending counter. */
-static struct discord_queued_msg *discord_send_queue;
+static struct discord_out_frame *discord_send_queue;
 static unsigned discord_send_next_add  = 0;
 static unsigned discord_send_next_send = 0;
 static unsigned discord_send_pending   = 0;
@@ -329,32 +336,34 @@ static bool discord_pipe_write(struct discord_rpc *rpc,
    return bytes_written == bytes_length;
 }
 
-static bool discord_pipe_read(struct discord_rpc *rpc,
+/* Reads what is there, up to @length: the byte count, or -1 once
+ * the pipe has closed. */
+static int discord_pipe_read(struct discord_rpc *rpc,
       void *data, size_t length)
 {
    DWORD bytes_available = 0;
+   DWORD bytes_read      = 0;
 
-   if (!data)
-      return false;
    if (rpc->pipe == INVALID_HANDLE_VALUE)
-      return false;
+      return -1;
 
    if (!PeekNamedPipe(rpc->pipe, NULL, 0, NULL,
             &bytes_available, NULL))
    {
       discord_pipe_close(rpc);
-      return false;
+      return -1;
    }
-
-   if (bytes_available >= length)
+   if (!bytes_available)
+      return 0;
+   if (bytes_available > length)
+      bytes_available = (DWORD)length;
+   if (ReadFile(rpc->pipe, data, bytes_available,
+            &bytes_read, NULL) != TRUE)
    {
-      DWORD bytes_read = 0;
-      if (ReadFile(rpc->pipe, data, (DWORD)length,
-               &bytes_read, NULL) == TRUE)
-         return true;
       discord_pipe_close(rpc);
+      return -1;
    }
-   return false;
+   return (int)bytes_read;
 }
 
 #else /* !_WIN32 --- Unix domain socket backend ---------------------------- */
@@ -445,20 +454,23 @@ static bool discord_pipe_write(struct discord_rpc *rpc,
    return sent == (ssize_t)length;
 }
 
-static bool discord_pipe_read(struct discord_rpc *rpc,
+/* Reads what is there, up to @length: the byte count, or -1 once
+ * the socket has closed. */
+static int discord_pipe_read(struct discord_rpc *rpc,
       void *data, size_t length)
 {
-   int res;
+   ssize_t res;
    if (rpc->sock == -1)
-      return false;
-   res = (int)recv(rpc->sock, data, length, DISCORD_MSG_FLAGS);
-   if (res < 0)
-   {
-      if (errno == EAGAIN)
-         return false;
-      discord_pipe_close(rpc);
-   }
-   return res == (int)length;
+      return -1;
+   res = recv(rpc->sock, data, length, DISCORD_MSG_FLAGS);
+   if (res > 0)
+      return (int)res;
+   if (res < 0 && (errno == EAGAIN || errno == EWOULDBLOCK
+            || errno == EINTR))
+      return 0;
+   /* 0 is the other end closing */
+   discord_pipe_close(rpc);
+   return -1;
 }
 
 #endif /* _WIN32 */
@@ -469,54 +481,33 @@ static bool discord_pipe_read(struct discord_rpc *rpc,
 
 struct discord_json_writer
 {
-   char         *buf;
-   size_t        buf_len;
-   size_t        buf_cap;
    rjsonwriter_t *writer;
-   bool          need_comma;
+   bool           need_comma;
 };
 
-static int discord_json_writer_io(const void *in_buf, int in_len,
-      void *user_data)
-{
-   struct discord_json_writer *self = (struct discord_json_writer *)user_data;
-   size_t remain                    = self->buf_cap - self->buf_len;
+/* Lent each frame's payload in turn, so a message is serialised where
+ * it is sent from and allocates nothing. */
+static rjsonwriter_t *discord_json_lent;
 
-   if ((size_t)in_len > remain)
-      in_len = (int)remain;
-   if (in_len <= 0)
-      return 0;
-
-   memcpy(self->buf + self->buf_len, in_buf, (size_t)in_len);
-   self->buf_len += (size_t)in_len;
-   /* Keep the buffer NUL-terminated for safety; the upstream parser that
-    * consumes these buffers also relies on the length. */
-   if (self->buf_len == self->buf_cap)
-      self->buf[self->buf_len - 1] = '\0';
-   else
-      self->buf[self->buf_len]     = '\0';
-   return in_len;
-}
-
-static void discord_json_writer_init(struct discord_json_writer *w,
+static bool discord_json_writer_init(struct discord_json_writer *w,
       char *dest, size_t max_len)
 {
-   w->buf        = dest;
-   w->buf_len    = 0;
-   w->buf_cap    = max_len;
+   if (discord_json_lent)
+      rjsonwriter_lend(discord_json_lent, dest, (int)max_len);
+   else
+      discord_json_lent = rjsonwriter_open_lent(dest, (int)max_len);
+   w->writer     = discord_json_lent;
    w->need_comma = false;
-   w->writer     = rjsonwriter_open_user(discord_json_writer_io, w);
+   return w->writer != NULL;
 }
 
+/* 0, so nothing is sent, if the message did not fit. */
 static size_t discord_json_writer_size(struct discord_json_writer *w)
 {
-   rjsonwriter_flush(w->writer);
-   return w->buf_len;
-}
-
-static void discord_json_writer_free(struct discord_json_writer *w)
-{
-   rjsonwriter_free(w->writer);
+   int len = 0;
+   if (!rjsonwriter_get_memory_buffer(w->writer, &len))
+      return 0;
+   return (size_t)len;
 }
 
 static void discord_json_writer_comma(struct discord_json_writer *w)
@@ -634,28 +625,26 @@ static void discord_json_write_nonce(struct discord_json_writer *w, int nonce)
 static size_t discord_json_write_handshake(char *dest, size_t max_len,
       int version, const char *application_id)
 {
-   size_t                       ret;
    struct discord_json_writer   w;
 
-   discord_json_writer_init(&w, dest, max_len);
+   if (!discord_json_writer_init(&w, dest, max_len))
+      return 0;
    discord_json_start_object(&w);
    discord_json_key(&w, "v");
    discord_json_int(&w, version);
    discord_json_key(&w, "client_id");
    discord_json_string(&w, application_id);
    discord_json_end_object(&w);
-   ret = discord_json_writer_size(&w);
-   discord_json_writer_free(&w);
-   return ret;
+   return discord_json_writer_size(&w);
 }
 
 static size_t discord_json_write_rich_presence(char *dest, size_t max_len,
       int nonce, int pid, const DiscordRichPresence *p)
 {
-   size_t                     ret;
    struct discord_json_writer w;
 
-   discord_json_writer_init(&w, dest, max_len);
+   if (!discord_json_writer_init(&w, dest, max_len))
+      return 0;
    discord_json_start_object(&w);
 
    discord_json_write_nonce(&w, nonce);
@@ -747,18 +736,16 @@ static size_t discord_json_write_rich_presence(char *dest, size_t max_len,
    discord_json_end_object(&w); /* args   */
    discord_json_end_object(&w); /* top    */
 
-   ret = discord_json_writer_size(&w);
-   discord_json_writer_free(&w);
-   return ret;
+   return discord_json_writer_size(&w);
 }
 
 static size_t discord_json_write_subscribe(char *dest, size_t max_len,
       int nonce, const char *evt_name)
 {
-   size_t                     ret;
    struct discord_json_writer w;
 
-   discord_json_writer_init(&w, dest, max_len);
+   if (!discord_json_writer_init(&w, dest, max_len))
+      return 0;
    discord_json_start_object(&w);
    discord_json_write_nonce(&w, nonce);
    discord_json_key(&w, "cmd");
@@ -766,18 +753,16 @@ static size_t discord_json_write_subscribe(char *dest, size_t max_len,
    discord_json_key(&w, "evt");
    discord_json_string(&w, evt_name);
    discord_json_end_object(&w);
-   ret = discord_json_writer_size(&w);
-   discord_json_writer_free(&w);
-   return ret;
+   return discord_json_writer_size(&w);
 }
 
 static size_t discord_json_write_unsubscribe(char *dest, size_t max_len,
       int nonce, const char *evt_name)
 {
-   size_t                     ret;
    struct discord_json_writer w;
 
-   discord_json_writer_init(&w, dest, max_len);
+   if (!discord_json_writer_init(&w, dest, max_len))
+      return 0;
    discord_json_start_object(&w);
    discord_json_write_nonce(&w, nonce);
    discord_json_key(&w, "cmd");
@@ -785,18 +770,16 @@ static size_t discord_json_write_unsubscribe(char *dest, size_t max_len,
    discord_json_key(&w, "evt");
    discord_json_string(&w, evt_name);
    discord_json_end_object(&w);
-   ret = discord_json_writer_size(&w);
-   discord_json_writer_free(&w);
-   return ret;
+   return discord_json_writer_size(&w);
 }
 
 static size_t discord_json_write_join_reply(char *dest, size_t max_len,
       const char *user_id, int reply, int nonce)
 {
-   size_t                     ret;
    struct discord_json_writer w;
 
-   discord_json_writer_init(&w, dest, max_len);
+   if (!discord_json_writer_init(&w, dest, max_len))
+      return 0;
    discord_json_start_object(&w);
 
    discord_json_key(&w, "cmd");
@@ -814,9 +797,7 @@ static size_t discord_json_write_join_reply(char *dest, size_t max_len,
    discord_json_write_nonce(&w, nonce);
    discord_json_end_object(&w);
 
-   ret = discord_json_writer_size(&w);
-   discord_json_writer_free(&w);
-   return ret;
+   return discord_json_writer_size(&w);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -853,19 +834,10 @@ static const char *discord_json_next_string(rjson_t *r, const char *default_val)
    return rjson_get_string(r, NULL);
 }
 
-static void discord_json_next_strdup(rjson_t *r, char **out)
+static void discord_json_next_strlcpy(rjson_t *r, char *s, size_t len)
 {
    if (rjson_next(r) == RJSON_STRING)
-   {
-      const char *s = rjson_get_string(r, NULL);
-      if (s)
-      {
-         /* A payload that repeats a key would otherwise leak the
-          * previous copy. */
-         free(*out);
-         *out = strdup(s);
-      }
-   }
+      strlcpy(s, rjson_get_string(r, NULL), len);
 }
 
 static void discord_json_next_int(rjson_t *r, int *out)
@@ -879,7 +851,7 @@ static void discord_json_next_int(rjson_t *r, int *out)
 /* ------------------------------------------------------------------------ */
 
 /* Forward declarations for the on-connect handler and friends. */
-static void discord_on_connect_ready(rjson_t *ready_reader);
+static void discord_on_connect_ready(void);
 static void discord_on_disconnect(int err, const char *message);
 
 static void discord_rpc_close(struct discord_rpc *rpc);
@@ -918,19 +890,16 @@ static void discord_rpc_close(struct discord_rpc *rpc)
       discord_on_disconnect(rpc->last_error_code,
             rpc->last_error_message);
    discord_pipe_close(rpc);
-   rpc->state = DISCORD_STATE_DISCONNECTED;
+   rpc->state      = DISCORD_STATE_DISCONNECTED;
+   rpc->frame_fill = 0;
 }
 
 static bool discord_rpc_write(struct discord_rpc *rpc,
-      const void *data, size_t length)
+      struct discord_out_frame *f)
 {
-   rpc->send_frame.hdr.opcode = DISCORD_OP_FRAME;
-   if (length > sizeof(rpc->send_frame.message))
-      length = sizeof(rpc->send_frame.message);
-   memcpy(rpc->send_frame.message, data, length);
-   rpc->send_frame.hdr.length = (uint32_t)length;
-   if (!discord_pipe_write(rpc, &rpc->send_frame,
-            sizeof(struct discord_frame_header) + length))
+   f->hdr.opcode = DISCORD_OP_FRAME;
+   if (!discord_pipe_write(rpc, f,
+            sizeof(struct discord_frame_header) + f->hdr.length))
    {
       discord_rpc_close(rpc);
       return false;
@@ -938,14 +907,12 @@ static bool discord_rpc_write(struct discord_rpc *rpc,
    return true;
 }
 
-/* Read a single frame. On DISCORD_OP_FRAME success, the caller receives
- * an rjson_t* that the caller must free with rjson_free(). On all other
- * outcomes (ping/pong handled internally, close, corrupt, no data) returns
- * NULL. *json_buf_out receives the malloc'd buffer backing the parser so
- * the caller can free it after freeing the parser. */
-static rjson_t *discord_rpc_read(struct discord_rpc *rpc, char **json_buf_out)
+/* Read a single frame. On DISCORD_OP_FRAME success, returns a parser
+ * lent rpc->frame; the caller frees it with rjson_free() before the
+ * next read. Ping/pong is handled here; anything else returns NULL. */
+static rjson_t *discord_rpc_read(struct discord_rpc *rpc)
 {
-   struct discord_frame read_frame;
+   struct discord_frame *read_frame = &rpc->frame;
 
    if (   rpc->state != DISCORD_STATE_CONNECTED
        && rpc->state != DISCORD_STATE_SENT_HANDSHAKE)
@@ -953,22 +920,13 @@ static rjson_t *discord_rpc_read(struct discord_rpc *rpc, char **json_buf_out)
 
    for (;;)
    {
-      if (!discord_pipe_read(rpc, &read_frame,
-               sizeof(struct discord_frame_header)))
-      {
-         if (!rpc->is_open)
-         {
-            rpc->last_error_code = DISCORD_ERR_PIPE_CLOSED;
-            strlcpy_lit(rpc->last_error_message, "Pipe closed",
-                  sizeof(rpc->last_error_message));
-            discord_rpc_close(rpc);
-         }
-         return NULL;
-      }
+      /* A frame may arrive over several polls; it is gathered in
+       * place and handled once whole. */
+      size_t need = sizeof(struct discord_frame_header);
 
-      if (read_frame.hdr.length > 0)
+      if (rpc->frame_fill >= need)
       {
-         if (read_frame.hdr.length > sizeof(read_frame.message) - 1)
+         if (read_frame->hdr.length > sizeof(read_frame->message) - 1)
          {
             rpc->last_error_code = DISCORD_ERR_READ_CORRUPT;
             strlcpy_lit(rpc->last_error_message, "Frame too large",
@@ -976,25 +934,38 @@ static rjson_t *discord_rpc_read(struct discord_rpc *rpc, char **json_buf_out)
             discord_rpc_close(rpc);
             return NULL;
          }
-         if (!discord_pipe_read(rpc, read_frame.message,
-                  read_frame.hdr.length))
+         need += read_frame->hdr.length;
+      }
+
+      if (rpc->frame_fill < need)
+      {
+         int got = discord_pipe_read(rpc,
+               (char*)read_frame + rpc->frame_fill,
+               need - rpc->frame_fill);
+         if (got < 0)
          {
-            rpc->last_error_code = DISCORD_ERR_READ_CORRUPT;
-            strlcpy_lit(rpc->last_error_message, "Partial data in frame",
+            rpc->last_error_code = DISCORD_ERR_PIPE_CLOSED;
+            strlcpy_lit(rpc->last_error_message, "Pipe closed",
                   sizeof(rpc->last_error_message));
             discord_rpc_close(rpc);
             return NULL;
          }
-         read_frame.message[read_frame.hdr.length] = '\0';
+         if (!got)
+            return NULL;
+         rpc->frame_fill += (size_t)got;
+         continue;
       }
 
-      switch (read_frame.hdr.opcode)
+      rpc->frame_fill                              = 0;
+      read_frame->message[read_frame->hdr.length] = '\0';
+
+      switch (read_frame->hdr.opcode)
       {
          case DISCORD_OP_CLOSE:
             {
                /* Parse the close payload for code / message, then close. */
-               rjson_t *r = rjson_open_buffer(read_frame.message,
-                     read_frame.hdr.length);
+               rjson_t *r = rjson_open_lent(read_frame->message,
+                     read_frame->hdr.length);
                rpc->last_error_code       = 0;
                rpc->last_error_message[0] = '\0';
                if (r)
@@ -1022,33 +993,15 @@ static rjson_t *discord_rpc_read(struct discord_rpc *rpc, char **json_buf_out)
             }
 
          case DISCORD_OP_FRAME:
-            {
-               /* The rjson parser does not copy the buffer; we need to keep
-                * the bytes alive for the duration of parsing. Duplicate the
-                * message so the caller can free both independently. */
-               size_t  len = read_frame.hdr.length;
-               char   *buf = (char *)malloc(len + 1);
-               rjson_t *r;
-               if (!buf)
-                  return NULL;
-               memcpy(buf, read_frame.message, len);
-               buf[len] = '\0';
-               r = rjson_open_buffer(buf, len);
-               if (!r)
-               {
-                  free(buf);
-                  return NULL;
-               }
-               *json_buf_out = buf;
-               return r;
-            }
+            return rjson_open_lent(read_frame->message,
+                  read_frame->hdr.length);
 
          case DISCORD_OP_PING:
             /* Echo back as PONG */
-            read_frame.hdr.opcode = DISCORD_OP_PONG;
-            if (!discord_pipe_write(rpc, &read_frame,
+            read_frame->hdr.opcode = DISCORD_OP_PONG;
+            if (!discord_pipe_write(rpc, read_frame,
                      sizeof(struct discord_frame_header)
-                        + read_frame.hdr.length))
+                        + read_frame->hdr.length))
                discord_rpc_close(rpc);
             break;
 
@@ -1079,59 +1032,74 @@ static void discord_rpc_open(struct discord_rpc *rpc)
 
    if (rpc->state == DISCORD_STATE_SENT_HANDSHAKE)
    {
-      char    *json_buf = NULL;
-      rjson_t *r        = discord_rpc_read(rpc, &json_buf);
+      rjson_t *r = discord_rpc_read(rpc);
       if (r)
       {
          bool        cmd_dispatch = false;
          bool        evt_ready    = false;
+         bool        in_data      = false;
+         bool        in_user      = false;
          unsigned    depth        = 0;
          const char *key;
+
+         /* The user is read straight into place; it is only reported
+          * once the reply turns out to be READY. */
+         memset(&discord_connected, 0, sizeof(discord_connected));
 
          while ((key = discord_json_next_key(r, &depth)))
          {
             if (depth == 1)
             {
+               in_data = false;
+               in_user = false;
                if (!strcmp(key, "cmd"))
-               {
-                  const char *v = discord_json_next_string(r, "");
-                  cmd_dispatch = !strcmp(v, "DISPATCH");
-               }
+                  cmd_dispatch = !strcmp(
+                        discord_json_next_string(r, ""), "DISPATCH");
                else if (!strcmp(key, "evt"))
-               {
-                  const char *v = discord_json_next_string(r, "");
-                  evt_ready = !strcmp(v, "READY");
-               }
+                  evt_ready = !strcmp(
+                        discord_json_next_string(r, ""), "READY");
+               else if (!strcmp(key, "data"))
+                  in_data = true;
+            }
+            else if (depth == 2 && in_data)
+               in_user = !strcmp(key, "user");
+            else if (depth == 3 && in_user)
+            {
+               struct discord_connected_user *u = &discord_connected;
+               if      (!strcmp(key, "id"))
+                  discord_json_next_strlcpy(r, u->user_id,
+                        sizeof(u->user_id));
+               else if (!strcmp(key, "username"))
+                  discord_json_next_strlcpy(r, u->username,
+                        sizeof(u->username));
+               else if (!strcmp(key, "avatar"))
+                  discord_json_next_strlcpy(r, u->avatar,
+                        sizeof(u->avatar));
+               else if (!strcmp(key, "discriminator"))
+                  discord_json_next_strlcpy(r, u->discriminator,
+                        sizeof(u->discriminator));
             }
          }
+         rjson_free(r);
 
          if (cmd_dispatch && evt_ready)
          {
             rpc->state = DISCORD_STATE_CONNECTED;
-            /* Re-open the parser for the ready handler so it can walk the
-             * document from the beginning to pull user info. */
-            rjson_free(r);
-            r = rjson_open_buffer(json_buf, strlen(json_buf));
-            if (r)
-               discord_on_connect_ready(r);
+            discord_on_connect_ready();
          }
-         if (r)
-            rjson_free(r);
       }
-      if (json_buf)
-         free(json_buf);
    }
    else
    {
-      rpc->send_frame.hdr.opcode = DISCORD_OP_HANDSHAKE;
-      rpc->send_frame.hdr.length = (uint32_t)discord_json_write_handshake(
-            rpc->send_frame.message,
-            sizeof(rpc->send_frame.message),
+      rpc->frame.hdr.opcode = DISCORD_OP_HANDSHAKE;
+      rpc->frame.hdr.length = (uint32_t)discord_json_write_handshake(
+            rpc->frame.message,
+            sizeof(rpc->frame.message),
             DISCORD_RPC_VERSION,
             rpc->app_id);
 
-      if (discord_pipe_write(rpc, &rpc->send_frame,
-               sizeof(struct discord_frame_header) + rpc->send_frame.hdr.length))
+      if (discord_pipe_write(rpc, &rpc->frame,
+               sizeof(struct discord_frame_header) + rpc->frame.hdr.length))
          rpc->state = DISCORD_STATE_SENT_HANDSHAKE;
       else
          discord_rpc_close(rpc);
@@ -1142,19 +1110,19 @@ static void discord_rpc_open(struct discord_rpc *rpc)
 /*  Queues: send queue and join-request queue                                */
 /* ------------------------------------------------------------------------ */
 
-static struct discord_queued_msg *discord_send_queue_next_add(void)
+/* The slot is only claimed by the commit, so an add can be abandoned. */
+static struct discord_out_frame *discord_send_queue_next_add(void)
 {
-   unsigned idx;
    if (!discord_send_queue)
       return NULL;
    if (discord_send_pending >= DISCORD_SEND_QUEUE_SIZE)
       return NULL;
-   idx = (discord_send_next_add++) % DISCORD_SEND_QUEUE_SIZE;
-   return &discord_send_queue[idx];
+   return &discord_send_queue[discord_send_next_add % DISCORD_SEND_QUEUE_SIZE];
 }
 
 static void discord_send_queue_commit_add(void)
 {
+   discord_send_next_add++;
    discord_send_pending++;
 }
 
@@ -1163,7 +1131,7 @@ static bool discord_send_queue_has_pending(void)
    return discord_send_pending != 0;
 }
 
-static struct discord_queued_msg *discord_send_queue_next_send(void)
+static struct discord_out_frame *discord_send_queue_next_send(void)
 {
    unsigned idx;
    if (!discord_send_queue)
@@ -1179,15 +1147,14 @@ static void discord_send_queue_commit_send(void)
 
 static struct discord_join_user *discord_join_queue_next_add(void)
 {
-   unsigned idx;
    if (discord_join_pending >= DISCORD_JOIN_QUEUE_SIZE)
       return NULL;
-   idx = (discord_join_next_add++) % DISCORD_JOIN_QUEUE_SIZE;
-   return &discord_join_queue[idx];
+   return &discord_join_queue[discord_join_next_add % DISCORD_JOIN_QUEUE_SIZE];
 }
 
 static void discord_join_queue_commit_add(void)
 {
+   discord_join_next_add++;
    discord_join_pending++;
 }
 
@@ -1213,22 +1180,22 @@ static void discord_join_queue_commit_send(void)
 
 static bool discord_register_for_event(const char *evt_name)
 {
-   struct discord_queued_msg *q = discord_send_queue_next_add();
+   struct discord_out_frame *q = discord_send_queue_next_add();
    if (!q)
       return false;
-   q->length = discord_json_write_subscribe(
-         q->buffer, sizeof(q->buffer), discord_nonce++, evt_name);
+   q->hdr.length = (uint32_t)discord_json_write_subscribe(
+         q->message, sizeof(q->message), discord_nonce++, evt_name);
    discord_send_queue_commit_add();
    return true;
 }
 
 static bool discord_deregister_for_event(const char *evt_name)
 {
-   struct discord_queued_msg *q = discord_send_queue_next_add();
+   struct discord_out_frame *q = discord_send_queue_next_add();
    if (!q)
       return false;
-   q->length = discord_json_write_unsubscribe(
-         q->buffer, sizeof(q->buffer), discord_nonce++, evt_name);
+   q->hdr.length = (uint32_t)discord_json_write_unsubscribe(
+         q->message, sizeof(q->message), discord_nonce++, evt_name);
    discord_send_queue_commit_add();
    return true;
 }
@@ -1237,63 +1204,12 @@ static bool discord_deregister_for_event(const char *evt_name)
 /*  Connection callbacks (on READY, on disconnect)                           */
 /* ------------------------------------------------------------------------ */
 
-static void discord_on_connect_ready(rjson_t *r)
+static void discord_on_connect_ready(void)
 {
-   char       *user_id       = NULL;
-   char       *username      = NULL;
-   char       *avatar        = NULL;
-   char       *discriminator = NULL;
-   bool        in_data       = false;
-   bool        in_user       = false;
-   unsigned    depth;
-   const char *key;
-
    /* Re-enable any queued handler subscriptions now that we are connected. */
    Discord_UpdateHandlers(&discord_queued_handlers);
-
-   while ((key = discord_json_next_key(r, &depth)))
-   {
-      if (depth == 1)
-      {
-         in_data = !strcmp(key, "data");
-         in_user = false;
-      }
-      else if (depth == 2 && in_data)
-      {
-         in_user = !strcmp(key, "user");
-      }
-      else if (depth == 3 && in_user)
-      {
-         if      (!strcmp(key, "id"))            discord_json_next_strdup(r, &user_id);
-         else if (!strcmp(key, "username"))      discord_json_next_strdup(r, &username);
-         else if (!strcmp(key, "avatar"))        discord_json_next_strdup(r, &avatar);
-         else if (!strcmp(key, "discriminator")) discord_json_next_strdup(r, &discriminator);
-      }
-   }
-
-   if (user_id && username)
-   {
-      strlcpy(discord_connected.user_id, user_id,
-            sizeof(discord_connected.user_id));
-      strlcpy(discord_connected.username, username,
-            sizeof(discord_connected.username));
-      if (discriminator)
-         strlcpy(discord_connected.discriminator, discriminator,
-               sizeof(discord_connected.discriminator));
-      if (avatar)
-         strlcpy(discord_connected.avatar, avatar,
-               sizeof(discord_connected.avatar));
-      else
-         discord_connected.avatar[0] = '\0';
-   }
-
    discord_was_just_connected = true;
    discord_backoff_current = DISCORD_BACKOFF_MIN_MS;
-
-   if (user_id)       free(user_id);
-   if (username)      free(username);
-   if (avatar)        free(avatar);
-   if (discriminator) free(discriminator);
 }
 
 static void discord_on_disconnect(int err, const char *message)
@@ -1328,24 +1244,28 @@ static void discord_update_connection(void)
    /* Reads --------------------------------------------------------------- */
    for (;;)
    {
-      char       *json_buf      = NULL;
-      rjson_t    *r             = discord_rpc_read(discord_rpc_inst, &json_buf);
-      char       *evt_name      = NULL;
-      char       *nonce         = NULL;
-      char       *secret        = NULL;
-      char       *user_id       = NULL;
-      char       *username      = NULL;
-      char       *avatar        = NULL;
-      char       *discriminator = NULL;
-      char       *error_message = NULL;
+      char        evt_name[32];
+      char        secret[256];
+      char        error_message[256];
       int         error_code    = 0;
+      bool        has_nonce     = false;
       bool        in_data       = false;
       bool        in_user       = false;
+      /* A join request's user is read straight into the next queue
+       * slot, which is only claimed if the event turns out to be one. */
+      struct discord_join_user *req = discord_join_queue_next_add();
+      rjson_t    *r             = discord_rpc_read(discord_rpc_inst);
       unsigned    depth;
       const char *key;
 
       if (!r)
          break;
+
+      evt_name[0]      = '\0';
+      secret[0]        = '\0';
+      error_message[0] = '\0';
+      if (req)
+         memset(req, 0, sizeof(*req));
 
       while ((key = discord_json_next_key(r, &depth)))
       {
@@ -1353,113 +1273,92 @@ static void discord_update_connection(void)
          {
             in_data = false;
             in_user = false;
-            if      (!strcmp(key, "evt"))   discord_json_next_strdup(r, &evt_name);
-            else if (!strcmp(key, "nonce")) discord_json_next_strdup(r, &nonce);
-            else if (!strcmp(key, "data"))  in_data = true;
+            if      (!strcmp(key, "evt"))
+               discord_json_next_strlcpy(r, evt_name, sizeof(evt_name));
+            else if (!strcmp(key, "nonce"))
+               has_nonce = true;
+            else if (!strcmp(key, "data"))
+               in_data = true;
          }
          else if (depth == 2 && in_data)
          {
             in_user = false;
-            if      (!strcmp(key, "code"))    discord_json_next_int(r, &error_code);
-            else if (!strcmp(key, "message")) discord_json_next_strdup(r, &error_message);
-            else if (!strcmp(key, "secret"))  discord_json_next_strdup(r, &secret);
-            else if (!strcmp(key, "user"))    in_user = true;
+            if      (!strcmp(key, "code"))
+               discord_json_next_int(r, &error_code);
+            else if (!strcmp(key, "message"))
+               discord_json_next_strlcpy(r, error_message,
+                     sizeof(error_message));
+            else if (!strcmp(key, "secret"))
+               discord_json_next_strlcpy(r, secret, sizeof(secret));
+            else if (!strcmp(key, "user"))
+               in_user = (req != NULL);
          }
          else if (depth == 3 && in_user)
          {
-            if      (!strcmp(key, "id"))            discord_json_next_strdup(r, &user_id);
-            else if (!strcmp(key, "username"))      discord_json_next_strdup(r, &username);
-            else if (!strcmp(key, "avatar"))        discord_json_next_strdup(r, &avatar);
-            else if (!strcmp(key, "discriminator")) discord_json_next_strdup(r, &discriminator);
+            if      (!strcmp(key, "id"))
+               discord_json_next_strlcpy(r, req->user_id,
+                     sizeof(req->user_id));
+            else if (!strcmp(key, "username"))
+               discord_json_next_strlcpy(r, req->username,
+                     sizeof(req->username));
+            else if (!strcmp(key, "avatar"))
+               discord_json_next_strlcpy(r, req->avatar,
+                     sizeof(req->avatar));
+            else if (!strcmp(key, "discriminator"))
+               discord_json_next_strlcpy(r, req->discriminator,
+                     sizeof(req->discriminator));
          }
       }
+      rjson_free(r);
 
-      if (nonce)
+      if (has_nonce)
       {
          /* Reply to one of our commands; only surface ERROR events. */
-         if (evt_name && !strcmp(evt_name, "ERROR"))
+         if (!strcmp(evt_name, "ERROR"))
          {
             discord_last_error_code = error_code;
-            strlcpy(discord_last_error_message, error_message ? error_message : "",
+            strlcpy(discord_last_error_message, error_message,
                   sizeof(discord_last_error_message));
             discord_got_error_message = true;
          }
       }
-      else if (evt_name)
+      else if (!strcmp(evt_name, "ACTIVITY_JOIN"))
       {
-         if (!strcmp(evt_name, "ACTIVITY_JOIN"))
+         if (*secret)
          {
-            if (secret)
-            {
-               strlcpy(discord_join_game_secret, secret,
-                     sizeof(discord_join_game_secret));
-               discord_was_join_game = true;
-            }
-         }
-         else if (!strcmp(evt_name, "ACTIVITY_SPECTATE"))
-         {
-            if (secret)
-            {
-               strlcpy(discord_spectate_game_secret, secret,
-                     sizeof(discord_spectate_game_secret));
-               discord_was_spectate_game = true;
-            }
-         }
-         else if (!strcmp(evt_name, "ACTIVITY_JOIN_REQUEST"))
-         {
-            struct discord_join_user *req = discord_join_queue_next_add();
-            if (user_id && username && req)
-            {
-               strlcpy(req->user_id,  user_id,  sizeof(req->user_id));
-               strlcpy(req->username, username, sizeof(req->username));
-               if (discriminator)
-                  strlcpy(req->discriminator, discriminator,
-                        sizeof(req->discriminator));
-               else
-                  req->discriminator[0] = '\0';
-               if (avatar)
-                  strlcpy(req->avatar, avatar, sizeof(req->avatar));
-               else
-                  req->avatar[0] = '\0';
-               discord_join_queue_commit_add();
-            }
+            strlcpy(discord_join_game_secret, secret,
+                  sizeof(discord_join_game_secret));
+            discord_was_join_game = true;
          }
       }
-
-      if (evt_name)      free(evt_name);
-      if (nonce)         free(nonce);
-      if (secret)        free(secret);
-      if (user_id)       free(user_id);
-      if (username)      free(username);
-      if (avatar)        free(avatar);
-      if (discriminator) free(discriminator);
-      if (error_message) free(error_message);
-
-      rjson_free(r);
-      if (json_buf)
-         free(json_buf);
+      else if (!strcmp(evt_name, "ACTIVITY_SPECTATE"))
+      {
+         if (*secret)
+         {
+            strlcpy(discord_spectate_game_secret, secret,
+                  sizeof(discord_spectate_game_secret));
+            discord_was_spectate_game = true;
+         }
+      }
+      else if (!strcmp(evt_name, "ACTIVITY_JOIN_REQUEST"))
+      {
+         if (req && *req->user_id && *req->username)
+            discord_join_queue_commit_add();
+      }
    }
 
    /* Writes -------------------------------------------------------------- */
-   if (discord_queued_presence->length)
+   /* Sent from where they were built; a failed presence stays queued. */
+   if (discord_queued_presence->hdr.length)
    {
-      struct discord_queued_msg local;
-      local.length = discord_queued_presence->length;
-      memcpy(local.buffer, discord_queued_presence->buffer, local.length);
-      discord_queued_presence->length = 0;
-
-      if (!discord_rpc_write(discord_rpc_inst, local.buffer, local.length))
-      {
-         /* On failure, requeue for a later attempt. */
-         discord_queued_presence->length = local.length;
-         memcpy(discord_queued_presence->buffer, local.buffer, local.length);
-      }
+      if (discord_rpc_write(discord_rpc_inst, discord_queued_presence))
+         discord_queued_presence->hdr.length = 0;
    }
 
    while (discord_send_queue_has_pending())
    {
-      struct discord_queued_msg *q = discord_send_queue_next_send();
-      discord_rpc_write(discord_rpc_inst, q->buffer, q->length);
+      struct discord_out_frame *q = discord_send_queue_next_send();
+      discord_rpc_write(discord_rpc_inst, q);
       discord_send_queue_commit_send();
    }
 }
@@ -1516,10 +1415,10 @@ void Discord_Initialize(const char *application_id,
       discord_rpc_inst = (struct discord_rpc*)
             calloc(1, sizeof(*discord_rpc_inst));
    if (!discord_queued_presence)
-      discord_queued_presence = (struct discord_queued_msg*)
+      discord_queued_presence = (struct discord_out_frame*)
             calloc(1, sizeof(*discord_queued_presence));
    if (!discord_send_queue)
-      discord_send_queue = (struct discord_queued_msg*)
+      discord_send_queue = (struct discord_out_frame*)
             calloc(DISCORD_SEND_QUEUE_SIZE, sizeof(*discord_send_queue));
    if (!discord_rpc_inst || !discord_queued_presence || !discord_send_queue)
       return;
@@ -1543,6 +1442,9 @@ void Discord_Shutdown(void)
    discord_rpc_inst        = NULL;
    discord_queued_presence = NULL;
    discord_send_queue      = NULL;
+   if (discord_json_lent)
+      rjsonwriter_free(discord_json_lent);
+   discord_json_lent       = NULL;
 }
 
 void Discord_UpdateConnection(void)
@@ -1554,9 +1456,10 @@ void Discord_UpdatePresence(const DiscordRichPresence *presence)
 {
    if (!discord_queued_presence)
       return;
-   discord_queued_presence->length = discord_json_write_rich_presence(
-         discord_queued_presence->buffer,
-         sizeof(discord_queued_presence->buffer),
+   discord_queued_presence->hdr.length = (uint32_t)
+      discord_json_write_rich_presence(
+         discord_queued_presence->message,
+         sizeof(discord_queued_presence->message),
          discord_nonce++, discord_pid, presence);
 }
 
@@ -1567,7 +1470,7 @@ void Discord_ClearPresence(void)
 
 void Discord_Respond(const char *user_id, int reply)
 {
-   struct discord_queued_msg *q;
+   struct discord_out_frame *q;
 
    if (!discord_rpc_inst_valid || !discord_rpc_is_open(discord_rpc_inst))
       return;
@@ -1575,8 +1478,8 @@ void Discord_Respond(const char *user_id, int reply)
    q = discord_send_queue_next_add();
    if (!q)
       return;
-   q->length = discord_json_write_join_reply(
-         q->buffer, sizeof(q->buffer), user_id, reply, discord_nonce++);
+   q->hdr.length = (uint32_t)discord_json_write_join_reply(
+         q->message, sizeof(q->message), user_id, reply, discord_nonce++);
    discord_send_queue_commit_add();
 }
 
@@ -1881,6 +1784,149 @@ static void handle_discord_join_request(const DiscordUser *request)
 #endif
 }
 
+/* Only static catalog entries are returned: a custom playlist name
+ * may be private. */
+static const struct discord_icon *discord_playlist_icon(const char *name)
+{
+   size_t lo = 0;
+   size_t hi = ARRAY_SIZE(discord_icons);
+   size_t len;
+
+   if (!name || !*name)
+      return NULL;
+
+   len = strlen(name);
+   if (len >= 4 && string_is_equal_case_insensitive(name + len - 4, ".lpl"))
+      len -= 4;
+
+   while (lo < hi)
+   {
+      size_t mid        = lo + (hi - lo) / 2;
+      const char *entry = discord_icon_blob + discord_icons[mid].key;
+      size_t i          = 0;
+      int a, b;
+
+      for (;;)
+      {
+         a = (i < len) ? TOLOWER((unsigned char)name[i]) : 0;
+         b = TOLOWER((unsigned char)entry[i]);
+         if (a != b || !a)
+            break;
+         i++;
+      }
+      if (a == b)
+         return &discord_icons[mid];
+      if (a > b)
+         lo = mid + 1;
+      else
+         hi = mid;
+   }
+   return NULL;
+}
+
+static const struct discord_icon *discord_content_icon(
+      const core_info_t *info,
+      const char *db_name, const char *path)
+{
+   static const struct
+   {
+      const char *ext;
+      const char *database;
+   } formats[] = {
+      { "nes", "Nintendo - Nintendo Entertainment System" },
+      { "fds", "Nintendo - Family Computer Disk System" },
+      { "sfc", "Nintendo - Super Nintendo Entertainment System" },
+      { "smc", "Nintendo - Super Nintendo Entertainment System" },
+      { "bs",  "Nintendo - Satellaview" },
+      { "gb",  "Nintendo - Game Boy" },
+      { "gbc", "Nintendo - Game Boy Color" },
+      { "gba", "Nintendo - Game Boy Advance" },
+      { "pce", "NEC - PC Engine - TurboGrafx 16" },
+      { "ws",  "Bandai - WonderSwan" },
+      { "wsc", "Bandai - WonderSwan Color" },
+      { "sms", "Sega - Master System - Mark III" },
+      { "gg",  "Sega - Game Gear" },
+      { "sg",  "Sega - SG-1000" },
+      { "md",  "Sega - Mega Drive - Genesis" },
+      { "gen", "Sega - Mega Drive - Genesis" },
+      { "32x", "Sega - 32X" },
+      { "ngp", "SNK - Neo Geo Pocket" },
+      { "ngc", "SNK - Neo Geo Pocket Color" }
+   };
+   const struct discord_icon *icon = discord_playlist_icon(db_name);
+   const char *ext;
+   size_t i;
+
+   if (icon || !info->databases_list)
+      return icon;
+   if (info->databases_list->size == 1)
+      return discord_playlist_icon(info->databases_list->elems[0].data);
+
+   /* Without a recognized playlist, only infer a cartridge format
+    * that the core actually claims. */
+   ext = path_get_extension(path);
+   for (i = 0; i < ARRAY_SIZE(formats); i++)
+      if (string_is_equal_case_insensitive(ext, formats[i].ext)
+            && string_list_find_elem(info->databases_list, formats[i].database))
+         return discord_playlist_icon(formats[i].database);
+
+   return NULL;
+}
+
+/* Writes the artwork URL straight into the presence's key buffer. */
+static const char *discord_game_image(discord_state_t *discord_st,
+      const core_info_t *info, const char *db_name, const char *path)
+{
+   static const char hex[]          = "0123456789ABCDEF";
+   const struct discord_icon *icon  = discord_content_icon(info, db_name, path);
+   char *out                        = discord_st->game_image_key;
+   size_t len                       = sizeof(discord_st->game_image_key);
+
+   if (icon)
+   {
+      const unsigned char *stem = (const unsigned char*)
+            discord_icon_blob + icon->stem;
+      size_t pos;
+      int ret;
+
+      if (!icon->theme)
+         return (const char*)stem;
+
+      pos = strlcpy_lit(out, DISCORD_XMB_URL "/", len);
+      ret = strlcpy_append(out, len, &pos, discord_icon_themes[icon->theme]);
+      ret |= strlcpy_append(out, len, &pos, "/png/");
+      for (; *stem && !ret; stem++)
+      {
+         if (ISALNUM(*stem) || *stem == '-' || *stem == '.'
+               || *stem == '_' || *stem == '~')
+         {
+            if (pos + 1 >= len)
+               ret = -1;
+            else
+               out[pos++] = (char)*stem;
+         }
+         else if (pos + 3 >= len)
+            ret = -1;
+         else
+         {
+            out[pos++] = '%';
+            out[pos++] = hex[*stem >> 4];
+            out[pos++] = hex[*stem & 15];
+         }
+      }
+      if (!ret)
+      {
+         out[pos] = '\0';
+         if (!strlcpy_append(out, len, &pos, ".png"))
+            return out;
+      }
+   }
+
+   /* The presence can outlive the core info. */
+   strlcpy(out, info->system_id ? info->system_id : "core", len);
+   return out;
+}
+
 void discord_update(enum presence presence)
 {
    discord_state_t *discord_st = &discord_state_st;
@@ -1924,10 +1970,9 @@ void discord_update(enum presence presence)
 
             if (core_info)
             {
-               const char                   *system_id        =
-                    core_info->system_id
-                  ? core_info->system_id
-                  : "core";
+               const char                   *content_path     =
+                     path_get(RARCH_PATH_CONTENT);
+               const char                   *db_name          = NULL;
                const char                   *label            = NULL;
                const struct playlist_entry  *entry            = NULL;
                playlist_t                   *current_playlist = playlist_get_cached();
@@ -1936,18 +1981,23 @@ void discord_update(enum presence presence)
                {
                   playlist_get_index_by_path(
                         current_playlist,
-                        path_get(RARCH_PATH_CONTENT),
-                        &entry);
+                        content_path, &entry);
 
-                  if (entry && (entry->label && *entry->label))
-                     label = entry->label;
+                  if (entry)
+                  {
+                     if (entry->label && *entry->label)
+                        label = entry->label;
+                     db_name = entry->db_name;
+                     if (!db_name || !*db_name)
+                        db_name = path_basename_nocompression(
+                              playlist_get_conf_path(current_playlist));
+                  }
                }
 
                if (!label)
                   label = path_basename(path_get(RARCH_PATH_BASENAME));
-               strlcpy(discord_st->game_image_key, system_id,
-                     sizeof(discord_st->game_image_key));
-               discord_st->presence.largeImageKey = discord_st->game_image_key;
+               discord_st->presence.largeImageKey = discord_game_image(
+                     discord_st, core_info, db_name, content_path);
 
                if (core_info->display_name)
                {
@@ -2004,25 +2054,24 @@ void discord_update(enum presence presence)
          break;
       case PRESENCE_NETPLAY_HOSTING:
          {
-            char                 join_secret[128];
             struct netplay_room *room = &networking_state_get_ptr()->host_room;
             if (room->id == 0)
                return;
 
             snprintf(discord_st->self_party_id,
                   sizeof(discord_st->self_party_id), "%d", room->id);
-            snprintf(join_secret,
-                  sizeof(join_secret), "%d|%" PRId64,
+            snprintf(discord_st->join_secret,
+                  sizeof(discord_st->join_secret), "%d|%" PRId64,
                   room->id, cpu_features_get_time_usec());
 
-            discord_st->presence.joinSecret = strdup(join_secret);
-            discord_st->presence.partyId    = strdup(discord_st->self_party_id);
+            discord_st->presence.joinSecret = discord_st->join_secret;
+            discord_st->presence.partyId    = discord_st->self_party_id;
             discord_st->presence.partyMax   = 2;
             discord_st->presence.partySize  = 1;
          }
          break;
       case PRESENCE_NETPLAY_CLIENT:
-         discord_st->presence.partyId = strdup(discord_st->peer_party_id);
+         discord_st->presence.partyId = discord_st->peer_party_id;
          break;
       case PRESENCE_NETPLAY_NETPLAY_STOPPED:
          if (   !netplay_driver_ctl(RARCH_NETPLAY_CTL_IS_ENABLED, NULL)

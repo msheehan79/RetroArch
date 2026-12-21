@@ -33,7 +33,7 @@
  * string, internal fixed buffers, and arithmetic that has to keep
  * glyphs and bytes apart.  So it gets multi-byte text, over-long
  * text, text with nothing to word-wrap on, an embedded newline, and
- * empty strings, across every message/title pairing.
+ * empty strings, across every message category.
  *
  * Two details that decide whether this sweeps anything at all.
  *
@@ -111,23 +111,9 @@ static void pump(int frames)
    }
 }
 
-static void push(const char *msg, const char *title, unsigned prio)
+static void push(const char *msg, enum message_queue_category category)
 {
-   char title_buf[256];
-
-   if (title)
-   {
-      strncpy(title_buf, title, sizeof(title_buf) - 1);
-      title_buf[sizeof(title_buf) - 1] = '\0';
-   }
-   else
-      title_buf[0] = '\0';
-
-   gfx_widgets_msg_queue_push(NULL, msg, msg ? strlen(msg) : 0,
-         1000, title ? title_buf : NULL,
-         MESSAGE_QUEUE_ICON_DEFAULT,
-         MESSAGE_QUEUE_CATEGORY_INFO,
-         prio, false, false);
+   gfx_widgets_msg_queue_push(NULL, msg, 1000, category);
    pushes++;
 }
 
@@ -171,7 +157,7 @@ static void test_push_and_expire(void)
 
    for (i = 0; i < N_MSGS; i++)
    {
-      push(msgs[i], NULL, 0);
+      push(msgs[i], MESSAGE_QUEUE_CATEGORY_INFO);
       pump(3);
    }
 
@@ -179,8 +165,8 @@ static void test_push_and_expire(void)
    gfx_widgets_deinit(false);
 }
 
-/* Titles go through their own composition path. */
-static void test_titles(void)
+/* Exercise the category flags with every message. */
+static void test_categories(void)
 {
    int i, j;
 
@@ -188,9 +174,9 @@ static void test_titles(void)
       return;
 
    for (i = 0; i < N_MSGS; i++)
-      for (j = 0; j < N_MSGS; j++)
+      for (j = MESSAGE_QUEUE_CATEGORY_INFO; j <= MESSAGE_QUEUE_CATEGORY_SUCCESS; j++)
       {
-         push(msgs[i], msgs[j], (unsigned)(i + j));
+         push(msgs[i], (enum message_queue_category)j);
          pump(2);
       }
 
@@ -202,15 +188,29 @@ static void test_titles(void)
  * and free paths run. */
 static void test_queue_overflow(void)
 {
+   dispgfx_widget_t *widgets = dispwidget_get_ptr();
+   uint32_t seq;
    int i;
 
    if (!widgets_up())
       return;
 
+   seq = widgets->msg_seq;
+   for (i = 0; i < MSG_QUEUE_PENDING_MAX; i++)
+      push("queued", MESSAGE_QUEUE_CATEGORY_INFO);
+   CHECK(widgets->msg_seq == seq + MSG_QUEUE_PENDING_MAX,
+         "all pending slots are usable");
+   push("overflow", MESSAGE_QUEUE_CATEGORY_INFO);
+   CHECK(widgets->msg_seq == seq + MSG_QUEUE_PENDING_MAX,
+         "overflow leaves the sequence unchanged");
+   pump(1);
+   push("refill", MESSAGE_QUEUE_CATEGORY_INFO);
+   CHECK(widgets->msg_seq == seq + MSG_QUEUE_PENDING_MAX + 1,
+         "producer can reuse a consumed slot");
+
    for (i = 0; i < 256; i++)
    {
-      push(msgs[i % N_MSGS], (i & 1) ? msgs[(i + 3) % N_MSGS] : NULL,
-            (unsigned)(i % 8));
+      push(msgs[i % N_MSGS], MESSAGE_QUEUE_CATEGORY_INFO);
       if ((i & 7) == 0)
          pump(1);
    }
@@ -230,7 +230,7 @@ static void test_init_deinit_cycles(void)
          return;
 
       for (i = 0; i < N_MSGS; i++)
-         push(msgs[i], msgs[N_MSGS - 1 - i], 0);
+         push(msgs[i], MESSAGE_QUEUE_CATEGORY_INFO);
 
       pump(2);
       /* Deliberately does not wait for them to expire. */
@@ -257,7 +257,7 @@ static void test_queued_across_reinit(void)
    gfx_widgets_deinit(false);
    if (!widgets_up())
       return;
-   push("queued, persisting", NULL, 0);
+   push("queued, persisting", MESSAGE_QUEUE_CATEGORY_INFO);
    gfx_widgets_deinit(true);
    if (!widgets_up())
       return;
@@ -265,7 +265,7 @@ static void test_queued_across_reinit(void)
    CHECK(shown("queued, persisting"),
          "a queued message was lost in a reinit that keeps the widgets");
 
-   push("queued, not persisting", NULL, 0);
+   push("queued, not persisting", MESSAGE_QUEUE_CATEGORY_INFO);
    gfx_widgets_deinit(false);
    if (!widgets_up())
       return;
@@ -279,11 +279,19 @@ static void test_queued_across_reinit(void)
  * word. Asymmetric dimensions, so a transposition cannot pass. */
 extern unsigned stub_draw_dims;
 extern unsigned stub_draw_count;
+extern bool stub_borrowed_mvp;
+extern bool stub_zero_mvp;
+
+static void *test_default_mvp(void *data)
+{
+   return data;
+}
 
 static void test_icon_draw_size(void)
 {
    gfx_display_ctx_driver_t dispctx;
    unsigned before;
+   math_matrix_4x4 base = {0};
 
    if (!widgets_up())
       return;
@@ -305,6 +313,20 @@ static void test_icon_draw_size(void)
          "the icon draw's width did not survive the packed word");
    CHECK(VIDEO_SCALE_H(stub_draw_dims) == 16,
          "the icon draw's height did not survive the packed word");
+
+   CHECK(stub_zero_mvp, "driver-handled transforms keep the zero matrix");
+   dispctx.handles_transform = false;
+   dispctx.get_default_mvp = test_default_mvp;
+   base.data[0] = 1.0f;
+   gfx_widgets_draw_icon(&base, &s_disp, VIDEO_SCALE_PACK(640, 480),
+         VIDEO_SCALE_PACK(64, 16), 1, 0, 0, 0, 1, 0, NULL);
+   CHECK(stub_borrowed_mvp, "unrotated icon borrows the driver matrix");
+   gfx_widgets_draw_icon(&base, &s_disp, VIDEO_SCALE_PACK(640, 480),
+         VIDEO_SCALE_PACK(64, 16), 1, 0, 0, 1, 0, 1, NULL);
+   CHECK(!stub_borrowed_mvp, "rotated icon uses a private matrix");
+   gfx_widgets_draw_icon(NULL, &s_disp, VIDEO_SCALE_PACK(640, 480),
+         VIDEO_SCALE_PACK(64, 16), 1, 0, 0, 0, 1, 0, NULL);
+   CHECK(stub_zero_mvp, "missing driver matrix keeps the zero fallback");
 
    s_disp.dispctx = NULL;
    gfx_widgets_deinit(false);
@@ -458,11 +480,60 @@ static void test_layout_dims(void)
          == VIDEO_SCALE_PACK(2560, 240), "no aspect, no change");
 }
 
+static void test_plain_message_storage(void)
+{
+   static const char *const labels[] = { "Short", "Two\nlines", "one two three four" };
+   unsigned i;
+   for (i = 0; i < 3; i++)
+   {
+      dispgfx_widget_t *widgets = dispwidget_get_ptr();
+      disp_widget_msg_t *msg;
+      uintptr_t original;
+      unsigned head;
+      if (!widgets_up())
+      {
+         CHECK(false, "widget init for plain message storage");
+         return;
+      }
+      pump(1);
+      widgets->msg_queue_default_rect_width = i == 2 ? 80 : 90;
+      head = retro_atomic_load_acquire_int(&widgets->msg_queue_head);
+      push(labels[i], MESSAGE_QUEUE_CATEGORY_INFO);
+      msg = widgets->msg_queue[head & (MSG_QUEUE_PENDING_MAX - 1)];
+      if (!msg || !msg->msg)
+      {
+         CHECK(false, "plain message queued");
+         gfx_widgets_deinit(false);
+         return;
+      }
+      CHECK(msg->msg == (char*)(msg + 1),
+            "plain text shares the widget allocation");
+      original = (uintptr_t)msg->msg;
+      pump(1);
+      if (widgets->current_msgs_size != 1 || widgets->current_msgs[0] != msg)
+      {
+         CHECK(false, "plain message reached the display");
+         gfx_widgets_deinit(false);
+         return;
+      }
+      if (i < 2)
+         CHECK((uintptr_t)msg->msg == original && !strcmp(msg->msg, labels[i]),
+               "fitting message retains its queued text");
+      else
+         CHECK(strchr(msg->msg, '\n') != NULL, "wide message still wraps");
+      CHECK(!!(msg->flags & DISPWIDG_FLAG_SMALL) == (i == 0),
+            "explicit and wrapped line breaks use the larger widget");
+      CHECK(msg->msg_len == strlen(msg->msg), "measured byte length");
+      gfx_widgets_deinit(false);
+   }
+}
+
 int main(void)
 {
    task_queue_init(false, NULL);
+   test_plain_message_storage();
    test_push_and_expire();
-   test_titles();
+   test_categories();
    test_queue_overflow();
    test_init_deinit_cycles();
    test_queued_across_reinit();

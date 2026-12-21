@@ -86,6 +86,10 @@ void            rmpeg4_video_free(rmpeg4_video_t *v);
  * stays. */
 void            rmpeg4_video_reset(rmpeg4_video_t *v);
 
+/* Decode one complete FLV Spark picture without the FLV tag byte. */
+int rmpeg4_video_spark(rmpeg4_video_t *v, const uint8_t *data, size_t len,
+      rmpeg4_video_frame_t *out);
+
 /**
  * rmpeg4_video_decode:
  * @v    : the decoder
@@ -112,6 +116,9 @@ void rmpeg4_video_set_tag(rmpeg4_video_t *v, uint64_t tag);
 
 /* The held frame at end of stream: 1 with *out filled, or 0 */
 int  rmpeg4_video_flush(rmpeg4_video_t *v, rmpeg4_video_frame_t *out);
+
+/* Full-range YUV signalled by the visual object header. */
+bool     rmpeg4_video_full_range(const rmpeg4_video_t *v);
 
 /* True once a VOL header (or a short header picture) gave the size */
 bool     rmpeg4_video_has_vol(const rmpeg4_video_t *v);

@@ -31,6 +31,7 @@
 #define __UI_COMPANION_CORE_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include <boolean.h>
 #include <retro_common_api.h>
@@ -81,6 +82,9 @@ typedef struct companion_callbacks
     * not all of it (@ok false). Fired from companion_core_iterate()
     * after the listing it re-made has landed. (Last, as above.) */
    void (*on_delete_finished)(void *ud, const char *path, bool ok);
+   /* The cheats or the cheat search changed elsewhere (the menu, a
+    * hotkey): COMPANION_CHEATS_CHANGED_* in @what. (Last, as above.) */
+   void (*on_cheats_changed)(void *ud, unsigned what);
 } companion_callbacks_t;
 
 /* Lifecycle */
@@ -610,6 +614,25 @@ size_t      companion_core_option_current(companion_core_t *core, size_t i);   /
  * the menu does); reset to its default. */
 void        companion_core_option_set(companion_core_t *core, size_t i, size_t v);
 void        companion_core_option_reset(companion_core_t *core, size_t i);
+/* Whether category @key is shown open; the state lives here so every
+ * frontend's window keeps it across its own layouts. */
+bool        companion_core_option_category_open(companion_core_t *core,
+      const char *key);
+void        companion_core_option_category_set_open(companion_core_t *core,
+      const char *key, bool open);
+/* What a Core Options window shows besides the options: each list built
+ * once, its entry count and file in effect (companion_core_actions_file).
+ * Returned, hashed (FNV-1a): which lists are there and the override files
+ * in effect. A change means the window is laid out again. */
+typedef struct companion_option_extras
+{
+   size_t      options;     /* Manage Core Options entries */
+   size_t      overrides;   /* Overrides entries */
+   const char *options_label, *options_file;
+   const char *overrides_label, *overrides_file;
+} companion_option_extras_t;
+uint32_t    companion_core_option_extras(companion_core_t *core,
+      companion_option_extras_t *ex);
 /* ui_companion_driver_notify_core_options() glue, from any thread:
  * true when this is the first mark since the last take, so the
  * frontend posts itself one wake for any number of changes. */
@@ -630,6 +653,7 @@ enum companion_action_list
    COMPANION_ACTIONS_SHADER_PRESETS,
    COMPANION_ACTIONS_REMAPS
 };
+#define COMPANION_ACTIONS_COUNT 4
 
 enum companion_action_kind
 {
@@ -641,6 +665,12 @@ enum companion_action_kind
 
 size_t      companion_core_actions_build(companion_core_t *core,
       enum companion_action_list which);
+/* List @which built anew; its entry count. The file in effect (its INFO
+ * entry, if any): @label borrowed from the list, @file lent from the
+ * companion core, both valid until @which is built again. */
+size_t      companion_core_actions_file(companion_core_t *core,
+      enum companion_action_list which, const char **label,
+      const char **file);
 /* Entry @i's label and kind. An INFO entry's value goes to @s (when
  * given); otherwise @s gets the entry's help text. */
 const char *companion_core_action(companion_core_t *core, size_t i,
@@ -674,6 +704,42 @@ bool        companion_core_shader_param_range(companion_core_t *core, size_t i,
 float       companion_core_shader_param_current(companion_core_t *core, size_t i);
 void        companion_core_shader_param_set(companion_core_t *core, size_t i, float v);
 void        companion_core_shader_param_reset(companion_core_t *core, size_t i);
+/* How a parameter is edited, and which pass declares it (parameters
+ * are listed in the order of their passes). A slider covers
+ * 0 .. COMPANION_SHADER_SLIDER_MAX over the range; the value it gives
+ * is held to the step. */
+enum companion_shader_param_kind
+{
+   COMPANION_SHADER_PARAM_NONE = 0, /* no such parameter */
+   COMPANION_SHADER_PARAM_HEADING,  /* an empty range: a title */
+   COMPANION_SHADER_PARAM_CHECK,    /* min 0, max the step: on or off */
+   COMPANION_SHADER_PARAM_INT,      /* a whole step */
+   COMPANION_SHADER_PARAM_FLOAT
+};
+#define COMPANION_SHADER_SLIDER_MAX 100
+enum companion_shader_param_kind companion_core_shader_param_kind(
+      companion_core_t *core, size_t i);
+int         companion_core_shader_param_pass(companion_core_t *core, size_t i);
+/* The value as its controls show it: as many decimals as the step has */
+void        companion_core_shader_param_text(companion_core_t *core, size_t i,
+      char *s, size_t len);
+unsigned    companion_core_shader_param_slider(companion_core_t *core, size_t i);
+void        companion_core_shader_param_set_slider(companion_core_t *core,
+      size_t i, unsigned pos);
+/* Every parameter of pass @pass back to its initial value, or of all
+ * passes for a negative @pass */
+void        companion_core_shader_param_reset_pass(companion_core_t *core,
+      int pass);
+/* A pass's name: its file's, without folder and extension */
+void        companion_core_shader_pass_name(companion_core_t *core, size_t i,
+      char *s, size_t len);
+/* The window's title: the preset in effect, or the shader options */
+void        companion_core_shader_title(companion_core_t *core, char *s,
+      size_t len);
+/* What a layout of the passes and parameters shows, values aside (the
+ * preset, passes and their files, each parameter and its range): a
+ * layout is current while this holds. */
+uint32_t    companion_core_shader_structure(companion_core_t *core);
 /* The preset in effect ("" when none), as the menu names it. */
 const char *companion_core_shader_path(companion_core_t *core);
 void        companion_core_shader_apply(companion_core_t *core);
@@ -780,12 +846,13 @@ enum companion_cycle_window
    COMPANION_CYCLE_MAIN,
    COMPANION_CYCLE_CORE_OPTIONS,
    COMPANION_CYCLE_CONTROLS,
-   COMPANION_CYCLE_SHADERS
+   COMPANION_CYCLE_SHADERS,
+   COMPANION_CYCLE_CHEATS
 };
 #define COMPANION_CYCLE_MASK(window) (1u << (window))
 /* The toggle hotkey's window cycle (desktop_menu_toggle_cycle), the same
- * in every backend: main window, Core Options, Controls, Shaders, main
- * window again. */
+ * in every backend: main window, Core Options, Controls, Shaders,
+ * Cheats, main window again (a backend without one skips it). */
 void companion_core_cycle_reset(companion_core_t *core);
 enum companion_cycle_window companion_core_cycle_current(companion_core_t *core);
 enum companion_cycle_window companion_core_cycle_next(companion_core_t *core);
@@ -947,6 +1014,7 @@ enum companion_window
    COMPANION_WINDOW_CORE_OPTIONS = 0,
    COMPANION_WINDOW_CONTROLS,
    COMPANION_WINDOW_SHADER_PARAMS,
+   COMPANION_WINDOW_CHEATS,
    COMPANION_WINDOW_COUNT
 };
 
@@ -1026,6 +1094,47 @@ size_t companion_window_row_format(char *s, size_t len,
       const companion_rect_t *r);
 /* False when empty, malformed or zero-sized. */
 bool companion_window_row_parse(const char *s, companion_rect_t *r);
+
+/* --- Theme ----------------------------------------------------------- */
+
+/* desktop_menu_theme: what the setting holds. Custom is a Qt style
+ * sheet; the other frontends have no use for one and draw it as the
+ * system default. */
+enum companion_theme
+{
+   COMPANION_THEME_SYSTEM = 0,
+   COMPANION_THEME_DARK,
+   COMPANION_THEME_CUSTOM
+};
+
+/* The colours of the dark theme, as 0xRRGGBB. The light theme is the
+ * system's own and has none. */
+enum companion_color
+{
+   COMPANION_COLOR_WINDOW = 0,   /* dialogs, controls' surroundings */
+   COMPANION_COLOR_PANEL,        /* lists, the central area */
+   COMPANION_COLOR_INPUT,        /* edit boxes, combo boxes */
+   COMPANION_COLOR_TEXT,
+   COMPANION_COLOR_DISABLED,     /* text of what is disabled */
+   COMPANION_COLOR_BORDER,
+   COMPANION_COLOR_BUTTON,
+   COMPANION_COLOR_BUTTON_HOT,
+   COMPANION_COLOR_BUTTON_DOWN,
+   COMPANION_COLOR_HIGHLIGHT,    /* the chosen highlight or @fallback */
+   COMPANION_COLOR_HIGHLIGHT_TEXT,
+   COMPANION_COLOR_COUNT
+};
+
+/* Whether @theme (a desktop_menu_theme value) is dark, given whether
+ * the system's own is: the default follows it. */
+bool companion_theme_is_dark(unsigned theme, bool system_dark);
+/* "#rrggbb" or "#rgb" (the leading # optional) to 0xRRGGBB. */
+bool companion_theme_parse_color(const char *s, uint32_t *rgb);
+/* The dark theme's colour. The highlight is desktop_menu_highlight_color
+ * when it holds a colour, @highlight_fallback (0xRRGGBB, the system's)
+ * when not. */
+uint32_t companion_theme_color(enum companion_color color,
+      uint32_t highlight_fallback);
 
 /* --- Inbound notifications from RetroArch (called by the driver glue) */
 
