@@ -690,6 +690,13 @@ static int path_is_cdrom(const char *p)
 }
 #endif
 
+#ifdef VFS_HAVE_MTP
+static bool path_is_mtp(const char *path)
+{
+   return path && !strncmp(path, "mtp://", 6);
+}
+
+#endif
 #ifdef HAVE_SMBCLIENT
 static int path_is_smb(const char *p)
 {
@@ -743,6 +750,10 @@ int64_t retro_vfs_file_seek_internal(
 #ifdef HAVE_CDROM
       if (stream->scheme == VFS_SCHEME_CDROM)
          return retro_vfs_file_seek_cdrom(stream, offset, whence);
+#endif
+#ifdef VFS_HAVE_MTP
+      if (stream->scheme == VFS_SCHEME_MTP)
+         return vfs_mtp_seek(stream->mtp, offset, whence);
 #endif
 #ifdef HAVE_SMBCLIENT
       if (stream->scheme == VFS_SCHEME_SMB)
@@ -1594,6 +1605,10 @@ static libretro_vfs_implementation_file *vfs_file_open(
    }
 #endif
 
+#ifdef VFS_HAVE_MTP
+   if (path_is_mtp(path))
+      stream->scheme = VFS_SCHEME_MTP;
+#endif
 #ifdef HAVE_SMBCLIENT
    if (path_is_smb(path))
    {
@@ -1735,6 +1750,13 @@ static libretro_vfs_implementation_file *vfs_file_open(
             break;
 #endif
 
+#ifdef VFS_HAVE_MTP
+         case VFS_SCHEME_MTP:
+            if (mode != RETRO_VFS_FILE_ACCESS_READ ||
+                  !(stream->mtp = vfs_mtp_open(stream->orig_path, &stable_size)))
+               goto error;
+            break;
+#endif
 #ifdef HAVE_SMBCLIENT
          case VFS_SCHEME_SMB:
             if (!retro_vfs_file_open_smb(stream, path, mode, hints))
@@ -2225,6 +2247,15 @@ int retro_vfs_file_close_impl(libretro_vfs_implementation_file *stream)
    }
 #endif
 
+#ifdef VFS_HAVE_MTP
+   if (stream->scheme == VFS_SCHEME_MTP)
+   {
+      if (stream->mtp)
+         vfs_mtp_close(stream->mtp);
+      free(stream);
+      return 0;
+   }
+#endif
 #ifdef HAVE_SMBCLIENT
    if (stream->scheme == VFS_SCHEME_SMB)
    {
@@ -2347,6 +2378,10 @@ int retro_vfs_file_error_impl(libretro_vfs_implementation_file *stream)
 #ifdef HAVE_CDROM
    if (stream->scheme == VFS_SCHEME_CDROM)
       return retro_vfs_file_error_cdrom(stream);
+#endif
+#ifdef VFS_HAVE_MTP
+   if (stream->scheme == VFS_SCHEME_MTP)
+      return vfs_mtp_error(stream->mtp);
 #endif
 #ifdef HAVE_SMBCLIENT
     if (stream->scheme == VFS_SCHEME_SMB)
@@ -3382,6 +3417,10 @@ int64_t retro_vfs_file_truncate_impl(libretro_vfs_implementation_file *stream, i
    int     fd     = -1;
    int     done   = 0;
    int64_t fp_pos = -1; /* the stdio stream's, to go back to */
+#ifdef VFS_HAVE_MTP
+   if (stream && stream->scheme == VFS_SCHEME_MTP)
+      return -1;
+#endif
 #ifdef VFS_NATIVE
    /* The handle's end moved to @len, after the writes the buffer holds;
     * what it held as read may lie past the new end */
@@ -3468,6 +3507,10 @@ int64_t retro_vfs_file_tell_impl(libretro_vfs_implementation_file *stream)
 #ifdef HAVE_CDROM
       if (stream->scheme == VFS_SCHEME_CDROM)
          return retro_vfs_file_tell_cdrom(stream);
+#endif
+#ifdef VFS_HAVE_MTP
+      if (stream->scheme == VFS_SCHEME_MTP)
+         return vfs_mtp_tell(stream->mtp);
 #endif
 #ifdef HAVE_SMBCLIENT
       if (stream->scheme == VFS_SCHEME_SMB)
@@ -3574,6 +3617,10 @@ int64_t retro_vfs_file_read_impl(libretro_vfs_implementation_file *stream,
 #ifdef HAVE_CDROM
       if (stream->scheme == VFS_SCHEME_CDROM)
          return retro_vfs_file_read_cdrom(stream, s, len);
+#endif
+#ifdef VFS_HAVE_MTP
+      if (stream->scheme == VFS_SCHEME_MTP)
+         return vfs_mtp_read(stream->mtp, s, len);
 #endif
 #ifdef HAVE_SMBCLIENT
       if (stream->scheme == VFS_SCHEME_SMB)
@@ -3686,6 +3733,10 @@ int64_t retro_vfs_file_write_impl(libretro_vfs_implementation_file *stream, cons
    if (!stream)
       return -1;
 
+#ifdef VFS_HAVE_MTP
+   if (stream->scheme == VFS_SCHEME_MTP)
+      return -1;
+#endif
 #ifdef VFS_NATIVE
    if (stream->hints & RFILE_HINT_WIN32_NATIVE)
       return vfs_native_write(stream, s, len);
@@ -4316,6 +4367,10 @@ int retro_vfs_file_flush_impl(libretro_vfs_implementation_file *stream)
       return -1;
 #ifdef HAVE_CDROM
    if (stream->scheme == VFS_SCHEME_CDROM)
+      return 0;
+#endif
+#ifdef VFS_HAVE_MTP
+   if (stream->scheme == VFS_SCHEME_MTP)
       return 0;
 #endif
 #ifdef HAVE_SMBCLIENT
@@ -5876,6 +5931,10 @@ static int retro_vfs_stat_full(const char *path, int64_t *size, int64_t *mtime)
    if (!path || !*path)
       return 0;
 
+#ifdef VFS_HAVE_MTP
+   if (path_is_mtp(path))
+      return vfs_mtp_stat(path, size);
+#endif
 #ifdef HAVE_SMBCLIENT
    if (path_is_smb(path))
       return retro_vfs_stat_smb(path, size);
@@ -6319,8 +6378,8 @@ struct libretro_vfs_implementation_dir
    size_t entry_prefix_len;
 #endif
 #ifdef HAVE_ASSET_MOUNTS
-   struct string_list *children;
-   size_t child;
+   char *children;
+   const char *child;
    uint64_t native_names;
    bool virtual_only;
 #endif
@@ -6361,6 +6420,9 @@ struct libretro_vfs_implementation_dir
 #endif
 #if defined(ANDROID) && defined(HAVE_SAF)
    libretro_vfs_implementation_saf_dir *saf_directory;
+#endif
+#ifdef VFS_HAVE_MTP
+   struct vfs_mtp_dir *mtp;
 #endif
 #ifdef HAVE_SMBCLIENT
    smb_dir_handle* smb_handle;
@@ -7172,6 +7234,10 @@ struct retro_vfs_copy_handle *retro_vfs_copy_begin_impl(
       }
    }
 
+#ifdef VFS_HAVE_MTP
+   if (path_is_mtp(src))
+      native = kernel = false;
+#endif
    /* Fast paths only when both ends are native. */
 #if defined(HAVE_SMBCLIENT)
    if (path_is_smb(src) || path_is_smb(dst))
@@ -7331,6 +7397,15 @@ static libretro_vfs_implementation_dir *vfs_native_opendir(
    rdir->orig_path = (char*)(rdir + 1);
    memcpy(rdir->orig_path, name, name_len + 1);
 
+#ifdef VFS_HAVE_MTP
+   if (path_is_mtp(name))
+   {
+      if ((rdir->mtp = vfs_mtp_opendir(name, include_hidden)))
+         return rdir;
+      free(rdir);
+      return NULL;
+   }
+#endif
 #ifdef HAVE_SMBCLIENT
    if (path_is_smb(name))
    {
@@ -7468,13 +7543,13 @@ libretro_vfs_implementation_dir *retro_vfs_opendir_impl(
 {
    libretro_vfs_implementation_dir *d = vfs_native_opendir(name, include_hidden);
 #ifdef HAVE_ASSET_MOUNTS
-   struct string_list *children = file_archive_children(name, include_hidden);
+   char *children = file_archive_child_names(name, include_hidden);
    if (children && !d)
    {
       d = (libretro_vfs_implementation_dir*)calloc(1, sizeof(*d));
       if (!d)
       {
-         string_list_free(children);
+         free(children);
          return NULL;
       }
       d->virtual_only = true;
@@ -7487,6 +7562,10 @@ libretro_vfs_implementation_dir *retro_vfs_opendir_impl(
 
 static bool vfs_native_readdir(libretro_vfs_implementation_dir *rdir)
 {
+#ifdef VFS_HAVE_MTP
+   if (rdir->mtp)
+      return vfs_mtp_next(rdir->mtp);
+#endif
 #ifdef HAVE_SMBCLIENT
    if (rdir->smb_handle)
    {
@@ -7647,10 +7726,15 @@ bool retro_vfs_readdir_impl(libretro_vfs_implementation_dir *rdir)
          }
          return true;
       }
-      while (rdir->child < rdir->children->size)
+      while (true)
       {
          char path[PATH_MAX_LENGTH];
-         const char *name = rdir->children->elems[rdir->child++].data;
+         const char *entry = rdir->child
+               ? rdir->child + strlen(rdir->child) + 1 : rdir->children;
+         const char *name;
+         if (!*entry)
+            break;
+         name = rdir->child = entry + 1;
          if (rdir->virtual_only || !rdir->native_names
                || (rdir->native_names != UINT64_MAX
                   && !(rdir->native_names & vfs_native_name_bit(name))))
@@ -7669,7 +7753,11 @@ const char *retro_vfs_dirent_get_name_impl(libretro_vfs_implementation_dir *rdir
 {
 #ifdef HAVE_ASSET_MOUNTS
    if (rdir && rdir->child)
-      return rdir->children->elems[rdir->child - 1].data;
+      return rdir->child;
+#endif
+#ifdef VFS_HAVE_MTP
+   if (rdir->mtp)
+      return vfs_mtp_name(rdir->mtp);
 #endif
 #ifdef HAVE_SMBCLIENT
    if (rdir->smb_handle)
@@ -7755,7 +7843,11 @@ bool retro_vfs_dirent_is_dir_impl(libretro_vfs_implementation_dir *rdir)
 {
 #ifdef HAVE_ASSET_MOUNTS
    if (rdir && rdir->child)
-      return rdir->children->elems[rdir->child - 1].attr.i != 0;
+      return rdir->child[-1] == 2;
+#endif
+#ifdef VFS_HAVE_MTP
+   if (rdir->mtp)
+      return vfs_mtp_is_dir(rdir->mtp);
 #endif
 #ifdef HAVE_SMBCLIENT
    if (rdir->smb_handle)
@@ -7833,6 +7925,10 @@ bool retro_vfs_dirent_is_link_impl(libretro_vfs_implementation_dir *rdir)
 {
    if (!rdir)
       return false;
+#ifdef VFS_HAVE_MTP
+   if (rdir->mtp)
+      return false;
+#endif
 #ifdef HAVE_SMBCLIENT
    if (rdir->smb_handle)
       return false;
@@ -7981,6 +8077,10 @@ int retro_vfs_dirent_stat_impl(libretro_vfs_implementation_dir *rdir,
 #endif
    if (!rdir)
       return 0;
+#ifdef VFS_HAVE_MTP
+   if (rdir->mtp)
+      return 0;
+#endif
 #ifdef HAVE_SMBCLIENT
    if (rdir->smb_handle)
       return retro_vfs_dirent_stat_smb(rdir->smb_handle, size, mtime);
@@ -8056,7 +8156,7 @@ int retro_vfs_closedir_impl(libretro_vfs_implementation_dir *rdir)
 #ifdef HAVE_ASSET_MOUNTS
    if (rdir && rdir->children)
    {
-      string_list_free(rdir->children);
+      free(rdir->children);
       if (rdir->virtual_only)
       {
          free(rdir);
@@ -8068,6 +8168,14 @@ int retro_vfs_closedir_impl(libretro_vfs_implementation_dir *rdir)
    if (!rdir)
       return -1;
 
+#ifdef VFS_HAVE_MTP
+   if (rdir->mtp)
+   {
+      vfs_mtp_closedir(rdir->mtp);
+      free(rdir);
+      return 0;
+   }
+#endif
 #ifdef HAVE_SMBCLIENT
    if (rdir->smb_handle)
    {

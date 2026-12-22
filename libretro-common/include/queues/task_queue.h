@@ -277,7 +277,8 @@ struct retro_task
    /**
     * Pointer to arbitrary data, intended for state that exists for the task's lifetime.
     * If owned by the task, it should be cleaned up within \c cleanup.
-    * Not modified or freed by the task queue.
+    * Separately allocated state is never freed by the queue. Storage from
+    * \c task_init_with_state is released with the task.
     */
    void *state;
 
@@ -553,8 +554,8 @@ void *task_queue_retriever_info_next(task_retriever_info_t **link);
  * May be \c NULL, in which case this function does nothing.
  * The list, its nodes, and its elements will all be freed.
  *
- * If the list's elements must be cleaned up with anything besides \c free,
- * then the caller must do that itself before invoking this function.
+ * Each node owns its inline result. Release any resources held inside
+ * a result before this call, but do not free the result separately.
  */
 void task_queue_retriever_info_free(task_retriever_info_t *list);
 
@@ -1092,6 +1093,16 @@ void task_queue_set_slow_handler_cb(retro_task_slow_handler_t cb,
  * or \c NULL if allocation fails.
  */
 retro_task_t *task_init(void);
+
+/**
+ * Like \c task_init, with \c state_size uninitialized bytes immediately
+ * after the task. The state pointer is NULL for zero bytes. Use only for
+ * types whose alignment requirement does not exceed that of retro_task_t.
+ * Initialize state before pushing. Cleanup must release any resources it
+ * owns, but must never free or reallocate the trailing storage itself.
+ * Returns NULL on size overflow or allocation failure.
+ */
+retro_task_t *task_init_with_state(size_t state_size);
 
 RETRO_END_DECLS
 

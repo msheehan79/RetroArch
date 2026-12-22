@@ -36,7 +36,7 @@
 
 #include <boolean.h>
 #include <libretro.h>
-#include <lists/file_list.h>
+#include "../../../menu/menu_rows.h"
 #include <queues/task_queue.h>
 #include <file/config_file.h>
 #include <file/file_path.h>
@@ -46,6 +46,7 @@
 #include "../../../menu/menu_driver.h"
 #include "../../../menu/menu_cbs.h"
 #include "../../../menu/menu_media_browser.h"
+#include "../../../menu/menu_media_controls.h"
 #include "../../../input/input_driver.h"
 #include "../../../gfx/video_driver.h"
 #include "../../../gfx/gfx_display.h"
@@ -87,6 +88,7 @@ bool __wrap_frontend_clipboard_read_text(frontend_clipboard_reader_t read_path,
 static unsigned failures = 0;
 static unsigned tiles_dims;
 static bool no_metrics;
+static float scripted_dpi = 96.0f;
 
 #define CHECK(cond, ...) \
    do { \
@@ -108,7 +110,7 @@ struct mouse
    int16_t x, y;
    bool    left, right, wheel_up, wheel_down;
    int16_t touch_x, touch_y, second_x, second_y;
-   bool    touch, second;
+   bool    touch, second, third;
    uint16_t buttons;
 };
 
@@ -151,7 +153,7 @@ static int16_t scripted_input_state(
       if (id == RETRO_DEVICE_ID_POINTER_PRESSED)
          return idx ? latched.second : latched.touch;
       if (id == RETRO_DEVICE_ID_POINTER_COUNT)
-         return latched.touch + latched.second;
+         return latched.touch + latched.second + latched.third;
       if (id == RETRO_DEVICE_ID_POINTER_X)
          return idx ? latched.second_x : latched.touch_x;
       if (id == RETRO_DEVICE_ID_POINTER_Y)
@@ -200,7 +202,7 @@ static bool scripted_metrics(void *data, enum display_metric_types type,
    (void)data;
    if (no_metrics || type != DISPLAY_METRIC_DPI)
       return false;
-   *value = 96.0f;
+   *value = scripted_dpi;
    return true;
 }
 
@@ -259,7 +261,7 @@ static void frames(unsigned n)
    }
 }
 
-static file_list_t *entries(void)
+static menu_rows_t *entries(void)
 {
    menu_list_t *menu_list = menu_state_get_ptr()->entries.list;
    return menu_list ? MENU_LIST_GET_SELECTION(menu_list, 0) : NULL;
@@ -279,7 +281,7 @@ static unsigned pointed_entry(void)
 
 static int entry_index(const char *label)
 {
-   file_list_t *buf = entries();
+   menu_rows_t *buf = entries();
    size_t i;
 
    for (i = 0; buf && i < buf->size; i++)
@@ -334,7 +336,7 @@ static void click(bool right, unsigned held_frames)
 static void lane_pointer_moves(void)
 {
    unsigned had     = failures;
-   file_list_t *buf = entries();
+   menu_rows_t *buf = entries();
    unsigned last    = buf ? (unsigned)buf->size - 1 : 0;
 
    CHECK(buf && buf->size >= 3, "the main menu has fewer than 3 entries");
@@ -1011,7 +1013,7 @@ static void tiles_resize(unsigned dims)
 static void tiles_item_panel(void)
 {
    held.buttons = 1u << RETRO_DEVICE_ID_JOYPAD_SELECT;
-   frames(MENU_INPUT_PRESS_TIME_LONG / FRAME_US + 5);
+   frames(250000 / FRAME_US + 5);
    held.buttons = 0;
    frames(3);
 }
@@ -1353,6 +1355,34 @@ static void tiles_drag_edges(const char *fixture, unsigned ok)
    CHECK(menu_tiles_activation_visible(9, false) && !path_is_valid(dest),
          "cancelled drag kept scrolling or copied a file");
 
+   /* A second contact cancels a held file drag without zooming or
+    * offering a drop. The next drag must still work. */
+   touch_at(16000, 22000);
+   frames(MENU_INPUT_PRESS_TIME_LONG / FRAME_US + 5);
+   touch_at(12000, 0);
+   tiles_pair(12000, 0, -12000, 0);
+   tiles_pair(4000, 0, -4000, 0);
+   tiles_pair_lift();
+   CHECK(config_get_ptr()->uints.menu_file_browser_tile_density == MENU_TILE_DENSITY_STANDARD &&
+         !path_is_valid(dest) && !menu_tiles_sort_action(MENU_ACTION_CANCEL),
+         "file drag became a pinch or drop");
+
+   touch_at(16000, 22000);
+   frames(MENU_INPUT_PRESS_TIME_LONG / FRAME_US + 5);
+   touch_at(12000, 0);
+   tiles_resize(VIDEO_SCALE_PACK(960, 720));
+   frames(3);
+   tiles_pair(12000, 0, -12000, 0);
+   tiles_pair(4000, 0, -4000, 0);
+   tiles_pair_lift();
+   CHECK(config_get_ptr()->uints.menu_file_browser_tile_density == MENU_TILE_DENSITY_STANDARD &&
+         !path_is_valid(dest) && !menu_tiles_sort_action(MENU_ACTION_CANCEL),
+         "rotated file drag became a pinch or drop");
+   tiles_resize(VIDEO_SCALE_PACK(720, 960));
+   frames(3);
+   menu_tiles_action(MENU_ACTION_SCROLL_DOWN);
+   frames(3);
+
    touch_at(16000, 22000);
    frames(MENU_INPUT_PRESS_TIME_LONG / FRAME_US + 5);
    touch_at(16000, -26400);
@@ -1411,6 +1441,19 @@ static void check_short_list_wheel(struct menu_state *st, settings_t *settings)
 }
 #endif
 
+static void tiles_flick_to_edge(int direction)
+{
+   touch_at(-11000, -direction * 9000);
+   touch_at(-11000, direction * 9000);
+   held.touch_y = direction * 6000;
+   frames(1);
+   held.touch_y = direction * 3000;
+   frames(1);
+   held.touch_y = 0;
+   frames(1);
+   lift_touch();
+}
+
 /* Run each driver in a fresh process. The null video driver needs a
  * window size, but Pix16 still maps that window to its own framebuffer. */
 static void lane_tiles(const char *driver, const char *fixture)
@@ -1426,6 +1469,9 @@ static void lane_tiles(const char *driver, const char *fixture)
    tiles_resize(VIDEO_SCALE_PACK(960, 720));
    settings->bools.menu_pointer_enable = true;
    settings->uints.menu_file_browser_view = MENU_FILE_BROWSER_VIEW_TILES;
+   CHECK(settings->uints.menu_file_browser_tile_density == MENU_TILE_DENSITY_DEFAULT,
+         "unexpected initial tile density");
+   settings->uints.menu_file_browser_tile_density = MENU_TILE_DENSITY_STANDARD;
 
    /* Every folder has another folder under the same point. */
    snprintf(root, sizeof(root), "%s/tiles", fixture);
@@ -1596,8 +1642,55 @@ static void lane_tiles(const char *driver, const char *fixture)
    CHECK(settings->uints.menu_file_browser_tile_density == MENU_TILE_DENSITY_STANDARD &&
          stack_depth() == depth && !st->selection_ptr, "pinch moved or opened an entry");
 
+   /* Keep swiping with a second thumb resting on the display.
+    * The growing distance between fingers must not change density. */
+   touch_at(-5000, 20000);
+   touch_at(-5000, 5000);
+   CHECK(menu_tiles_scroll_position() > 0, "swipe before second contact did not scroll");
+   tiles_pair(-5000, 5000, 5000, 5000);
+   tiles_pair(-5000, -18000, 5000, 5000);
+   tiles_pair_lift();
+   CHECK(settings->uints.menu_file_browser_tile_density == MENU_TILE_DENSITY_STANDARD &&
+         stack_depth() == depth, "second thumb turned a swipe into zoom");
+   menu_tiles_action(MENU_ACTION_SCROLL_UP);
+   st->selection_ptr = 0;
+   frames(3);
+
+   /* Extra fingers cancel the gesture. Replacing a contact while
+    * one remains down must not restart zoom on the same touch. */
+   tiles_pair(-5000, 0, 5000, 0);
+   held.third = true;
+   frames(2);
+   held.third = false;
+   tiles_pair(-16000, 0, 16000, 0);
+   CHECK(settings->uints.menu_file_browser_tile_density == MENU_TILE_DENSITY_STANDARD,
+         "third contact did not cancel pinch");
+   held.second = false;
+   frames(2);
+   tiles_pair(-5000, 0, 5000, 0);
+   tiles_pair(-16000, 0, 16000, 0);
+   tiles_pair_lift();
+   CHECK(settings->uints.menu_file_browser_tile_density == MENU_TILE_DENSITY_STANDARD &&
+         stack_depth() == depth, "replacement revived three-finger gesture");
+   tiles_pair(-5000, 0, 5000, 0);
+   tiles_pair(-16000, 0, 16000, 0);
+   tiles_pair_lift();
+   CHECK(settings->uints.menu_file_browser_tile_density == MENU_TILE_DENSITY_LARGE,
+         "fresh pinch blocked after three-finger gesture");
+   settings->uints.menu_file_browser_tile_density = MENU_TILE_DENSITY_STANDARD;
+   frames(3);
+
    /* Never reinterpret a header press, scrollbar grab or a change
     * in output dimensions as a request to scale the grid. */
+   /* A View press can slide into the grid before a second finger
+    * lands. It must neither switch views nor start a pinch. */
+   touch_at(31000, -31000);
+   touch_at(12000, 0);
+   tiles_pair(12000, 0, -12000, 0);
+   tiles_pair(4000, 0, -4000, 0);
+   tiles_pair_lift();
+   CHECK(settings->uints.menu_file_browser_tile_density == MENU_TILE_DENSITY_STANDARD &&
+         menu_tiles_grid_active(), "header drag became a pinch");
    tiles_pair(31000, -31000, 0, 0);
    tiles_pair(6000, 0, -6000, 0);
    tiles_pair_lift();
@@ -1608,11 +1701,343 @@ static void lane_tiles(const char *driver, const char *fixture)
    tiles_resize(VIDEO_SCALE_PACK(960, 720));
    frames(3);
    tiles_pair(-24000, 0, 24000, 0);
+   /* One finger stays on the screen through rotation. Replacing the
+    * other must not revive the canceled pinch. */
+   held.second = false;
+   frames(3);
+   tiles_pair(-24000, 0, 24000, 0);
+   tiles_pair(-24000, 0, -4000, 0);
    tiles_pair_lift();
+   CHECK(settings->uints.menu_file_browser_tile_density == MENU_TILE_DENSITY_STANDARD,
+         "replacing one finger revived a rotated pinch");
+   /* Both contacts can arrive before the first portrait layout. */
+   tiles_resize(VIDEO_SCALE_PACK(720, 960));
+   tiles_pair(-5000, 0, 5000, 0);
+   tiles_pair(-16000, 0, 16000, 0);
+   tiles_pair_lift();
+   CHECK(settings->uints.menu_file_browser_tile_density == MENU_TILE_DENSITY_LARGE,
+         "first portrait pinch missed");
+   settings->uints.menu_file_browser_tile_density = MENU_TILE_DENSITY_STANDARD;
+   tiles_resize(VIDEO_SCALE_PACK(960, 720));
+   /* With both fingers released, a fresh pinch works normally. */
+   tiles_pair(-5000, -19000, 5000, -19000);
+   tiles_pair(-16000, -19000, 16000, -19000);
+   tiles_pair_lift();
+   CHECK(settings->uints.menu_file_browser_tile_density == MENU_TILE_DENSITY_LARGE,
+         "fresh pinch blocked after rotation");
+   settings->uints.menu_file_browser_tile_density = MENU_TILE_DENSITY_STANDARD;
    tiles_resize(VIDEO_SCALE_PACK(720, 960));
    frames(3);
    CHECK(settings->uints.menu_file_browser_tile_density == MENU_TILE_DENSITY_STANDARD &&
          menu_tiles_grid_active() && !st->selection_ptr, "invalid pinch changed the grid");
+
+   /* The first contact lands during reflow. The second starts nearby.
+    * Small changes in separation must not zoom, but a full spread should. */
+   tiles_resize(VIDEO_SCALE_PACK(960, 720));
+   touch_at(-800, 0);
+   tiles_pair(-800, 0, 800, 0);
+   tiles_pair(-1300, 0, 1300, 0);
+   CHECK(settings->uints.menu_file_browser_tile_density == MENU_TILE_DENSITY_STANDARD,
+         "close contact jitter changed density");
+   tiles_pair(-12000, 0, 12000, 0);
+   tiles_pair_lift();
+   CHECK(settings->uints.menu_file_browser_tile_density == MENU_TILE_DENSITY_LARGE &&
+         stack_depth() == depth, "staggered spread after rotation missed");
+   settings->uints.menu_file_browser_tile_density = MENU_TILE_DENSITY_STANDARD;
+   tiles_resize(VIDEO_SCALE_PACK(720, 960));
+   frames(3);
+
+   /* Auto is the leftmost segment. The other three retain their
+    * saved values and gamepad order across a rotation. */
+   touch_at(22700, -30400);
+   lift_touch();
+   touch_at(-13500, 10000);
+   lift_touch();
+   CHECK(settings->uints.menu_file_browser_tile_density == MENU_TILE_DENSITY_AUTO,
+         "leftmost density segment did not select Auto");
+   tiles_pad(RETRO_DEVICE_ID_JOYPAD_RIGHT);
+   CHECK(settings->uints.menu_file_browser_tile_density == MENU_TILE_DENSITY_COMPACT,
+         "Compact was not immediately to the right of Auto");
+   tiles_pad(RETRO_DEVICE_ID_JOYPAD_LEFT);
+   menu_tiles_sort_action(MENU_ACTION_CANCEL);
+   frames(3);
+
+   /* A new contact can arrive before the first landscape layout. */
+   tiles_resize(VIDEO_SCALE_PACK(960, 720));
+   touch_at(6000, -19000);
+   lift_touch();
+   CHECK(stack_depth() == depth + 1, "first landscape tap missed");
+   if (stack_depth() == depth + 1)
+      tiles_pad(settings->bools.input_menu_swap_ok_cancel_buttons
+            ? RETRO_DEVICE_ID_JOYPAD_A : RETRO_DEVICE_ID_JOYPAD_B);
+   tiles_resize(VIDEO_SCALE_PACK(720, 960));
+   frames(3);
+   tiles_resize(VIDEO_SCALE_PACK(960, 720));
+   touch_at(-6000, 18000);
+   touch_at(-6000, 6000);
+   CHECK(menu_tiles_scroll_position() > 100, "first landscape drag missed");
+   lift_touch();
+   menu_tiles_action(MENU_ACTION_SCROLL_UP);
+   st->selection_ptr = 0;
+   frames(3);
+   tiles_pad(RETRO_DEVICE_ID_JOYPAD_DOWN);
+   CHECK(st->selection_ptr == (no_metrics ? 2 : 4),
+         "Auto landscape columns %zu did not match DPI", st->selection_ptr);
+   st->selection_ptr = 0;
+   tiles_resize(VIDEO_SCALE_PACK(720, 960));
+   frames(3);
+
+   /* Rotate a phone with a partially scrolled first row. Keep the
+    * visible fraction, cancel the old touch and hit the exposed row. */
+   scripted_dpi = 420.0f;
+   tiles_resize(VIDEO_SCALE_PACK(1080, 2400));
+   frames(3);
+   touch_at(-11000, 12000);
+   touch_at(-11000, 5446);
+   {
+      int64_t before = menu_tiles_scroll_position();
+      unsigned cancel = settings->bools.input_menu_swap_ok_cancel_buttons
+            ? RETRO_DEVICE_ID_JOYPAD_A : RETRO_DEVICE_ID_JOYPAD_B;
+      CHECK(before > 230 && before < 250, "phone drag missed");
+      tiles_resize(VIDEO_SCALE_PACK(2400, 1080));
+      frames(3);
+      lift_touch();
+      CHECK(stack_depth() == depth && menu_tiles_scroll_position() > 99 &&
+            menu_tiles_scroll_position() < 112, "landscape lost partial row");
+      tiles_resize(VIDEO_SCALE_PACK(1080, 2400));
+      frames(3);
+      CHECK(abs((int)(menu_tiles_scroll_position() - before)) <= 2,
+            "returning to portrait lost partial row");
+      tiles_resize(VIDEO_SCALE_PACK(2400, 1080));
+      touch_at(-8000, -17000);
+      lift_touch();
+      CHECK(stack_depth() == depth + 1, "landscape row tap missed");
+      if (stack_depth() == depth + 1)
+         tiles_pad(cancel);
+      CHECK(st->selection_ptr == 5, "landscape tap hit tile %zu instead of 5", st->selection_ptr);
+   }
+   /* A tap on moving content brakes it even if the device rotates
+    * on the press frame. The next tap should open the visible cell. */
+   for (i = 0; i < 2; i++)
+   {
+      int64_t stopped;
+      unsigned cancel = settings->bools.input_menu_swap_ok_cancel_buttons
+            ? RETRO_DEVICE_ID_JOYPAD_A : RETRO_DEVICE_ID_JOYPAD_B;
+      menu_tiles_action(MENU_ACTION_SCROLL_UP);
+      st->selection_ptr = 0;
+      tiles_resize(VIDEO_SCALE_PACK(1080, 2400));
+      frames(3);
+      touch_at(-11000, 0);
+      touch_at(-11000, i ? 4000 : -4000);
+      touch_at(-11000, i ? 8000 : -8000);
+      lift_touch();
+      stopped = menu_tiles_scroll_position();
+      frames(2);
+      CHECK(menu_tiles_scroll_position() > stopped && (i ? stopped < 0 : stopped > 0),
+            "rotation fixture %u was not moving", i);
+      tiles_resize(VIDEO_SCALE_PACK(2400, 1080));
+      touch_at(8000, -18000);
+      stopped = menu_tiles_scroll_position();
+      lift_touch();
+      frames(4);
+      CHECK(stack_depth() == depth && menu_tiles_scroll_position() == stopped,
+            "rotation brake %u activated a tile or kept moving", i);
+      if (stack_depth() == depth)
+      {
+         touch_at(8000, -18000);
+         lift_touch();
+         CHECK(stack_depth() == depth + 1, "fresh tap after rotation brake %u missed", i);
+      }
+      if (stack_depth() == depth + 1)
+         tiles_pad(cancel);
+   }
+
+   /* The same release speed must behave alike after rotation even
+    * when Auto changes the number and height of the rows. */
+   for (i = 0; i < 4; i++)
+   {
+      unsigned sample;
+      int height = i & 1 ? 1080 : 2400;
+      int step = i < 2 ? 11 : 23;
+      int64_t released;
+      menu_tiles_action(MENU_ACTION_SCROLL_UP);
+      st->selection_ptr = 0;
+      tiles_resize(VIDEO_SCALE_PACK(i & 1 ? 2400 : 1080, height));
+      touch_at(-11000, 16000);
+      for (sample = 1; sample <= 12; sample++)
+         touch_at(-11000, 16000 - (int)sample * step * 65535 / height);
+      released = menu_tiles_scroll_position();
+      CHECK(abs((int)released - 12 * step) <= 6, "rotation drag %u missed finger", i);
+      lift_touch();
+      frames(5);
+      CHECK(i < 2 ? menu_tiles_scroll_position() == released :
+            menu_tiles_scroll_position() > released + 20,
+            "rotation drag %u coasted %d pixels", i, (int)(menu_tiles_scroll_position() - released));
+      if (i >= 2)
+      {
+         tiles_resize(VIDEO_SCALE_PACK(i & 1 ? 1080 : 2400, i & 1 ? 2400 : 1080));
+         touch_at(-11000, 0);
+         released = menu_tiles_scroll_position();
+         touch_at(-11000, -6 * 65535 / (i & 1 ? 2400 : 1080));
+         CHECK(abs((int)(menu_tiles_scroll_position() - released) - 6) <= 1,
+               "caught rotation drag %u lost precision", i);
+         released = menu_tiles_scroll_position();
+         tiles_pair(-11000, 0, 11000, 0);
+         tiles_pair(4000, 0, 11000, 0);
+         tiles_pair_lift();
+         CHECK(settings->uints.menu_file_browser_tile_density == MENU_TILE_DENSITY_AUTO &&
+               menu_tiles_scroll_position() == released && stack_depth() == depth,
+               "second contact moved or zoomed caught glide %u", i);
+      }
+   }
+
+   /* A short swipe must cross the drag threshold in both orientations,
+    * including when no display metrics are available. */
+   for (i = 0; i < 2; i++)
+   {
+      int pixels = no_metrics ? 24 : 54;
+      int height = i ? 1080 : 2400;
+      menu_tiles_action(MENU_ACTION_SCROLL_UP);
+      st->selection_ptr = 0;
+      tiles_resize(VIDEO_SCALE_PACK(i ? 2400 : 1080, height));
+      frames(3);
+      touch_at(11000, 12000);
+      touch_at(11000, 12000 - pixels * 65535 / height);
+      CHECK(abs((int)menu_tiles_scroll_position() - pixels) <= 6,
+            "short swipe missed at height %d", height);
+      frames(8);
+      lift_touch();
+      CHECK(stack_depth() == depth, "short swipe opened a tile at height %d", height);
+      if (stack_depth() > depth)
+         tiles_pad(settings->bools.input_menu_swap_ok_cancel_buttons
+               ? RETRO_DEVICE_ID_JOYPAD_A : RETRO_DEVICE_ID_JOYPAD_B);
+   }
+   /* Grab the thumb on the first frame of the landscape layout.
+    * Both pointer types must track the new height without a jump. */
+   for (i = 0; i < 2; i++)
+   {
+      int64_t moved;
+      menu_tiles_action(MENU_ACTION_SCROLL_UP);
+      st->selection_ptr = 0;
+      tiles_resize(VIDEO_SCALE_PACK(1080, 2400));
+      frames(3);
+      tiles_resize(VIDEO_SCALE_PACK(2400, 1080));
+      if (i)
+      {
+         held.x = 2399;
+         held.y = 140;
+         held.left = true;
+         frames(2);
+      }
+      else
+         touch_at(32400, -24270);
+      CHECK(!menu_tiles_scroll_position(), "rotated thumb jumped on grab %u", i);
+      if (i)
+      {
+         held.y = 200;
+         frames(2);
+      }
+      else
+         touch_at(32400, -20630);
+      moved = menu_tiles_scroll_position();
+      held.left = false;
+      lift_touch();
+      CHECK(moved > 225 && moved < 290 && menu_tiles_scroll_position() == moved &&
+            stack_depth() == depth, "first rotated thumb drag %u moved %d pixels", i, (int)moved);
+   }
+
+   /* A track click on the first frame after rotation must publish
+    * the destination cells together with the new scroll position. */
+   for (i = 0; i < 2; i++)
+   {
+      unsigned cancel = settings->bools.input_menu_swap_ok_cancel_buttons
+            ? RETRO_DEVICE_ID_JOYPAD_A : RETRO_DEVICE_ID_JOYPAD_B;
+      menu_tiles_action(MENU_ACTION_SCROLL_UP);
+      st->selection_ptr = 0;
+      tiles_resize(VIDEO_SCALE_PACK(1080, 2400));
+      frames(3);
+      tiles_resize(VIDEO_SCALE_PACK(2400, 1080));
+      if (i)
+      {
+         held.x = 2399;
+         held.y = 1070;
+         held.left = true;
+         frames(1);
+      }
+      else
+      {
+         touch_at(32400, 32000);
+         held.touch = false;
+         frames(1);
+      }
+      CHECK(menu_tiles_activation_visible(64, false) && !menu_tiles_activation_visible(0, false),
+            "rotated track %u left the previous cells active", i);
+      held.left = false;
+      frames(2);
+      touch_at(-8000, -18000);
+      lift_touch();
+      CHECK(stack_depth() == depth + 1, "tap after rotated track %u missed", i);
+      if (stack_depth() == depth + 1)
+         tiles_pad(cancel);
+      CHECK(st->selection_ptr == 53, "tap after track %u selected %zu", i, st->selection_ptr);
+   }
+   st->selection_ptr = 0;
+   frames(3);
+
+   /* The thumb stays captured away from the track. A second touch
+    * must cancel that drag without turning it into a density pinch. */
+   menu_tiles_action(MENU_ACTION_SCROLL_UP);
+   frames(3);
+   /* Both contacts arrive together, with one on the thumb's wider
+    * touch target. There is no earlier single press to own the drag. */
+   for (i = 0; i < 2; i++)
+   {
+      tiles_pair(i ? 31850 : 0, -24500, i ? 0 : 31850, -24500);
+      tiles_pair(i ? 16000 : 0, -24500, i ? 0 : 16000, -24500);
+      tiles_pair_lift();
+      CHECK(settings->uints.menu_file_browser_tile_density == MENU_TILE_DENSITY_AUTO &&
+            !menu_tiles_scroll_position() && stack_depth() == depth,
+            "thumb margin contact %u changed the grid", i);
+   }
+   /* The first contact still belongs to the old orientation even if
+    * a second finger only arrives after the new layout is ready. */
+   touch_at(32400, -24500);
+   touch_at(12000, -21500);
+   tiles_resize(VIDEO_SCALE_PACK(1080, 2400));
+   frames(3);
+   tiles_pair(12000, 0, -12000, 0);
+   tiles_pair(4000, 0, -4000, 0);
+   tiles_pair_lift();
+   CHECK(settings->uints.menu_file_browser_tile_density == MENU_TILE_DENSITY_AUTO &&
+         stack_depth() == depth, "rotated thumb drag became a pinch");
+   tiles_resize(VIDEO_SCALE_PACK(2400, 1080));
+   frames(3);
+   menu_tiles_action(MENU_ACTION_SCROLL_UP);
+   frames(3);
+   touch_at(32400, -24500);
+   touch_at(12000, -21500);
+   CHECK(menu_tiles_scroll_position() > 0, "landscape thumb did not move");
+   tiles_pair(12000, -21500, -12000, -21500);
+   tiles_pair(4000, -21500, -4000, -21500);
+   tiles_pair_lift();
+   CHECK(settings->uints.menu_file_browser_tile_density == MENU_TILE_DENSITY_AUTO &&
+         stack_depth() == depth, "second finger on a thumb drag changed Auto");
+   tiles_pair(12000, -21500, -12000, -21500);
+   tiles_pair(4000, -21500, -4000, -21500);
+   tiles_pair_lift();
+   CHECK(settings->uints.menu_file_browser_tile_density == MENU_TILE_DENSITY_STANDARD,
+         "fresh pinch after thumb release did not step down from Large");
+   settings->uints.menu_file_browser_tile_density = MENU_TILE_DENSITY_AUTO;
+   scripted_dpi = 96.0f;
+   menu_tiles_action(MENU_ACTION_SCROLL_UP);
+   st->selection_ptr = 0;
+   tiles_resize(VIDEO_SCALE_PACK(720, 960));
+   frames(3);
+
+   CHECK(settings->uints.menu_file_browser_tile_density == MENU_TILE_DENSITY_AUTO,
+         "rotation overwrote Auto density");
+   settings->uints.menu_file_browser_tile_density = MENU_TILE_DENSITY_STANDARD;
+   frames(3);
 
    /* From Back, wrap left through View to Sort. Up from the first
     * sort option reaches density. Cancel returns to the same tile. */
@@ -1648,10 +2073,13 @@ static void lane_tiles(const char *driver, const char *fixture)
       CHECK(stack_depth() == depth && st->selection_ptr == 1,
             "Information lost the selected tile");
       held.buttons = 1u << RETRO_DEVICE_ID_JOYPAD_SELECT;
-      frames(MENU_INPUT_PRESS_TIME_LONG / FRAME_US + 5);
+      frames(250000 / FRAME_US + 5);
+      CHECK(menu_tiles_sort_action(MENU_ACTION_NOOP),
+            "tile actions did not appear while Select was held");
       held.buttons = 0;
       frames(3);
-      CHECK(stack_depth() == depth, "held Select opened Information directly");
+      CHECK(stack_depth() == depth && menu_tiles_sort_action(MENU_ACTION_NOOP),
+            "releasing Select dismissed tile actions or opened Information");
       tiles_pad(RETRO_DEVICE_ID_JOYPAD_DOWN);
       tiles_pad(ok);
       CHECK(stack_depth() == depth + 1 && !menu_tiles_grid_active(),
@@ -1705,8 +2133,18 @@ static void lane_tiles(const char *driver, const char *fixture)
                   "hold and drag did not offer a drop");
             CHECK(stack_depth() == depth + 1 && !path_is_valid(dest),
                   "cancelled drop changed the directory");
+            st->selection_ptr = 0;
             held.x = 180;
             held.y = 510;
+            frames(3);
+            held.left = true;
+            frames(250000 / FRAME_US + 5);
+            CHECK(st->selection_ptr == 2 && stack_depth() == depth + 1,
+                  "mouse hold did not select the file before release");
+            held.left = false;
+            frames(3);
+            CHECK(menu_tiles_sort_action(MENU_ACTION_CANCEL),
+                  "mouse release dismissed the file actions");
             frames(3);
             held.left = true;
             frames(3);
@@ -1948,23 +2386,261 @@ static void lane_tiles(const char *driver, const char *fixture)
       frames(3);
    }
 
+   /* The last sample of a sustained flick can wobble one pixel in
+    * either direction. A larger reversal should still brake it. */
+   for (i = 0; i < 3; i++)
+   {
+      int j;
+      int64_t released;
+      touch_at(-11000, 24000);
+      for (j = 1; j <= 4; j++)
+      {
+         held.touch_y = 24000 - j * 6500;
+         frames(1);
+      }
+      held.touch_y += i == 2 ? 680 : (i ? 68 : -68);
+      frames(1);
+      released = menu_tiles_scroll_position();
+      lift_touch();
+      frames(6);
+      CHECK(i == 2 ? menu_tiles_scroll_position() == released :
+            menu_tiles_scroll_position() > released + 20,
+            "lift wobble %u coasted %d pixels", i,
+            (int)(menu_tiles_scroll_position() - released));
+      menu_tiles_action(MENU_ACTION_SCROLL_UP);
+      menu_tiles_action(MENU_ACTION_SCROLL_UP);
+      frames(3);
+   }
+
+   /* Once a pause has stopped the flick, a one-pixel adjustment
+    * must not bring back its previous speed. */
+   touch_at(-11000, 24000);
+   for (i = 1; i <= 4; i++)
+   {
+      held.touch_y = 24000 - (int)i * 6500;
+      frames(1);
+   }
+   frames(4);
+   held.touch_y -= 68;
+   frames(1);
+   {
+      int64_t stopped = menu_tiles_scroll_position();
+      lift_touch();
+      frames(6);
+      CHECK(menu_tiles_scroll_position() == stopped && stack_depth() == depth,
+            "adjustment after pause drifted %d pixels",
+            (int)(menu_tiles_scroll_position() - stopped));
+   }
+   menu_tiles_action(MENU_ACTION_SCROLL_UP);
+   frames(3);
+
+   /* Finish a fast swipe with two one-pixel corrections. Neither
+    * easing to a stop nor reversing slowly should launch a glide. */
+   for (i = 0; i < 2; i++)
+   {
+      int64_t stopped;
+      int j;
+      touch_at(-11000, 24000);
+      for (j = 1; j <= 4; j++)
+      {
+         held.touch_y = 24000 - j * 6500;
+         frames(1);
+      }
+      for (j = 1; j <= 2; j++)
+      {
+         held.touch_y = -2000 + (i ? 68 : -68) * j;
+         frames(1);
+      }
+      stopped = menu_tiles_scroll_position();
+      lift_touch();
+      frames(6);
+      CHECK(menu_tiles_scroll_position() == stopped && stack_depth() == depth,
+            "slow finish %u drifted %d pixels", i,
+            (int)(menu_tiles_scroll_position() - stopped));
+      menu_tiles_action(MENU_ACTION_SCROLL_UP);
+      frames(3);
+   }
+
+   /* Drag slowly, pause, then accelerate. Every moving frame must
+    * follow the finger, even across a row boundary. */
+   touch_at(-11000, 24000);
+   for (i = 1; i <= 18; i++)
+      touch_at(-11000, 24000 - (int)i * 400);
+   frames(30);
+   for (i = 1; i <= 7; i++)
+   {
+      int expected = (7200 + (int)i * 2400) * 960 / 65535;
+      held.touch_y = 16800 - (int)i * 2400;
+      frames(1);
+      CHECK(abs((int)menu_tiles_scroll_position() - expected) <= 4,
+            "accelerating drag missed the finger at frame %u", i);
+   }
+   lift_touch();
+   {
+      int64_t released = menu_tiles_scroll_position();
+      frames(5);
+      CHECK(menu_tiles_scroll_position() > released + 20,
+            "flick after a slow start stopped on release");
+      touch_at(-11000, 0);
+      released = menu_tiles_scroll_position();
+      touch_at(-11000, 410);
+      CHECK(released - menu_tiles_scroll_position() >= 3 &&
+            released - menu_tiles_scroll_position() <= 9,
+            "caught glide ignored fine movement");
+      released = menu_tiles_scroll_position();
+      lift_touch();
+      frames(5);
+      CHECK(menu_tiles_scroll_position() == released && stack_depth() == depth,
+            "fine adjustment restarted the glide or opened a tile");
+   }
+   menu_tiles_action(MENU_ACTION_SCROLL_UP);
+   menu_tiles_action(MENU_ACTION_SCROLL_UP);
+   frames(3);
+
+   /* Pull either edge by 240 pixels. List resistance leaves about
+    * 84 pixels of visible travel, followed by a smooth return. */
+   for (i = 0; i < 2; i++)
+   {
+      int direction = i ? 1 : -1;
+      int64_t edge, pulled, returning;
+      if (i)
+      {
+         unsigned page;
+         for (page = 0; page < 11; page++)
+            menu_tiles_action(MENU_ACTION_SCROLL_DOWN);
+         frames(3);
+      }
+      edge = menu_tiles_scroll_position();
+      touch_at(-11000, direction * 8000);
+      touch_at(-11000, -direction * 8400);
+      pulled = direction * (menu_tiles_scroll_position() - edge);
+      CHECK(pulled >= 80 && pulled <= 88, "unexpected resistance at edge %u", i);
+      lift_touch();
+      frames(4);
+      returning = direction * (menu_tiles_scroll_position() - edge);
+      CHECK(returning > 0 && returning < pulled, "edge %u snapped back", i);
+      /* Catch the return and move less than the normal tap threshold.
+       * The grid should stay put until the finger moves, then follow. */
+      touch_at(-11000, 0);
+      pulled = direction * (menu_tiles_scroll_position() - edge);
+      frames(3);
+      CHECK(pulled > 0 && direction * (menu_tiles_scroll_position() - edge) == pulled,
+            "edge %u kept moving under a stationary finger", i);
+      touch_at(-11000, direction * 410);
+      returning = direction * (menu_tiles_scroll_position() - edge);
+      CHECK(pulled - returning >= 3 && pulled - returning <= 9,
+            "caught edge %u ignored fine movement", i);
+      lift_touch();
+      frames(30);
+      CHECK(menu_tiles_scroll_position() == edge && stack_depth() == depth,
+            "edge %u did not settle in place", i);
+
+      /* A second finger cancels the pull. The visible stretch should
+       * still ease back while both fingers are on the screen. */
+      touch_at(-11000, direction * 8000);
+      touch_at(-11000, -direction * 8400);
+      pulled = direction * (menu_tiles_scroll_position() - edge);
+      tiles_pair(-11000, -direction * 8400, 11000, 0);
+      frames(3);
+      returning = direction * (menu_tiles_scroll_position() - edge);
+      CHECK(returning > 0 && returning < pulled,
+            "second finger snapped edge %u from %d to %d", i,
+            (int)pulled, (int)returning);
+      tiles_pair_lift();
+      frames(22);
+      CHECK(menu_tiles_scroll_position() == edge && stack_depth() == depth,
+            "cancelled pull did not settle at edge %u", i);
+
+      /* A delayed frame after release should land at the same edge
+       * as a normally paced flick, with no late rebound. */
+      tiles_flick_to_edge(direction);
+      {
+         menu_media_controls_t media = {0};
+         retro_time_t release = st->current_time_us;
+         CHECK(direction * (menu_tiles_scroll_position() - edge) < 0,
+               "delayed flick started outside edge %u", i);
+         st->current_time_us = release + 700000;
+         menu_tiles_update(&media, VIDEO_SCALE_PACK(720, 960), false, false, NULL, NULL);
+         st->current_time_us = release;
+         CHECK(menu_tiles_scroll_position() == edge,
+               "delayed flick missed edge %u by %d pixels", i,
+               (int)(edge - menu_tiles_scroll_position()));
+      }
+
+      /* Reverse into a flick while still inside the grid. Momentum
+       * should carry it gently past the boundary before settling. */
+      tiles_flick_to_edge(direction);
+      CHECK(direction * (menu_tiles_scroll_position() - edge) < 0,
+            "flick started outside edge %u", i);
+      if (!i)
+      {
+         /* Sample closely around impact so the first frame past the
+          * boundary has less than one pixel of visible stretch. */
+         menu_media_controls_t media = {0};
+         retro_time_t release = st->current_time_us;
+         unsigned elapsed;
+         for (elapsed = 250; elapsed <= 120000; elapsed += 250)
+         {
+            st->current_time_us = release + elapsed;
+            menu_tiles_update(&media, VIDEO_SCALE_PACK(720, 960), false, false, NULL, NULL);
+         }
+         pulled = direction * (menu_tiles_scroll_position() - edge);
+         st->current_time_us = release + 500000;
+         menu_tiles_update(&media, VIDEO_SCALE_PACK(720, 960), false, false, NULL, NULL);
+         st->current_time_us = release;
+      }
+      else
+      {
+         frames(7);
+         pulled = direction * (menu_tiles_scroll_position() - edge);
+      }
+      CHECK(pulled > 0 && pulled < 84, "flick stopped abruptly at edge %u", i);
+      frames(30);
+      CHECK(menu_tiles_scroll_position() == edge && stack_depth() == depth,
+            "flick did not settle at edge %u", i);
+   }
+   for (i = 0; i < 11; i++)
+      menu_tiles_action(MENU_ACTION_SCROLL_UP);
+   frames(3);
+
    /* A slow drag can be shorter than half a tall portrait cell. */
    touch_at(-11000, 19000);
    for (i = 1; i <= 18; i++)
+   {
+      int expected = (int)i * 520 * 960 / 65535;
       touch_at(-11000, 19000 - (int)i * 520);
+      if (i > 8)
+         CHECK(abs((int)menu_tiles_scroll_position() - expected) <= 4,
+               "sub-row drag missed the finger at sample %u", i);
+   }
    lift_touch();
-   CHECK(st->selection_ptr == 2 && stack_depth() == depth,
-         "slow portrait drag selected %u", (unsigned)st->selection_ptr);
+   CHECK(menu_tiles_scroll_position() >= 134 && menu_tiles_scroll_position() <= 140 &&
+         menu_tiles_activation_visible(0, false) && menu_tiles_activation_visible(6, false) &&
+         stack_depth() == depth, "slow drag did not leave two partial rows");
 
-   /* Reverse mid-drag. Selection can stay in the second visible row,
-    * so check the viewport itself before and after the return trip. */
+   /* The exposed strip at the bottom belongs to the fourth row. */
+   {
+      int64_t before = menu_tiles_scroll_position();
+      unsigned cancel = settings->bools.input_menu_swap_ok_cancel_buttons
+            ? RETRO_DEVICE_ID_JOYPAD_A : RETRO_DEVICE_ID_JOYPAD_B;
+      touch_at(15000, 28500);
+      lift_touch();
+      CHECK(stack_depth() == depth + 1, "partial bottom tile did not open");
+      tiles_pad(cancel);
+      frames(5);
+      CHECK(stack_depth() == depth && st->selection_ptr == 7 &&
+            menu_tiles_scroll_position() == before,
+            "return from partial tile lost the hit target or scroll offset");
+   }
+   /* Check the viewport itself before and after a reversal. */
    touch_at(-11000, 19000);
    touch_at(-11000, -800);
-   CHECK(!menu_tiles_activation_visible(2, false), "touch did not scroll");
+   CHECK(menu_tiles_scroll_position() >= 424 && menu_tiles_scroll_position() <= 431 &&
+         !menu_tiles_activation_visible(1, false), "touch did not cross the row boundary");
    touch_at(-11000, 19000);
    lift_touch();
-   CHECK(menu_tiles_activation_visible(2, false) &&
-         !menu_tiles_activation_visible(1, false) && stack_depth() == depth,
+   CHECK(menu_tiles_scroll_position() >= 134 && menu_tiles_scroll_position() <= 140 &&
+         menu_tiles_activation_visible(1, false) && stack_depth() == depth,
          "reversing a touch drag did not restore the viewport");
    held.x = 230;
    held.y = 620;
@@ -1973,13 +2649,14 @@ static void lane_tiles(const char *driver, const char *fixture)
    frames(2);
    held.y = 330;
    frames(3);
-   CHECK(!menu_tiles_activation_visible(2, false), "mouse did not scroll");
+   CHECK(menu_tiles_scroll_position() >= 424 && menu_tiles_scroll_position() <= 431 &&
+         !menu_tiles_activation_visible(1, false), "mouse did not cross the row boundary");
    held.y = 620;
    frames(3);
    held.left = false;
    frames(3);
-   CHECK(menu_tiles_activation_visible(2, false) &&
-         !menu_tiles_activation_visible(1, false) && stack_depth() == depth,
+   CHECK(menu_tiles_scroll_position() >= 134 && menu_tiles_scroll_position() <= 140 &&
+         menu_tiles_activation_visible(1, false) && stack_depth() == depth,
          "reversing a mouse drag did not restore the viewport");
    menu_tiles_action(MENU_ACTION_SCROLL_UP);
    frames(2);
@@ -2023,20 +2700,21 @@ static void lane_tiles(const char *driver, const char *fixture)
    held.y = 260;
    frames(3);
    held.left = true;
-   frames(MENU_INPUT_PRESS_TIME_LONG / FRAME_US + 5);
+   frames(3);
    held.y = 720;
+   frames(250000 / FRAME_US + 5);
    frames(3);
    held.left = false;
    frames(3);
    CHECK(menu_tiles_activation_visible(1, false) && stack_depth() == depth,
-         "mouse drag after a hold did not scroll back in place");
+         "mouse drag held past the action timeout did not scroll back in place");
    menu_tiles_action(MENU_ACTION_SCROLL_UP);
    frames(2);
 
    /* A second finger cancels a live drag. Removing just one finger
     * must not resume it, even if the remaining contact moves. */
    touch_at(-11000, 19000);
-   touch_at(-11000, -1000);
+   touch_at(-11000, -2500);
    CHECK(!menu_tiles_activation_visible(1, false), "drag did not start");
    held.second = true;
    touch_at(-11000, 30000);
@@ -2091,6 +2769,29 @@ static void lane_tiles(const char *driver, const char *fixture)
    st->selection_ptr = 0;
    tiles_resize(VIDEO_SCALE_PACK(960, 720));
    frames(3);
+
+   /* Spread around entry 16 near the bottom of the landscape grid.
+    * It must stay on screen even when the new layout has fewer columns. */
+   CHECK(menu_tiles_activation_visible(16, false), "pinch fixture missed entry 16");
+   for (i = 0; i < 2; i++)
+   {
+      tiles_pair(-5000, 26500, 5000, 26500);
+      /* A stationary thumb and a moving finger can shift the midpoint
+       * into the preceding row before the zoom threshold is reached. */
+      if (i)
+         tiles_pair(-5000, 6000, 5000, 26500);
+      else
+         tiles_pair(-14500, 26500, 14500, 26500);
+      tiles_pair_lift();
+      CHECK(settings->uints.menu_file_browser_tile_density == MENU_TILE_DENSITY_LARGE &&
+            menu_tiles_activation_visible(16, false) && stack_depth() == depth,
+            "spread %u pushed the intended tile off screen", i);
+      settings->uints.menu_file_browser_tile_density = MENU_TILE_DENSITY_STANDARD;
+      frames(3);
+      menu_tiles_action(MENU_ACTION_SCROLL_UP);
+      st->selection_ptr = 0;
+      frames(3);
+   }
 
    /* Refresh under a stationary finger. The first folder changes but
     * its cell, the parent directory and the row count stay the same. */
@@ -2186,6 +2887,22 @@ static void lane_tiles(const char *driver, const char *fixture)
    menu_tiles_action(MENU_ACTION_SCROLL_UP);
    frames(2);
 
+   /* The thumb already owns the touch. A six-pixel adjustment is
+    * below the normal tap threshold and should survive release. */
+   touch_at(32400, -25000);
+   CHECK(!menu_tiles_scroll_position(), "touching the thumb shifted the grid");
+   touch_at(32400, -24460);
+   {
+      int64_t adjusted = menu_tiles_scroll_position();
+      CHECK(adjusted > 0 && adjusted < 100, "thumb ignored a fine touch adjustment");
+      lift_touch();
+      frames(3);
+      CHECK(menu_tiles_scroll_position() == adjusted && stack_depth() == depth,
+            "lifting after a fine adjustment reset the thumb");
+   }
+   menu_tiles_action(MENU_ACTION_SCROLL_UP);
+   frames(2);
+
    /* The scrollbar covers the rightmost tile. A click must stay on
     * the thumb, and a drag must keep tracking after the page changes. */
    held.x = 959;
@@ -2198,17 +2915,40 @@ static void lane_tiles(const char *driver, const char *fixture)
    CHECK(stack_depth() == depth && !st->selection_ptr, "scrollbar click reached a tile");
    held.left = true;
    frames(2);
+   held.y = 97;
+   frames(2);
+   {
+      int64_t first = menu_tiles_scroll_position();
+      held.y = 99;
+      frames(2);
+      CHECK(first > 0 && menu_tiles_scroll_position() > first &&
+            menu_tiles_scroll_position() < 132, "thumb rounded a small drag to a row");
+   }
    held.y = 360;
    frames(2);
    held.y = 710;
    frames(2);
+   {
+      int64_t bottom = menu_tiles_scroll_position();
+      held.y = 704;
+      frames(2);
+      CHECK(menu_tiles_scroll_position() < bottom, "thumb stuck after mouse overshoot");
+      held.y = 710;
+      frames(2);
+   }
    held.left = false;
    frames(2);
    CHECK(st->selection_ptr >= 48, "mouse thumb drag did not reach the last page");
+   /* Capture the thumb even when the first move is mostly sideways. */
    touch_at(32400, 29000);
-   touch_at(32400, 25000);
+   touch_at(18000, 28500);
    touch_at(-20000, 25000);
    touch_at(-20000, -26200);
+   touch_at(-20000, -31000);
+   CHECK(!menu_tiles_scroll_position(), "touch thumb missed the top");
+   touch_at(-20000, -30460);
+   CHECK(menu_tiles_scroll_position() > 0 && menu_tiles_scroll_position() < 100,
+         "thumb stuck after touch overshoot");
    lift_touch();
    CHECK(stack_depth() == depth && st->selection_ptr < 18,
          "touch lost the scrollbar when moving away from the edge");
@@ -2224,6 +2964,36 @@ static void lane_tiles(const char *driver, const char *fixture)
    touch_at(-6000, 19000);
    lift_touch();
    CHECK(stack_depth() == depth, "horizontal drag opened a folder");
+
+   /* Turn a sideways swipe upward without lifting. Only the vertical
+    * leg should move the grid, even after a long horizontal lead-in. */
+   touch_at(-20000, 19000);
+   touch_at(12000, 15000);
+   CHECK(!menu_tiles_scroll_position(), "sideways lead-in moved the grid");
+   touch_at(12000, 5000);
+   CHECK(abs((int)menu_tiles_scroll_position() - 110) <= 1,
+         "swipe turning upward moved %d pixels", (int)menu_tiles_scroll_position());
+   lift_touch();
+   CHECK(stack_depth() == depth, "turning swipe opened a folder");
+   menu_tiles_action(MENU_ACTION_SCROLL_UP);
+   frames(3);
+
+   /* Minor horizontal jitter must not erase a slow vertical turn.
+    * Each sample rises one pixel while wobbling two pixels either way. */
+   touch_at(-20000, 19000);
+   touch_at(12000, 15000);
+   for (i = 1; i <= 24; i++)
+   {
+      held.touch_x = 12000 + (i & 1 ? 136 : -136);
+      held.touch_y = 15000 - (int)i * 91;
+      frames(1);
+      if (i >= 8)
+         CHECK(abs((int)menu_tiles_scroll_position() - (int)i) <= 1,
+               "slow turn lost vertical travel at sample %u", i);
+   }
+   lift_touch();
+   menu_tiles_action(MENU_ACTION_SCROLL_UP);
+   frames(3);
 
    /* A hold with a little finger movement is still not a tap. */
    touch_at(31600, -31400);
@@ -2245,8 +3015,14 @@ static void lane_tiles(const char *driver, const char *fixture)
     * A click opens one folder and lifting the finger cannot open another. */
    touch_at(0, -5000);
    touch_at(0, 9500);
-   touch_at(19000, 1000);
-   CHECK(st->selection_ptr > 0, "drag stuck at top");
+   {
+      int64_t stretched = menu_tiles_scroll_position();
+      int64_t travel;
+      touch_at(19000, 1000);
+      travel = menu_tiles_scroll_position() - stretched;
+      CHECK(travel >= 90 && travel <= 96 && menu_tiles_scroll_position() > 0,
+            "drag stuck at top");
+   }
    held.x = 390;
    held.y = 150;
    held.left = true;
@@ -2330,6 +3106,23 @@ int main(int argc, char *argv[])
    const char *driver = argc > 1 ? argv[1] : NULL;
 
    no_metrics = argc > 2 && string_is_equal(argv[2], "--no-dpi");
+
+   /* Drag one pixel at a time through a large folder. Converting
+    * the rounded content position back to a thumb must not skip
+    * pixels or repeat the previous one. */
+   {
+      int64_t range = (int64_t)100003 * 295;
+      int travel = 731;
+      int y;
+      for (y = 0; y <= travel; y++)
+      {
+         int64_t pos = (y * range + travel / 2) / travel;
+         int thumb = menu_browser_scrollbar_offset(pos, range, travel);
+         CHECK(thumb == y, "thumb at %d after dragging to %d", thumb, y);
+         if (thumb != y)
+            break;
+      }
+   }
 
    snprintf(fixture_dir, sizeof(fixture_dir),
          "/tmp/menu_mouse_%ld", (long)getpid());

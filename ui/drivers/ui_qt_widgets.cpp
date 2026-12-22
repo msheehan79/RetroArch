@@ -94,7 +94,6 @@ extern "C" {
 #include <streams/file_stream.h>
 #include <file/file_path.h>
 #include <file/archive_file.h>
-#include <lists/string_list.h>
 #include <compat/strl.h>
 
 #ifndef CXX_BUILD
@@ -141,7 +140,7 @@ static void qt_dialog_persist_geometry(QDialog *dialog, enum companion_window id
 /* The hidden-playlist list (desktop_menu_hidden_playlists in
  * retroarch.cfg) is parsed and written by the shared core, in C: Qt's
  * own split() takes its empty-parts flag from Qt::SkipEmptyParts on
- * 5.14+ and QString::SkipEmptyParts before that, and string_split()
+ * 5.14+ and QString::SkipEmptyParts before that, and the delimiter iterator
  * drops empty parts on every Qt back to 4. The natives use the same
  * two calls. */
 static bool qt_playlist_hidden(const QString &path)
@@ -7482,9 +7481,9 @@ QWidget *AchievementsPage::widget()
    QVBoxLayout *rightColumn = new QVBoxLayout;
    settings_t*        settings = config_get_ptr();
    CheckBox   *enabledCheckBox = new CheckBox(MENU_ENUM_LABEL_CHEEVOS_ENABLE);
-   file_list_t    *generalList = (file_list_t*)calloc(1, sizeof(*generalList));
-   file_list_t *appearanceList = (file_list_t*)calloc(1, sizeof(*appearanceList));
-   file_list_t *visibilityList = (file_list_t*)calloc(1, sizeof(*visibilityList));
+   menu_rows_t    *generalList = (menu_rows_t*)calloc(1, sizeof(*generalList));
+   menu_rows_t *appearanceList = (menu_rows_t*)calloc(1, sizeof(*appearanceList));
+   menu_rows_t *visibilityList = (menu_rows_t*)calloc(1, sizeof(*visibilityList));
 
    m_generalGroup              = new SettingsGroup("General");
    m_appearanceGroup           = new SettingsGroup(msg_hash_to_str(
@@ -7498,14 +7497,14 @@ QWidget *AchievementsPage::widget()
    for (i = 0; i < generalList->size; i++)
    {
       menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)
-         file_list_get_actiondata_at_offset(generalList, i);
+         menu_rows_get_actiondata_at_offset(generalList, i);
 
       if (cbs->enum_idx == MENU_ENUM_LABEL_CHEEVOS_ENABLE)
          continue;
 
       m_generalGroup->add(cbs->enum_idx);
    }
-   file_list_free(generalList);
+   menu_rows_free(generalList);
 
    menu_displaylist_build_list(appearanceList, settings,
       DISPLAYLIST_CHEEVOS_APPEARANCE_SETTINGS_LIST, true);
@@ -7513,11 +7512,11 @@ QWidget *AchievementsPage::widget()
    for (i = 0; i < appearanceList->size; i++)
    {
       menu_file_list_cbs_t* cbs = (menu_file_list_cbs_t*)
-         file_list_get_actiondata_at_offset(appearanceList, i);
+         menu_rows_get_actiondata_at_offset(appearanceList, i);
 
       m_appearanceGroup->add(cbs->enum_idx);
    }
-   file_list_free(appearanceList);
+   menu_rows_free(appearanceList);
 
    menu_displaylist_build_list(visibilityList, settings,
       DISPLAYLIST_CHEEVOS_VISIBILITY_SETTINGS_LIST, true);
@@ -7525,11 +7524,11 @@ QWidget *AchievementsPage::widget()
    for (i = 0; i < visibilityList->size; i++)
    {
       menu_file_list_cbs_t* cbs = (menu_file_list_cbs_t*)
-         file_list_get_actiondata_at_offset(visibilityList, i);
+         menu_rows_get_actiondata_at_offset(visibilityList, i);
 
       m_visibilityGroup->add(cbs->enum_idx);
    }
-   file_list_free(visibilityList);
+   menu_rows_free(visibilityList);
 
    connect(enabledCheckBox, SIGNAL(stateChanged(int)),
            this,            SLOT(onAchievementEnabledChanged(int)));
@@ -7559,7 +7558,7 @@ void AchievementsPage::onAchievementEnabledChanged(int state)
    m_visibilityGroup->setDisabled(state == Qt::Unchecked);
 }
 
-static file_list_t *qt_displaylist_build(
+static menu_rows_t *qt_displaylist_build(
       enum menu_displaylist_ctl_state state);
 QPixmap getInvader(void);
 /* The desktop Information page presents the same live display lists as
@@ -7584,7 +7583,7 @@ static void qt_information_clear_group(QWidget *group)
 static void qt_information_populate_group(QWidget *group,
       enum menu_displaylist_ctl_state state)
 {
-   file_list_t *list;
+   menu_rows_t *list;
    QVBoxLayout *layout;
    size_t i;
 
@@ -7602,7 +7601,7 @@ static void qt_information_populate_group(QWidget *group,
       for (i = 0; i < list->size; i++)
       {
          menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)
-            file_list_get_actiondata_at_offset(list, i);
+            menu_rows_get_actiondata_at_offset(list, i);
          const char *entry = list->list[i].path;
          QString text = entry ? QString::fromUtf8(entry).trimmed() : QString();
          QLabel *label;
@@ -7644,7 +7643,7 @@ static void qt_information_populate_group(QWidget *group,
          label->setAlignment(Qt::AlignLeft | Qt::AlignTop);
          layout->addWidget(label);
       }
-      file_list_free(list);
+      menu_rows_free(list);
    }
 
    if (layout->count() == 0)
@@ -7782,10 +7781,10 @@ void InformationPage::load()
    qt_information_populate_group(m_networkGroup, DISPLAYLIST_NETWORK_INFO);
 }
 
-static bool qt_list_has_entry(const file_list_t *list,
+static bool qt_list_has_entry(const menu_rows_t *list,
       enum msg_hash_enums entry);
 static void qt_settings_group_add_list(SettingsGroup *group,
-      const file_list_t *list,
+      const menu_rows_t *list,
       const enum msg_hash_enums *skip_entries, size_t skip_count,
       const enum msg_hash_enums *only_entries, size_t only_count);
 static void qt_settings_group_add_displaylist(SettingsGroup *group,
@@ -7864,14 +7863,14 @@ QWidget *AudioPage::widget()
          DISPLAYLIST_AUDIO_SETTINGS_LIST,
          generalSkip, ARRAY_SIZE(generalSkip), NULL, 0);
    {
-      file_list_t *outputList = qt_displaylist_build(
+      menu_rows_t *outputList = qt_displaylist_build(
             DISPLAYLIST_AUDIO_OUTPUT_SETTINGS_LIST);
       qt_settings_group_add_list(outputGroup, outputList,
             outputSkip, ARRAY_SIZE(outputSkip), NULL, 0);
       qt_settings_group_add_list(resamplerGroup, outputList, NULL, 0,
             resamplerEntries, ARRAY_SIZE(resamplerEntries));
       if (outputList)
-         file_list_free(outputList);
+         menu_rows_free(outputList);
    }
    qt_settings_group_add_displaylist(syncGroup,
          DISPLAYLIST_AUDIO_SYNCHRONIZATION_SETTINGS_LIST, NULL, 0, NULL, 0);
@@ -8041,7 +8040,7 @@ QWidget *HotkeyBindsPage::widget()
    QHBoxLayout *layout     = new QHBoxLayout;
    FormLayout *mainLayout  = new FormLayout;
    settings_t *settings    = config_get_ptr();
-   file_list_t *list       = (file_list_t*)calloc(1, sizeof(*list));
+   menu_rows_t *list       = (menu_rows_t*)calloc(1, sizeof(*list));
 
    menu_displaylist_build_list(list, settings,
          DISPLAYLIST_INPUT_HOTKEY_BINDS_LIST, true);
@@ -8049,12 +8048,12 @@ QWidget *HotkeyBindsPage::widget()
    for (i = 0; i < list->size; i++)
    {
       menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)
-         file_list_get_actiondata_at_offset(list, i);
+         menu_rows_get_actiondata_at_offset(list, i);
 
       mainLayout->add(menu_setting_find_enum(cbs->enum_idx));
    }
 
-   file_list_free(list);
+   menu_rows_free(list);
 
    layout->addLayout(mainLayout);
 
@@ -8164,7 +8163,7 @@ QWidget *LatencyPage::widget()
    };
 
    {
-      file_list_t *latencyList = qt_displaylist_build(
+      menu_rows_t *latencyList = qt_displaylist_build(
             DISPLAYLIST_LATENCY_SETTINGS_LIST);
       qt_settings_group_add_list(latencyGroup, latencyList,
             latencySkip, ARRAY_SIZE(latencySkip), NULL, 0);
@@ -8172,7 +8171,7 @@ QWidget *LatencyPage::widget()
       qt_settings_group_add_list(runAheadGroup, latencyList, NULL, 0,
             runAheadEntries, ARRAY_SIZE(runAheadEntries));
       if (latencyList)
-         file_list_free(latencyList);
+         menu_rows_free(latencyList);
    }
 
    leftColumn->addWidget(latencyGroup);
@@ -8821,7 +8820,7 @@ QWidget *RecordingPage::widget()
       MENU_ENUM_LABEL_UDP_STREAM_PORT
    };
 
-   file_list_t *recordingList  = qt_displaylist_build(
+   menu_rows_t *recordingList  = qt_displaylist_build(
          DISPLAYLIST_RECORDING_SETTINGS_LIST);
 
    qt_settings_group_add_list(recordingGroup, recordingList,
@@ -8838,7 +8837,7 @@ QWidget *RecordingPage::widget()
    qt_settings_group_add_list(streamingGroup, recordingList, NULL, 0,
          streamingEntries, ARRAY_SIZE(streamingEntries));
    if (recordingList)
-      file_list_free(recordingList);
+      menu_rows_free(recordingList);
 
    leftColumn->addWidget(recordingGroup);
    leftColumn->addWidget(streamingGroup);
@@ -8925,7 +8924,7 @@ QWidget *SavingPage::widget()
       MENU_ENUM_LABEL_CONTENT_RUNTIME_LOG_AGGREGATE
    };
 
-   file_list_t *savingList = qt_displaylist_build(
+   menu_rows_t *savingList = qt_displaylist_build(
          DISPLAYLIST_SAVING_SETTINGS_LIST);
 
    qt_settings_group_add_list(savesGroup,
@@ -8948,7 +8947,7 @@ QWidget *SavingPage::widget()
          savingList, NULL, 0,
          runtimeEntries, ARRAY_SIZE(runtimeEntries));
    if (savingList)
-      file_list_free(savingList);
+      menu_rows_free(savingList);
 
    leftColumn->addWidget(savesGroup);
    leftColumn->addWidget(saveRamGroup);
@@ -9123,7 +9122,7 @@ QWidget *ViewsPage::widget()
    settings_t *_settings      = config_get_ptr();
    unsigned tabs_begin        = 0;
    unsigned status_begin      = 0;
-   file_list_t *list          = (file_list_t*)calloc(1, sizeof(*list));
+   menu_rows_t *list          = (menu_rows_t*)calloc(1, sizeof(*list));
 
    {
       rarch_setting_t *kiosk_mode = NULL;
@@ -9135,7 +9134,7 @@ QWidget *ViewsPage::widget()
       for (i = 0; i < list->size; i++)
       {
          menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)
-            file_list_get_actiondata_at_offset(list, i);
+            menu_rows_get_actiondata_at_offset(list, i);
 
          if (cbs->enum_idx == (kiosk_mode
                   ? MENU_ENUM_LABEL_CONTENT_SHOW_SETTINGS
@@ -9151,7 +9150,7 @@ QWidget *ViewsPage::widget()
       for (i = tabs_begin; i < list->size; i++)
       {
          menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)
-            file_list_get_actiondata_at_offset(list, i);
+            menu_rows_get_actiondata_at_offset(list, i);
 
          if (cbs->enum_idx == MENU_ENUM_LABEL_TIMEDATE_ENABLE)
          {
@@ -9165,7 +9164,7 @@ QWidget *ViewsPage::widget()
       for (i = status_begin; i < list->size; i++)
       {
          menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)
-            file_list_get_actiondata_at_offset(list, i);
+            menu_rows_get_actiondata_at_offset(list, i);
 
          if (cbs->enum_idx == MENU_ENUM_LABEL_MENU_SHOW_SUBLABELS)
             break;
@@ -9173,24 +9172,24 @@ QWidget *ViewsPage::widget()
          status->add(cbs->enum_idx);
       }
 
-      file_list_free(list);
+      menu_rows_free(list);
    }
 
    {
       unsigned i;
-      file_list_t *list = (file_list_t*)calloc(1, sizeof(*list));
+      menu_rows_t *list = (menu_rows_t*)calloc(1, sizeof(*list));
       menu_displaylist_build_list(list, _settings,
             DISPLAYLIST_SETTINGS_VIEWS_SETTINGS_LIST, true);
 
       for (i = 0; i < list->size; i++)
       {
          menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)
-            file_list_get_actiondata_at_offset(list, i);
+            menu_rows_get_actiondata_at_offset(list, i);
 
          settings->add(cbs->enum_idx);
       }
 
-      file_list_free(list);
+      menu_rows_free(list);
    }
 
    startScreen->add(MENU_ENUM_LABEL_RGUI_SHOW_START_SCREEN);
@@ -9238,7 +9237,7 @@ QWidget *AppearancePage::widget()
    SettingsGroup *appearanceGroup = new SettingsGroup("Appearance");
    SettingsGroup *tickerGroup = new SettingsGroup("Ticker");
    SettingsGroup *thumbnailGroup = new SettingsGroup("Thumbnails");
-   file_list_t *list = (file_list_t*)calloc(1, sizeof(*list));
+   menu_rows_t *list = (menu_rows_t*)calloc(1, sizeof(*list));
    settings_t *settings = config_get_ptr();
    static const enum msg_hash_enums tickerEntries[] = {
       MENU_ENUM_LABEL_MENU_TICKER_TYPE,
@@ -9273,7 +9272,7 @@ QWidget *AppearancePage::widget()
    for (i = 0; i < list->size; i++)
    {
       menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)
-         file_list_get_actiondata_at_offset(list, i);
+         menu_rows_get_actiondata_at_offset(list, i);
       enum msg_hash_enums entry = cbs->enum_idx;
 
       if (qt_setting_list_contains(entry, tickerEntries,
@@ -9302,7 +9301,7 @@ QWidget *AppearancePage::widget()
       }
    }
 
-   file_list_free(list);
+   menu_rows_free(list);
 
    leftColumn->addWidget(appearanceGroup);
    leftColumn->addWidget(tickerGroup);
@@ -9462,16 +9461,16 @@ static bool qt_setting_list_contains(enum msg_hash_enums setting,
 /* Build a menu display list once; a page that splits one list into
  * several groups walks the same build for each group instead of
  * rebuilding (and re-copying every label of) the whole list per group. */
-static file_list_t *qt_displaylist_build(
+static menu_rows_t *qt_displaylist_build(
       enum menu_displaylist_ctl_state state)
 {
-   file_list_t *list = (file_list_t*)calloc(1, sizeof(*list));
+   menu_rows_t *list = (menu_rows_t*)calloc(1, sizeof(*list));
    if (list)
       menu_displaylist_build_list(list, config_get_ptr(), state, true);
    return list;
 }
 
-static bool qt_list_has_entry(const file_list_t *list,
+static bool qt_list_has_entry(const menu_rows_t *list,
       enum msg_hash_enums entry)
 {
    size_t i;
@@ -9491,7 +9490,7 @@ static bool qt_list_has_entry(const file_list_t *list,
 }
 
 static void qt_settings_group_add_list(SettingsGroup *group,
-      const file_list_t *list,
+      const menu_rows_t *list,
       const enum msg_hash_enums *skip_entries, size_t skip_count,
       const enum msg_hash_enums *only_entries, size_t only_count)
 {
@@ -9527,14 +9526,14 @@ static void qt_settings_group_add_displaylist(SettingsGroup *group,
       const enum msg_hash_enums *skip_entries, size_t skip_count,
       const enum msg_hash_enums *only_entries, size_t only_count)
 {
-   file_list_t *list = qt_displaylist_build(state);
+   menu_rows_t *list = qt_displaylist_build(state);
 
    if (!list)
       return;
 
    qt_settings_group_add_list(group, list,
          skip_entries, skip_count, only_entries, only_count);
-   file_list_free(list);
+   menu_rows_free(list);
 }
 
 VideoCategory::VideoCategory(QWidget *parent) :
@@ -9608,7 +9607,7 @@ QWidget *VideoPage::widget()
    bool hasCrtSwitchres;
    /* One build of the top-level video list serves the CRT probe and the
     * Miscellaneous / Video Filter split (it was built three times). */
-   file_list_t *videoList = qt_displaylist_build(
+   menu_rows_t *videoList = qt_displaylist_build(
          DISPLAYLIST_VIDEO_SETTINGS_LIST);
    struct video_display_config *resolutionList =
       (struct video_display_config*)video_display_server_get_resolution_list(&size);
@@ -9900,7 +9899,7 @@ QWidget *VideoPage::widget()
    rightColumn->addWidget(headsetGroup);
 #endif
    if (videoList)
-      file_list_free(videoList);
+      menu_rows_free(videoList);
 
    leftColumn->addStretch();
    rightColumn->addStretch();
@@ -10097,7 +10096,7 @@ QWidget *DriversPage::widget()
       MENU_ENUM_LABEL_LOCATION_DRIVER
    };
 
-   file_list_t *driverList = qt_displaylist_build(
+   menu_rows_t *driverList = qt_displaylist_build(
          DISPLAYLIST_DRIVER_SETTINGS_LIST);
 
    qt_settings_group_add_list(graphicsGroup,
@@ -10113,7 +10112,7 @@ QWidget *DriversPage::widget()
          driverList, NULL, 0,
          otherEntries, ARRAY_SIZE(otherEntries));
    if (driverList)
-      file_list_free(driverList);
+      menu_rows_free(driverList);
 
    leftColumn->addWidget(graphicsGroup);
    leftColumn->addWidget(inputGroup);
@@ -10705,6 +10704,38 @@ static inline bool comp_hash_name_key_lower(const QHash<QString,
    return lhs.value("name").toLower() < rhs.value("name").toLower();
 }
 
+struct PlaylistArchiveFilter
+{
+   const QStringList *extensions;
+   const char *outerPath;
+   bool filterInside;
+   bool seen;
+   bool accepted;
+};
+
+static void playlistArchiveCheckMember(const char *name, void *ctx)
+{
+   PlaylistArchiveFilter *filter = static_cast<PlaylistArchiveFilter*>(ctx);
+   if (filter->seen)
+   {
+      filter->accepted = false;
+      return;
+   }
+   filter->seen = true;
+   if (filter->filterInside)
+   {
+      /* Match the virtual archive path, including any dots or hashes
+       * in its internal directories. */
+      QByteArray path(filter->outerPath);
+      path.append('#').append(name);
+      filter->accepted = filter->extensions->contains(
+            QString::fromUtf8(path_get_extension(path.constData())));
+   }
+   else
+      filter->accepted = filter->extensions->contains(
+            QString::fromUtf8(path_get_extension(filter->outerPath)));
+}
+
 bool MainWindow::addDirectoryFilesToList(QProgressDialog *dialog,
       QStringList &list, QDir &dir, QStringList &extensions)
 {
@@ -10749,58 +10780,13 @@ bool MainWindow::addDirectoryFilesToList(QProgressDialog *dialog,
          {
             if (extensions.contains(fileInfo.suffix()))
                add = true;
-            else
+            else if (path_is_compressed_file(pathData))
             {
-               if (path_is_compressed_file(pathData))
-               {
-                  struct string_list *archive_list =
-                     file_archive_get_file_list(pathData, NULL);
-
-                  if (archive_list)
-                  {
-                     if (archive_list->size == 1)
-                     {
-                        /* Assume archives with one file should have
-                         * that file loaded directly.
-                         * Don't just extend this to add all files
-                         * in a ZIP, because we might hit something like
-                         * MAME/FBA where only the archives themselves
-                         * Only append inner file reference if filter 
-                         * inside archives is enabled */
-                        if (playlistDialog->filterInArchive())
-                        {
-                            pathArray = (QString(pathData)
-                                  + QString("#")
-                                  + archive_list->elems[0].data).toUtf8();
-                            pathData = pathArray.constData();
-                        }
-
-                        if (!extensions.isEmpty() && playlistDialog->filterInArchive())
-                        {
-                            /* If the user chose to filter extensions
-                             * inside archives, and this particular file
-                             * inside the archive
-                             * doesn't have one of the chosen extensions,
-                             * then we skip it. */
-                            if (extensions.contains(
-                                  QString::fromUtf8(path_get_extension(pathData))))
-                               add = true;
-                        }
-                        {
-                           /* If the user chose to filter extensions
-                            * inside archives, and this particular file
-                            * inside the archive
-                            * doesn't have one of the chosen extensions,
-                            * then we skip it. */
-                           if (extensions.contains(
-                                 QString::fromUtf8(path_get_extension(pathData))))
-                              add = true;
-                        }
-                     }
-
-                     string_list_free(archive_list);
-                  }
-               }
+               PlaylistArchiveFilter filter = {
+                  &extensions, pathData, playlistDialog->filterInArchive(), false, false
+               };
+               add = file_archive_visit_names(pathData, playlistArchiveCheckMember, &filter)
+                     && filter.accepted;
             }
          }
 

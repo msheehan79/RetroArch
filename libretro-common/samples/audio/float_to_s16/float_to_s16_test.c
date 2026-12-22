@@ -47,11 +47,35 @@ static float from_bits(uint32_t b)
    return f;
 }
 
+/* When the last vector overlaps the preceding one, the first store
+ * must not destroy floats the final conversion still needs. Allocate
+ * exactly n floats so sanitizers also catch loads past the span. */
+static void check_in_place(const float *in, size_t n, int tier)
+{
+   size_t i;
+   float *buf = (float*)malloc(n * sizeof(*buf));
+   int16_t *out = (int16_t*)buf;
+   if (!buf)
+      abort();
+   memcpy(buf, in, n * sizeof(*buf));
+   convert_float_to_s16(out, buf, n);
+   for (i = 0; i < n; i++)
+      if (out[i] != reference(in[i]))
+      {
+         printf("in-place conversion failed at tier %d, length %u, sample %u\n",
+               tier, (unsigned)n, (unsigned)i);
+         failures++;
+         break;
+      }
+   free(buf);
+}
+
 static void check(const float *in, size_t n, size_t out_off,
       const char *what, int tier)
 {
    int16_t *base = (int16_t*)malloc((out_off + n + 1) * sizeof(*base));
    int16_t *out  = base + out_off;
+   int16_t *game = (int16_t*)malloc((n + 1) * sizeof(*game));
    size_t   i;
    unsigned bad = 0;
    out[n]       = 0x5A5A;
@@ -79,6 +103,20 @@ static void check(const float *in, size_t n, size_t out_off,
          printf("FAIL tier %d %s add [%u]: got %d want %d\n",
                tier, what, (unsigned)i, out[i], want);
    }
+   /* A borrowed game buffer must survive the mix, including the tail. */
+   for (i = 0; i < n; i++)
+      game[i + 1] = (int16_t)(i * 7919u);
+   convert_float_to_s16_add_from(out, game + 1, in, n);
+   for (i = 0; i < n; i++)
+   {
+      int16_t original = (int16_t)(i * 7919u);
+      int32_t sum = (int32_t)original + reference(in[i]);
+      int16_t want = sum > INT16_MAX ? INT16_MAX :
+            (sum < INT16_MIN ? INT16_MIN : (int16_t)sum);
+      if ((out[i] != want || game[i + 1] != original) && bad++ < 4)
+         printf("FAIL tier %d %s borrowed add [%u]\n", tier, what, (unsigned)i);
+   }
+   free(game);
    if (out[n] != 0x5A5A)
    {
       printf("FAIL tier %d %s n=%u: wrote past the end\n", tier, what,
@@ -135,6 +173,10 @@ int main(void)
       for (n = 0; n <= 100; n++)
       {
          check(in, n, 0, "length", tier);
+         /* A borrowed span can end at the last accessible float. */
+         check(in + (4096 - n), n, 1, "end of allocation", tier);
+         if (n >= 2)
+            check_in_place(in + 128, n, tier);
          check(in + 1 + (n % 7), n, 0, "offset", tier);
       }
       /* Every output and input placement within 16 bytes, at every

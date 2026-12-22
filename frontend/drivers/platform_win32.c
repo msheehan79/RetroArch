@@ -40,11 +40,10 @@
 #include <boolean.h>
 #include <compat/strl.h>
 #include <dynamic/dylib.h>
-#include <lists/file_list.h>
+#include "../../menu/menu_rows.h"
 #include <file/file_path.h>
 #ifdef HAVE_COMPRESSION
 #include <file/archive_file.h>
-#include <lists/string_list.h>
 #endif
 #include <string/stdstring.h>
 #include <encodings/utf.h>
@@ -197,9 +196,31 @@ static char *win32_clipboard_read_drop(bool multiple)
    return result;
 }
 
+#include <vfs/vfs_mtp.h>
+
 char *frontend_clipboard_get_file(void)
 {
-   return win32_clipboard_read_drop(false);
+   char *file = win32_clipboard_read_drop(false);
+#ifdef VFS_HAVE_MTP
+   if (!file && vfs_mtp_available())
+   {
+      UINT format = RegisterClipboardFormatA("Shell IDList Array");
+      if (format && IsClipboardFormatAvailable(format) && OpenClipboard(NULL))
+      {
+         /* Resolving an Explorer folder can call into a device driver.
+          * Release the clipboard before making any Shell calls. */
+         HANDLE data = GetClipboardData(format);
+         HGLOBAL copy = data ? (HGLOBAL)OleDuplicateData(data, format, 0) : NULL;
+         CloseClipboard();
+         if (copy)
+         {
+            file = vfs_mtp_shell_folder(copy);
+            GlobalFree(copy);
+         }
+      }
+   }
+#endif
+   return file;
 }
 
 char *frontend_clipboard_get_files(void)
@@ -1564,7 +1585,7 @@ enum frontend_architecture frontend_win32_get_arch(void)
 static int frontend_win32_parse_drive_list(void *data, bool load_content)
 {
 #ifdef HAVE_MENU
-   file_list_t *list = (file_list_t*)data;
+   menu_rows_t *list = (menu_rows_t*)data;
    enum msg_hash_enums enum_idx = load_content ?
          MENU_ENUM_LABEL_FILE_DETECT_CORE_LIST_PUSH_DIR :
          MENU_ENUM_LABEL_FILE_BROWSER_DIRECTORY;
@@ -2294,30 +2315,49 @@ static WCHAR *frontend_win32_process_text(frontend_win32_process_query_t query,
    return value->text;
 }
 
+struct winrar_member_query
+{
+   const char *archive;
+   const char *basename;
+   size_t archive_len;
+   char *result;
+   bool matched;
+};
+
+static void frontend_win32_match_member(const char *name, void *ctx)
+{
+   struct winrar_member_query *query = (struct winrar_member_query*)ctx;
+   size_t len;
+   if (!string_is_equal(path_basename(name), query->basename))
+      return;
+   if (query->matched)
+   {
+      free(query->result);
+      query->result = NULL;
+      return;
+   }
+   query->matched = true;
+   len = strlen(name);
+   if (len <= PATH_MAX_LENGTH - 2 - query->archive_len)
+   {
+      size_t size = query->archive_len + len + 2;
+      if ((query->result = (char*)malloc(size)))
+         fill_pathname_join_delim(query->result, query->archive, name, '#', size);
+   }
+}
+
 static char *frontend_win32_winrar_member(const char *archive, const char *image)
 {
-   struct string_list *files = file_archive_get_file_list(archive, NULL);
-   const char *member = NULL;
-   char *result = NULL;
-   size_t i;
-   if (!files)
+   struct winrar_member_query query = {0};
+   query.archive_len = strlen(archive);
+   if (query.archive_len > PATH_MAX_LENGTH - 2)
       return NULL;
-   for (i = 0; i < files->size; i++)
-      if (string_is_equal(path_basename(files->elems[i].data), path_basename(image)))
-      {
-         if (member)
-            goto end;
-         member = files->elems[i].data;
-      }
-   if (member && strlen(archive) + strlen(member) + 2 <= PATH_MAX_LENGTH)
-   {
-      result = (char*)malloc(PATH_MAX_LENGTH);
-      if (result)
-         fill_pathname_join_delim(result, archive, member, '#', PATH_MAX_LENGTH);
-   }
-end:
-   string_list_free(files);
-   return result;
+   query.archive = archive;
+   query.basename = path_basename(image);
+   if (file_archive_visit_names(archive, frontend_win32_match_member, &query))
+      return query.result;
+   free(query.result);
+   return NULL;
 }
 
 /* WinRAR passes one extracted file. Its temporary directory identifies the

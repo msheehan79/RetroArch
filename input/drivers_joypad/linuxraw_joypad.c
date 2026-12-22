@@ -28,7 +28,6 @@
 #include <fcntl.h>
 #include <sys/epoll.h>
 
-#include <compat/strl.h>
 #include <string/stdstring.h>
 
 #include "../input_driver.h"
@@ -59,59 +58,79 @@ static bool linuxraw_hotplug                           = false;
 
 static void linuxraw_poll_pad(struct linuxraw_joypad *pad)
 {
-   struct js_event event;
+   struct js_event events[32];
+   ssize_t bytes;
 
-   while (read(pad->fd, &event, sizeof(event)) == (ssize_t)sizeof(event))
+   /* Drain nonblocking bursts in order, including the initial state. */
+   while ((bytes = read(pad->fd, events, sizeof(events))) > 0)
    {
-      unsigned type = event.type & ~JS_EVENT_INIT;
-
-      switch (type)
+      size_t i;
+      size_t count = (size_t)bytes / sizeof(events[0]);
+      for (i = 0; i < count; i++)
       {
-         case JS_EVENT_BUTTON:
-            if (event.number < NUM_BUTTONS)
-            {
-               if (event.value)
-                  BIT256_SET(pad->view.buttons, event.number);
-               else
-                  BIT256_CLEAR(pad->view.buttons, event.number);
-            }
-            break;
+         const struct js_event *event = &events[i];
+         unsigned type = event->type & ~JS_EVENT_INIT;
 
-         case JS_EVENT_AXIS:
-            if (event.number < INPUT_PAD_VIEW_AXES)
-               pad->view.axes[event.number] = event.value;
-            else if (event.number < NUM_AXES)
-               pad->axes_hi[event.number - INPUT_PAD_VIEW_AXES] = event.value;
-            break;
+         switch (type)
+         {
+            case JS_EVENT_BUTTON:
+               if (event->number < NUM_BUTTONS)
+               {
+                  if (event->value)
+                     BIT256_SET(pad->view.buttons, event->number);
+                  else
+                     BIT256_CLEAR(pad->view.buttons, event->number);
+               }
+               break;
+
+            case JS_EVENT_AXIS:
+               if (event->number < INPUT_PAD_VIEW_AXES)
+                  pad->view.axes[event->number] = event->value;
+               else if (event->number < NUM_AXES)
+                  pad->axes_hi[event->number - INPUT_PAD_VIEW_AXES] = event->value;
+               break;
+         }
       }
    }
 }
 
-static bool linuxraw_joypad_init_pad(const char *path,
-      struct linuxraw_joypad *pad)
+static bool linuxraw_joypad_init_pad(unsigned idx)
 {
-   /* Device can have just been created, but not made accessible (yet).
-      IN_ATTRIB will signal when permissions change. */
+   struct linuxraw_joypad *pad = &linuxraw_pads[idx];
+   char path[sizeof("/dev/input/js4294967295")];
+   int fd;
+
+   if (pad->fd >= 0)
+      return false;
+   snprintf(path, sizeof(path), "/dev/input/js%u", idx);
+   RARCH_DBG("[LinuxRaw] Scanning path \"%s\".\n", path);
+
+   /* IN_ATTRIB signals when a newly created device becomes accessible. */
    if (access(path, R_OK) < 0)
       return false;
-   if (pad->fd >= 0)
-      return false;
 
-   pad->fd     = open(path, O_RDONLY | O_NONBLOCK);
-   *pad->ident = '\0';
-
-   if (pad->fd >= 0)
+   fd = open(path, O_RDONLY | O_NONBLOCK);
+   if (fd >= 0)
    {
       struct epoll_event event;
+      size_t capacity = input_config_get_device_name_size(idx);
 
-      ioctl(pad->fd,
-               JSIOCGNAME(input_config_get_device_name_size(0)), pad->ident);
+      event.events   = EPOLLIN;
+      event.data.ptr = pad;
+      if (epoll_ctl(linuxraw_epoll, EPOLL_CTL_ADD, fd, &event) < 0)
+      {
+         close(fd);
+         return false;
+      }
 
-      event.events             = EPOLLIN;
-      event.data.ptr           = pad;
-      RARCH_LOG("[LinuxRaw] Device name is \"%s\".\n",pad->ident);
-      if (epoll_ctl(linuxraw_epoll, EPOLL_CTL_ADD, pad->fd, &event) >= 0)
-         return true;
+      pad->fd     = fd;
+      *pad->ident = '\0';
+      ioctl(fd, JSIOCGNAME(capacity), pad->ident);
+      pad->ident[capacity - 1] = '\0';
+      RARCH_LOG("[LinuxRaw] Device name is \"%s\".\n", pad->ident);
+      input_autoconfigure_connect(pad->ident, NULL, NULL, "linuxraw",
+            idx, 0, 0);
+      return true;
    }
 
    return false;
@@ -122,6 +141,26 @@ static const char *linuxraw_joypad_name(unsigned pad)
    if (pad >= MAX_USERS)
       return NULL;
    return linuxraw_pads[pad].ident;
+}
+
+/* Only the kernel's decimal jsN names identify slots. */
+static unsigned linuxraw_joypad_index(const char *name)
+{
+   unsigned idx = 0;
+   if (name[0] != 'j' || name[1] != 's' || !name[2]
+         || (name[2] == '0' && name[3]))
+      return MAX_USERS;
+   name += 2;
+   do
+   {
+      unsigned digit = (unsigned)(*name - '0');
+      if (digit > 9)
+         return MAX_USERS;
+      idx = idx * 10 + digit;
+      if (idx >= MAX_USERS)
+         return MAX_USERS;
+   } while (*++name);
+   return idx;
 }
 
 static void linuxraw_joypad_poll(void)
@@ -164,10 +203,10 @@ retry:
 
                j += sizeof(*event) + event->len;
                /* Named events include the terminator in len. */
-               if (!event->len || strncmp(event->name, "js", 2) != 0)
+               if (!event->len)
                   continue;
 
-               idx = (unsigned)strtoul(event->name + 2, NULL, 0);
+               idx = linuxraw_joypad_index(event->name);
                if (idx >= MAX_USERS)
                   continue;
 
@@ -190,37 +229,14 @@ retry:
                            sizeof(linuxraw_pads[idx].axes_hi));
                      linuxraw_pads[idx].fd = -1;
                      *linuxraw_pads[idx].ident = '\0';
-
-                     input_autoconfigure_connect(
-                           NULL,
-                           NULL, NULL,
-                           "linuxraw",
-                           idx,
-                           0,
-                           0);
                   }
                }
                /* Sometimes, device will be created before
                 * access to it is established. */
                else if (event->mask & (IN_CREATE | IN_ATTRIB))
                {
-                  char path[256];
-                  size_t _len = strlcpy_lit(path, "/dev/input/", sizeof(path));
-                  strlcpy(path + _len, event->name, sizeof(path) - _len);
-                  RARCH_DBG("[LinuxRaw] Reconnecting \"%s\".\n",path);
-
-                  if (     (!linuxraw_pads[idx].ident || !*linuxraw_pads[idx].ident)
-                        && linuxraw_joypad_init_pad(path, &linuxraw_pads[idx]))
-                  {
-                     input_autoconfigure_connect(
-                           linuxraw_pads[idx].ident,
-                           NULL, NULL,
-                           "linuxraw",
-                           idx,
-                           0,
-                           0);
-                     RARCH_LOG("[LinuxRaw] Reconnected \"%s\".\n",linuxraw_pads[idx].ident);
-                  }
+                  if (linuxraw_joypad_init_pad(idx))
+                     RARCH_LOG("[LinuxRaw] Reconnected \"%s\".\n", linuxraw_pads[idx].ident);
                }
             }
          }
@@ -231,16 +247,12 @@ retry:
 static void *linuxraw_joypad_init(void *data)
 {
    unsigned i;
-   size_t _len;
-   char path[PATH_MAX_LENGTH];
    int fd      = epoll_create(32);
-   bool init_ok;
 
    if (fd < 0)
       return NULL;
 
    linuxraw_epoll = fd;
-   _len           = strlcpy_lit(path, "/dev/input/js", sizeof(path));
 
    for (i = 0; i < MAX_USERS; i++)
    {
@@ -249,15 +261,7 @@ static void *linuxraw_joypad_init(void *data)
       pad->fd    = -1;
       pad->ident = input_config_get_device_name_ptr(i);
 
-      snprintf(path + _len, sizeof(path) - _len, "%u", (uint32_t)i);
-
-      init_ok = linuxraw_joypad_init_pad(path, pad);
-
-      RARCH_DBG("[LinuxRaw] Scanning path \"%s\", ident \"%s\".\n", path, pad->ident);
-      input_autoconfigure_connect(pad->ident, NULL, NULL, "linuxraw",
-            i, 0, 0);
-
-      if (init_ok)
+      if (linuxraw_joypad_init_pad(i))
          linuxraw_poll_pad(pad);
    }
 

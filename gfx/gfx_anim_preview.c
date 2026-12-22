@@ -153,11 +153,18 @@ static int gfx_anim_png_probe(RFILE *fp, const uint8_t *head, size_t len)
    size = filestream_get_size(fp);
    while (size >= 12 && at <= size - 12)
    {
-      uint8_t h[8];
+      uint8_t header[8];
+      const uint8_t *h;
       uint32_t n;
-      if (filestream_seek(fp, at, RETRO_VFS_SEEK_POSITION_START) < 0
-            || filestream_read(fp, h, sizeof(h)) != sizeof(h))
-         return -1;
+      if ((uint64_t)at <= len - sizeof(header))
+         h = head + (size_t)at;
+      else
+      {
+         if (filestream_seek(fp, at, RETRO_VFS_SEEK_POSITION_START) < 0
+               || filestream_read(fp, header, sizeof(header)) != sizeof(header))
+            return -1;
+         h = header;
+      }
       n = (uint32_t)h[0] << 24 | (uint32_t)h[1] << 16
             | (uint32_t)h[2] << 8 | h[3];
       if (n > size - at - 12) return 0;
@@ -908,20 +915,28 @@ static void gfx_anim_preview_audio_win_release(void *owner)
 static size_t gfx_anim_preview_audio_meta_end(struct data_transfer *dt,
       const uint8_t *head, size_t keep, size_t blen, size_t *lo_out)
 {
+   uint8_t tmp[16];
+   const uint8_t *next = NULL;
    size_t pos = 0;
    int    n   = 0;
    while (blen - pos >= 8 && n++ < 64)
    {
-      uint8_t tmp[8];
-      const uint8_t *h, *ext;
+      const uint8_t *h, *ext = NULL;
       uint64_t sz;
       size_t   hs = 8;
       /* The initial head is intact until the caller punches holes. */
       if (pos + 8 <= keep)
          h = head + pos;
+      else if (next)
+         h = next;
       else
       {
-         if (!data_transfer_window_peek(dt, pos, tmp, 8))
+         /* An extended-size header needs the following eight bytes too.
+          * A reader may still supply the basic header on its own. */
+         if (blen - pos >= sizeof(tmp)
+               && data_transfer_window_peek(dt, pos, tmp, sizeof(tmp)))
+            ext = tmp + 8;
+         else if (!data_transfer_window_peek(dt, pos, tmp, 8))
             return 0;
          h = tmp;
       }
@@ -935,7 +950,7 @@ static size_t gfx_anim_preview_audio_meta_end(struct data_transfer *dt,
             return 0;
          if (pos + 16 <= keep)
             ext = head + pos + 8;
-         else
+         else if (!ext)
          {
             if (!data_transfer_window_peek(dt, pos + 8, large, 8))
                return 0;
@@ -956,6 +971,8 @@ static size_t gfx_anim_preview_audio_meta_end(struct data_transfer *dt,
             *lo_out = pos;
          return (size_t)((uint64_t)pos + sz);
       }
+      /* An empty box leaves the next basic header in the lookahead. */
+      next = (sz == 8) ? ext : NULL;
       pos += (size_t)sz;
    }
    return 0;
@@ -1592,6 +1609,22 @@ void gfx_anim_preview_seek_commit(gfx_anim_preview_t *p, int64_t position_us)
    gfx_anim_preview_set_paused(p, p->paused);
 }
 
+/* Prepare the independent audio range on the opener thread. Mixer
+ * registration still belongs to the first presented frame. */
+void gfx_anim_preview_prime_audio(gfx_anim_preview_t *p)
+{
+#ifdef GFX_ANIM_PREVIEW_AUDIO
+   if (p && p->path && image_type_is_movie(p->type))
+   {
+      p->startup_audio_probed = true;
+      p->startup_audio = gfx_anim_preview_audio_source(p, &p->audio_hi,
+            &p->startup_prime_hi);
+   }
+#else
+   (void)p;
+#endif
+}
+
 void gfx_anim_preview_audio_begin(gfx_anim_preview_t *p)
 {
 #if defined(GFX_ANIM_PREVIEW_AUDIO)
@@ -1607,7 +1640,17 @@ void gfx_anim_preview_audio_begin(gfx_anim_preview_t *p)
    if (p->audio_dt || retro_atomic_load_acquire_int(&p->requested_audio_track))
       return;
 
-   if (!(w = gfx_anim_preview_audio_source(p, &p->audio_hi, &prime_hi)))
+   if (p->startup_audio_probed)
+   {
+      /* A failed audio request must not retry on the menu thread. */
+      if (!p->startup_audio)
+         return;
+      p->startup_audio_probed = false;
+      w = (gfx_anim_preview_audio_win_t*)p->startup_audio;
+      p->startup_audio = NULL;
+      prime_hi = p->startup_prime_hi;
+   }
+   else if (!(w = gfx_anim_preview_audio_source(p, &p->audio_hi, &prime_hi)))
       return;
    base = data_transfer_window_base(w->dt, &blen);
 
@@ -1850,7 +1893,11 @@ void gfx_anim_preview_audio_stop(gfx_anim_preview_t *p)
 {
 #if defined(GFX_ANIM_PREVIEW_AUDIO)
    if (p)
+   {
+      gfx_anim_preview_audio_win_release(p->startup_audio);
+      p->startup_audio = NULL;
       gfx_anim_preview_audio_stop_slot(p);
+   }
 #else
    (void)p;
 #endif

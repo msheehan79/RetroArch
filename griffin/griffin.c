@@ -999,6 +999,11 @@ INPUT
 
 #ifdef HAVE_OVERLAY
 #include "../led/drivers/led_overlay.c"
+#include "../input/overlay_v2_builtin.c"
+#include "../input/overlay_v2_art.c"
+#ifdef HAVE_MENU
+#include "../input/overlay_editor.c"
+#endif
 #include "../tasks/task_overlay.c"
 #endif
 
@@ -1551,7 +1556,7 @@ CORES
 #include "../gfx/gfx_music_player.c"
 #include "../gfx/gfx_music_gpu.c"
 #endif
-#ifdef HAVE_FFMPEG
+#ifdef HAVE_FFMPEG_CORE
 #include "../cores/libretro-ffmpeg/ffmpeg_core.c"
 #endif
 
@@ -1582,9 +1587,8 @@ FILE
 #include "../libretro-common/lists/dir_list.c"
 #include "../libretro-common/lists/retro_msort.c"
 #include "../libretro-common/lists/string_list.c"
-#include "../libretro-common/lists/nested_list.c"
 #include "../libretro-common/memory/mempool.c"
-#include "../libretro-common/lists/file_list.c"
+#include "../menu/menu_rows.c"
 #include "../libretro-common/file/retro_dirent.c"
 #include "../libretro-common/file/file_watch.c"
 #include "../libretro-common/streams/file_stream.c"
@@ -2043,7 +2047,9 @@ MENU
 #include "../gfx/gfx_media_subtitle.c"
 #include "../menu/menu_media_controls.c"
 #include "../menu/menu_media_browser.c"
+#ifndef GRIFFIN_SPLIT_MENU
 #include "../menu/menu_setting.c"
+#endif
 #if defined(HAVE_MATERIALUI) || defined(HAVE_XMB) || defined(HAVE_OZONE)
 #include "../menu/menu_screensaver.c"
 #endif
@@ -2076,11 +2082,11 @@ MENU
 #if defined(HAVE_RGUI) || (defined(HAVE_PIX16) && defined(HAVE_LANGEXTRA))
 #include "../menu/drivers/rgui_bitmapfont.c"
 #endif
-#ifdef HAVE_RGUI
+#if defined(HAVE_RGUI) && !defined(GRIFFIN_SPLIT_MENU)
 #include "../menu/drivers/rgui.c"
 #endif
 
-#ifdef HAVE_XMB
+#if defined(HAVE_XMB) && !defined(GRIFFIN_SPLIT_MENU)
 #include "../menu/drivers/xmb.c"
 #endif
 
@@ -2088,7 +2094,7 @@ MENU
 #include "../menu/drivers/pix16.c"
 #endif
 
-#ifdef HAVE_OZONE
+#if defined(HAVE_OZONE) && !defined(GRIFFIN_SPLIT_MENU)
 #include "../menu/drivers/ozone.c"
 #endif
 

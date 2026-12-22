@@ -328,16 +328,9 @@ static void task_decompress_cleanup(retro_task_t *task)
     * this task sees no state rather than a stale pointer. */
    task->state = NULL;
 
-   free(dec->source_file);
-   free(dec->target_dir);
-   free(dec->target_file);
-   free(dec->subdir);
-   free(dec->valid_ext);
    free(dec->callback_error);
    decompress_manifest_free(
          (decompress_manifest_t*)dec->userdata->cb_data);
-   free(dec->userdata);
-   free(dec);
 }
 
 /* Steps the archive under the shared per-frame I/O window: as many
@@ -375,77 +368,25 @@ static int task_decompress_iterate(decompress_state_t *dec,
    return ret;
 }
 
+/* The state is first so task->state remains a decompress_state_t.
+ * The context and all request strings live until the last finder leaves. */
+struct task_decompress_storage
+{
+   decompress_state_t state;
+   struct archive_extract_userdata userdata;
+   file_archive_file_cb member_cb;
+};
+
 static void task_decompress_handler(retro_task_t *task)
 {
+   struct task_decompress_storage *storage =
+         (struct task_decompress_storage*)task->state;
+   decompress_state_t *dec = &storage->state;
    int ret;
    uint8_t flg;
-   decompress_state_t *dec       = (decompress_state_t*)task->state;
 
-   dec->userdata->dec            = dec;
-   strlcpy(dec->userdata->archive_path,
-         dec->source_file, sizeof(dec->userdata->archive_path));
-
-   ret = task_decompress_iterate(dec, file_decompressed);
-
-   task_set_progress(task,
-         file_archive_parse_file_progress(&dec->archive));
-
-   flg = task_get_flags(task);
-
-   if (((flg & RETRO_TASK_FLG_CANCELLED) > 0) || ret != 0)
-   {
-      task_set_error(task, dec->callback_error);
-      /* Ownership of the buffer moved to task->error (freed at
-       * retirement); cleared so task_decompress_cleanup() does
-       * not free it a second time. */
-      dec->callback_error = NULL;
-      file_archive_parse_file_iterate_stop(&dec->archive);
-
-      task_decompress_handler_finished(task, dec);
-   }
-}
-
-static void task_decompress_handler_target_file(retro_task_t *task)
-{
-   int ret;
-   uint8_t flg;
-   decompress_state_t *dec    = (decompress_state_t*)task->state;
-
-   strlcpy(dec->userdata->archive_path,
-         dec->source_file, sizeof(dec->userdata->archive_path));
-
-   ret = task_decompress_iterate(dec, file_decompressed_target_file);
-
-   task_set_progress(task,
-         file_archive_parse_file_progress(&dec->archive));
-
-   flg = task_get_flags(task);
-
-   if (((flg & RETRO_TASK_FLG_CANCELLED) > 0) || ret != 0)
-   {
-      task_set_error(task, dec->callback_error);
-      /* Ownership of the buffer moved to task->error (freed at
-       * retirement); cleared so task_decompress_cleanup() does
-       * not free it a second time. */
-      dec->callback_error = NULL;
-      file_archive_parse_file_iterate_stop(&dec->archive);
-
-      task_decompress_handler_finished(task, dec);
-   }
-}
-
-static void task_decompress_handler_subdir(retro_task_t *task)
-{
-   int ret;
-   uint8_t flg;
-   decompress_state_t *dec = (decompress_state_t*)task->state;
-
-   dec->userdata->dec      = dec;
-   strlcpy(dec->userdata->archive_path,
-         dec->source_file,
-         sizeof(dec->userdata->archive_path));
-
-   ret = task_decompress_iterate(dec, file_decompressed_subdir);
+   /* The archive iterator initializes userdata->archive_path once. */
+   ret = task_decompress_iterate(dec, storage->member_cb);
 
    task_set_progress(task,
          file_archive_parse_file_progress(&dec->archive));
@@ -469,13 +410,7 @@ static bool task_decompress_finder(
       retro_task_t *task, void *user_data)
 {
    decompress_state_t *dec = (decompress_state_t*)task->state;
-   /* Every handler variant reads its source archive and keeps a
-    * decompress_state_t in task->state, so all of them count as
-    * 'this archive is being extracted' for dedup and for callers
-    * deciding whether the file is safe to overwrite. */
-   if (   task->handler != task_decompress_handler
-       && task->handler != task_decompress_handler_subdir
-       && task->handler != task_decompress_handler_target_file)
+   if (task->handler != task_decompress_handler)
       return false;
    /* The state stays attached until the queue retires the task
     * (task_decompress_cleanup), so a finished-but-not-yet-retired
@@ -501,6 +436,65 @@ bool task_check_decompress(const char *source_file)
    return task_queue_find(&find_data);
 }
 
+static retro_task_t *task_decompress_alloc(const char *source,
+      const char *dir, const char *filter, const char *subdir,
+      const char *target)
+{
+   retro_task_t *task;
+   struct task_decompress_storage *storage;
+   decompress_state_t *dec;
+   const char *args[4];
+   char *copies[4];
+   size_t lengths[4];
+   size_t bytes = sizeof(*storage);
+   char *dst;
+   unsigned i;
+
+   args[0] = source;
+   args[1] = dir;
+   args[2] = filter;
+   args[3] = subdir ? subdir : target;
+   for (i = 0; i < 4; i++)
+   {
+      size_t len = args[i] ? strlen(args[i]) + 1 : 0;
+      if (len > (size_t)-1 - bytes)
+         return NULL;
+      lengths[i] = len;
+      bytes += len;
+   }
+
+   if (!(task = task_init_with_state(bytes)))
+      return NULL;
+   storage = (struct task_decompress_storage*)task->state;
+   memset(storage, 0, sizeof(*storage));
+   dec = &storage->state;
+   dec->userdata = &storage->userdata;
+   dec->userdata->dec = dec;
+   dec->archive.type = ARCHIVE_TRANSFER_INIT;
+
+   dst = (char*)(storage + 1);
+   for (i = 0; i < 4; i++)
+   {
+      copies[i] = NULL;
+      if (lengths[i])
+      {
+         copies[i] = dst;
+         memcpy(dst, args[i], lengths[i]);
+         dst += lengths[i];
+      }
+   }
+   dec->source_file = copies[0];
+   dec->target_dir  = copies[1];
+   dec->valid_ext   = copies[2];
+   if (subdir)
+      dec->subdir = copies[3];
+   else
+      dec->target_file = copies[3];
+   storage->member_cb = subdir ? file_decompressed_subdir
+         : target ? file_decompressed_target_file : file_decompressed;
+   return task;
+}
+
 static void *task_push_decompress_internal(
       const char *source_file,
       const char *target_dir,
@@ -513,12 +507,11 @@ static void *task_push_decompress_internal(
       bool mute,
       bool skip_unchanged)
 {
-   size_t _len;
-   char tmp[PATH_MAX_LENGTH];
+   const char *label, *base;
+   size_t label_len, base_len;
    const char *ext            = NULL;
    decompress_state_t *s      = NULL;
    retro_task_t *t            = NULL;
-   tmp[0] = '\0';
    if (!target_dir || !*target_dir || !source_file || !*source_file)
       return NULL;
    ext = path_get_extension(source_file);
@@ -547,23 +540,11 @@ static void *task_push_decompress_internal(
       valid_ext   = NULL;
    if (task_check_decompress(source_file))
       return NULL;
-   if (!(s = (decompress_state_t*)calloc(1, sizeof(*s))))
+   if (!(t = task_decompress_alloc(source_file, target_dir, valid_ext,
+            subdir && *subdir ? subdir : NULL,
+            target_file && *target_file ? target_file : NULL)))
       return NULL;
-   if (!(t = task_init()))
-   {
-      free(s);
-      return NULL;
-   }
-   s->source_file      = strdup(source_file);
-   s->target_dir       = strdup(target_dir);
-   if (!s->source_file || !s->target_dir)
-      goto error;
-   s->valid_ext        = valid_ext ? strdup(valid_ext) : NULL;
-   s->archive.type     = ARCHIVE_TRANSFER_INIT;
-   s->userdata         = (struct archive_extract_userdata*)
-      calloc(1, sizeof(*s->userdata));
-   if (!s->userdata)
-      goto error;
+   s = (decompress_state_t*)t->state;
    /* Only ZIP members are sure to come with a CRC */
    if (     skip_unchanged
          && (!target_file || !*target_file)
@@ -572,38 +553,27 @@ static void *task_push_decompress_internal(
       s->userdata->cb_data = decompress_manifest_new(target_dir,
             source_file);
    t->frontend_userdata= frontend_userdata;
-   t->state            = s;
    t->handler          = task_decompress_handler;
-   /* Releases t->state; must run at retirement, not at FINISHED
+   /* Releases resources in t->state; must run at retirement, not at FINISHED
     * time - see the note in task_decompress_handler_finished(). */
    t->cleanup          = task_decompress_cleanup;
-   if (subdir && *subdir)
-   {
-      s->subdir        = strdup(subdir);
-      if (!s->subdir)
-         goto error;
-      t->handler       = task_decompress_handler_subdir;
-   }
-   else if (target_file && *target_file)
-   {
-      s->target_file   = strdup(target_file);
-      if (!s->target_file)
-         goto error;
-      t->handler       = task_decompress_handler_target_file;
-   }
    t->callback         = cb;
    t->user_data        = user_data;
-   _len                = strlcpy(tmp,
-		   msg_hash_to_str(MSG_EXTRACTING), sizeof(tmp));
-   tmp[  _len]         = ':';
-   tmp[++_len]         = ' ';
-   tmp[++_len]         = '\0';
-   strlcpy(tmp + _len,
-         path_basename(source_file),
-                         sizeof(tmp) - _len);
-   t->title            = strdup(tmp);
-   if (!t->title)
+   /* Build the separately owned title once, retaining the old limit. */
+   label     = msg_hash_to_str(MSG_EXTRACTING);
+   base      = path_basename(source_file);
+   label_len = strlen(label);
+   base_len  = strlen(base);
+   if (label_len > PATH_MAX_LENGTH - 3)
+      label_len = PATH_MAX_LENGTH - 3;
+   if (base_len > PATH_MAX_LENGTH - 3 - label_len)
+      base_len = PATH_MAX_LENGTH - 3 - label_len;
+   if (!(t->title = (char*)malloc(label_len + base_len + 3)))
       goto error;
+   memcpy(t->title, label, label_len);
+   memcpy(t->title + label_len, ": ", 2);
+   memcpy(t->title + label_len + 2, base, base_len);
+   t->title[label_len + 2 + base_len] = '\0';
    t->flags           |=  RETRO_TASK_FLG_ALTERNATIVE_LOOK;
    if (mute)
       t->flags        |=  RETRO_TASK_FLG_MUTE;
@@ -612,16 +582,7 @@ static void *task_push_decompress_internal(
    task_queue_push(t);
    return t;
 error:
-   free(s->source_file);
-   free(s->target_dir);
-   free(s->valid_ext);
-   free(s->subdir);
-   free(s->target_file);
-   if (s->userdata)
-      decompress_manifest_free(
-            (decompress_manifest_t*)s->userdata->cb_data);
-   free(s->userdata);
-   free(s);
+   task_decompress_cleanup(t);
    free(t);
    return NULL;
 }

@@ -8,7 +8,7 @@ LIBRETRO_COMM_DIR := $(CORE_DIR)/libretro-common
 SOURCES_C := \
 	$(CORE_DIR)/samples/tasks/netplay_find/netplay_find_test.c \
 	$(CORE_DIR)/playlist.c \
-	$(CORE_DIR)/libretro-common/lists/file_list.c \
+	$(CORE_DIR)/menu/menu_rows.c \
 	$(CORE_DIR)/libretro-common/compat/compat_strcasestr.c \
 	$(CORE_DIR)/verbosity.c \
 	$(CORE_DIR)/samples/ui_companion_log_stub.c \
@@ -20,6 +20,8 @@ SOURCES_C := \
 	$(LIBRETRO_COMM_DIR)/encodings/encoding_utf.c \
 	$(LIBRETRO_COMM_DIR)/file/file_path.c \
 	$(LIBRETRO_COMM_DIR)/file/file_path_io.c \
+	$(LIBRETRO_COMM_DIR)/lists/dir_list.c \
+	$(LIBRETRO_COMM_DIR)/file/retro_dirent.c \
 	$(LIBRETRO_COMM_DIR)/lists/string_list.c \
 	$(LIBRETRO_COMM_DIR)/streams/interface_stream.c \
 	$(LIBRETRO_COMM_DIR)/streams/memory_stream.c \

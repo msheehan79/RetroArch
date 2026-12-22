@@ -24,6 +24,7 @@
 #include <boolean.h>
 #include <retro_inline.h>
 #include <retro_common_api.h>
+#include "subsystem_paths.h"
 #include <libretro.h>
 #include <dynamic/dylib.h>
 #include <queues/message_queue.h>
@@ -347,7 +348,8 @@ struct runloop
     * other consoles get too */
    retro_usec_t consoles_frame_time;             /* int64_t alignment */
 #endif
-   retro_ctx_load_content_info_t *load_content_info;
+   const struct retro_game_info *secondary_game_info;
+   bool secondary_load_with_info;
 #if defined(HAVE_DYNAMIC) || defined(HAVE_DYLIB)
    char    *secondary_library_path;
 #endif
@@ -366,7 +368,7 @@ struct runloop
 #endif
    struct retro_perf_counter *perf_counters_libretro[MAX_COUNTERS];
    bool    *load_no_content_hook;
-   struct string_list *subsystem_fullpaths;
+   struct subsystem_paths *subsystem_fullpaths;
    struct retro_subsystem_info subsystem_data[SUBSYSTEM_MAX_SUBSYSTEMS];
    struct retro_callbacks retro_ctx;                     /* ptr alignment */
    msg_queue_t msg_queue;                                /* ptr alignment */

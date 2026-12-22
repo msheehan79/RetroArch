@@ -1,6 +1,7 @@
 #ifndef _RETROARCH_TYPES_H
 #define _RETROARCH_TYPES_H
 
+#include <array/array_storage.h>
 #include <boolean.h>
 #include <retro_inline.h>
 #include <retro_common_api.h>
@@ -221,8 +222,9 @@ typedef struct retro_ctx_memory_info
 typedef struct retro_ctx_load_content_info
 {
    struct retro_game_info *info;
-   const struct string_list *content;
+   const char *first_path;
    const struct retro_subsystem_info *special;
+   size_t count;
 } retro_ctx_load_content_info_t;
 
 typedef struct retro_ctx_serialize_info
@@ -284,7 +286,7 @@ typedef struct content_file_info
 typedef struct content_file_list
 {
    content_file_info_t *entries;
-   struct string_list *temporary_files;
+   struct content_temporary_file *temporary_files;
    struct retro_game_info *game_info;
    struct retro_game_info_ext *game_info_ext;
    size_t size;
@@ -295,6 +297,7 @@ typedef struct content_state
    char *pending_subsystem_roms[RARCH_MAX_SUBSYSTEM_ROMS];
 
    content_file_override_t *content_override_list;
+   struct retro_array_size content_override_list_size;
    content_file_list_t *content_list;
 
    int pending_subsystem_rom_num;

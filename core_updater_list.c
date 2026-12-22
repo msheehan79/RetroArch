@@ -20,12 +20,11 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#include <array/array_storage.h>
 #include <file/file_path.h>
 #include <retro_dirent.h>
 #include <string/stdstring.h>
-#include <lists/string_list.h>
 #include <net/net_http.h>
-#include <array/rbuf.h>
 #include <retro_miscellaneous.h>
 
 #include <compat/strl.h>
@@ -52,6 +51,7 @@ typedef struct
 struct core_updater_list
 {
    core_updater_list_entry_t *entries;
+   struct retro_array_size entries_size;
    /* The consumed prefix holds one filename hash byte per entry
     * until the incremental buildbot parse finishes. */
    char *parse_buf;
@@ -136,7 +136,7 @@ core_updater_list_t *core_updater_list_init(void)
 {
    /* Create core updater list */
    core_updater_list_t *core_list = (core_updater_list_t*)
-         malloc(sizeof(*core_list));
+         calloc(1, sizeof(*core_list));
 
    if (!core_list)
       return NULL;
@@ -310,10 +310,10 @@ void core_updater_list_reset(core_updater_list_t *core_list)
    {
       size_t i;
 
-      for (i = 0; i < RBUF_LEN(core_list->entries); i++)
+      for (i = 0; i < core_list->entries_size.count; i++)
          core_updater_list_free_entry(&core_list->entries[i]);
 
-      RBUF_FREE(core_list->entries);
+      core_list->entries_size.count = 0;
    }
 
    if (core_list->parse_buf)
@@ -349,6 +349,7 @@ void core_updater_list_free(core_updater_list_t *core_list)
       return;
 
    core_updater_list_reset(core_list);
+   free(core_list->entries);
    free(core_list);
 }
 
@@ -402,7 +403,7 @@ size_t core_updater_list_size(core_updater_list_t *core_list)
    if (!core_list)
       return 0;
 
-   return RBUF_LEN(core_list->entries);
+   return core_list->entries_size.count;
 }
 
 /* Returns 'type' (core delivery method) of
@@ -427,7 +428,7 @@ bool core_updater_list_get_index(
    if (!core_list || !entry)
       return false;
 
-   if (idx >= RBUF_LEN(core_list->entries))
+   if (idx >= core_list->entries_size.count)
       return false;
 
    *entry = &core_list->entries[idx];
@@ -445,7 +446,7 @@ bool core_updater_list_get_filename(
 {
    if (core_list && entry && remote_filename && *remote_filename)
    {
-      size_t num_entries = RBUF_LEN(core_list->entries);
+      size_t num_entries = core_list->entries_size.count;
 
       if (num_entries >= 1)
       {
@@ -486,7 +487,7 @@ bool core_updater_list_get_core(
 
    if (!core_list || !entry || !local_core_path || !*local_core_path)
       return false;
-   if ((num_entries = RBUF_LEN(core_list->entries)) < 1)
+   if ((num_entries = core_list->entries_size.count) < 1)
       return false;
 
    /* Resolve absolute pathname of local_core_path */
@@ -769,14 +770,15 @@ static bool core_updater_list_push_entry(
       return false;
 
    /* Get current number of list entries */
-   num_entries = RBUF_LEN(core_list->entries);
+   num_entries = core_list->entries_size.count;
 
    /* Attempt to allocate memory for new entry */
-   if (!RBUF_TRYFIT(core_list->entries, num_entries + 1))
+   if (!RETRO_ARRAY_RESERVE(core_updater_list_entry_t, core_list->entries,
+            core_list->entries_size, num_entries + 1))
       return false;
 
    /* Allocation successful - increment array size */
-   RBUF_RESIZE(core_list->entries, num_entries + 1);
+   core_list->entries_size.count++;
 
    /* The new entry takes the strings it is handed */
    core_list->entries[num_entries] = *entry;
@@ -804,7 +806,7 @@ static bool core_updater_list_add_entry(
    bool well_formed                = false;
    const char *ext;
    bool is_archive;
-   size_t count = RBUF_LEN(core_list->entries);
+   size_t count = core_list->entries_size.count;
    const char *hashes = core_list->parse_buf;
    const char *p = hashes;
 
@@ -918,7 +920,7 @@ static void core_updater_list_qsort(core_updater_list_t *core_list)
 
    if (!core_list)
       return;
-   if ((num_entries = RBUF_LEN(core_list->entries)) < 2)
+   if ((num_entries = core_list->entries_size.count) < 2)
       return;
    if (core_list->entries)
       qsort(
@@ -1136,7 +1138,7 @@ bool core_updater_list_parse_network_data(
          path_dir_libretro, path_libretro_info, network_buildbot_url,
          NULL, NULL);
 
-   return RBUF_LEN(core_list->entries) > 0;
+   return core_list->entries_size.count > 0;
 }
 
 /* Parses a single play feature delivery core
@@ -1205,12 +1207,12 @@ bool core_updater_list_parse_pfd_data(
       core_updater_list_t *core_list,
       const char *path_dir_libretro,
       const char *path_libretro_info,
-      const struct string_list *pfd_cores)
+      char *const *pfd_cores)
 {
    size_t i;
 
    /* Sanity check */
-   if (!core_list || !pfd_cores || (pfd_cores->size < 1))
+   if (!core_list || !pfd_cores || !pfd_cores[0])
       return false;
 
    /* We're populating a list 'from scratch' - remove
@@ -1218,9 +1220,9 @@ bool core_updater_list_parse_pfd_data(
    core_updater_list_reset(core_list);
 
    /* Loop over play feature delivery core list */
-   for (i = 0; i < pfd_cores->size; i++)
+   for (i = 0; pfd_cores[i]; i++)
    {
-      const char *filename_str = pfd_cores->elems[i].data;
+      const char *filename_str = pfd_cores[i];
 
       if (!filename_str || !*filename_str)
          continue;
@@ -1235,7 +1237,7 @@ bool core_updater_list_parse_pfd_data(
    }
 
    /* Sanity check */
-   if (RBUF_LEN(core_list->entries) < 1)
+   if (core_list->entries_size.count < 1)
       return false;
 
    /* Sort completed list */

@@ -312,10 +312,10 @@ bool audio_mixer_has_s16_voices(void) { return false; }
 struct retro_dsp_filter { int unused; };
 retro_atomic_int_t stub_dsp_frees;
 
-retro_dsp_filter_t *retro_dsp_filter_new(const char *filter_config,
-      void *string_data, float sample_rate)
+retro_dsp_filter_t *retro_dsp_filter_new_with_source(const char *filter_config,
+      retro_dsp_plugin_source_t enumerate, const void *source, float sample_rate)
 {
-   (void)filter_config; (void)string_data; (void)sample_rate;
+   (void)filter_config; (void)enumerate; (void)source; (void)sample_rate;
    return (retro_dsp_filter_t*)calloc(1, sizeof(retro_dsp_filter_t));
 }
 
@@ -377,7 +377,7 @@ void *task_push_audio_mixer_load(const char *path,
 #include "../../../msg_hash.h"
 #include "../../../audio/audio_thread_wrapper.h"
 
-const char *char_list_new_special(enum string_list_type type, void *data)
+const char *char_list_new_special(enum driver_option_type type, void *data)
 {
    (void)type; (void)data;
    return NULL;

@@ -135,12 +135,17 @@ static unsigned check_hid_paths(void)
 
 int main(void)
 {
+   static const uint16_t expected_buttons[] = {
+      XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y,
+      XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_RIGHT_SHOULDER,
+      XINPUT_GAMEPAD_START, XINPUT_GAMEPAD_BACK, XINPUT_GAMEPAD_LEFT_THUMB,
+      XINPUT_GAMEPAD_RIGHT_THUMB, XINPUT_GAMEPAD_GUIDE
+   };
    static const DWORD povs[] = {
       0xFFFFFFFF, 0, 4500, 9000, 13500, 18000, 22500, 27000, 31500,
       100, 36000 };
    unsigned n, i, bad = check_hid_paths();
 
-   g_xinput_num_buttons   = 11;
    g_xinput_pad_indexes[0] = 0;
    g_xinput_pad_indexes[1] = 1;
    for (i = 2; i < MAX_USERS; i++)
@@ -157,7 +162,8 @@ int main(void)
 
       if (port < 2)
       {
-         XINPUT_GAMEPAD *pad = &g_xinput_states[port].xstate.Gamepad;
+         XINPUT_GAMEPAD test_gamepad;
+         XINPUT_GAMEPAD *pad = &test_gamepad;
          g_xinput_states[port].connected = true;
          pad->wButtons      = (WORD)bv_rand();
          pad->bLeftTrigger  = (BYTE)bv_rand();
@@ -166,10 +172,12 @@ int main(void)
          pad->sThumbLY      = (SHORT)bv_rand_axis();
          pad->sThumbRX      = (SHORT)bv_rand_axis();
          pad->sThumbRY      = (SHORT)bv_rand_axis();
-         xinput_joypad_make_view(&g_xinput_states[port]);
-         for (i = 0; i < g_xinput_num_buttons; i++)
+         g_xinput_guide_button_supported = (n & 4) != 0;
+         xinput_joypad_make_view(&g_xinput_states[port].view, pad);
+         for (i = 0; i < ARRAY_SIZE(expected_buttons); i++)
             if (     (xinput_joypad.button(port, (uint16_t)i) != 0)
-                  != ((pad->wButtons & button_index_to_bitmap_code[i]) != 0))
+                  != ((pad->wButtons & expected_buttons[i]) != 0
+                        && (i != 10 || g_xinput_guide_button_supported)))
                bad++;
          if (     (xinput_joypad.button(port, HAT_MAP(0, HAT_LEFT_MASK)) != 0)
                != ((pad->wButtons & XINPUT_GAMEPAD_DPAD_LEFT) != 0))
@@ -180,26 +188,28 @@ int main(void)
       else
       {
          struct dinput_joypad_data *pad = &g_pads[port];
+         DIJOYSTATE2 report;
+         memset(&report, 0, sizeof(report));
          pad->joypad = (LPDIRECTINPUTDEVICE8)(uintptr_t)1; /* never called through */
          for (i = 0; i < ARRAY_SIZE_RGB_BUTTONS; i++)
-            pad->joy_state.rgbButtons[i] = (bv_rand() & 1) ? 0x80 : 0;
+            report.rgbButtons[i] = (bv_rand() & 1) ? 0x80 : 0;
          for (i = 0; i < 4; i++)
-            pad->joy_state.rgdwPOV[i] = povs[bv_rand() % (sizeof(povs) / sizeof(povs[0]))];
-         pad->joy_state.lX  = bv_rand_axis();
-         pad->joy_state.lRz = bv_rand_axis();
-         dinput_pad_make_view(pad);
+            report.rgdwPOV[i] = povs[bv_rand() % (sizeof(povs) / sizeof(povs[0]))];
+         report.lX  = bv_rand_axis();
+         report.lRz = bv_rand_axis();
+         dinput_pad_make_view(&pad->view, &report);
          for (i = 0; i < ARRAY_SIZE_RGB_BUTTONS; i++)
             if (     (xinput_joypad.button(port, (uint16_t)i) != 0)
-                  != (pad->joy_state.rgbButtons[i] != 0))
+                  != (report.rgbButtons[i] != 0))
                bad++;
          if (     (xinput_joypad.button(port, HAT_MAP(1, HAT_UP_MASK)) != 0)
-               != (   pad->joy_state.rgdwPOV[1] == 0
-                   || pad->joy_state.rgdwPOV[1] == 4500
-                   || pad->joy_state.rgdwPOV[1] == 31500))
+               != (   report.rgdwPOV[1] == 0
+                   || report.rgdwPOV[1] == 4500
+                   || report.rgdwPOV[1] == 31500))
             bad++;
          if ((int16_t)(xinput_joypad.axis(port, AXIS_POS(5))
                   + xinput_joypad.axis(port, AXIS_NEG(5)))
-               != (int16_t)pad->joy_state.lRz)
+               != (int16_t)report.lRz)
             bad++;
       }
       bad += bv_compare(&xinput_joypad, port);
@@ -208,7 +218,7 @@ int main(void)
 
    /* a DirectInput pad that does not read holds nothing, its hats
     * centred rather than up */
-   g_pads[2].joy_state.rgdwPOV[0] = 0;
+   g_pads[2].view.hats = 0xFFFF;
    dinput_pad_release_state(&g_pads[2]);
    if (xinput_joypad.button(2, HAT_MAP(0, HAT_UP_MASK)))
       bad++;

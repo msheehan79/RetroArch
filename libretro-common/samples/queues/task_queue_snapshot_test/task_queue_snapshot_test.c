@@ -4,6 +4,7 @@
 #include <string.h>
 #include <rthreads/rthreads.h>
 #include <retro_timers.h>
+#include <features/features_cpu.h>
 #include <queues/task_queue.h>
 #ifdef HAVE_GCD
 /* before malloc is renamed below */
@@ -19,10 +20,124 @@ static void *snapshot_malloc(size_t size)
    return malloc(size);
 }
 
+/* Only the initial regular pass test advances this clock. Restore
+ * real time before creating any workers. */
+static retro_time_t test_now;
+static retro_time_t snapshot_clock(void)
+{
+   retro_time_t now = test_now;
+   if (!now)
+      return cpu_features_get_time_usec();
+   test_now += 10;
+   return now;
+}
+
+#define cpu_features_get_time_usec snapshot_clock
 /* Exercise allocation failure in the production copy routine. */
 #define malloc snapshot_malloc
 #include "../../../queues/task_queue.c"
 #undef malloc
+#undef cpu_features_get_time_usec
+
+static void test_task_state_storage(void)
+{
+   retro_task_t *t;
+   unsigned char *state;
+
+   fail_allocation = 1;
+   assert(!task_init_with_state((size_t)-1));
+   assert(fail_allocation == 1);
+   assert(!task_init_with_state(17));
+   assert(!fail_allocation);
+
+   fail_allocation = 2;
+   t = task_init_with_state(17);
+   assert(t && t->state == (void*)(t + 1) && fail_allocation == 1);
+   fail_allocation = 0;
+   state = (unsigned char*)t->state;
+   memset(state, 0x5a, 17);
+   assert(!t->next && !t->handler && !task_get_flags(t));
+   free(t);
+
+   t = task_init_with_state(0);
+   assert(t && !t->state);
+   free(t);
+}
+
+static unsigned timed_visits;
+static void timed_handler(retro_task_t *task)
+{
+   static const unsigned order[] = {0, 2, 1};
+   assert(timed_visits < 3);
+   assert((size_t)task->user_data == order[timed_visits]);
+   timed_visits++;
+   task_set_flags(task, RETRO_TASK_FLG_FINISHED, true);
+}
+
+static bool retrieve_timed(retro_task_t *task, void *out)
+{
+   size_t id = (size_t)task->user_data;
+   *(long double*)out = (long double)id;
+   return id != 1;
+}
+
+static void test_retrieve(void)
+{
+   task_retriever_data_t query = {0};
+   task_retriever_info_t *cursor;
+   query.handler      = timed_handler;
+   query.func         = retrieve_timed;
+   query.element_size = (size_t)-1;
+   fail_allocation = 1;
+   task_queue_retrieve(&query);
+   assert(!query.list && fail_allocation == 1);
+
+   /* Fail the first allocation, reject the middle task and keep the last. */
+   query.element_size = sizeof(long double);
+   task_queue_retrieve(&query);
+   assert(!fail_allocation && query.list && !query.list->next);
+   assert(*(long double*)query.list->data == 2);
+   task_queue_retriever_info_free(query.list);
+   query.list = NULL;
+
+   fail_allocation = 4;
+   task_queue_retrieve(&query);
+   assert(fail_allocation == 1);
+   fail_allocation = 0;
+   cursor = query.list;
+   assert(*(long double*)task_queue_retriever_info_next(&cursor) == 0);
+   assert(*(long double*)task_queue_retriever_info_next(&cursor) == 2);
+   assert(!task_queue_retriever_info_next(&cursor));
+   task_queue_retriever_info_free(query.list);
+}
+
+static void test_regular_deadlines(void)
+{
+   unsigned i;
+   task_queue_init(false, NULL);
+   task_queue_set_budget(100, 0, 20);
+   for (i = 0; i < 3; i++)
+   {
+      retro_task_t *t = task_init();
+      assert(t);
+      t->handler = timed_handler;
+      t->user_data = (void*)(size_t)i;
+      t->when = i ? 110 : 99;
+      task_queue_push(t);
+   }
+   test_retrieve();
+   /* At 100 the first task runs. At 110 the second is not yet due.
+    * At 120 the budget expires, leaving the third ahead on ties. */
+   test_now = 100;
+   task_queue_check();
+   assert(test_now == 130 && timed_visits == 1);
+   task_queue_check();
+   /* Only the two-task retirement starts and checks the clock. */
+   assert(test_now == 170 && timed_visits == 3);
+   test_now = 0;
+   task_queue_set_budget(0, 0, 0);
+   task_queue_deinit();
+}
 
 static unsigned regular_updates;
 static void regular_progress_push(retro_task_t *task, const char *msg,
@@ -88,6 +203,15 @@ static void finish_muted(retro_task_t *task)
    task_set_flags(task, RETRO_TASK_FLG_FINISHED, true);
 }
 
+static void push_muted_finisher(void)
+{
+   retro_task_t *t = task_init();
+   assert(t);
+   t->handler = finish_muted;
+   task_set_flags(t, RETRO_TASK_FLG_MAIN_THREAD | RETRO_TASK_FLG_MUTE, true);
+   task_queue_push(t);
+}
+
 /* All handlers finish on the first check. The remaining checks must
  * still deliver one terminal notification per retirement. */
 static void test_retirement_progress(void)
@@ -97,13 +221,7 @@ static void test_retirement_progress(void)
    task_queue_set_budget(0, 1, 0);
    completion_updates = 0;
    for (i = 0; i < 4; i++)
-   {
-      retro_task_t *t = task_init();
-      assert(t);
-      t->handler = finish_muted;
-      task_set_flags(t, RETRO_TASK_FLG_MAIN_THREAD | RETRO_TASK_FLG_MUTE, true);
-      task_queue_push(t);
-   }
+      push_muted_finisher();
    for (i = 1; i <= 4; i++)
    {
       task_queue_check();
@@ -111,6 +229,16 @@ static void test_retirement_progress(void)
    }
    task_queue_check();
    assert(completion_updates == 4);
+
+   /* One callback left over and one new finish share a time budget. */
+   push_muted_finisher();
+   push_muted_finisher();
+   task_queue_check();
+   assert(completion_updates == 5);
+   push_muted_finisher();
+   task_queue_set_budget(1000000, 0, 0);
+   task_queue_check();
+   assert(completion_updates == 7);
    task_queue_set_budget(0, 0, 0);
    task_queue_deinit();
 }
@@ -124,6 +252,49 @@ static void untitled_progress(retro_task_t *task)
 }
 
 #ifdef TASK_QUEUE_LF
+static bool match_live_or_deferred(retro_task_t *task, void *ud)
+{
+   assert(ud);
+   if (retro_atomic_load_acquire_ptr(&task_live))
+      assert(retro_atomic_load_acquire_int(&task_ep_readers[0])
+            || retro_atomic_load_acquire_int(&task_ep_readers[1]));
+   return task == ud;
+}
+
+static void test_empty_live_search(void)
+{
+   retro_task_t *t = task_init();
+   task_finder_data_t find;
+   task_retriever_data_t query = {0};
+   assert(t);
+   t->handler = finish_muted;
+   task_set_flags(t, RETRO_TASK_FLG_MAIN_THREAD, true);
+   find.func = match_live_or_deferred;
+   find.userdata = t;
+   task_queue_init(true, NULL);
+   assert(!task_queue_find(&find));
+#ifdef TASK_PUSH_DEFER
+   /* The main thread must still search held pushes with no live head. */
+   task_queue_defer(t);
+   assert(task_queue_find(&find));
+   task_queue_push_deferred();
+#else
+   task_queue_push(t);
+#endif
+   assert(task_queue_find(&find));
+   query.handler      = finish_muted;
+   query.func         = retrieve_timed;
+   query.element_size = sizeof(long double);
+   task_queue_retrieve(&query);
+   assert(query.list && !query.list->next);
+   task_queue_check();
+   find.userdata = NULL;
+   assert(!task_queue_find(&find));
+   task_queue_deinit();
+   assert(*(long double*)query.list->data == 0);
+   task_queue_retriever_info_free(query.list);
+}
+
 static void test_live_untitled_progress(void)
 {
    retro_task_t *t = task_init();
@@ -141,6 +312,32 @@ static void test_live_untitled_progress(void)
    task_queue_deinit();
 }
 #endif
+
+static void yield_untitled(retro_task_t *task)
+{
+   task_set_progress(task, 37);
+}
+
+static void test_regular_untitled_progress(void)
+{
+   retro_task_t *t = task_init();
+   assert(t);
+   task_queue_init(false, completion_push);
+   completion_updates = untitled_updates = 0;
+   t->handler = yield_untitled;
+   t->progress_cb = untitled_progress;
+   task_queue_push(t);
+   task_queue_check();
+   assert(untitled_updates == 1 && completion_updates == 0);
+   task_set_flags(t, RETRO_TASK_FLG_MUTE, true);
+   task_queue_check();
+   assert(untitled_updates == 1 && completion_updates == 0);
+   task_set_flags(t, RETRO_TASK_FLG_MUTE, false);
+   t->handler = finish_muted;
+   task_queue_check();
+   assert(untitled_updates == 2 && completion_updates == 1);
+   task_queue_deinit();
+}
 
 static void test_suppressed_completion(bool threaded)
 {
@@ -584,6 +781,39 @@ static void test_main_inbox(void)
    task_main_ready.back = NULL;
 }
 
+static unsigned handoff_calls;
+
+static void yield_for_handoff(retro_task_t *task)
+{
+   if (++handoff_calls > 2)
+      task_set_flags(task, RETRO_TASK_FLG_FINISHED, true);
+}
+
+static void test_ready_handoff(void)
+{
+   retro_task_t *items[2];
+   unsigned i;
+   task_queue_init(true, NULL);
+   handoff_calls = 0;
+   for (i = 0; i < 2; i++)
+   {
+      items[i] = task_init();
+      assert(items[i]);
+      items[i]->handler = yield_for_handoff;
+      task_set_flags(items[i], RETRO_TASK_FLG_MAIN_THREAD, true);
+      task_queue_push(items[i]);
+   }
+   task_queue_check();
+   assert(handoff_calls == 2);
+   assert(task_main_ready.front == items[0] && task_main_ready.back == items[1]);
+   assert(items[0]->next == items[1] && !items[1]->next);
+   task_queue_unset_threaded();
+   task_queue_check();
+   assert(!task_main_ready.front && !task_main_ready.back);
+   assert(handoff_calls == 4);
+   task_queue_deinit();
+}
+
 static retro_task_t *rescheduled[5];
 static retro_time_t reschedule_base;
 static unsigned reschedule_calls;
@@ -695,6 +925,92 @@ static void test_reset_wakes(void)
 
 /* Include a duplicate, a miss and a held push in the same detached
  * batch. Find a colliding pair among more tasks than buckets. */
+static void test_cancel_pair(void)
+{
+   retro_task_t *tasks[6];
+   unsigned i;
+   task_queue_init(true, NULL);
+   for (i = 0; i < 6; i++)
+   {
+      retro_task_t *t = tasks[i] = task_init();
+      assert(t);
+      t->handler = reset_handler;
+      task_set_flags(t, RETRO_TASK_FLG_MAIN_THREAD, true);
+      if (i < 4)
+         task_queue_push(t);
+      else
+         task_queue_defer(t);
+   }
+
+   /* A pair of live tasks, then a duplicate and a live/held pair. */
+   assert(task_queue_defer_cancel(tasks[0]->ident));
+   assert(task_queue_defer_cancel(tasks[2]->ident));
+   task_queue_cancel_deferred();
+   for (i = 0; i < 6; i++)
+      assert(!!(task_get_flags(tasks[i]) & RETRO_TASK_FLG_CANCELLED)
+            == (i == 0 || i == 2));
+
+   assert(task_queue_defer_cancel(tasks[1]->ident));
+   assert(task_queue_defer_cancel(tasks[1]->ident));
+   task_queue_cancel_deferred();
+   assert(task_get_flags(tasks[1]) & RETRO_TASK_FLG_CANCELLED);
+
+   assert(task_queue_defer_cancel(tasks[4]->ident));
+   assert(task_queue_defer_cancel(tasks[3]->ident));
+   task_queue_cancel_deferred();
+   for (i = 0; i < 6; i++)
+      assert(!!(task_get_flags(tasks[i]) & RETRO_TASK_FLG_CANCELLED)
+            == (i != 5));
+
+   assert(task_queue_defer_cancel(tasks[5]->ident));
+   assert(task_queue_defer_cancel(tasks[5]->ident + 1));
+   task_queue_cancel_deferred();
+   assert(task_get_flags(tasks[5]) & RETRO_TASK_FLG_CANCELLED);
+   task_queue_reset();
+   task_queue_wait(NULL, NULL);
+   task_queue_deinit();
+}
+
+static void test_small_cancels(bool threaded)
+{
+   retro_task_t *tasks[8];
+   unsigned i;
+   task_queue_init(threaded, NULL);
+   for (i = 0; i < 8; i++)
+   {
+      retro_task_t *t = tasks[i] = task_init();
+      assert(t);
+      t->handler = reset_handler;
+      task_set_flags(t, RETRO_TASK_FLG_MAIN_THREAD, true);
+      if (i < 6)
+         task_queue_push(t);
+      else
+         task_queue_defer(t);
+   }
+
+   /* Three distinct IDs, including one held across a switch. */
+   assert(task_queue_defer_cancel(tasks[6]->ident));
+   assert(task_queue_defer_cancel(tasks[1]->ident));
+   assert(task_queue_defer_cancel(tasks[5]->ident));
+   task_queue_cancel_deferred();
+   for (i = 0; i < 8; i++)
+      assert(!!(task_get_flags(tasks[i]) & RETRO_TASK_FLG_CANCELLED)
+            == (i == 1 || i == 5 || i == 6));
+
+   /* A repeated ID, a missing ID and a held push. */
+   assert(task_queue_defer_cancel(tasks[0]->ident));
+   assert(task_queue_defer_cancel(tasks[7]->ident + 1));
+   assert(task_queue_defer_cancel(tasks[0]->ident));
+   assert(task_queue_defer_cancel(tasks[7]->ident));
+   task_queue_cancel_deferred();
+   for (i = 0; i < 8; i++)
+      assert(!!(task_get_flags(tasks[i]) & RETRO_TASK_FLG_CANCELLED)
+            == (i < 2 || i >= 5));
+   task_queue_reset();
+   task_queue_wait(NULL, NULL);
+   task_queue_deinit();
+}
+
 static void test_cancel_batch(bool threaded)
 {
    retro_task_t *tasks[TASK_CANCEL_BUCKETS + 1];
@@ -894,6 +1210,26 @@ static void hold_batch(unsigned count)
    task_ep_leave(e);
 }
 
+/* No live or finished tasks, only a title pinned by a reader. */
+static void test_idle_title_cleanup(void)
+{
+   char *title = strdup("held title");
+   int e;
+   assert(title);
+   task_queue_init(true, NULL);
+   e = task_ep_enter();
+   task_str_retire(title);
+   task_queue_check();
+   task_queue_check();
+   assert(!retro_atomic_load_acquire_ptr(&task_str_retired));
+   assert(task_str_limbo[e & 1]);
+   assert(!strcmp(title, "held title"));
+   task_ep_leave(e);
+   task_queue_check();
+   assert(!task_str_limbo[0] && !task_str_limbo[1]);
+   task_queue_deinit();
+}
+
 static void test_delayed_cleanup(void)
 {
    task_queue_init(true, NULL);
@@ -988,7 +1324,7 @@ static void test_finished_runs(void)
          }
          retro_atomic_store_release_int(&tasks_finished_count,
                (int)(sizes[k] - split + 1));
-         task_collect_finished();
+         task_collect_finished(task_stack_detach(&task_finished_stack));
          assert(retro_atomic_load_acquire_int(&tasks_finished_count) == 1);
          retro_atomic_store_release_int(&tasks_finished_count, 0);
          for (j = 0; j < 17; j++)
@@ -1040,7 +1376,7 @@ static void test_finished_batches(void)
             task_queue_put(&task_retire, &items[i]);
          for (; i < 5; i++)
             task_stack_push(&task_finished_stack, &items[i]);
-         task_collect_finished();
+         task_collect_finished(task_stack_detach(&task_finished_stack));
          assert(retro_atomic_load_acquire_int(&tasks_finished_count) == 1);
          retro_atomic_store_release_int(&tasks_finished_count, 0);
          assert(task_retire.back == last);
@@ -1097,6 +1433,8 @@ int main(void)
    sthread_t *thread;
    unsigned i;
 
+   test_task_state_storage();
+   test_regular_deadlines();
    task_queue_init(true, NULL);
    assert(task_queue_is_threaded());
    gate_lock = slock_new();
@@ -1189,19 +1527,26 @@ int main(void)
 #ifdef TASK_QUEUE_LF
    test_timer_inbox();
    test_main_inbox();
+   test_ready_handoff();
    test_nested_reschedule();
    test_reset_wakes();
+   test_cancel_pair();
+   test_small_cancels(false);
+   test_small_cancels(true);
    test_cancel_batch(false);
    test_cancel_batch(true);
    test_cancel_slot();
    test_concurrent_cancels();
+   test_empty_live_search();
    test_live_untitled_progress();
    test_live_unlink();
    test_finished_runs();
+   test_idle_title_cleanup();
    test_delayed_cleanup();
 #endif
    test_finished_batches();
    test_progress_format();
+   test_regular_untitled_progress();
    test_suppressed_completion(false);
    test_suppressed_completion(true);
    test_report_outside_running_lock();

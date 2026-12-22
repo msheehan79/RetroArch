@@ -41,6 +41,7 @@
 #endif
 
 #include "file_path_special.h"
+#include "input/overlay_v2_builtin.h"
 #include "command.h"
 #include "configuration.h"
 #include "configuration_baseline.h"
@@ -2258,6 +2259,7 @@ static struct config_array_setting *populate_settings_array_into(
    return tmp;
 }
 
+#ifdef HAVE_KEYCHAIN
 static struct config_array_setting *populate_settings_array(
       settings_t *settings, int *size)
 {
@@ -2265,6 +2267,7 @@ static struct config_array_setting *populate_settings_array(
          (struct config_array_setting*)calloc(SETTINGS_ARRAY_COUNT_MAX,
                sizeof(struct config_array_setting)));
 }
+#endif
 
 static struct config_path_setting *populate_settings_path_into(
       settings_t *settings, int *size, struct config_path_setting *tmp)
@@ -2391,6 +2394,7 @@ static struct config_path_setting *populate_settings_path_into(
    return tmp;
 }
 
+#ifdef HAVE_KEYCHAIN
 static struct config_path_setting *populate_settings_path(
       settings_t *settings, int *size)
 {
@@ -2398,6 +2402,7 @@ static struct config_path_setting *populate_settings_path(
          (struct config_path_setting*)calloc(SETTINGS_PATH_COUNT_MAX,
                sizeof(struct config_path_setting)));
 }
+#endif
 
 #if defined(__APPLE__) && defined(HAVE_VULKAN)
 bool config_metal_arg_buffers_default(void)
@@ -6843,17 +6848,17 @@ static void config_set_defaults_with_rows(settings_t *target,
             g_defaults.dirs[DEFAULT_DIR_CORE_INFO],
             sizeof(settings->paths.path_libretro_info));
 #ifdef HAVE_OVERLAY
+#ifdef RARCH_MOBILE
+   if (!*settings->paths.path_overlay)
+      strlcpy(settings->paths.path_overlay, OVERLAY_V2_BUILTIN_PATH,
+            sizeof(settings->paths.path_overlay));
+#endif
    if (*g_defaults.dirs[DEFAULT_DIR_OVERLAY])
    {
       fill_pathname_expand_special(settings->paths.directory_overlay,
             g_defaults.dirs[DEFAULT_DIR_OVERLAY],
             sizeof(settings->paths.directory_overlay));
 #ifdef RARCH_MOBILE
-      if (!*settings->paths.path_overlay)
-         fill_pathname_join_special(settings->paths.path_overlay,
-               settings->paths.directory_overlay,
-               FILE_PATH_DEFAULT_OVERLAY,
-               sizeof(settings->paths.path_overlay));
       if (!*settings->paths.path_osk_overlay)
          fill_pathname_join_special(settings->paths.path_osk_overlay,
                settings->paths.directory_overlay,

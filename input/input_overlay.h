@@ -26,6 +26,7 @@
 #include <queues/task_queue.h>
 
 #include "input_types.h"
+#include "overlay_v2_motion.h"
 
 #define OVERLAY_GET_KEY(state, key) (((state)->keys[(key) / 32] >> ((key) % 32)) & 1)
 #define OVERLAY_SET_KEY(state, key) (state)->keys[(key) / 32] |= 1 << ((key) % 32)
@@ -156,7 +157,9 @@ enum OVERLAY_FLAGS
     * takes no input, so it has no claim on the menu's mouse. */
    OVERLAY_TAKES_INPUT        = (1 << 8),
    /* Slot zero holds the page background when this flag is set. */
-   OVERLAY_HAS_BASE_IMAGE     = (1 << 9)
+   OVERLAY_HAS_BASE_IMAGE     = (1 << 9),
+   OVERLAY_SECONDARY_DISPLAY  = (1 << 10),
+   OVERLAY_PRIMARY_DISPLAY    = (1 << 11)
 };
 
 enum OVERLAY_DESC_FLAGS
@@ -230,6 +233,8 @@ typedef struct video_overlay_interface
          float x, float y, float w, float h);
    void (*full_screen)(void *data, bool enable);
    void (*set_alpha)(void *data, unsigned image, float mod);
+   /* Optional per-page presentation target. */
+   void (*secondary_display)(void *data, bool secondary);
 } video_overlay_interface_t;
 
 typedef struct overlay_eightway_config
@@ -268,6 +273,8 @@ struct overlay_desc
    float range_mod;
    float analog_saturate_pct;
    float range_x, range_y;
+   /* Authored image half-extents after visual scaling, in page units. */
+   float visual_range_x, visual_range_y;
    float range_x_mod, range_y_mod;
    float mod_x, mod_y, mod_w, mod_h;
    float delta_x, delta_y;
@@ -313,6 +320,7 @@ struct overlay_desc
 struct overlay
 {
    struct overlay_desc *descs;
+   struct overlay_v2_motion *motions;
    struct texture_image *load_images;
    /* The pack's texture handle of each load_images entry, valid while
     * the overlay is enabled on a driver with load_textures; views
@@ -323,6 +331,7 @@ struct overlay
    uint32_t *texture_images;
 
    unsigned load_images_size;
+   unsigned source_dims; /* Base image dimensions for pixel-authored descriptors. */
    unsigned id;
 
    size_t size;
@@ -410,6 +419,7 @@ struct input_overlay
    struct overlay *overlays;
    const struct overlay *active;
    char *path;
+   struct config_file *editable_conf;
    void *iface_data;
    const video_overlay_interface_t *iface;
    /* This poll's state and the last one's, flipped each poll, so the
@@ -521,15 +531,29 @@ typedef struct overlay_desc overlay_desc_t;
 
 typedef struct input_overlay input_overlay_t;
 
+/* The file bytes of one animated overlay image, handed from the
+ * loader to the pack, which frees them with the image. */
+typedef struct
+{
+   void  *data;
+   size_t len;
+} overlay_anim_src_t;
+
+struct overlay_loaded_image
+{
+   struct texture_image *image;
+   overlay_anim_src_t anim;
+};
+
 typedef struct
 {
    char *overlay_path;
+   struct config_file *editable_conf;
    struct overlay *overlays;
    struct overlay *active;
-   /* Each unique path has its page texture in attr.p and, for APNGs,
-    * an overlay_anim_src_t in userdata. The list frees the wrapper;
-    * the consumer takes or releases the file bytes. */
-   struct string_list *image_list;
+   /* One row per unique image. Animation bytes transfer with the texture. */
+   struct overlay_loaded_image *image_list;
+   size_t image_count;
    size_t size;
    uint16_t overlay_types;
    uint8_t flags;
@@ -574,14 +598,6 @@ void input_overlay_auto_rotate_(
       unsigned output_dims,
       bool input_overlay_enable,
       input_overlay_t *ol);
-
-/* The file bytes of one animated overlay image, handed from the
- * loader to the pack, which frees them with the image. */
-typedef struct
-{
-   void  *data;
-   size_t len;
-} overlay_anim_src_t;
 
 /* Advance the pack's animated images to the frame due at @now, one
  * per poll on the main thread; a pack with none is untouched. The

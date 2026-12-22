@@ -27,7 +27,7 @@
  *    whole file itself, on the thread it ran on);
  *  - the directory walk that lists the local files runs as many entries
  *    per run as the grant allows, at least one, instead of reading every
- *    synced directory in one run, and lists what dir_list_new() listed:
+ *    synced directory in one run, and lists what dir_paths_new() listed:
  *    nested and hidden files, ignored names left out, two roots; a root
  *    that cannot be read still stops the sync;
  *  - pushed on the task queue and run to its end, the sync releases
@@ -219,6 +219,15 @@ static void check(const char *what, int ok)
 
 static char dir[64];
 
+static struct tcs_root *test_roots(const char *saves, const char *states)
+{
+   struct tcs_root roots[] = { { "saves", NULL }, { "states", NULL } };
+   roots[0].path = saves;
+   roots[1].path = states;
+   return task_cloud_sync_copy_roots(roots, ARRAY_SIZE(roots));
+}
+
+
 static void write_file(const char *path, size_t size, unsigned seed)
 {
    FILE   *f = fopen(path, "wb");
@@ -239,13 +248,12 @@ static char *hash_of(const char *path)
    return h;
 }
 
-static void list_add(file_list_t *list, const char *key, const char *path,
+static void list_add(cloud_manifest_t *list, const char *key, const char *path,
       char *hash)
 {
    size_t idx = list->size;
-   file_list_append(list, path, NULL, 0, 0, 0);
-   file_list_set_alt_at_offset(list, idx, key);
-   list->list[idx].userdata = hash;
+   cloud_manifest_append(list, path, key, NULL);
+   list->list[idx].hash = hash;
 }
 
 /* A sync at the diff with @n files of @size bytes, all unchanged on the
@@ -256,19 +264,14 @@ static unsigned run_diff(unsigned n, size_t size, unsigned grant_units,
 {
    task_cloud_sync_state_t *st   = (task_cloud_sync_state_t*)calloc(1, sizeof(*st));
    retro_task_t            *task = task_init();
-   struct string_list      *dl   = string_list_new();
-   union string_list_elem_attr attr;
    unsigned                 i;
 
-   attr.i = 0;
-   string_list_append(dl, "saves", attr);
-   dl->elems[0].userdata = strdup(dir);
-   st->dirlist                 = dl;
-   st->server_manifest         = (file_list_t*)calloc(1, sizeof(file_list_t));
-   st->local_manifest          = (file_list_t*)calloc(1, sizeof(file_list_t));
-   st->current_manifest        = (file_list_t*)calloc(1, sizeof(file_list_t));
-   st->updated_server_manifest = (file_list_t*)calloc(1, sizeof(file_list_t));
-   st->updated_local_manifest  = (file_list_t*)calloc(1, sizeof(file_list_t));
+   st->dirlist                 = test_roots(dir, NULL);
+   st->server_manifest         = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+   st->local_manifest          = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+   st->current_manifest        = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+   st->updated_server_manifest = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+   st->updated_local_manifest  = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
    retro_atomic_int_init(&st->waiting, 0);
    retro_atomic_int_init(&st->phase, (int)CLOUD_SYNC_PHASE_DIFF);
 
@@ -293,8 +296,8 @@ static unsigned run_diff(unsigned n, size_t size, unsigned grant_units,
    *hashes_ok = task_cloud_sync_phase_get(st) != CLOUD_SYNC_PHASE_DIFF;
    for (i = 0; i < n; i++)
    {
-      const char *a = (const char*)st->current_manifest->list[i].userdata;
-      const char *b = (const char*)st->server_manifest->list[i].userdata;
+      const char *a = (const char*)st->current_manifest->list[i].hash;
+      const char *b = (const char*)st->server_manifest->list[i].hash;
       if (!a || !b || strcmp(a, b))
          *hashes_ok = 0;
    }
@@ -320,22 +323,17 @@ static void fetch_lane(void)
 {
    task_cloud_sync_state_t *st   = (task_cloud_sync_state_t*)calloc(1, sizeof(*st));
    retro_task_t            *task = task_init();
-   struct string_list      *dl   = string_list_new();
-   union string_list_elem_attr attr;
    char     path[128];
    char    *want;
    unsigned i;
    int      ok_server = 0, ok_local = 0;
 
-   attr.i = 0;
-   string_list_append(dl, "saves", attr);
-   dl->elems[0].userdata = strdup(dir);
-   st->dirlist                 = dl;
-   st->server_manifest         = (file_list_t*)calloc(1, sizeof(file_list_t));
-   st->local_manifest          = (file_list_t*)calloc(1, sizeof(file_list_t));
-   st->current_manifest        = (file_list_t*)calloc(1, sizeof(file_list_t));
-   st->updated_server_manifest = (file_list_t*)calloc(1, sizeof(file_list_t));
-   st->updated_local_manifest  = (file_list_t*)calloc(1, sizeof(file_list_t));
+   st->dirlist                 = test_roots(dir, NULL);
+   st->server_manifest         = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+   st->local_manifest          = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+   st->current_manifest        = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+   st->updated_server_manifest = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+   st->updated_local_manifest  = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
    st->destructive             = true;
    strlcpy(st->dir_core_assets, dir, sizeof(st->dir_core_assets));
    retro_atomic_int_init(&st->waiting, 0);
@@ -375,13 +373,13 @@ static void fetch_lane(void)
    check("download: no run past its grant", max_granted <= 4);
    task_cloud_sync_fold_manifest_adds(st);
    for (i = 0; i < st->updated_server_manifest->size; i++)
-      if (!strcmp(st->updated_server_manifest->list[i].alt, "saves/dl.srm"))
-         ok_server = st->updated_server_manifest->list[i].userdata
-            && !strcmp((const char*)st->updated_server_manifest->list[i].userdata, want);
+      if (!strcmp(st->updated_server_manifest->list[i].key, "saves/dl.srm"))
+         ok_server = st->updated_server_manifest->list[i].hash
+            && !strcmp((const char*)st->updated_server_manifest->list[i].hash, want);
    for (i = 0; i < st->updated_local_manifest->size; i++)
-      if (!strcmp(st->updated_local_manifest->list[i].alt, "saves/dl.srm"))
-         ok_local = st->updated_local_manifest->list[i].userdata
-            && !strcmp((const char*)st->updated_local_manifest->list[i].userdata, want);
+      if (!strcmp(st->updated_local_manifest->list[i].key, "saves/dl.srm"))
+         ok_local = st->updated_local_manifest->list[i].hash
+            && !strcmp((const char*)st->updated_local_manifest->list[i].hash, want);
    check("download: its hash in both updated manifests", ok_server && ok_local);
    check("download: matches the server, no manifest upload needed",
          !st->need_manifest_uploaded);
@@ -408,22 +406,17 @@ static void fetch_keep_lane(int live, const char *what_keep, const char *what_re
 {
    task_cloud_sync_state_t *st   = (task_cloud_sync_state_t*)calloc(1, sizeof(*st));
    retro_task_t            *task = task_init();
-   struct string_list      *dl   = string_list_new();
-   union string_list_elem_attr attr;
    char     path[128], tmp[160];
    char    *old, *srv, *got;
    unsigned i;
    int      carried = 0;
 
-   attr.i = 0;
-   string_list_append(dl, "saves", attr);
-   dl->elems[0].userdata = strdup(dir);
-   st->dirlist                 = dl;
-   st->server_manifest         = (file_list_t*)calloc(1, sizeof(file_list_t));
-   st->local_manifest          = (file_list_t*)calloc(1, sizeof(file_list_t));
-   st->current_manifest        = (file_list_t*)calloc(1, sizeof(file_list_t));
-   st->updated_server_manifest = (file_list_t*)calloc(1, sizeof(file_list_t));
-   st->updated_local_manifest  = (file_list_t*)calloc(1, sizeof(file_list_t));
+   st->dirlist                 = test_roots(dir, NULL);
+   st->server_manifest         = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+   st->local_manifest          = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+   st->current_manifest        = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+   st->updated_server_manifest = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+   st->updated_local_manifest  = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
    st->destructive             = true;
    strlcpy(st->dir_core_assets, dir, sizeof(st->dir_core_assets));
    retro_atomic_int_init(&st->waiting, 0);
@@ -465,9 +458,9 @@ static void fetch_keep_lane(int live, const char *what_keep, const char *what_re
    check(what_keep, got && !strcmp(got, old) && access(tmp, F_OK) != 0);
    task_cloud_sync_fold_manifest_adds(st);
    for (i = 0; i < st->updated_server_manifest->size; i++)
-      if (!strcmp(st->updated_server_manifest->list[i].alt, "saves/keep.srm"))
-         carried = st->updated_server_manifest->list[i].userdata
-            && !strcmp((const char*)st->updated_server_manifest->list[i].userdata, srv);
+      if (!strcmp(st->updated_server_manifest->list[i].key, "saves/keep.srm"))
+         carried = st->updated_server_manifest->list[i].hash
+            && !strcmp((const char*)st->updated_server_manifest->list[i].hash, srv);
    check(what_rest, st->downloads == 0 && carried
          && (live ? !st->failures : st->failures));
 
@@ -489,45 +482,35 @@ static int key_cmp(const void *a, const void *b)
    return strcmp(*(const char*const*)a, *(const char*const*)b);
 }
 
-/* The keys dir_list_new() gives for @root under @name, as the manifest
+/* The keys dir_paths_new() gives for @root under @name, as the manifest
  * build made them before the walk. */
 static size_t reference_keys(const char *root, const char *name,
       char **keys, size_t at)
 {
    char slash[256], rel[256], alt[256];
-   struct string_list *l;
+   struct dir_listing *l;
    size_t i;
    strlcpy(slash, root, sizeof(slash));
    fill_pathname_slash(slash, sizeof(slash));
-   if (!(l = dir_list_new(slash, NULL, false, true, true, true)))
+   if (!(l = dir_paths_new(slash, NULL, false, true, true, true)))
       return at;
    for (i = 0; i < l->size; i++)
    {
-      path_relative_to(rel, l->elems[i].data, slash, sizeof(rel));
+      path_relative_to(rel, l->entries[i].name, slash, sizeof(rel));
       fill_pathname_join_special(alt, name, rel, sizeof(alt));
       if (task_cloud_sync_should_ignore_file(alt))
          continue;
       pathname_make_slashes_portable(alt);
       keys[at++] = strdup(alt);
    }
-   string_list_free(l);
+   dir_listing_free(l);
    return at;
 }
 
 static task_cloud_sync_state_t *walk_state(const char *root_a, const char *root_b)
 {
    task_cloud_sync_state_t *st = (task_cloud_sync_state_t*)calloc(1, sizeof(*st));
-   struct string_list *dl      = string_list_new();
-   union string_list_elem_attr attr;
-   attr.i = 0;
-   string_list_append(dl, "saves", attr);
-   dl->elems[0].userdata = strdup(root_a);
-   if (root_b)
-   {
-      string_list_append(dl, "states", attr);
-      dl->elems[1].userdata = strdup(root_b);
-   }
-   st->dirlist = dl;
+   st->dirlist = test_roots(root_a, root_b);
    retro_atomic_int_init(&st->waiting, 0);
    retro_atomic_int_init(&st->phase, (int)CLOUD_SYNC_PHASE_BUILD_CURRENT_MANIFEST);
    return st;
@@ -590,13 +573,13 @@ static void walk_lane(void)
    check("walk: no run past its grant", max_granted <= 21);
    same = st->current_manifest && st->current_manifest->size == nkeys && nkeys >= 3002;
    for (i = 0; same && i < nkeys; i++)
-      got[i] = st->current_manifest->list[i].alt;
+      got[i] = st->current_manifest->list[i].key;
    if (same)
       qsort(got, nkeys, sizeof(*got), key_cmp);
    for (i = 0; same && i < nkeys; i++)
       if (strcmp(got[i], keys[i]))
          same = 0;
-   check("walk: the same files dir_list_new() lists, hidden ones too", same);
+   check("walk: the same files dir_paths_new() lists, hidden ones too", same);
    for (i = 0; same && i < nkeys; i++)
       if (     strstr(keys[i], ".rafetching") || strstr(keys[i], ".DS_Store")
             || strstr(keys[i], ".tmp"))
@@ -658,20 +641,15 @@ static void queue_run(int ends)
 {
    task_cloud_sync_state_t *st   = (task_cloud_sync_state_t*)calloc(1, sizeof(*st));
    retro_task_t            *task = task_init();
-   struct string_list      *dl   = string_list_new();
-   union string_list_elem_attr attr;
    char     path[128];
    unsigned i;
 
-   attr.i = 0;
-   string_list_append(dl, "saves", attr);
-   dl->elems[0].userdata = strdup(dir);
-   st->dirlist                 = dl;
-   st->server_manifest         = (file_list_t*)calloc(1, sizeof(file_list_t));
-   st->local_manifest          = (file_list_t*)calloc(1, sizeof(file_list_t));
-   st->current_manifest        = (file_list_t*)calloc(1, sizeof(file_list_t));
-   st->updated_server_manifest = (file_list_t*)calloc(1, sizeof(file_list_t));
-   st->updated_local_manifest  = (file_list_t*)calloc(1, sizeof(file_list_t));
+   st->dirlist                 = test_roots(dir, NULL);
+   st->server_manifest         = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+   st->local_manifest          = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+   st->current_manifest        = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+   st->updated_server_manifest = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+   st->updated_local_manifest  = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
    strlcpy(st->dir_core_assets, dir, sizeof(st->dir_core_assets));
    retro_atomic_int_init(&st->waiting, 0);
    retro_atomic_int_init(&st->phase, (int)CLOUD_SYNC_PHASE_DIFF);

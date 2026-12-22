@@ -1,6 +1,7 @@
 /* Exercises the shipping footer layout and pointer dispatch.
  * Build RetroArch without Qt, then run ./build.sh from this directory. */
 #include "../../../menu/drivers/ozone.c"
+#include "../../../input/input_keymaps.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -327,10 +328,10 @@ static void check_unicode_headers(ozone_handle_t *ozone)
    menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)calloc(1, sizeof(*cbs));
    menu_search_terms_t *search = (menu_search_terms_t*)calloc(1, sizeof(*search));
    menu_list_t lists;
-   file_list_t stack;
-   file_list_t *stack_ptr = &stack;
-   struct item_file stack_item;
-   struct item_file category_item;
+   menu_rows_t stack;
+   menu_rows_t *stack_ptr = &stack;
+   struct menu_row stack_item;
+   struct menu_row category_item;
    ozone_node_t node;
    char source[NAME_MAX_LENGTH * 2];
    char title[32];
@@ -356,12 +357,12 @@ static void check_unicode_headers(ozone_handle_t *ozone)
    }
    source[i] = '\0';
    {
-      file_list_t names = {0};
+      menu_rows_t names = {0};
       char clipped[NAME_MAX_LENGTH + 4];
-      CHECK(file_list_set_strings(&names, 0), "playlist string store");
-      file_list_append(&names, source, "", 0, 0, 0);
-      file_list_append(&names, "Vendor.System.lpl", "", 0, 0, 0);
-      file_list_append(&names, "Vendor - System - Model.lpl", "", 0, 0, 0);
+      CHECK(menu_rows_set_strings(&names, 0), "playlist string store");
+      menu_rows_append(&names, source, "", 0, 0, 0);
+      menu_rows_append(&names, "Vendor.System.lpl", "", 0, 0, 0);
+      menu_rows_append(&names, "Vendor - System - Model.lpl", "", 0, 0, 0);
       menu_displaylist_set_playlist_name(&names, 0, false, true);
       menu_displaylist_set_playlist_name(&names, 1, false, true);
       menu_displaylist_set_playlist_name(&names, 2, true, true);
@@ -370,17 +371,17 @@ static void check_unicode_headers(ozone_handle_t *ozone)
       CHECK(string_is_equal(names.list[1].alt, "Vendor.System"),
             "playlist stem removes an internal dot");
       CHECK(string_is_equal(names.list[2].alt, "System - Model")
-            && file_list_strings_has(names.strings, names.list[2].alt),
+            && menu_string_store_has(names.strings, names.list[2].alt),
             "truncated playlist name keeps the second separator in list storage");
       /* XMB clips first, hiding the final dot at the buffer boundary. */
       memset(clipped, 'x', NAME_MAX_LENGTH - 1);
       clipped[1] = '.';
       memcpy(clipped + NAME_MAX_LENGTH - 1, ".lpl", sizeof(".lpl"));
-      file_list_append(&names, clipped, "", 0, 0, 0);
+      menu_rows_append(&names, clipped, "", 0, 0, 0);
       menu_displaylist_set_playlist_name(&names, 3, false, false);
       CHECK(string_is_equal(names.list[3].alt, "x"),
             "XMB strips the last visible extension after clipping");
-      file_list_deinitialize(&names);
+      menu_rows_deinitialize(&names);
    }
    lists.menu_stack = &stack_ptr;
    lists.menu_stack_size = 1;
@@ -433,10 +434,10 @@ static void check_playlist_header_icon(ozone_handle_t *ozone)
    struct menu_state *menu_st = menu_state_get_ptr();
    menu_list_t *saved_list = menu_st->entries.list;
    menu_list_t lists;
-   file_list_t stack;
-   file_list_t *stack_ptr = &stack;
-   struct item_file item;
-   struct item_file categories[2];
+   menu_rows_t stack;
+   menu_rows_t *stack_ptr = &stack;
+   struct menu_row item;
+   struct menu_row categories[2];
    menu_file_list_cbs_t *cbs;
    ozone_node_t nodes[2];
    gfx_surface_t surfaces[3];
@@ -458,6 +459,7 @@ static void check_playlist_header_icon(ozone_handle_t *ozone)
    ozone->categories_selection_ptr = OZONE_SYSTEM_TAB_MAIN;
    ozone->horizontal_list.list = categories;
    ozone->horizontal_list.size = ARRAY_SIZE(categories);
+   menu_playlist_index_begin(&ozone->playlist_node_index, ARRAY_SIZE(categories));
    categories[0].path = "NES.lpl";
    categories[1].path = "Super NES.lpl";
    for (i = 0; i < ARRAY_SIZE(nodes); i++)
@@ -465,7 +467,7 @@ static void check_playlist_header_icon(ozone_handle_t *ozone)
       surfaces[i].handle = i + 1;
       nodes[i].icon = &surfaces[i];
       categories[i].userdata = &nodes[i];
-      RHMAP_SET_STR(ozone->playlist_db_node_map, categories[i].path, &nodes[i]);
+      menu_playlist_index_add(&ozone->playlist_node_index, &ozone->horizontal_list, i);
    }
    surfaces[2].handle = 3;
    ozone->textures[OZONE_TEXTURE_RETROARCH] = &surfaces[2];
@@ -482,10 +484,10 @@ static void check_playlist_header_icon(ozone_handle_t *ozone)
    ozone->header_icon = 0;
    ozone_set_header_icon(ozone, OZONE_HEADER_ICON_DYNAMIC);
    CHECK(ozone->header_icon == 3, "missing playlist texture loses fallback");
-   RHMAP_FREE(ozone->playlist_db_node_map);
+   menu_playlist_index_free(&ozone->playlist_node_index);
    ozone->header_icon = 0;
    ozone_set_header_icon(ozone, OZONE_HEADER_ICON_DYNAMIC);
-   CHECK(ozone->header_icon == 3 && !ozone->playlist_db_node_map,
+   CHECK(ozone->header_icon == 3 && !ozone->playlist_node_index.count,
          "empty sidebar lookup loses fallback or allocates a map");
    cbs = (menu_file_list_cbs_t*)calloc(1, sizeof(*cbs));
    CHECK(cbs != NULL, "cannot allocate playlist snapshot fixture");
@@ -518,7 +520,7 @@ static void check_playlist_header_icon(ozone_handle_t *ozone)
 static void check_sidebar_name_borrow(ozone_handle_t *ozone)
 {
    uint32_t *scratch = NULL;
-   struct item_file item;
+   struct menu_row item;
    ozone_node_t node;
    bool init = !config_get_ptr();
    if (init)
@@ -545,7 +547,7 @@ static void check_sidebar_name_borrow(ozone_handle_t *ozone)
    CHECK(node.console_name == item.path, "sidebar path fallback is copied");
    if (node.console_name != item.path && node.console_name != item.alt)
       free(node.console_name);
-   RHMAP_FREE(ozone->playlist_db_node_map);
+   menu_playlist_index_free(&ozone->playlist_node_index);
    ozone_free_context_textures(ozone);
    task_queue_deinit();
    if (init)
@@ -557,8 +559,8 @@ static void check_sidebar_name_borrow(ozone_handle_t *ozone)
 static void check_core_icons(ozone_handle_t *ozone)
 {
    uint32_t *scratch = NULL;
-   file_list_t list;
-   struct item_file rows[5];
+   menu_rows_t list;
+   struct menu_row rows[5];
    ozone_node_t nodes[5];
    gfx_surface_t snes, psx;
    unsigned i;
@@ -741,10 +743,124 @@ static void check_face_glyphs(ozone_handle_t *ozone)
    CHECK(quads == 4 && !batch.count, "quad-only footer draws the square in four runs");
    CHECK(!footer_width_calls, "face symbols skip text measurement");
    menu->legend_keyboard = true;
+   {
+      static const char *keys[] = {
+         "/", "Enter", "Bksp", "Left", "Right", "Up", "Down", "Space",
+         "Del", "PgUp", "PgDn", "RShift"
+      };
+      for (i = 0; i < ARRAY_SIZE(keys); i++)
+         CHECK(menu_button_draw(NULL, &display, &quads, ozone->fonts.footer.font,
+               keys[i], 10, 0, 40, 16, dims, 0xffffffff), "keycap span fallback");
+      CHECK(quads > 4 && !footer_width_calls, "keycaps skip font measurement");
+      ctx.mesh_draw = check_glyph_mesh;
+      ctx.draw = NULL;
+      for (i = 0; i < ARRAY_SIZE(keys); i++)
+      {
+         unsigned slot = batch.count;
+         CHECK(menu_button_draw(&batch, &display, NULL, ozone->fonts.footer.font,
+               keys[i], 10, 40 * i, 40, 40, dims, 0xffffffff)
+               && batch.glyphs[slot].id == MENU_SYMBOL_KEY_SLASH + i,
+               "keyboard shortcut selects its own keycap");
+      }
+      menu_button_batch_flush(&batch, &display, NULL, dims);
+      CHECK(!footer_width_calls && menu_key_symbol_id("Return") == MENU_SYMBOL_KEY_ENTER
+            && menu_key_symbol_id("Backspace") == MENU_SYMBOL_KEY_BACKSPACE,
+            "unified names share the same keycaps");
+   }
+   {
+      static const char keys[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+      char key[2] = {0};
+      ctx.mesh_draw = NULL;
+      ctx.draw = check_glyph_quad;
+      for (i = 0; i < sizeof(keys) - 1; i++)
+      {
+         unsigned before = quads;
+         key[0] = keys[i];
+         CHECK(menu_button_draw(NULL, &display, &quads, ozone->fonts.footer.font,
+               key, 10, 0, 40, 16, dims, 0xffffffff) && quads > before + 4,
+               "fixed blitter draws both the frame and the character");
+      }
+      ctx.mesh_draw = check_glyph_mesh;
+      ctx.draw = NULL;
+      for (i = 0; i < sizeof(keys) - 1; i++)
+      {
+         unsigned slot = batch.count;
+         key[0] = keys[i];
+         CHECK(menu_button_draw(&batch, &display, NULL, ozone->fonts.footer.font,
+               key, 10, slot * 40, 40, 40, dims, 0xffffffff)
+               && batch.glyphs[slot].id == MENU_SYMBOL_KEY_A + i
+               && menu_button_pixels((enum menu_button_symbol)batch.glyphs[slot].id),
+               "bound letters and digits use keyboard shapes, including A/B/X/Y");
+      }
+      menu_button_batch_flush(&batch, &display, NULL, dims);
+      CHECK(!footer_width_calls, "alphanumeric keys skip text measurement");
+   }
+   {
+      unsigned draws = glyph_draws;
+      unsigned before = quads;
+      menu->legend_keyboard = false;
+      for (i = 0; input_config_key_map[i].str[0]; i++)
+      {
+         unsigned key = input_config_key_map[i].key;
+         unsigned id = menu_bind_key_symbol(key);
+         uint64_t rows[10];
+         unsigned width;
+         if (key == RETROK_UNKNOWN)
+            continue;
+         CHECK(id && id < MENU_SYMBOL_MOUSE_1, "every configurable key has an icon");
+         if (!id)
+            continue;
+         width = menu_bind_key_pixels(id, rows);
+         CHECK(width == menu_bind_key_width(id) && rows[8] == (1u << width) - 1,
+               "key fits the software value column");
+         menu_bind_key_draw(&display, NULL, dims, id, 20, 40, 30, 0x11ffffcc);
+         draws++;
+         CHECK(glyph_draws == draws && glyph_count > 8 * MENU_BUTTON_STROKE_VERTICES,
+               "binding draws its frame and legend together in pad mode");
+      }
+      for (i = MENU_SYMBOL_MOUSE_1; i <= MENU_SYMBOL_MOUSE_5; i++)
+      {
+         uint64_t rows[10];
+         unsigned pair = (i << 8) | MENU_SYMBOL_KEY_LCTRL;
+         unsigned width = menu_bind_key_pixels(pair, rows);
+         CHECK(width == menu_bind_key_width(pair) && width == 42
+               && (rows[5] >> 30) && (rows[5] & 1), "mouse and Ctrl fit the software row");
+         menu_bind_key_draw(&display, NULL, dims, pair, 20, 40, 30, 0x11ffffcc);
+         draws++;
+         CHECK(glyph_draws == draws, "mixed mouse and key icons share a mesh submission");
+      }
+      {
+         uint64_t rows[10];
+         CHECK(menu_bind_key_pixels(MENU_SYMBOL_INSTALLED, rows) == 10
+               && (rows[6] & 0x20), "installed check fits the software value column");
+         menu_bind_key_draw(&display, NULL, dims, MENU_SYMBOL_INSTALLED,
+               20, 40, 30, 0x11ffffcc);
+         draws++;
+         CHECK(glyph_draws == draws, "installed check and ring share one draw");
+      }
+      for (i = MENU_SYMBOL_AXIS_L_RIGHT; i <= MENU_SYMBOL_AXIS_GENERIC; i++)
+      {
+         uint64_t rows[10];
+         unsigned combo = (i << 16) | (MENU_SYMBOL_MOUSE_1 << 8) | MENU_SYMBOL_KEY_LCTRL;
+         unsigned width = menu_bind_key_pixels(combo, rows);
+         CHECK(width == menu_bind_key_width(combo) && width <= 64 && (rows[4] >> 42),
+               "axis, mouse and modifier fit the software row");
+         menu_bind_key_draw(&display, NULL, dims, combo, 20, 40, 30, 0x11ffffcc);
+         CHECK(glyph_draws > draws, "mixed axis binding emits a mesh");
+         draws = glyph_draws;
+      }
+      ctx.mesh_draw = NULL;
+      ctx.draw = check_glyph_quad;
+      menu_bind_key_draw(&display, &quads, dims, (MENU_SYMBOL_AXIS_R_UP << 16)
+            | (MENU_SYMBOL_MOUSE_1 << 8)
+            | MENU_SYMBOL_KEY_F1, 20, 40, 16, 0xffffffff);
+      CHECK(quads > before, "named binding has a fixed blitter fallback");
+      menu->legend_keyboard = true;
+   }
    footer_width_unit = 200;
    CHECK(!menu_button_draw(&batch, &display, NULL, ozone->fonts.footer.font,
-         "X", 10, 0, 40, 40, dims, 0xffffffff) && !batch.count
-         && footer_width_calls == 1, "a keyboard X stays on the text path");
+         "Keypad 0", 10, 0, 40, 40, dims, 0xffffffff) && !batch.count
+         && footer_width_calls == 1, "an unsupported key name retains the text fallback");
    footer_width_unit = 10;
    menu->legend_keyboard = false;
    for (i = 0; i < ARRAY_SIZE(ids); i++)
@@ -819,6 +935,11 @@ static void check_button_icons(ozone_handle_t *ozone)
       RETRO_KEYBIND_SET_KEY(direction, RETROK_d);
       CHECK(string_is_equal(menu_button_label(MENU_ACTION_RIGHT), "D"),
             "a unified directional binding follows its key");
+      CHECK(!ozone_footer_needs_key_text(),
+            "procedural letter keycaps retain compact footer spacing");
+      RETRO_KEYBIND_SET_KEY(direction, RETROK_F1);
+      CHECK(ozone_footer_needs_key_text(),
+            "a remapped text key reserves the wider footer column");
       RETRO_KEYBIND_SET_KEY(direction, key);
       direction->joykey = saved;
       config_get_ptr()->bools.menu_unified_controls = unified;
@@ -861,6 +982,8 @@ static void check_footer_font_refresh(ozone_handle_t *ozone)
    ozone->fonts.footer.font = &font;
    footer_width_unit = 8;
    ozone_cache_footer_labels(ozone);
+   CHECK(ozone->footer_labels.key_width == 5 * footer_width_unit,
+         "keyboard legends use the footer font for their column");
    CHECK(!strstr(ozone->footer_labels.page_navigation.str, "Left/Right"),
          "page caption leaves the controls to the active bindings");
    ozone->depth = 2;
@@ -887,6 +1010,8 @@ static void check_footer_font_refresh(ozone_handle_t *ozone)
    footer_width_unit = 16;
    ozone->footer_labels_font_generation = font_driver_get_generation() - 1;
    ozone_refresh_footer_labels(ozone);
+   CHECK(ozone->footer_labels.key_width == 5 * footer_width_unit,
+         "rebuilt footer font retains stale keyboard width");
    CHECK(footer_width_calls && ozone->footer_labels.back.width == original_width * 2,
          "rebuilt footer font retains stale label widths");
    CHECK(ozone->more_open && ozone->more_count == 2 && ozone->more_selection == 1,
@@ -1201,8 +1326,8 @@ static void check_motion(ozone_handle_t *ozone)
 
 static void check_confirmation(ozone_handle_t *ozone)
 {
-   file_list_t list;
-   struct item_file item;
+   menu_rows_t list;
+   struct menu_row item;
    menu_file_list_cbs_t cbs;
    unsigned swap, kind;
    float ok_x, back_x;
@@ -1577,9 +1702,9 @@ static void check_header_ticker(ozone_handle_t *ozone)
 
 static void check_sidebar_label_collision(void)
 {
-   struct item_file entries[2] = {{0}};
+   struct menu_row entries[2] = {{0}};
    ozone_node_t nodes[2] = {{0}};
-   file_list_t list = {0};
+   menu_rows_t list = {0};
    char text[64] = "PlayStation Por...";
    list.list = entries;
    list.size = 2;
@@ -1905,6 +2030,11 @@ static void check_primary_fit(ozone_handle_t *ozone)
       CHECK(ozone_footer_action(ozone, (unsigned)((swap ? back_x : ok_x) - 1))
             == MENU_ACTION_NOOP, "truncated text extends into gap beside next control");
       ozone->footer_labels.search.show = true;
+      ozone_layout_footer(ozone, 640, 40, 35, 6.4f, 55.8f, swap != 0, false);
+      CHECK(ozone_footer_action(ozone, (unsigned)(ozone->footer_labels.ok.x
+               + ozone->footer_labels.primary_width + 41)) == MENU_ACTION_OK,
+            "keyboard spacing leaves the end of confirm text unclickable");
+      ozone->footer_labels.search.show = true;
       ozone_layout_footer(ozone, 4000, 40, 35, 1.6f, 51, swap != 0, false);
       CHECK(ozone->footer_labels.primary_width >= 1000
             && ozone->footer_labels.search.show && !ozone->footer_labels.more.show,
@@ -1979,7 +2109,7 @@ static void check_sidebar_index(ozone_handle_t *ozone)
    {
       snprintf(name, sizeof(name), "%c Collection %03u", i < 260 ? 'A' : 'B',
             (unsigned)i);
-      if (!file_list_append(&ozone->horizontal_list, name, NULL, 0, 0, i))
+      if (!menu_rows_append(&ozone->horizontal_list, name, NULL, 0, 0, i))
          break;
    }
    CHECK(ozone->horizontal_list.size == 300, "sidebar index fixture allocation failed");
@@ -1996,7 +2126,7 @@ static void check_sidebar_index(ozone_handle_t *ozone)
             "single-letter sidebar group ends inside the playlist list");
       ozone->horizontal_list.size = 300;
    }
-   file_list_deinitialize(&ozone->horizontal_list);
+   menu_rows_deinitialize(&ozone->horizontal_list);
 }
 
 static void check_sidebar_artwork(ozone_handle_t *ozone)
@@ -2008,9 +2138,9 @@ static void check_sidebar_artwork(ozone_handle_t *ozone)
    settings_t *saved_settings = config_get_ptr();
    gfx_thumbnail_path_data_t *path = (gfx_thumbnail_path_data_t*)calloc(1, sizeof(*path));
    menu_list_t lists = {0};
-   file_list_t list = {0};
-   file_list_t *ptr = &list;
-   struct item_file items[2] = {{0}};
+   menu_rows_t list = {0};
+   menu_rows_t *ptr = &list;
+   struct menu_row items[2] = {{0}};
    unsigned i;
    CHECK(path != NULL, "artwork paths");
    if (!path)
@@ -2194,7 +2324,7 @@ static int record_settings_tap(const char *path, const char *label,
 }
 
 static void check_settings_search_pointer(ozone_handle_t *ozone,
-      struct item_file *row)
+      struct menu_row *row)
 {
    struct menu_state *menu = menu_state_get_ptr();
    static menu_file_list_cbs_t cbs;
@@ -2270,9 +2400,9 @@ static void check_settings_search_right(ozone_handle_t *ozone)
    static gfx_thumbnail_path_data_t paths;
    gfx_thumbnail_path_data_t *saved_paths = menu->thumbnail_path_data;
    unsigned remember;
-   struct item_file tab = {0}, row[2] = {{0}};
-   file_list_t stack = {0}, results = {0};
-   file_list_t *top = &stack, *rows = &results;
+   struct menu_row tab = {0}, row[2] = {{0}};
+   menu_rows_t stack = {0}, results = {0};
+   menu_rows_t *top = &stack, *rows = &results;
    menu_list_t lists = {0};
    enum menu_action action;
 
@@ -2366,7 +2496,7 @@ static void check_settings_search_right(ozone_handle_t *ozone)
 
 static unsigned browser_sublabel_calls;
 
-static int browser_sublabel(file_list_t *list, unsigned type, unsigned i,
+static int browser_sublabel(menu_rows_t *list, unsigned type, unsigned i,
       const char *label, const char *path, char *s, size_t len)
 {
    (void)list; (void)type; (void)i; (void)label; (void)path;
@@ -2375,12 +2505,43 @@ static int browser_sublabel(file_list_t *list, unsigned type, unsigned i,
    return 0;
 }
 
-static size_t preview_copy_path(file_list_t *list, unsigned *width,
+static size_t preview_copy_path(menu_rows_t *list, unsigned *width,
       unsigned type, unsigned i, const char *label, char *value,
       size_t len, const char *path, char *out, size_t capacity)
 {
    CHECK(false, "browser preview requested a filename copy");
    return strlcpy(out, path, capacity);
+}
+
+static void check_media_tiles(void)
+{
+   static const char *names[] = {
+      "zxroms/cassette.bmp", "roms/ZXROMS/microdrive.BMP", "zxroms/plus3disk.bmp",
+      "other/cassette.bmp", "notzxroms/microdrive.bmp", "zxroms/photo.bmp"
+   };
+   unsigned i;
+   for (i = 0; i < ARRAY_SIZE(names); i++)
+   {
+      struct texture_image image = {0};
+      image.width  = 40;
+      image.height = 25;
+      image.pixels = (uint32_t*)calloc(40 * 25, sizeof(uint32_t));
+      CHECK(image.pixels, "media tile allocation");
+      if (!image.pixels)
+         return;
+      menu_tiles_media_icon(names[i], &image);
+      if (i < 3)
+      {
+         uint32_t *pixels = image.pixels;
+         CHECK(image.width == MENU_ART_SIZE && image.height == MENU_ART_SIZE,
+               "small ZX indicator uses a procedural tile");
+         menu_tiles_media_icon(names[i], &image);
+         CHECK(image.pixels == pixels, "large images keep their pixels");
+      }
+      else
+         CHECK(image.width == 40 && image.height == 25, "unrelated picture keeps its size");
+      image_texture_free(&image);
+   }
 }
 
 static void check_browser_preview(void)
@@ -2392,9 +2553,9 @@ static void check_browser_preview(void)
    menu_list_t *saved_lists = menu->entries.list;
    size_t selection = menu->selection_ptr;
    menu_list_t lists = {0};
-   file_list_t list = {0}, stack = {0};
-   file_list_t *rows = &list, *top = &stack;
-   struct item_file row = {0};
+   menu_rows_t list = {0}, stack = {0};
+   menu_rows_t *rows = &list, *top = &stack;
+   struct menu_row row = {0};
    ozone_node_t node = {0};
    menu_file_list_cbs_t cbs = {0};
    bool init = !config_get_ptr();
@@ -2452,9 +2613,9 @@ static void check_browser_values(void)
    struct menu_state *menu = menu_state_get_ptr();
    menu_list_t *saved = menu->entries.list;
    menu_list_t lists = {0};
-   file_list_t list = {0}, stack = {0};
-   file_list_t *rows = &list, *top = &stack;
-   struct item_file item = {0};
+   menu_rows_t list = {0}, stack = {0};
+   menu_rows_t *rows = &list, *top = &stack;
+   struct menu_row item = {0};
    menu_file_list_cbs_t cbs = {0};
    menu_entry_t entry;
    bool init = !config_get_ptr();
@@ -2554,6 +2715,133 @@ static void check_browser_values(void)
       retroarch_config_deinit();
 }
 
+/* Row visibility varies by driver and configuration. Check relationships
+ * between settings without depending on absolute indices or group numbers. */
+static unsigned settings_row_group(enum msg_hash_enums id)
+{
+   menu_file_list_cbs_t cbs = {0};
+   struct menu_row row     = {0};
+   menu_rows_t list         = {0};
+
+   cbs.enum_idx   = id;
+   row.actiondata = &cbs;
+   list.list      = &row;
+   list.size      = 1;
+   return menu_settings_group(&list, 0);
+}
+
+static void check_settings_spans(ozone_handle_t *ozone)
+{
+   menu_file_list_cbs_t confirm = {0}, clock = {0};
+   struct menu_row rows[5] = {0};
+   menu_rows_t list = {0};
+   menu_settings_span_t span = {0};
+   menu_settings_span_t clipped = {0};
+   ozone_node_t node = {0};
+   int top, bottom;
+   size_t i;
+
+   confirm.enum_idx = MENU_ENUM_LABEL_CONFIRM_RESET;
+   clock.enum_idx   = MENU_ENUM_LABEL_TIME_SHOW;
+   list.list = rows;
+   list.size = ARRAY_SIZE(rows);
+   for (i = 0; i < list.size; i++)
+      rows[i].actiondata = i == 3 ? &clock : &confirm;
+
+   menu_settings_group_span(&list, 1, 5, 2, &span);
+   CHECK(span.first == 1 && span.end == 3 && span.above && !span.below,
+         "focus finds the clipped start without crossing a different group");
+   menu_settings_group_span(&list, 1, 5, 3, &span);
+   CHECK(span.first == 3 && span.end == 4 && !span.above && !span.below,
+         "next group has two real edges");
+   menu_settings_group_span(&list, 1, 5, 4, &span);
+   CHECK(span.first == 4 && span.end == 5 && !span.above && !span.below,
+         "a repeated group ID starts a new section at the list end");
+   menu_settings_group_span(&list, 1, 2, 1, &clipped);
+   CHECK(clipped.first == 1 && clipped.end == 2 && clipped.above && clipped.below,
+         "a single visible row can continue past both edges");
+
+   rows[1].userdata = &node;
+   OZONE_NODE_SET_HEIGHT(&node, 60);
+   CHECK(ozone_settings_rail(ozone, &list, 1, 2, 1, 0, 480, &top, &bottom)
+         && bottom - top == 60, "Ozone keeps the rail on a clipped section");
+   CHECK(!ozone_settings_rail(ozone, &list, 1, 2, 2, 0, 480, &top, &bottom),
+         "offscreen focus does not highlight a visible neighbour");
+   rows[3].userdata = &node;
+   CHECK(!ozone_settings_rail(ozone, &list, 3, 4, 3, 0, 480, &top, &bottom),
+         "a standalone row has no rail");
+}
+
+static void check_settings_links(void)
+{
+   menu_entry_t entry = {0};
+   entry.type = MENU_SETTING_ACTION;
+   strlcpy(entry.value, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_MORE),
+         sizeof(entry.value));
+   entry.enum_idx = MENU_ENUM_LABEL_CORE_MANAGER_LIST;
+   CHECK(menu_entry_is_settings_link(&entry), "Manage Cores has no descriptor");
+   entry.enum_idx = MENU_ENUM_LABEL_PLAYLIST_MANAGER_LIST;
+   CHECK(menu_entry_is_settings_link(&entry), "Manage Playlists opens a list");
+   entry.enum_idx = MENU_ENUM_LABEL_START_CORE;
+   CHECK(!menu_entry_is_settings_link(&entry), "a command is not a submenu");
+   entry.setting_type = ST_ACTION;
+   entry.enum_idx = MENU_ENUM_LABEL_ACCOUNTS_LIST;
+   CHECK(menu_entry_is_settings_link(&entry), "Accounts opens a list");
+   entry.enum_idx = MENU_ENUM_LABEL_ACCOUNTS_TWITCH;
+   CHECK(menu_entry_is_settings_link(&entry), "account provider opens a page");
+   entry.flags |= MENU_ENTRY_FLAG_CHECKED;
+   CHECK(!menu_entry_is_settings_link(&entry), "retain the checkmark");
+   entry.flags = 0;
+   entry.value[0] = '\0';
+   CHECK(!menu_entry_is_settings_link(&entry), "only replace the More marker");
+}
+
+static void check_settings_groups(void)
+{
+   unsigned group = settings_row_group(MENU_ENUM_LABEL_NETPLAY_TCP_UDP_PORT);
+   CHECK(group == settings_row_group(MENU_ENUM_LABEL_NETPLAY_IP_ADDRESS)
+         && group != settings_row_group(MENU_ENUM_LABEL_NETPLAY_MAX_CONNECTIONS),
+         "netplay address and port stay separate from connection limits");
+   group = settings_row_group(MENU_ENUM_LABEL_VIDEO_RECORD_QUALITY);
+   CHECK(group == settings_row_group(MENU_ENUM_LABEL_RECORD_CONFIG)
+         && group != settings_row_group(MENU_ENUM_LABEL_VIDEO_RECORD_THREADS),
+         "hiding the custom preset does not group quality with encoder threads");
+   group = settings_row_group(MENU_ENUM_LABEL_CONTENT_HISTORY_DIRECTORY);
+   CHECK(group == settings_row_group(MENU_ENUM_LABEL_CONTENT_VIDEO_HISTORY_DIRECTORY)
+         && group != settings_row_group(MENU_ENUM_LABEL_CONTENT_FAVORITES_DIRECTORY),
+         "media histories stay together and separate from favorites");
+   group = settings_row_group(MENU_ENUM_LABEL_VIDEO_VIEWPORT_CUSTOM_X);
+   CHECK(group == settings_row_group(MENU_ENUM_LABEL_VIDEO_VIEWPORT_CUSTOM_HEIGHT)
+         && group != settings_row_group(MENU_ENUM_LABEL_VIDEO_ASPECT_RATIO_INDEX),
+         "custom viewport geometry stays separate from aspect ratio");
+   group = settings_row_group(MENU_ENUM_LABEL_VIDEO_HARD_SYNC);
+   CHECK(group == settings_row_group(MENU_ENUM_LABEL_VIDEO_HARD_SYNC_FRAMES)
+         && group != settings_row_group(MENU_ENUM_LABEL_VIDEO_ADAPTIVE_VSYNC),
+         "hard sync owns its frame count independently of adaptive vsync");
+   group = settings_row_group(MENU_ENUM_LABEL_FPS_SHOW);
+   CHECK(group == settings_row_group(MENU_ENUM_LABEL_FPS_UPDATE_INTERVAL)
+         && group != settings_row_group(MENU_ENUM_LABEL_FRAMECOUNT_SHOW),
+         "frame count is independent of the FPS interval");
+   group = settings_row_group(MENU_ENUM_LABEL_STATISTICS_SHOW);
+   CHECK(group == settings_row_group(MENU_ENUM_LABEL_STATISTICS_HIDE_IN_MENU)
+         && group != settings_row_group(MENU_ENUM_LABEL_TIME_SHOW),
+         "statistics visibility does not include the clock");
+   group = settings_row_group(MENU_ENUM_LABEL_MATERIALUI_SHOW_NAV_BAR);
+   CHECK(group == settings_row_group(MENU_ENUM_LABEL_MATERIALUI_AUTO_ROTATE_NAV_BAR)
+         && group != settings_row_group(MENU_ENUM_LABEL_MATERIALUI_LANDSCAPE_LAYOUT_OPTIMIZATION),
+         "navigation bar rotation is separate from landscape layout");
+#ifdef HAVE_OVERLAY
+   group = settings_row_group(MENU_ENUM_LABEL_OVERLAY_X_OFFSET_LANDSCAPE);
+   CHECK(group == settings_row_group(MENU_ENUM_LABEL_OVERLAY_Y_OFFSET_LANDSCAPE)
+         && group != settings_row_group(MENU_ENUM_LABEL_OVERLAY_Y_SEPARATION_LANDSCAPE),
+         "landscape offsets move the overlay independently of separation");
+   group = settings_row_group(MENU_ENUM_LABEL_OVERLAY_X_OFFSET_PORTRAIT);
+   CHECK(group == settings_row_group(MENU_ENUM_LABEL_OVERLAY_Y_OFFSET_PORTRAIT)
+         && group != settings_row_group(MENU_ENUM_LABEL_OVERLAY_Y_SEPARATION_PORTRAIT),
+         "portrait offsets move the overlay independently of separation");
+#endif
+}
+
 int main(void)
 {
    static const unsigned widths[] = {320, 640, 1280, 1920};
@@ -2561,6 +2849,9 @@ int main(void)
    size_t i;
    if (!ozone)
       return 1;
+   check_settings_links();
+   check_settings_groups();
+   check_settings_spans(ozone);
    check_compact_reset(ozone);
    for (i = 0; i < ARRAY_SIZE(widths); i++)
    {
@@ -2570,6 +2861,7 @@ int main(void)
       check_footer(ozone, widths[i], 0.75f, true);
    }
    check_browser_values();
+   check_media_tiles();
    check_browser_preview();
    check_zoom_bars();
    check_settings_search_right(ozone);

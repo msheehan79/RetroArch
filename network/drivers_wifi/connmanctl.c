@@ -15,8 +15,6 @@
 
 #include <compat/strl.h>
 #include <file/file_path.h>
-#include <array/rbuf.h>
-#include <lists/string_list.h>
 #include <string/stdstring.h>
 #include <retro_miscellaneous.h>
 #include <time.h>
@@ -51,8 +49,7 @@ static void *connmanctl_init(void)
 static void connmanctl_free(void *data)
 {
    connman_t *connman = (connman_t*)data;
-   if (connman->scan.net_list)
-      RBUF_FREE(connman->scan.net_list);
+   free(connman->scan.net_list);
    if (data)
       free(data);
 }
@@ -98,75 +95,55 @@ static void connmanctl_refresh_services(connman_t *connman)
    char line[512];
    FILE *serv_file = popen("connmanctl services", "r");
 
-   if (connman->scan.net_list)
-      RBUF_FREE(connman->scan.net_list);
+   connman->scan.count = 0;
+   if (!serv_file)
+      return;
 
    while (fgets(line, 512, serv_file))
    {
-      int i;
-      wifi_network_info_t entry;
-      struct string_list* list = NULL;
-      size_t _len              = strlen(line);
-      if (_len > 0 && line[_len-1] == '\n')
-                      line[--_len] = '\0';
-      if (_len < 5)
+      wifi_network_info_t *entry;
+      char *name = line + 4;
+      char *id;
+      size_t used = 0;
+      size_t len = strlen(line);
+      if (len && line[len - 1] == '\n')
+         len--;
+      while (len > 4 && line[len - 1] == ' ')
+         len--;
+      if (len <= 4)
+         continue;
+      line[len] = '\0';
+
+      /* Borrow the final token as the service ID. ConnMan prints
+       * network names without escaping newlines, so validate the ID
+       * before keeping it for connect or disconnect commands. */
+      id = line + len;
+      while (id > name && id[-1] != ' ')
+         id--;
+      if (!connmanctl_valid_wifi_service_id(id, sizeof(entry->netid)))
          continue;
 
-      /* Parse lines directly and store net info directly */
-      memset(&entry, 0, sizeof(entry));
-      entry.connected      = (line[2] == 'R' || line[2] == 'O');
-      entry.saved_password = (line[0] == '*');
-
-      /* connmanctl services outputs a 4 character prefixed lines,
-       * either whitespace or an identifier. i.e.:
-       * $ connmanctl services
-       *     '*A0 SSID some_unique_id'
-       *     '    SSID some_another_unique_id'
-       */
-      if (!(list = string_split(&line[4], " ")))
+      entry = wifi_scan_next(&connman->scan);
+      if (!entry)
          break;
+      memset(entry, 0, sizeof(*entry));
+      entry->connected      = (line[2] == 'R' || line[2] == 'O');
+      entry->saved_password = (line[0] == '*');
+      memcpy(entry->netid, id, line + len - id + 1);
 
-      /* ConnMan prints network names without escaping newlines. Reject
-       * shell syntax in a forged service ID before storing it for later
-       * connect or disconnect commands. */
-      if (   list->size == 0
-          || !connmanctl_valid_wifi_service_id(
-               list->elems[list->size - 1].data, sizeof(entry.netid)))
+      /* Write the SSID directly, collapsing runs of ASCII spaces. */
+      while (name < id && used < sizeof(entry->ssid) - 1)
       {
-         string_list_free(list);
-         continue;
-      }
-
-      strlcpy(entry.netid, list->elems[list->size - 1].data,
-            sizeof(entry.netid));
-
-      /* Join ssid tokens with spaces via offset tracking; the prior
-       * paired-strlcat form re-scanned entry.ssid from the start on
-       * every append, giving O(tokens^2) total cost.  The trailing
-       * strlen() that was used to strip the final space is also
-       * eliminated — we just stop one byte short of writing it. */
-      {
-         size_t avail   = sizeof(entry.ssid);
-         size_t ssid_off = 0;
-         entry.ssid[0]  = '\0';
-         for (i = 0; i < (int)list->size - 1 && ssid_off + 1 < avail; i++)
+         if (*name != ' ')
+            entry->ssid[used++] = *name++;
+         else
          {
-            const char *tok  = list->elems[i].data;
-            size_t      tlen = strlen(tok);
-
-            if (i > 0)
-               entry.ssid[ssid_off++] = ' ';
-            if (tlen >= avail - ssid_off)
-               tlen = avail - ssid_off - 1;
-            memcpy(entry.ssid + ssid_off, tok, tlen);
-            ssid_off += tlen;
+            while (name < id && *name == ' ')
+               name++;
+            if (used && name < id)
+               entry->ssid[used++] = ' ';
          }
-         entry.ssid[ssid_off] = '\0';
       }
-
-      string_list_free(list);
-
-      RBUF_PUSH(connman->scan.net_list, entry);
    }
 
    pclose(serv_file);
@@ -378,7 +355,7 @@ static wifi_network_scan_t* connmanctl_get_ssids(void *data)
 static bool connmanctl_ssid_is_online(void *data, unsigned i)
 {
    connman_t *connman = (connman_t*)data;
-   if (!connman->scan.net_list || i >= RBUF_LEN(connman->scan.net_list))
+   if (!connman->scan.net_list || i >= connman->scan.count)
       return false;
    return connman->scan.net_list[i].connected;
 }
@@ -391,7 +368,7 @@ static bool connmanctl_connection_info(void *data, wifi_network_info_t *netinfo)
    if (!connman->scan.net_list)
       return false;
 
-   for (i = 0; i < RBUF_LEN(connman->scan.net_list); i++)
+   for (i = 0; i < connman->scan.count; i++)
    {
       if (connman->scan.net_list[i].connected)
       {
@@ -437,7 +414,6 @@ static bool connmanctl_connect_ssid(
    bool success                        = false;
    connman_t *connman                  = (connman_t*)data;
    settings_t *settings                = config_get_ptr();
-   static struct string_list* list     = NULL;
 #ifdef HAVE_GFX_WIDGETS
    bool widgets_active                 =
       connman->connmanctl_widgets_supported;
@@ -509,7 +485,7 @@ static bool connmanctl_connect_ssid(
    connmanctl_refresh_services(connman);
 
    /* connman is a PITA, return code is not meaningful at all :( */
-   for (i = 0; i < RBUF_LEN(connman->scan.net_list); i++)
+   for (i = 0; i < connman->scan.count; i++)
    {
       if (!strcmp(netid, connman->scan.net_list[i].netid))
       {

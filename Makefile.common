@@ -297,7 +297,7 @@ endif
 OBJ += \
        $(LIBRETRO_COMM_DIR)/compat/fopen_utf8.o \
        $(LIBRETRO_COMM_DIR)/compat/compat_strldup.o \
-       $(LIBRETRO_COMM_DIR)/lists/file_list.o \
+       menu/menu_rows.o \
        $(LIBRETRO_COMM_DIR)/lists/dir_list.o \
        $(LIBRETRO_COMM_DIR)/lists/retro_msort.o \
        $(LIBRETRO_COMM_DIR)/file/retro_dirent.o \
@@ -324,7 +324,6 @@ OBJ += \
 
 OBJ += \
        $(LIBRETRO_COMM_DIR)/lists/linked_list.o \
-       $(LIBRETRO_COMM_DIR)/lists/nested_list.o \
        $(LIBRETRO_COMM_DIR)/queues/generic_queue.o
 
 OBJ += \
@@ -1206,8 +1205,13 @@ endif
 
 ifeq ($(HAVE_OVERLAY), 1)
    DEFINES += -DHAVE_OVERLAY
-   OBJ += tasks/task_overlay.o \
+   OBJ += input/overlay_v2_builtin.o \
+          input/overlay_v2_art.o \
+          tasks/task_overlay.o \
           led/drivers/led_overlay.o
+   ifeq ($(HAVE_MENU), 1)
+      OBJ += input/overlay_editor.o
+   endif
 endif
 
 OBJ += gfx/drivers_font_renderer/stb.o \
@@ -1601,6 +1605,10 @@ endif
 # Shared companion core (ui/companion/) is needed by every desktop
 # companion driver: Qt, native Win32, native Cocoa. Added once.
 ifneq ($(findstring Win32,$(OS)),)
+   ifneq ($(HAVE_MTP), 0)
+      DEFINES += -DHAVE_MTP_WIN32
+      OBJ += $(LIBRETRO_COMM_DIR)/vfs/vfs_mtp_win32.o
+   endif
    OBJ += ui/drivers/ui_win32.o \
           ui/drivers/ui_win32_companion.o
    # comctl32: InitCommonControls / list-view / status bar used by the
@@ -3205,8 +3213,11 @@ endif
 # Record
 
 ifeq ($(HAVE_FFMPEG), 1)
-   OBJ += record/drivers/record_ffmpeg.o \
-          cores/libretro-ffmpeg/ffmpeg_core.o
+   OBJ += record/drivers/record_ffmpeg.o
+   ifeq ($(HAVE_FFMPEG_CORE), 1)
+      OBJ += cores/libretro-ffmpeg/ffmpeg_core.o
+      DEFINES += -DHAVE_FFMPEG_CORE
+   endif
 
    LIBS += $(AVCODEC_LIBS) $(AVFORMAT_LIBS) $(AVUTIL_LIBS) $(SWSCALE_LIBS) $(SWRESAMPLE_LIBS) $(FFMPEG_LIBS) $(AVDEVICE_LIBS)
    DEFINES += -DHAVE_FFMPEG

@@ -8,14 +8,12 @@ INCDIRS := -I$(LIBRETRO_COMM_DIR)/include -I$(CORE_DIR) -I$(CORE_DIR)/deps
 
 CC ?= gcc
 
-# core_option_manager.c as shipped, on the real config_file,
-# string_list and nested_list. string_list_new_packed is wrapped so the
-# test can fail any one call.
+# core_option_manager.c as shipped, on the real config_file. Redirect this unit's malloc calls for
+# the partial-construction cleanup test.
 SOURCES_C := \
 	core_options_test.c \
 	$(CORE_DIR)/core_option_manager.c \
 	$(LIBRETRO_COMM_DIR)/lists/string_list.c \
-	$(LIBRETRO_COMM_DIR)/lists/nested_list.c \
 	$(LIBRETRO_COMM_DIR)/file/config_file.c \
 	$(LIBRETRO_COMM_DIR)/file/config_file_io.c \
 	$(LIBRETRO_COMM_DIR)/file/file_path.c \
@@ -33,7 +31,7 @@ SOURCES_C := \
 
 CFLAGS  += -std=gnu99 -O1 -g1 -Wall -Werror=implicit-function-declaration \
 	$(INCDIRS) -DRARCH_INTERNAL -DHAVE_CONFIGFILE -D_GNU_SOURCE
-LDFLAGS += -Wl,--wrap=string_list_new_packed
+$(call sample_objs,$(CORE_DIR)/core_option_manager.o): CFLAGS += -Dmalloc=core_options_test_malloc
 
 ifneq ($(SAN),)
    SANITIZER := $(SAN)

@@ -30,7 +30,6 @@
 #include <string/stdstring.h>
 #include <file/file_path.h>
 #include <retro_dirent.h>
-#include <lists/file_list.h>
 #include <streams/file_stream.h>
 #include <streams/image_texture_file.h>
 #include <formats/image.h>
@@ -53,8 +52,8 @@
 #include "gfx_thumbnail.h"
 #ifdef HAVE_MENU_DVD
 #include "gfx_dvd_player.h"
-#include "gfx_media_controls.h"
 #endif
+#include "gfx_media_controls.h"
 #include "gfx_thumbnail_results.h"
 #include "../frontend/frontend_driver.h"
 
@@ -86,6 +85,7 @@
  * menu_state directly.  The animation pacing above takes the frame's
  * time as a parameter and needs nothing from the menu. */
 #include "../menu/menu_driver.h"
+#include "../menu/menu_media_browser.h"
 #endif
 
 #include "../tasks/tasks_internal.h"
@@ -851,7 +851,12 @@ static void gfx_thumbnail_anim_open_probed(gfx_thumbnail_t *thumbnail,
     * admission live in gfx_anim_preview (shared with the desktop
     * companions' preview panes). NULL: a still, or not admitted - keep
     * the static thumbnail. */
-   if (!(p = gfx_anim_preview_open_viewer(path, png_probe, hardware, audio_only)))
+#if defined(HAVE_MENU) && defined(HAVE_NETWORKING)
+   p = menu_driver_take_http_preview(path);
+   if (!p)
+#endif
+      p = gfx_anim_preview_open_viewer(path, png_probe, hardware, audio_only);
+   if (!p)
       return;
 
    /* Hand the stream and the mapping to the thumbnail (install borrows
@@ -875,9 +880,18 @@ static void gfx_thumbnail_anim_open_probed(gfx_thumbnail_t *thumbnail,
       int windowed              = gfx_anim_preview_windowed(p) ? 1 : 0;
       p->stream = NULL;
       p->dt     = NULL;
+      if (gfx_thumbnail_anim_install(thumbnail, stream, type,
+               (void*)base, blen, dt, windowed, path) && p->startup_audio_probed
+            && thumbnail->anim_sess)
+      {
+         gfx_anim_preview_t *session = (gfx_anim_preview_t*)thumbnail->anim_sess;
+         session->startup_audio_probed = true;
+         session->startup_audio = p->startup_audio;
+         session->startup_prime_hi = p->startup_prime_hi;
+         session->audio_hi = p->audio_hi;
+         p->startup_audio = NULL;
+      }
       gfx_anim_preview_release(p);
-      gfx_thumbnail_anim_install(thumbnail, stream, type,
-            (void*)base, blen, dt, windowed, path);
    }
 }
 
@@ -1235,6 +1249,10 @@ static uint64_t gfx_thumbnail_file_hash(const char *path, size_t *len)
    return h ? h : 1;
 }
 
+#if defined(__EMSCRIPTEN__) && defined(HAVE_NETWORKING)
+#include "gfx_web_movie.inc"
+#endif
+
 /* Whether @thumbnail already holds @path, shown or on its way.
  *
  * Asking only the animation session left out every still - and every
@@ -1275,6 +1293,13 @@ bool gfx_thumbnail_has_file(const gfx_thumbnail_t *thumbnail, const char *path)
 bool gfx_thumbnail_set_repeat(gfx_thumbnail_t *thumbnail, bool repeat)
 {
    gfx_surface_player_t *player;
+#if defined(__EMSCRIPTEN__) && defined(HAVE_NETWORKING)
+   if (thumbnail && thumbnail->web_movie)
+   {
+      thumbnail->web_movie->repeat = repeat;
+      return true;
+   }
+#endif
    if (!thumbnail || !(thumbnail->flags & GFX_THUMB_FLAG_ANIM_ACTIVE)
          || !(player = (gfx_surface_player_t *)thumbnail->anim_player))
       return false;
@@ -1294,6 +1319,12 @@ bool gfx_thumbnail_set_paused(gfx_thumbnail_t *thumbnail, bool paused,
       retro_time_t current_time)
 {
    gfx_surface_player_t *player;
+#if defined(__EMSCRIPTEN__) && defined(HAVE_NETWORKING)
+   if (thumbnail && thumbnail->web_movie)
+   {
+      return gfx_web_movie_command(thumbnail->web_movie, paused ? 1 : 2, 0);
+   }
+#endif
 #if defined(HAVE_MENU) && defined(HAVE_AUDIOMIXER)
    if (thumbnail && thumbnail->music_player)
       return gfx_music_player_pause((gfx_music_player_t*)thumbnail->music_player, paused);
@@ -1313,6 +1344,14 @@ bool gfx_thumbnail_get_playback_state(gfx_thumbnail_t *thumbnail,
 {
    gfx_anim_preview_t *session = NULL;
    gfx_surface_player_t *player = NULL;
+#if defined(__EMSCRIPTEN__) && defined(HAVE_NETWORKING)
+   if (thumbnail && thumbnail->web_movie)
+   {
+      if (!state) return false;
+      *state = thumbnail->web_movie->state;
+      return true;
+   }
+#endif
 #ifdef HAVE_MENU_DVD
    if (thumbnail && thumbnail->dvd_player)
    {
@@ -1372,6 +1411,12 @@ bool gfx_thumbnail_seek(gfx_thumbnail_t *thumbnail, int64_t target_us,
    unsigned rate = 0;
    bool s16 = false;
    bool result;
+#if defined(__EMSCRIPTEN__) && defined(HAVE_NETWORKING)
+   if (thumbnail && thumbnail->web_movie)
+   {
+      return gfx_web_movie_command(thumbnail->web_movie, 3, (double)target_us / 1000000.0);
+   }
+#endif
 #if defined(HAVE_MENU) && defined(HAVE_AUDIOMIXER)
    if (thumbnail && thumbnail->music_player)
       return gfx_music_player_seek((gfx_music_player_t*)thumbnail->music_player, target_us);
@@ -1429,6 +1474,13 @@ void gfx_thumbnail_advance(gfx_thumbnail_t *thumbnail,
 {
    int64_t now = (int64_t)current_time;
    enum image_type_enum type;
+#if defined(__EMSCRIPTEN__) && defined(HAVE_NETWORKING)
+   if (thumbnail && thumbnail->web_movie)
+   {
+      gfx_web_movie_poll(thumbnail);
+      return;
+   }
+#endif
 
 #ifdef HAVE_MENU
    if (thumbnail && thumbnail->reader)
@@ -1912,6 +1964,13 @@ void gfx_thumbnail_flush_requests(void)
    }
 }
 
+#if defined(HAVE_MENU) || defined(HAVE_RAVI)
+static void gfx_file_poster_load(retro_task_t *task);
+#endif
+static void gfx_thumbnail_folder_scan(retro_task_t *task);
+static void gfx_thumbnail_poster_done(retro_task_t *task,
+      void *data, void *userdata, const char *err);
+
 /* Core interface */
 
 /* When called, prevents the handling of any pending
@@ -1939,10 +1998,14 @@ static bool gfx_thumbnail_cancel_finder(retro_task_t *task, void *userdata)
          task_set_flags(task, RETRO_TASK_FLG_CANCELLED, true);
       return false;
    }
-   /* Thumbnail loads are the ones that come back through our own
-    * upload handler; other image loads (menu icons, savestate shots
-    * pushed elsewhere) are not ours to cancel. */
-   if (!task || task->callback != gfx_thumbnail_handle_upload)
+   /* Uploads, tile posters and folder scans carry thumbnail tags.
+    * Other image tasks can have unrelated user data. */
+   if (!task || (task->callback != gfx_thumbnail_handle_upload
+#if defined(HAVE_MENU) || defined(HAVE_RAVI)
+         && task->handler != gfx_file_poster_load
+#endif
+         && task->handler != gfx_thumbnail_folder_scan
+         && task->callback != gfx_thumbnail_poster_done))
       return false;
    if (!(tag = (gfx_thumbnail_tag_t*)task->user_data))
       return false;
@@ -2268,30 +2331,11 @@ void gfx_thumbnail_request(
    else if (network_on_demand_thumbnails)
    {
       enum playlist_thumbnail_name_flags curr_flag;
-      static char last_img_name[PATH_MAX_LENGTH] = {0};
-      bool playlist_use_filename                 = config_get_ptr()->bools.playlist_use_filename;
-      if (!playlist)
-         goto end;
-      /* Only trigger a thumbnail download if image
-       * name has changed since the last call of
-       * gfx_thumbnail_request()
-       * > Allows gfx_thumbnail_request() to be used
-       *   for successive right/left thumbnail requests
-       *   with minimal duplication of effort
-       *   (i.e. task_push_pl_entry_thumbnail_download()
-       *   will automatically cancel if a download for the
-       *   existing playlist entry is pending, but the
-       *   checks required for this involve significant
-       *   overheads. We can avoid this entirely with
-       *   a simple string comparison) */
-      if (*path_data->content_img)
-         if (string_is_equal(path_data->content_img, last_img_name))
-            goto end;
-
-      strlcpy(last_img_name, path_data->content_img, sizeof(last_img_name));
-
-      /* Get system name */
-      if (!*path_data->system)
+      bool playlist_use_filename = config_get_ptr()->bools.playlist_use_filename;
+      /* The task finder coalesces pending requests by playlist and row.
+       * Remembering a bare filename here also suppressed unrelated systems
+       * and retries after a server pause. */
+      if (!playlist || !*path_data->system)
          goto end;
 
       /* Since task_push_pl_entry_download will shift the flag, do not attempt if it is already
@@ -2306,9 +2350,7 @@ void gfx_thumbnail_request(
           && curr_flag == PLAYLIST_THUMBNAIL_FLAG_INVALID)
            playlist_update_thumbnail_name_flag(playlist, idx, PLAYLIST_THUMBNAIL_FLAG_FULL_NAME);
 
-      /* Trigger thumbnail download *
-       * Note: download will grab all 3 possible thumbnails, no matter
-       * what left/right thumbnails are set at the moment */
+      /* One task covers the enabled artwork types for this entry. */
       task_push_pl_entry_thumbnail_download(path_data->system, playlist,
             (unsigned)idx, false, true);
    }
@@ -2383,8 +2425,8 @@ static void gfx_file_poster_load(retro_task_t *task)
    gfx_thumbnail_tag_t *tag = (gfx_thumbnail_tag_t*)task->user_data;
    gfx_file_poster_t *poster = (gfx_file_poster_t*)task->task_data;
    struct texture_image *image = &poster->image;
-   int64_t size = path_get_size(tag->path);
-   poster->bytes = size > 0 ? (uint64_t)size : 0;
+   if (task_get_flags(task) & RETRO_TASK_FLG_CANCELLED)
+      goto finished;
 #ifdef HAVE_MENU
    if (image_texture_get_type(tag->path) == IMAGE_TYPE_PDF)
    {
@@ -2392,6 +2434,12 @@ static void gfx_file_poster_load(retro_task_t *task)
       if (pdf)
       {
          int w, h;
+         if (task_get_flags(task) & RETRO_TASK_FLG_CANCELLED)
+         {
+            rpdf_close(pdf);
+            goto finished;
+         }
+         poster->bytes = rpdf_file_size(pdf);
          image->pixels = rpdf_render(pdf, 0, &w, &h);
          if (image->pixels)
          {
@@ -2412,6 +2460,11 @@ static void gfx_file_poster_load(retro_task_t *task)
          unsigned w = VIDEO_SCALE_W(session->dims);
          unsigned h = VIDEO_SCALE_H(session->dims);
          const uint32_t *pixels;
+         if (task_get_flags(task) & RETRO_TASK_FLG_CANCELLED)
+         {
+            gfx_anim_preview_close(session);
+            goto finished;
+         }
          image_transfer_anim_stream_set_argb(session->stream, session->type,
                !image->supports_rgba);
          pixels = image_transfer_anim_stream_next(session->stream, session->type, NULL);
@@ -2432,8 +2485,14 @@ static void gfx_file_poster_load(retro_task_t *task)
       }
    }
 #endif
+   if (tag->poster_bytes && !poster->bytes)
+   {
+      int64_t size = path_get_size(tag->path);
+      poster->bytes = size > 0 ? (uint64_t)size : 0;
+   }
    if (image->pixels)
       image_texture_scale(image, 0, 192);
+finished:
    task_set_flags(task, RETRO_TASK_FLG_FINISHED, true);
 }
 
@@ -2481,7 +2540,8 @@ static void gfx_thumbnail_poster_done(retro_task_t *task,
 {
    gfx_thumbnail_tag_t *tag = (gfx_thumbnail_tag_t*)userdata;
    /* Scrolling can reuse this stable slot before the previous task lands. */
-   if (!gfx_thumbnail_has_file(tag->thumbnail, tag->path))
+   if (tag->list_id != gfx_thumb_st.list_id
+         || !gfx_thumbnail_has_file(tag->thumbnail, tag->path))
       tag->thumbnail = NULL;
    else
    {
@@ -2491,6 +2551,10 @@ static void gfx_thumbnail_poster_done(retro_task_t *task,
       struct data_transfer *transfer;
       if (tag->poster_bytes)
          *tag->poster_bytes = task_image_source_size(task);
+#if defined(HAVE_MENU) && !defined(GFX_MEDIA_ONLY) && (defined(HAVE_OZONE) || defined(HAVE_XMB) || defined(HAVE_MATERIALUI) || defined(HAVE_PIX16))
+      if (tag->poster_bytes && data && !err)
+         menu_tiles_media_icon(tag->path, (struct texture_image*)data);
+#endif
       if (task_image_detach_video_stream(task, &stream, &type,
                &transfer, &buffer, &length))
       {
@@ -2509,10 +2573,13 @@ static void gfx_thumbnail_poster_done(retro_task_t *task,
 static void gfx_thumbnail_folder_scan(retro_task_t *task)
 {
    gfx_thumbnail_tag_t *tag = (gfx_thumbnail_tag_t*)task->user_data;
-   struct RDIR *dir = retro_opendir(tag->path);
+   struct RDIR *dir = NULL;
    unsigned remaining = 32, best = 0;
    char *child = NULL;
-   while (dir && remaining-- && retro_readdir(dir))
+   if (!(task_get_flags(task) & RETRO_TASK_FLG_CANCELLED))
+      dir = retro_opendir(tag->path);
+   while (dir && remaining-- && !(task_get_flags(task) & RETRO_TASK_FLG_CANCELLED)
+         && retro_readdir(dir))
    {
       const char *name = retro_dirent_get_name(dir);
       enum image_type_enum type;
@@ -2551,7 +2618,8 @@ static void gfx_thumbnail_folder_done(retro_task_t *task,
    if (tag->list_id == gfx_thumb_st.list_id &&
          gfx_thumbnail_has_file(tag->thumbnail,tag->path))
    {
-      if (data && !err && task_push_image_load_ex((const char*)data,
+      if (data && !err && !(task_get_flags(task) & RETRO_TASK_FLG_CANCELLED)
+            && task_push_image_load_ex((const char*)data,
                GFX_THUMBNAIL_LOAD_FLAGS,0,192,gfx_thumbnail_poster_done,tag))
       {
          free(data);
@@ -2713,6 +2781,7 @@ void gfx_thumbnail_request_poster(const char *path, gfx_thumbnail_t *thumbnail,
 
 #ifdef HAVE_MENU
 #include "../verbosity.h"
+#include <array/array_storage.h>
 #include <lists/dir_list.h>
 #include <streams/image_texture_file.h>
 
@@ -2871,7 +2940,9 @@ struct gfx_spread_animation
 struct gfx_spread_reader
 {
    struct rpdf *pdf;
-   struct string_list *files;
+   char *file_paths;
+   struct retro_array_size file_paths_size;
+   const char **files;
    unsigned count,start,width,height,first[2];
    double position;
    bool rgba;
@@ -2946,15 +3017,80 @@ void gfx_spread_close(struct gfx_spread_reader *r)
    if (!r) return;
    gfx_spread_clear_animations(r,0);
    gfx_spread_clear_animations(r,1);
-   if (r->files) dir_list_free(r->files);
+   free(r->files);
+   RETRO_ARRAY_FREE(r->file_paths, r->file_paths_size);
    image_texture_free(&r->rows[0]);
    image_texture_free(&r->rows[1]);
    image_texture_free(&r->view);
    free(r);
 }
 
+static bool gfx_spread_scan_active(void *data)
+{
+   return !gfx_spread_cancelled(data);
+}
+
+static bool gfx_spread_add_file(void *ctx, const char *path, int type)
+{
+   struct gfx_spread_reader *r = (struct gfx_spread_reader*)ctx;
+   size_t start = r->file_paths_size.count;
+   size_t bytes = strlen(path) + 1;
+   (void)type;
+   if (r->count == UINT_MAX || bytes > SIZE_MAX - start ||
+         RETRO_ARRAY_RESIZE(char, r->file_paths, r->file_paths_size, start + bytes) != start + bytes)
+      return false;
+   memcpy(r->file_paths + start, path, bytes);
+   r->count++;
+   return true;
+}
+
+static int gfx_spread_compare_files(const void *a, const void *b)
+{
+   return dir_list_compare_paths(*(const char *const*)a, *(const char *const*)b, false);
+}
+
+static bool gfx_spread_list(struct gfx_spread_reader *r, const char *dir,
+      bool hidden, struct gfx_spread_load *load)
+{
+   dir_list_iter_t *iter;
+   int result;
+   unsigned i;
+   size_t prefix;
+   const char *path;
+   if (load && gfx_spread_cancelled(load))
+      return false;
+   iter = dir_list_iter_new_path_sink(dir, "png|jpg|jpeg|bmp|tga|webp|dds|gif",
+         false, hidden, false, gfx_spread_add_file, r);
+   if (!iter)
+      return false;
+   result = dir_list_iter_step(iter, load ? gfx_spread_scan_active : NULL, load);
+   dir_list_iter_free(iter);
+   if (result <= 0 || !r->count || (load && gfx_spread_cancelled(load)))
+      return false;
+
+   /* Build the index after enumeration. Both pages of a spread can now
+    * borrow their paths at once, until the reader closes. */
+   r->files = (const char**)calloc(r->count, sizeof(*r->files));
+   if (!r->files)
+      return false;
+   /* Every path has the same directory prefix. Sort the names alone. */
+   prefix = strlen(dir);
+   if (prefix && dir[prefix - 1] != '/' && dir[prefix - 1] != '\\')
+      prefix++;
+   path = r->file_paths;
+   for (i = 0; i < r->count; i++)
+   {
+      r->files[i] = path + prefix;
+      path += strlen(path) + 1;
+   }
+   qsort(r->files, r->count, sizeof(*r->files), gfx_spread_compare_files);
+   for (i = 0; i < r->count; i++)
+      r->files[i] -= prefix;
+   return true;
+}
+
 static struct gfx_spread_reader *gfx_spread_open_internal(struct rpdf *pdf,
-      unsigned page,const char *path,bool rgba,bool hidden)
+      unsigned page,const char *path,bool rgba,bool hidden,struct gfx_spread_load *load)
 {
    struct gfx_spread_reader *r=(struct gfx_spread_reader*)calloc(1,sizeof(*r));
    if (!r) return NULL;
@@ -2964,16 +3100,16 @@ static struct gfx_spread_reader *gfx_spread_open_internal(struct rpdf *pdf,
    else if (path)
    {
       char dir[PATH_MAX_LENGTH];
+      const char *name = path_basename(path);
       fill_pathname_basedir(dir,path,sizeof(dir));
-      r->files=dir_list_new(dir,"png|jpg|jpeg|bmp|tga|webp|dds|gif",false,
-            hidden,false,false);
-      if (r->files)
+      if (!gfx_spread_list(r, dir, hidden, load))
       {
-         dir_list_sort(r->files,false);
-         r->count=r->files->size;
-         for (page=0;page<r->count;page++)
-            if (string_is_equal(path_basename(path),path_basename(r->files->elems[page].data))) break;
+         gfx_spread_close(r);
+         return NULL;
       }
+      for (page = 0; page < r->count; page++)
+         if (string_is_equal(name, path_basename(r->files[page])))
+            break;
    }
    if (page>=r->count) { gfx_spread_close(r); return NULL; }
    r->start=page%2;
@@ -2983,7 +3119,7 @@ static struct gfx_spread_reader *gfx_spread_open_internal(struct rpdf *pdf,
 
 struct gfx_spread_reader *gfx_spread_open(struct rpdf *pdf,unsigned page,const char *path,bool rgba)
 {
-   return gfx_spread_open_internal(pdf,page,path,rgba,config_get_ptr()->bools.show_hidden_files);
+   return gfx_spread_open_internal(pdf,page,path,rgba,config_get_ptr()->bools.show_hidden_files,NULL);
 }
 
 static struct texture_image *gfx_spread_row(struct gfx_spread_reader *r,unsigned row)
@@ -2995,8 +3131,8 @@ static struct texture_image *gfx_spread_row(struct gfx_spread_reader *r,unsigned
    image.supports_rgba=r->rgba;
    if (r->first[slot]==first) return &r->rows[slot];
    if (!r->load) gfx_spread_load_init(&local);
-   if (!gfx_thumbnail_compose_view(&image,r->pdf,first,r->files ? r->files->elems[first].data : NULL,
-         r->files && first+1<r->count ? r->files->elems[first+1].data : NULL,true,&split,r->files ? sessions : NULL,r->load ? r->load : &local))
+   if (!gfx_thumbnail_compose_view(&image,r->pdf,first,r->files ? r->files[first] : NULL,
+         r->files && first+1<r->count ? r->files[first+1] : NULL,true,&split,r->files ? sessions : NULL,r->load ? r->load : &local))
    { image_texture_free(&image); return NULL; }
    if (!split) gfx_anim_preview_close(sessions[1]);
    gfx_spread_clear_animations(r,slot);
@@ -3114,7 +3250,7 @@ static void gfx_spread_load_task(retro_task_t *task)
       {
          if (!job->moving)
             job->reader = gfx_spread_open_internal(NULL,0,job->path,
-                  job->image.supports_rgba,job->load.hidden);
+                  job->image.supports_rgba,job->load.hidden,&job->load);
          if (job->reader)
          {
             job->reader->load = &job->load;
@@ -3356,12 +3492,21 @@ static void gfx_thumbnail_open_document(gfx_thumbnail_t *thumbnail,const char *p
 }
 #endif
 
-#if defined(HAVE_NETWORKING) && !defined(__EMSCRIPTEN__)
+#ifdef HAVE_NETWORKING
 bool gfx_thumbnail_request_http_movie(const char *url, gfx_thumbnail_t *thumbnail)
 {
+   /* Expanding a live browser preview must keep its decoder and clock. */
+   if (thumbnail->http_movie && gfx_thumbnail_has_file(thumbnail, url))
+      return true;
    gfx_thumbnail_reset(thumbnail);
    thumbnail->file_hash = gfx_thumbnail_file_hash(url, NULL);
-   return gfx_thumbnail_try_video_open(thumbnail, url, gfx_anim_preview_path_type(url), NULL);
+#ifdef __EMSCRIPTEN__
+   thumbnail->http_movie = gfx_web_movie_open(thumbnail, url);
+#else
+   thumbnail->http_movie = gfx_thumbnail_try_video_open(thumbnail, url,
+         gfx_anim_preview_path_type(url), NULL);
+#endif
+   return thumbnail->http_movie;
 }
 #endif
 
@@ -3478,7 +3623,7 @@ void gfx_thumbnail_take_still(gfx_thumbnail_t *dest, gfx_thumbnail_t *source)
 {
    if (dest == source || GFX_THUMB_STATUS_LOAD(&source->status) != GFX_THUMBNAIL_STATUS_AVAILABLE
          || !source->texture || !source->anim_surface || source == gfx_thumb_live
-         || source->anim || source->anim_player || source->music_player || source->dvd_player)
+         || GFX_WEB_MOVIE(source) || source->anim || source->anim_player || source->music_player || source->dvd_player)
       return;
 
    /* Only the completed surface changes owners. Requests and animation
@@ -3503,6 +3648,12 @@ void gfx_thumbnail_take_still(gfx_thumbnail_t *dest, gfx_thumbnail_t *source)
  * specified thumbnail */
 void gfx_thumbnail_reset(gfx_thumbnail_t *thumbnail)
 {
+#if defined(__EMSCRIPTEN__) && defined(HAVE_NETWORKING)
+   if (thumbnail && thumbnail->web_movie)
+   {
+      gfx_web_movie_close(thumbnail);
+   }
+#endif
    if (!thumbnail)
       return;
 
@@ -3564,6 +3715,7 @@ void gfx_thumbnail_reset(gfx_thumbnail_t *thumbnail)
       thumbnail->music_gpu = NULL;
    }
 #endif
+   thumbnail->http_movie  = false;
    thumbnail->file_hash   = 0;
    retro_atomic_store_release_int(&thumbnail->display_aspect, 0);
    thumbnail->dims        = 0;
@@ -4114,7 +4266,8 @@ static void gfx_thumbnail_draw_internal(
       float x, float y, unsigned dims,
       enum gfx_thumbnail_alignment alignment,
       float alpha, float scale_factor,
-      gfx_thumbnail_shadow_t *shadow, bool shader, bool opaque, unsigned radius)
+      gfx_thumbnail_shadow_t *shadow, bool shader, bool opaque, unsigned radius,
+      const gfx_media_view_t *view)
 {
    unsigned video_width              = VIDEO_SCALE_W(video_dims);
    unsigned video_height             = VIDEO_SCALE_H(video_dims);
@@ -4165,6 +4318,15 @@ static void gfx_thumbnail_draw_internal(
 
       gfx_thumbnail_fit(thumb_dims, thumb_aspect, thumb_flags,
             dims, scale_factor, &draw_width, &draw_height);
+
+      /* Pan using the same fitted dimensions and aspect snapshot as the draw. */
+      if (view)
+      {
+         if (draw_width > width)
+            x += view->pan_x * (draw_width - width) * 0.5f;
+         if (draw_height > height)
+            y += view->pan_y * (draw_height - height) * 0.5f;
+      }
 
       gfx_display_blend_begin(dispctx, userdata);
 
@@ -4348,14 +4510,14 @@ void gfx_thumbnail_draw(void *userdata, unsigned video_dims,
       gfx_thumbnail_shadow_t *shadow)
 {
    gfx_thumbnail_draw_internal(userdata, video_dims, thumbnail, x, y, dims,
-         alignment, alpha, scale_factor, shadow, false, false, 0);
+         alignment, alpha, scale_factor, shadow, false, false, 0, NULL);
 }
 
 void gfx_thumbnail_draw_rounded(void *userdata, unsigned video_dims,
       gfx_thumbnail_t *thumbnail, float x, float y, unsigned dims, unsigned radius)
 {
    gfx_thumbnail_draw_internal(userdata, video_dims, thumbnail, x, y, dims,
-         GFX_THUMBNAIL_ALIGN_CENTRE, 1.0f, 1.0f, NULL, false, false, radius);
+         GFX_THUMBNAIL_ALIGN_CENTRE, 1.0f, 1.0f, NULL, false, false, radius, NULL);
 }
 
 void gfx_thumbnail_draw_shader(void *userdata, unsigned video_dims,
@@ -4364,15 +4526,16 @@ void gfx_thumbnail_draw_shader(void *userdata, unsigned video_dims,
       gfx_thumbnail_shadow_t *shadow)
 {
    gfx_thumbnail_draw_internal(userdata, video_dims, thumbnail, x, y, dims,
-         alignment, alpha, scale_factor, shadow, true, false, 0);
+         alignment, alpha, scale_factor, shadow, true, false, 0, NULL);
 }
 
-void gfx_thumbnail_draw_shader_opaque(void *userdata, unsigned video_dims,
-      gfx_thumbnail_t *thumbnail, float x, float y, unsigned dims,
-      enum gfx_thumbnail_alignment alignment, float scale_factor)
+void gfx_thumbnail_draw_media(const struct gfx_media_view *view, bool opaque,
+      void *userdata, unsigned video_dims, gfx_thumbnail_t *thumbnail,
+      float x, float y, unsigned dims, float alpha, gfx_thumbnail_shadow_t *shadow)
 {
    gfx_thumbnail_draw_internal(userdata, video_dims, thumbnail, x, y, dims,
-         alignment, 1.0f, scale_factor, NULL, true, true, 0);
+         GFX_THUMBNAIL_ALIGN_CENTRE, opaque ? 1.0f : alpha, gfx_media_image_scale(view),
+         opaque ? NULL : shadow, true, opaque, 0, view);
 }
 
 /* Returns currently set thumbnail 'type' (Named_Snaps,

@@ -23,6 +23,7 @@
 #include <retro_common_api.h>
 #include <retro_atomic.h>
 #include <boolean.h>
+#include "gpu_names.h"
 
 #ifdef HAVE_CONFIG_H
 #include "../config.h"
@@ -3077,6 +3078,9 @@ bool gx2_views_touch(int16_t x, int16_t y, int16_t *res_x, int16_t *res_y);
 /* A GamePad touch, as above, on a NO_INPUT screen's part of the packed
  * frame, which views fallback shows whole. */
 bool gx2_views_touch_no_input(int16_t x, int16_t y);
+bool gx2_overlay_controller_only(void);
+bool gx2_overlay_uses_gamepad(void);
+void gx2_overlay_gamepad_connected(bool connected);
 #endif
 #ifdef HAVE_OPENXR
 /* Main thread: the core's own view map and frame size the last frame
@@ -3573,7 +3577,7 @@ bool video_driver_supports_fp16_source(void);
 void video_driver_force_fallback(const char *driver);
 
 /* string list stays owned by the caller and must be available at all times after the video driver is inited */
-void video_driver_set_gpu_api_devices(enum gfx_ctx_api api, struct string_list *list);
+void video_driver_set_gpu_api_devices(enum gfx_ctx_api api, const struct gfx_gpu_names *list);
 
 /* The display's peak luminance as its context learned it (a sink's
  * EDID, a compositor's description of the output), in whole nits;
@@ -3682,12 +3686,13 @@ bool video_driver_hdr10_source_allowed(void);
  * The name is kept up to date with what was resolved.
  */
 int video_driver_gpu_index_resolve(enum gfx_ctx_api api, int index,
-      struct string_list *list);
+      const struct gfx_gpu_names *list);
 
 /* Remember an explicit choice from this API's current device list. */
 void video_driver_gpu_index_select(enum gfx_ctx_api api, int index);
 
-struct string_list* video_driver_get_gpu_api_devices(enum gfx_ctx_api api);
+const char *video_driver_gpu_device_name(enum gfx_ctx_api api, int index);
+const struct gfx_gpu_names *video_driver_get_gpu_api_devices(enum gfx_ctx_api api);
 
 const char *hw_render_context_name(
       enum retro_hw_context_type type, int major, int minor);

@@ -614,7 +614,7 @@ typedef struct
    /* Taken out of record_tap, not yet past the passes that saw it. */
    struct record_audio_tap *record_tap_detached;
 #endif
-   struct string_list *devices_list;
+   struct audio_device_list *devices_list;
    /* The driver whose device_list_new built devices_list, so that its
     * device_list_free is the one that releases it - not whichever
     * driver is configured or running when the list is next rebuilt. */
@@ -1376,6 +1376,7 @@ unsigned audio_driver_device_block_frames(void);
 void audio_driver_set_device_latency(size_t frames);
 void audio_driver_set_device_period(size_t frames);
 
+const char *audio_driver_step_device(const char *current, bool next);
 bool audio_driver_get_devices_list(void **ptr);
 
 void audio_driver_setup_rewind(void);

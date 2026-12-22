@@ -19,6 +19,7 @@
  * scripted. */
 
 #include <stdio.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
@@ -51,6 +52,9 @@ static unsigned failures = 0;
 enum wrap_mode
 {
    WRAP_PASSTHRU = 0,     /* forward everything to libasound */
+   WRAP_DISCONNECTED,
+   WRAP_INTERRUPTED_ONCE,
+   WRAP_EXCESS_ROOM,
    WRAP_STALL_RUNNING,    /* running, short of space, poll never signals */
    WRAP_PREPARED_DEAD,    /* prepared, no space, start "works", no drain */
    WRAP_PREPARED_RECOVER, /* prepared, no space, start underruns, recover
@@ -81,6 +85,12 @@ snd_pcm_sframes_t __wrap_snd_pcm_avail(snd_pcm_t *pcm)
    n_avail++;
    switch (wrap_mode)
    {
+      case WRAP_EXCESS_ROOM:
+         return LONG_MAX;
+      case WRAP_DISCONNECTED:
+         return -ENODEV;
+      case WRAP_INTERRUPTED_ONCE:
+         return n_avail == 1 ? -EINTR : 0;
       case WRAP_STALL_RUNNING:
       case WRAP_WAKE_NO_PROGRESS:
          return 16; /* always short of one period */
@@ -161,7 +171,7 @@ int __wrap_snd_pcm_wait(snd_pcm_t *pcm, int timeout)
       case WRAP_EPIPE_STORM:
          return -EPIPE;
       case WRAP_PREPARED_RECOVER:
-         return 1;
+         return 0; /* The prepared stream has room but no wake pending. */
       default:
          break;
    }
@@ -245,6 +255,7 @@ int main(void)
    void *ctx         = NULL;
    size_t period_bytes;
    size_t got;
+   size_t xruns;
    double t0, t1;
 
    setenv("ALSA_CONFIG_PATH", "/usr/share/alsa/alsa.conf", 0);
@@ -279,6 +290,7 @@ int main(void)
     *    a park. The timeout handed to snd_pcm_wait() must be the
     *    clamped two-period value, and one timeout ends the call. */
    WATCHDOG_SET(2);
+   xruns = audio_alsa.underruns(ctx);
    wrap_reset(WRAP_STALL_RUNNING);
    t0  = now_ms();
    got = audio_alsa.wait_writable(ctx, period_bytes);
@@ -289,6 +301,17 @@ int main(void)
          "wait timeout %d outside [20,200]", seen_wait_timeout);
    CHECK(n_start == 0, "running stream: start must not be called");
    CHECK(t1 - t0 < 3000.0, "stalled device: %f ms is not bounded", t1 - t0);
+
+   wrap_reset(WRAP_STALL_RUNNING);
+   CHECK(audio_alsa.wait_writable(ctx, SIZE_MAX / 8 + 1) == 0 && n_wait == 1,
+         "large byte request wrapped to zero frames");
+
+   wrap_reset(WRAP_STALL_RUNNING);
+   audio_alsa.set_nonblock_state(ctx, true);
+   got = audio_alsa.wait_writable(ctx, period_bytes);
+   CHECK(got == 16 * (audio_alsa.use_float(ctx) ? 8u : 4u) && n_wait == 0,
+         "nonblocking readiness lost a short writable span or slept");
+   audio_alsa.set_nonblock_state(ctx, false);
 
    /* 3. Prepared stream with no space: it is started - it cannot gain
     *    space or arm a poll on its own - and when the device still
@@ -306,20 +329,36 @@ int main(void)
     *    prepared stream reporting a full buffer, and the next lap
     *    returns with that space. */
    WATCHDOG_SET(4);
+   CHECK(audio_alsa.underruns(ctx) == xruns, "ordinary timeouts counted as underruns");
    wrap_reset(WRAP_PREPARED_RECOVER);
    got = audio_alsa.wait_writable(ctx, period_bytes);
    CHECK(got > 0, "recovered prepared: expected space, got 0");
    CHECK(n_start >= 1, "recovered prepared: start never attempted");
    CHECK(n_recover >= 1, "recovered prepared: recover never ran");
+   CHECK(n_wait == 0, "polled before checking the recovered PCM");
+
+#ifdef ALSA_PLAYBACK_DIAGNOSTICS
+   CHECK(audio_alsa.underruns(ctx) == xruns + 1,
+         "prepared start: expected exactly one new underrun");
+#else
+   CHECK(audio_alsa.underruns(ctx) == xruns, "unexpected wait-path accounting");
+#endif
 
    /* 5. Underrun storm: avail underruns on every lap and recovery
     *    keeps succeeding; the lap cap ends the call. */
    WATCHDOG_SET(5);
+   xruns = audio_alsa.underruns(ctx);
    wrap_reset(WRAP_EPIPE_STORM);
    t0  = now_ms();
    got = audio_alsa.wait_writable(ctx, period_bytes);
    t1  = now_ms();
    CHECK(got == 0, "EPIPE storm: expected 0, got %u", (unsigned)got);
+#ifdef ALSA_PLAYBACK_DIAGNOSTICS
+   CHECK(n_recover > 0 && audio_alsa.underruns(ctx) == xruns + n_recover,
+         "avail storm: expected one count per EPIPE");
+#else
+   CHECK(audio_alsa.underruns(ctx) == xruns, "unexpected wait-path accounting");
+#endif
    CHECK(n_recover <= 16, "EPIPE storm: %u recoveries is uncapped",
          n_recover);
    CHECK(t1 - t0 < 3000.0, "EPIPE storm: %f ms is not bounded", t1 - t0);
@@ -328,6 +367,7 @@ int main(void)
     *    of letting the loop spin on a device that signals and never
     *    drains. */
    WATCHDOG_SET(6);
+   xruns = audio_alsa.underruns(ctx);
    wrap_reset(WRAP_WAKE_NO_PROGRESS);
    t0  = now_ms();
    got = audio_alsa.wait_writable(ctx, period_bytes);
@@ -336,6 +376,26 @@ int main(void)
    CHECK(n_wait <= 16, "no-progress wakes: %u waits is uncapped", n_wait);
    CHECK(t1 - t0 < 3000.0, "no-progress wakes: %f ms is not bounded",
          t1 - t0);
+
+   CHECK(audio_alsa.underruns(ctx) == xruns, "empty wakes counted as underruns");
+
+   wrap_reset(WRAP_EXCESS_ROOM);
+   CHECK(audio_alsa.write_avail(ctx) == audio_alsa.buffer_size(ctx),
+         "write_avail exceeded negotiated capacity");
+   CHECK(audio_alsa.wait_writable(ctx, period_bytes) == audio_alsa.buffer_size(ctx),
+         "wait_writable exceeded negotiated capacity");
+
+   wrap_reset(WRAP_DISCONNECTED);
+   CHECK(audio_alsa.write_avail(ctx) == 0, "disconnected PCM advertised space");
+   CHECK(audio_alsa.wait_writable(ctx, period_bytes) == 0, "disconnected PCM reported ready");
+   CHECK(n_wait == 0 && n_recover == 0, "device loss triggered wait or recovery");
+
+   wrap_reset(WRAP_INTERRUPTED_ONCE);
+   CHECK(audio_alsa.write_avail(ctx) == 0 && n_avail == 2,
+         "interrupted query failed to report the actual full buffer");
+   wrap_reset(WRAP_EPIPE_STORM);
+   CHECK(audio_alsa.write_avail(ctx) == audio_alsa.buffer_size(ctx),
+         "underrun blocked the write that recovers the stream");
 
    WATCHDOG_SET(0);
    wrap_reset(WRAP_PASSTHRU);

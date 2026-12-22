@@ -34,6 +34,9 @@ typedef struct
 void ealsa_mock_reset(ealsa_mock_caps_t *caps);   /* NULL: a cooperative card */
 void ealsa_mock_drain(size_t frames);             /* the device plays this much */
 void ealsa_mock_inject_xruns(unsigned count, size_t after_frames);
+void ealsa_mock_negative_delay_once(void);
+void ealsa_mock_delay_error(int err, unsigned count);
+void ealsa_mock_start_error(int err, unsigned count);
 void ealsa_mock_fail_next_prepare(void);
 void ealsa_mock_inject_poll(int events_or_error, unsigned count);
 void ealsa_mock_freeze(int on);        /* the device takes nothing and never signals */
@@ -58,6 +61,7 @@ unsigned long ealsa_mock_start_threshold(void);
 size_t   ealsa_mock_first_bytes(void *out, size_t len);
 unsigned ealsa_mock_chmap_reads(void);
 
+int  ealsa_mock_opened_nonblocking(void);
 int  ealsa_mock_open(const char *path, int flags);
 int  ealsa_mock_ioctl(int fd, unsigned long req, void *arg);
 int  ealsa_mock_close(int fd);

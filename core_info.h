@@ -19,9 +19,12 @@
 #define CORE_INFO_H_
 
 #include <stddef.h>
+#include <string.h>
 
-#include <lists/string_list.h>
+#include <boolean.h>
+#include <stdint.h>
 #include <retro_common_api.h>
+#include <retro_inline.h>
 
 RETRO_BEGIN_DECLS
 
@@ -99,16 +102,8 @@ typedef struct
    char *categories;
    char *databases;
    char *notes;
-   char *required_hw_api;
    char *description;
-   struct string_list *categories_list;
-   struct string_list *databases_list;
-   struct string_list *note_list;
-   struct string_list *supported_extensions_list;
-   struct string_list *authors_list;
-   struct string_list *permissions_list;
-   struct string_list *licenses_list;
-   struct string_list *required_hw_api_list;
+   size_t notes_size; /* notes with the pipe separators replaced by NUL */
    core_info_firmware_t *firmware;
    core_file_id_t core_file_id; /* ptr alignment */
    size_t firmware_count;
@@ -216,10 +211,10 @@ size_t core_info_get_file_id(const char *core_filename,
 bool core_info_load(const char *core_path);
 
 /* The extensions of every core that claims the database at
- * 'database_path', merged into one list the caller frees, or NULL
+ * 'database_path', in a pipe-delimited string the caller frees, or NULL
  * when no core claims it. 'match_archive_member' is set when any of
  * those cores matches archive members. */
-struct string_list *core_info_database_claim(
+char *core_info_database_claim(
       const char *database_path, bool *match_archive_member);
 
 void core_info_qsort(core_info_list_t *core_info_list, enum core_info_list_qsort_type qsort_type);
@@ -286,6 +281,113 @@ bool core_info_core_file_id_is_equal(const char *core_path_a, const char *core_p
  * next time that core info is initialised with
  * caching enabled */
 bool core_info_cache_force_refresh(const char *path_info);
+
+static INLINE const char *core_info_next_note(const core_info_t *info,
+      const char *previous)
+{
+   const char *p;
+   const char *end;
+   if (!info->notes)
+      return NULL;
+   p = previous ? previous + strlen(previous) + 1 : info->notes;
+   end = info->notes + info->notes_size;
+   while (p < end && !*p)
+      p++;
+   return p < end ? p : NULL;
+}
+
+/* Each token borrows a span of the pipe-delimited metadata string. */
+static INLINE const char *core_info_next_token(const char **cursor, size_t *len)
+{
+   const char *start = *cursor;
+   if (!start)
+      return NULL;
+   while (*start == '|')
+      start++;
+   if (!*start)
+      return NULL;
+   *len = strcspn(start, "|");
+   *cursor = start + *len;
+   return start;
+}
+
+static INLINE const char *core_info_first_database(const core_info_t *info,
+      bool require_single, size_t *len)
+{
+   const char *cursor = info->databases;
+   const char *name = core_info_next_token(&cursor, len);
+   if (name && require_single && cursor[strspn(cursor, "|")])
+      return NULL;
+   return name;
+}
+
+/* Write a borrowed token directly to its destination. */
+static INLINE void core_info_copy_token(char *dst, size_t size,
+      const char *token, size_t len)
+{
+   if (size)
+   {
+      if (len >= size)
+         len = size - 1;
+      memcpy(dst, token, len);
+      dst[len] = '\0';
+   }
+}
+
+static INLINE bool core_info_equal_token(const char *token, size_t len,
+      const char *value, size_t size)
+{
+   size_t i;
+   if (len != size)
+      return false;
+   for (i = 0; i < len; i++)
+   {
+      unsigned a = (unsigned char)token[i];
+      unsigned b = (unsigned char)value[i];
+      if (a != b && ((a ^ b) != 32 || (a | 32) < 'a' || (a | 32) > 'z'))
+         return false;
+   }
+   return true;
+}
+
+static INLINE bool core_info_has_token_n(const char *list,
+      const char *value, size_t size)
+{
+   const char *token;
+   size_t len;
+   while ((token = core_info_next_token(&list, &len)))
+      if (core_info_equal_token(token, len, value, size))
+         return true;
+   return false;
+}
+
+static INLINE bool core_info_has_token(const char *list, const char *value)
+{
+   return value && core_info_has_token_n(list, value, strlen(value));
+}
+
+/* Format nonempty metadata tokens directly into the caller's row. */
+static INLINE void core_info_format_list(char *dst, size_t size, const char *src)
+{
+   size_t used = 0;
+   if (!size)
+      return;
+   while (*src && used < size - 1)
+   {
+      if (*src == '|')
+      {
+         do { src++; } while (*src == '|');
+         if (!used || !*src)
+            continue;
+         dst[used++] = ',';
+         if (used < size - 1)
+            dst[used++] = ' ';
+      }
+      else
+         dst[used++] = *src++;
+   }
+   dst[used] = '\0';
+}
 
 RETRO_END_DECLS
 

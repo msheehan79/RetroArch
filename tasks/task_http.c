@@ -89,6 +89,8 @@ struct http_handle
    /* Full URL in the handle's tail storage. The duplicate finder needs
     * the untruncated key until the task retires, even after sink close. */
    char *connection_url;
+   /* The queue keeps the handle alive through the callback. */
+   http_transfer_data_t response;
 };
 
 typedef struct http_handle http_handle_t;
@@ -565,48 +567,33 @@ task_finished:
       }
       else
       {
-         data          = (http_transfer_data_t*)malloc(sizeof(*data));
-         /* NULL-check: the field writes below NULL-deref on OOM.
-          * Free the already-fetched 'tmp' buffer (which data was
-          * about to take ownership of), set a task error so the
-          * caller sees a clean failure, and skip the task_set_data
-          * attachment. */
-         if (!data)
-         {
-            if (tmp)
-               free(tmp);
-            task_set_error(task, strldup("Out of memory.",
-                  sizeof("Out of memory.")));
-         }
-         else
-         {
-            data->data    = tmp;
-            data->len     = _len;
-            data->headers = net_http_headers_take(http->handle, http->headers_accept_err);
-            data->status  = net_http_status(http->handle);
-            /* A resumed download that completed delivered the whole
-             * file; callers expect the status of a whole response. */
-            if (http->resumes && data->status == 206)
-               data->status = 200;
+         data          = &http->response;
+         data->data    = tmp;
+         data->len     = _len;
+         data->headers = net_http_headers_take(http->handle, http->headers_accept_err);
+         data->status  = net_http_status(http->handle);
+         /* A resumed download that completed delivered the whole
+          * file; callers expect the status of a whole response. */
+         if (http->resumes && data->status == 206)
+            data->status = 200;
 
-            task_set_data(task, data);
+         task_set_data(task, data);
 
-            /* RETRO_TASK_FLG_MUTE must not gate this.  MUTE suppresses
-             * the on-screen notification only, in
-             * task_queue_push_progress(); task->error is a separate
-             * channel handed to the callback unconditionally.  Gating
-             * it here quietened nothing and deleted the only failure
-             * signal muted transfers had -- and muted is the common
-             * case for internal traffic.  task_core_updater.c's list
-             * callback computes `data && (!err || !*err)`, which a
-             * failed DNS lookup satisfied, so an unreachable host
-             * looked like a successfully downloaded empty core list. */
-            /* A failed download to a file already set the error when
-             * its sink was closed; setting it again leaked that one. */
-            if (net_http_error(http->handle) && !task_get_error(task)
-                  && !(http->allow_not_modified && data->status == 304))
-               task_set_error(task, task_http_failure_string(http->handle));
-         }
+         /* RETRO_TASK_FLG_MUTE must not gate this.  MUTE suppresses
+          * the on-screen notification only, in
+          * task_queue_push_progress(); task->error is a separate
+          * channel handed to the callback unconditionally.  Gating
+          * it here quietened nothing and deleted the only failure
+          * signal muted transfers had -- and muted is the common
+          * case for internal traffic.  task_core_updater.c's list
+          * callback computes `data && (!err || !*err)`, which a
+          * failed DNS lookup satisfied, so an unreachable host
+          * looked like a successfully downloaded empty core list. */
+         /* A failed download to a file already set the error when
+          * its sink was closed; setting it again leaked that one. */
+         if (net_http_error(http->handle) && !task_get_error(task)
+               && !(http->allow_not_modified && data->status == 304))
+            task_set_error(task, task_http_failure_string(http->handle));
       }
       net_http_delete(http->handle);
    }
@@ -649,7 +636,6 @@ static void task_http_transfer_cleanup(retro_task_t *task)
       free(data->headers);
       if (data->data)
          free(data->data);
-      free(data);
    }
 
    /* Release the handle here rather than in the handler; see the note
@@ -670,7 +656,6 @@ static void task_http_transfer_cleanup(retro_task_t *task)
          net_http_connection_free(http->connection.handle);
       free(http->validator);
       free(http->error_body);
-      free(http);
    }
 }
 
@@ -689,11 +674,12 @@ static bool task_http_finder(retro_task_t *task, void *user_data)
    return false;
 }
 
-/* Keep the request and its strings alive as one task-owned allocation.
+/* Store the request and its strings directly after the task.
  * The queue owns the title separately. */
-static http_handle_t *task_http_alloc(const char *url,
+static retro_task_t *task_http_alloc(const char *url,
       const char *path, bool in_place)
 {
+   retro_task_t *task;
    http_handle_t *http;
    size_t url_size = strlen(url) + 1;
    size_t path_size = path ? strlen(path) + 1 : 0;
@@ -713,8 +699,9 @@ static http_handle_t *task_http_alloc(const char *url,
          return NULL;
       temp_size = path_size + sizeof(".tmp") - 1;
    }
-   if (!(http = (http_handle_t*)malloc(size + temp_size)))
+   if (!(task = task_init_with_state(size + temp_size)))
       return NULL;
+   http = (http_handle_t*)task->state;
    memset(http, 0, sizeof(*http));
    http->connection_url = (char*)(http + 1);
    memcpy(http->connection_url, url, url_size);
@@ -726,10 +713,11 @@ static http_handle_t *task_http_alloc(const char *url,
                http->sink_path + path_size, temp_size, path))
          http->sink_temp = http->sink_path + path_size;
    }
-   return http;
+   return task;
 }
 
-static void *task_push_http_transfer_generic_titled(
+/* Keep the shared setup out of the individual GET and POST wrappers. */
+static TASK_HTTP_NOINLINE void *task_push_http_transfer_generic_titled(
       struct http_connection_t *conn,
       const char *url, bool mute, bool headers_accept_err,
       const char *title, const char *sink_path, bool sink_in_place,
@@ -771,8 +759,9 @@ static void *task_push_http_transfer_generic_titled(
       }
    }
 
-   if (!(http = task_http_alloc(url, sink_path, sink_in_place)))
+   if (!(t = task_http_alloc(url, sink_path, sink_in_place)))
       goto error;
+   http = (http_handle_t*)t->state;
 
    http->connection.handle  = conn;
    http->connection.cb      = &cb_http_conn_default;
@@ -809,15 +798,11 @@ static void *task_push_http_transfer_generic_titled(
                task_http_file_sink_spans, http);
    }
 
-   if (!(t = task_init()))
-      goto error;
-
    if (http->error)
       task_set_error(t, strldup(TASK_HTTP_ERR_TEMP,
                sizeof(TASK_HTTP_ERR_TEMP)));
 
    t->handler              = task_http_transfer_handler;
-   t->state                = http;
    t->callback             = cb;
    t->progress_cb          = task_window_progress_cb;
    t->cleanup              = task_http_transfer_cleanup;
@@ -851,7 +836,7 @@ error:
    {
       task_http_sink_close(http, false);
       free(http->validator);
-      free(http);
+      free(t);
    }
 
    return NULL;
@@ -1114,7 +1099,6 @@ void* task_push_http_transfer_file(const char* url, bool mute,
  * the next request or returns one complete body to the updater. */
 typedef struct
 {
-   char *url;
    char etag[128];
    unsigned slot;
    unsigned index;
@@ -1187,6 +1171,9 @@ static void task_zip_response(retro_task_t *task, void *raw,
    file_transfer_t *transfer = (file_transfer_t*)userdata;
    zip_http_t *z = (zip_http_t*)transfer->user_data;
    http_transfer_data_t *data = (http_transfer_data_t*)raw;
+   /* The current handle outlives this callback. Each follow-up
+    * copies the URL in task_http_alloc() before it is queued. */
+   const http_handle_t *http = (const http_handle_t*)task->state;
    retro_task_callback_t complete = z->complete;
    bool retry = false;
 
@@ -1202,7 +1189,7 @@ static void task_zip_response(retro_task_t *task, void *raw,
                "Range: bytes=%u-%u\r\nIf-Range: %s\r\n",
                (unsigned)r->start, (unsigned)(r->end - 1), z->etag);
          if (r->start < r->end && r->end <= z->plan.length
-               && task_push_http_conditional_sink(z->url, z->mute,
+               && task_push_http_conditional_sink(http->connection_url, z->mute,
                   task_zip_range_sink, z, headers,
                   task_zip_response, transfer))
             return;
@@ -1227,12 +1214,12 @@ static void task_zip_response(retro_task_t *task, void *raw,
    free(z->plan.bytes);
    if (retry && !(task_get_flags(task) & RETRO_TASK_FLG_CANCELLED))
    {
-      if (task_push_http_transfer_file(z->url, z->mute, NULL, complete, transfer))
+      if (task_push_http_transfer_file(http->connection_url, z->mute,
+               NULL, complete, transfer))
          complete = NULL;
       else
          err = "Could not queue full ZIP download.";
    }
-   free(z->url);
    free(z);
    if (complete)
       complete(task, raw, transfer, err);
@@ -1248,23 +1235,19 @@ void *task_push_http_zip_update(const char *url, bool mute, unsigned slot,
       return task_push_http_transfer_file(url, mute, NULL, cb, transfer);
    if (suffix && !transfer->user_data && (z = (zip_http_t*)calloc(1, sizeof(*z))))
    {
-      if ((z->url = strdup(url)))
-      {
-         void *t;
-         z->slot = slot;
-         z->suffix = suffix;
-         z->mute = mute;
-         z->complete = cb;
-         transfer->user_data = z;
-         snprintf(headers, sizeof(headers),
-               "If-None-Match: %s\r\nRange: bytes=-%u\r\n", tag, (unsigned)suffix);
-         t = task_push_http_conditional_file(url, mute, headers,
-               task_zip_response, transfer);
-         if (t)
-            return t;
-         transfer->user_data = NULL;
-         free(z->url);
-      }
+      void *t;
+      z->slot = slot;
+      z->suffix = suffix;
+      z->mute = mute;
+      z->complete = cb;
+      transfer->user_data = z;
+      snprintf(headers, sizeof(headers),
+            "If-None-Match: %s\r\nRange: bytes=-%u\r\n", tag, (unsigned)suffix);
+      t = task_push_http_conditional_file(url, mute, headers,
+            task_zip_response, transfer);
+      if (t)
+         return t;
+      transfer->user_data = NULL;
       free(z);
    }
    snprintf(headers, sizeof(headers), "If-None-Match: %s\r\n", tag);

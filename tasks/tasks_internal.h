@@ -21,7 +21,6 @@
 #include <boolean.h>
 #include <retro_common_api.h>
 #include <retro_miscellaneous.h>
-#include <lists/string_list.h>
 /* task_image_detach_video_stream takes enum image_type_enum: the enum
  * must be a complete type here or a TU that includes this header first
  * (griffin concatenates via runloop.h) declares it with prototype
@@ -478,7 +477,8 @@ bool task_push_manual_content_scan(
  * strict database scan.  @group is copied; @cli_name labels the --scan
  * lines, NULL for the folder.  @user_cb gets the whole group's counts.
  * Main thread only. */
-bool task_push_manual_content_scan_group(const struct string_list *group,
+struct scan_paths;
+bool task_push_manual_content_scan_group(const struct scan_paths *group,
       const char *cli_name, retro_task_callback_t user_cb, void *user_data);
 #endif
 
@@ -619,8 +619,6 @@ bool event_save_files(bool sram_used, bool compress_files,
       const char *path_cheat_database, const char *path_cheat_user);
 
 void path_init_savefile_rtc(const char *savefile_path);
-
-void *savefile_ptr_get(void);
 
 void path_init_savefile_new(void);
 

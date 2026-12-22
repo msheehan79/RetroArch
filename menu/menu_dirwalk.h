@@ -19,7 +19,7 @@
 #include <stdlib.h>
 #include <boolean.h>
 
-#include <lists/string_list.h>
+#include <stdint.h>
 
 #include <retro_common_api.h>
 
@@ -63,7 +63,7 @@ enum menu_dirwalk_status
                                    callback fires on completion */
    MENU_DIRWALK_DONE    =  1,   /* *out_list holds the completed,
                                    sorted list; ownership transfers
-                                   to the caller (string_list_free) */
+                                   to the caller (menu_dirwalk_list_free) */
    MENU_DIRWALK_PREVIEW =  2    /* borrowed initial sorted batch; valid
                                    until cancel or task_queue_check,
                                    never freed by the caller */
@@ -100,29 +100,73 @@ enum menu_dirwalk_sort
 /* Sorted basenames. Only the sort records are temporary. The
  * destination takes the name store on DONE and frees the rows array.
  * Pass the string store of a cleared menu list for reuse. */
-struct file_list_strings;
+struct menu_string_store;
+struct menu_dirwalk_name
+{
+   char *name;
+   unsigned prefix_len;
+   int type;
+};
+
+static INLINE char *menu_dirwalk_full_path(const struct menu_dirwalk_name *row)
+{
+   return row->prefix_len ? row->name - row->prefix_len : NULL;
+}
+
 struct menu_dirwalk_names
 {
-   struct string_list_elem *rows;
+   struct menu_dirwalk_name *rows;
    size_t size;
    size_t capacity;
-   struct file_list_strings *strings;
-   /* Rows sort by basename (data). When an action needs the whole
-    * path, userdata points to the start of the same string. */
+   struct menu_string_store *strings;
    const char *prefix;
    size_t prefix_len;
+   bool prefix_slash;
    bool playlists;
    bool horizontal;
 };
 
 enum menu_dirwalk_status menu_dirwalk_request_names(const char *dir,
       const char *ext, bool include_dirs, bool include_hidden, unsigned tag,
-      struct file_list_strings **strings, struct menu_dirwalk_names *out);
+      struct menu_string_store **strings, struct menu_dirwalk_names *out);
 
-/* Horizontal tabs are built synchronously, independently of any
- * pending menu request. The caller supplies a cleared list's store. */
-bool menu_dirwalk_horizontal_playlists(const char *dir, bool include_hidden,
-      struct file_list_strings **strings, struct menu_dirwalk_names *out);
+/* Merge the core directory and optional package directories into a
+ * zero-initialized result. Sort by type and full path across packages. */
+void menu_dirwalk_read_core_packages(const char *dir, const char *ext, bool hidden,
+      void (*packages)(void (*visit)(const char*, void*), void*),
+      struct menu_string_store **strings, struct menu_dirwalk_names *out);
+
+/* Synchronous walk into the destination list's string store. Horizontal
+ * tabs keep playlist/view names only. Other listings keep full paths. */
+bool menu_dirwalk_read_names(const char *dir, bool include_hidden,
+      bool horizontal_playlists, struct menu_string_store **strings,
+      struct menu_dirwalk_names *out);
+
+/* Each name can be detached by the final consumer. Preview rows borrow
+ * the same immutable name bytes as the worker's rows. */
+struct menu_dirwalk_entry
+{
+   char *name;
+   union
+   {
+      int64_t stat;
+      size_t extension;
+   } key;
+   unsigned prefix : 31;
+   unsigned has_stat : 1;
+   int type;
+};
+
+struct menu_dirwalk_list
+{
+   struct menu_dirwalk_entry *rows;
+   size_t size, capacity;
+   unsigned prefix;
+   bool by_extension;
+};
+
+void menu_dirwalk_list_free(struct menu_dirwalk_list *list);
+bool menu_dirwalk_list_add(struct menu_dirwalk_list *list, const char *name, int type);
 
 /**
  * menu_dirwalk_request:
@@ -146,8 +190,7 @@ bool menu_dirwalk_horizontal_playlists(const char *dir, bool include_hidden,
  * consumes the result.  A request with any other identity cancels
  * whatever was pending first.
  * FILEBROWSER_PROGRESSIVE returns basenames for direct row adoption
- * on both DONE and PREVIEW. Decode file types with dir_list_name_type()
- * and size/date keys with dir_list_name_stat() before adopting the name.
+ * on both DONE and PREVIEW. Types and optional size/date keys live in the rows.
  * It permits a PREVIEW while a threaded task
  * continues; the same batch can be borrowed again on refresh.
  * Its strings belong to that task: consume them before
@@ -157,24 +200,17 @@ enum menu_dirwalk_status menu_dirwalk_request(
       const char *dir, const char *ext,
       bool include_dirs, bool include_hidden, bool include_compressed,
       enum menu_dirwalk_sort sort_mode, unsigned tag,
-      struct string_list **out_list);
+      struct menu_dirwalk_list **out_list);
 
-/**
- * menu_dirwalk_request_listing:
- * As menu_dirwalk_request(), for a listing the caller reads itself (an
- * archive's members), so only the sort is budgeted.
- * @list               : the unsorted listing, handed over; NULL probes
- *                       for a sort already under way for this identity.
- * A listing that sorts inside the inline limit comes back DONE at once.
- * A larger one is sorted on a task (PENDING); the refresh callback
- * fires when it is done, and the re-issued probe returns DONE with it.
- * A probe that finds nothing returns FAILED: read the listing and call
- * again with it.  Identity: @dir, @ext, @sort_mode, @tag.
- **/
+/* Read an archive listing into the caller's empty header. Larger
+ * sorts move to a task. Repeating a pending request polls or consumes
+ * its result without reading the archive again. DONE transfers the
+ * entries to the caller. FAILED and PENDING leave no owned entries. */
 enum menu_dirwalk_status menu_dirwalk_request_listing(
       const char *dir, const char *ext,
       enum menu_dirwalk_sort sort_mode, unsigned tag,
-      struct string_list *list, struct string_list **out_list);
+      bool (*read_list)(struct menu_dirwalk_list*, const char*, const char*),
+      struct menu_dirwalk_list *out);
 
 /**
  * menu_dirwalk_cancel:

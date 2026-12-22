@@ -33,7 +33,6 @@
 #include <file/config_file.h>
 #include <file/file_path.h>
 #include <lists/dir_list.h>
-#include <lists/string_list.h>
 #include <streams/file_stream.h>
 #include <compat/strl.h>
 #include <string/stdstring.h>
@@ -49,6 +48,7 @@
 #include "../../../audio/audio_driver.h"
 #include "../../../configuration.h"
 #include "../../../file_path_special.h"
+#include "../../../input/overlay_v2_builtin.h"
 #include "../../../retroarch.h"
 #include "../../../setting_list.h"
 #include "../../../menu/menu_defines.h"
@@ -162,7 +162,7 @@ static void lane_start_picks(enum msg_hash_enums idx, const char *name)
 /* The bundled presets a mobile build resets to; file_path_special.h
  * names them on mobile only */
 #ifdef RARCH_MOBILE
-#define OVERLAY_DEFAULT     FILE_PATH_DEFAULT_OVERLAY
+#define OVERLAY_DEFAULT     OVERLAY_V2_BUILTIN_PATH
 #define OSK_OVERLAY_DEFAULT FILE_PATH_DEFAULT_OSK_OVERLAY
 #else
 #define OVERLAY_DEFAULT     NULL
@@ -183,9 +183,12 @@ static void lane_overlay_preset_start(enum msg_hash_enums idx,
 
    want[0] = '\0';
 #ifdef RARCH_MOBILE
-   fill_pathname_join_special(want,
-         config_get_ptr()->paths.directory_overlay, mobile_default,
-         sizeof(want));
+   if (idx == MENU_ENUM_LABEL_OVERLAY_PRESET)
+      strlcpy(want, mobile_default, sizeof(want));
+   else
+      fill_pathname_join_special(want,
+            config_get_ptr()->paths.directory_overlay, mobile_default,
+            sizeof(want));
 #else
    (void)mobile_default;
 #endif
@@ -1343,7 +1346,7 @@ static void lane_hdr_outcome_text(void)
 }
 
 /* Row @idx of Video > HDR's @list, list->size for none */
-static size_t hdr_list_find(const file_list_t *list,
+static size_t hdr_list_find(const menu_rows_t *list,
       enum msg_hash_enums idx)
 {
    size_t i;
@@ -1358,7 +1361,7 @@ static size_t hdr_list_find(const file_list_t *list,
 }
 
 /* Row @idx of @list shows @want, as the menu draws it */
-static void hdr_list_shows(file_list_t *list, enum msg_hash_enums idx,
+static void hdr_list_shows(menu_rows_t *list, enum msg_hash_enums idx,
       const char *what, const char *want)
 {
    menu_entry_t entry;
@@ -1374,7 +1377,7 @@ static void hdr_list_shows(file_list_t *list, enum msg_hash_enums idx,
 }
 
 /* Video > HDR, built as the menu builds it */
-static void hdr_list_build(file_list_t *list)
+static void hdr_list_build(menu_rows_t *list)
 {
    memset(list, 0, sizeof(*list));
    menu_displaylist_build_list(list, config_get_ptr(),
@@ -1396,7 +1399,7 @@ static void lane_hdr_outcome_rows(void)
    video_driver_state_t *video_st  = video_state_get_ptr();
    enum retro_pixel_format pix_fmt = video_st->pix_fmt;
    video_window_display_t displays[2];
-   file_list_t list;
+   menu_rows_t list;
    int slot;
 
    hdr_lane_begin();
@@ -1459,7 +1462,7 @@ static void lane_hdr_outcome_rows(void)
    video_st->pix_fmt = pix_fmt;
    hdr_restart();
 
-   file_list_deinitialize(&list);
+   menu_rows_deinitialize(&list);
    video_driver_set_hdr_window_outcome(1, 0);
    if (!offered)
       video_driver_modify_disp_flags(0, VIDEO_FLAG_HDR_SUPPORT);
@@ -1478,7 +1481,7 @@ static void lane_hdr_outcome_mode_row(void)
    video_window_display_t displays[2];
    int slot;
 #endif
-   file_list_t list;
+   menu_rows_t list;
 
    hdr_lane_begin();
    video_driver_modify_disp_flags(VIDEO_FLAG_HDR_SUPPORT, 0);
@@ -1506,7 +1509,7 @@ static void lane_hdr_outcome_mode_row(void)
    video_driver_set_hdr_main_outcome(0);
    hdr_list_shows(&list, MENU_ENUM_LABEL_VIDEO_HDR_ENABLE,
          "Mode with nothing reported", "HDR10");
-   file_list_deinitialize(&list);
+   menu_rows_deinitialize(&list);
 
 #ifdef HAVE_VIDEO_WINDOWS
    hdr_display(&displays[1], 2, "DP-2");
@@ -1516,7 +1519,7 @@ static void lane_hdr_outcome_mode_row(void)
    hdr_list_shows(&list, MENU_ENUM_LABEL_VIDEO_HDR_ENABLE,
          "Mode with no row on the main window",
          "HDR10 - scRGB (HDR10 not available)");
-   file_list_deinitialize(&list);
+   menu_rows_deinitialize(&list);
    video_driver_set_hdr_main_outcome(0);
 
    /* The ask is the remembered display's page's */
@@ -1535,7 +1538,7 @@ static void lane_hdr_outcome_mode_row(void)
       video_driver_set_hdr_main_outcome(T(2, 2, 2, 2, NONE));
       hdr_list_shows(&list, MENU_ENUM_LABEL_VIDEO_HDR_ENABLE,
             "Mode on a display whose page asks scRGB", "HDR10 - scRGB");
-      file_list_deinitialize(&list);
+      menu_rows_deinitialize(&list);
       video_driver_set_hdr_main_outcome(0);
    }
 #endif
@@ -1553,7 +1556,7 @@ static void lane_input_restart_scope(void)
    menu_file_list_cbs_t cbs;
    char enum_s[16];
    struct menu_state *menu_st = menu_state_get_ptr();
-   file_list_t *menu_stack = MENU_LIST_GET(menu_st->entries.list, 0);
+   menu_rows_t *menu_stack = MENU_LIST_GET(menu_st->entries.list, 0);
    core_info_t *before_core = NULL;
    core_info_t *after_core = NULL;
    unsigned before_video = inits;
@@ -1880,7 +1883,7 @@ static bool RETRO_CALLCONV disc_get_path(unsigned index, char *s, size_t len)
 static bool disc_dropdown_is(const char *a, const char *b, const char *c)
 {
    struct menu_state *menu_st = menu_state_get_ptr();
-   file_list_t *buf = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
+   menu_rows_t *buf = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
    menu_displaylist_info_t info;
    menu_entries_clear(buf);
    menu_displaylist_info_init(&info);
@@ -1896,7 +1899,7 @@ static bool disc_dropdown_is(const char *a, const char *b, const char *c)
 static bool disc_row_value_is_bounded(void)
 {
    struct menu_state *menu_st = menu_state_get_ptr();
-   file_list_t *buf = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
+   menu_rows_t *buf = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
    menu_displaylist_info_t info;
    size_t i;
    menu_entries_clear(buf);
@@ -1927,7 +1930,7 @@ static bool disc_preference(const char *label)
 static bool disc_options_has(const char *label)
 {
    struct menu_state *menu_st = menu_state_get_ptr();
-   file_list_t *buf = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
+   menu_rows_t *buf = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
    menu_displaylist_info_t info;
    size_t i;
    menu_entries_clear(buf);
@@ -1974,7 +1977,7 @@ static void lane_disc_insert(const char *dir)
       struct menu_state *menu_st = menu_state_get_ptr();
       settings_t *settings = config_get_ptr();
       bool advanced = settings->bools.menu_show_advanced_settings;
-      file_list_t *buf = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
+      menu_rows_t *buf = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
       menu_displaylist_info_t info;
       size_t i;
       unsigned preferences = 0;
@@ -2211,13 +2214,13 @@ static void lane_disc_insert(const char *dir)
 static void scratch_remove(const char *dir)
 {
    size_t i;
-   struct string_list *files = dir_list_new(dir, NULL,
+   struct dir_listing *files = dir_paths_new(dir, NULL,
          false, true, false, false);
 
    for (i = 0; files && i < files->size; i++)
-      filestream_delete(files->elems[i].data);
+      filestream_delete(files->entries[i].name);
    if (files)
-      dir_list_free(files);
+      dir_listing_free(files);
    rmdir(dir);
 }
 
@@ -2238,7 +2241,7 @@ static void lane_hw_decoder_selection(void)
    video_poke_interface_t poke = *saved;
    rarch_setting_t *setting = menu_setting_find_enum(MENU_ENUM_LABEL_VIDEO_HW_DECODE);
    struct menu_state *menu = menu_state_get_ptr();
-   file_list_t *list = MENU_LIST_GET_SELECTION(menu->entries.list, 0);
+   menu_rows_t *list = MENU_LIST_GET_SELECTION(menu->entries.list, 0);
    menu_displaylist_info_t info;
    unsigned mask, backend, saved_value, expected, before;
    char key[24], text[64];
@@ -2295,7 +2298,7 @@ static void lane_media_statusbar_settings(void)
 {
    settings_t *settings = config_get_ptr();
    unsigned saved = settings->uints.media_player_statusbars, mode;
-   file_list_t list;
+   menu_rows_t list;
    CHECK(settings->bools.media_player_statusbars_windowed_hide,
          "windowed status bars default to hidden");
    for (mode = 0; mode < 3; mode++)
@@ -2313,6 +2316,196 @@ static void lane_media_statusbar_settings(void)
       menu_entries_clear(&list); free(list.list);
    }
    settings->uints.media_player_statusbars = saved;
+}
+
+/* Numeric options share only identical, unchecked bindings. */
+static void lane_numeric_dropdown(void)
+{
+   menu_rows_t list = {0};
+   menu_file_list_cbs_t *first, *selected, *last;
+   unsigned i;
+   for (i = 0; i < 6; i++)
+      if (!menu_entries_append_option(&list, "value", "1",
+               MENU_SETTING_DROPDOWN_SETTING_UINT_ITEM, i, i, i == 2))
+         break;
+
+   CHECK(list.size == 6, "append numeric options");
+   if (list.size == 6)
+   {
+      first    = (menu_file_list_cbs_t*)list.list[0].actiondata;
+      selected = (menu_file_list_cbs_t*)list.list[2].actiondata;
+      last     = (menu_file_list_cbs_t*)list.list[5].actiondata;
+      CHECK(first && first == list.list[1].actiondata,
+            "matching options share callbacks");
+      CHECK(!menu_setting_find_enum(MENU_ENUM_LABEL_NO_ITEMS) &&
+            first && !first->setting && selected && !selected->setting,
+            "the option placeholder has no backing setting");
+      CHECK(selected && selected != first && selected != last,
+            "checked option has private callbacks");
+      if (selected)
+         selected->checked = true;
+      CHECK(first && last && !first->checked && !last->checked,
+            "checkmark stays on the selected option");
+      CHECK(last && last == list.list[3].actiondata && last->shared_binding,
+            "sharing resumes after the checked option");
+      menu_rows_free_actiondata(&list, 4);
+      menu_rows_free_actiondata(&list, 3);
+      if (last && last->shared_binding)
+         CHECK(last->data.binding_refs == 1 && last->action_ok,
+               "last reference survives out-of-order release");
+   }
+   menu_rows_deinitialize(&list);
+}
+
+static void lane_string_dropdown(void)
+{
+   rarch_setting_t *s = menu_setting_find_enum(MENU_ENUM_LABEL_VIDEO_ROTATION);
+   CHECK(s, "string dropdown fixture");
+   if (s)
+   {
+      rarch_setting_t saved = *s;
+      setting_actions_t actions = {0};
+      struct menu_state *menu = menu_state_get_ptr();
+      size_t previous = menu->selection_ptr;
+      menu_rows_t list = {0};
+      menu_displaylist_info_t info;
+      char value[] = "two";
+      char key[24];
+      unsigned i;
+
+      s->actions = &actions;
+      s->type = ST_STRING_OPTIONS;
+      s->flags = 0;
+      s->size = sizeof(value);
+      s->value.target.string = value;
+      s->aux.values = "one|two|two|end";
+      snprintf(key, sizeof(key), "%u", (unsigned)s->enum_idx);
+      menu_displaylist_info_init(&info);
+      info.list = &list;
+      info.path = key;
+      for (i = 0; i < 2; i++)
+      {
+         menu_displaylist_ctl(i ? DISPLAYLIST_DROPDOWN_LIST_SPECIAL
+               : DISPLAYLIST_DROPDOWN_LIST, &info, config_get_ptr());
+         CHECK(list.size == 4 && menu->selection_ptr == 1,
+               "first duplicate option is selected");
+         if (list.size == 4)
+         {
+            menu_file_list_cbs_t *selected = (menu_file_list_cbs_t*)list.list[1].actiondata;
+            menu_file_list_cbs_t *other = (menu_file_list_cbs_t*)list.list[2].actiondata;
+            CHECK(selected && selected->checked && !selected->shared_binding,
+                  "first match has private callbacks");
+            CHECK(other && !other->checked && other == list.list[3].actiondata,
+                  "later match shares unchecked callbacks");
+         }
+      }
+      *s = saved;
+      menu->selection_ptr = previous;
+      menu_rows_deinitialize(&list);
+   }
+}
+
+#ifdef HAVE_LIBRETRODB
+static void lane_manual_scan_names(const char *dir)
+{
+   static const char *files[] = {"Zoo.rdb", "Alpha.extra.rdb", "Ignore.txt"};
+   settings_t *settings = config_get_ptr();
+   char saved[sizeof(settings->paths.path_content_database)];
+   char path[640];
+   size_t selection = menu_state_get_ptr()->selection_ptr;
+   menu_rows_t list = {0};
+   unsigned i;
+   strlcpy(saved, settings->paths.path_content_database, sizeof(saved));
+   strlcpy(settings->paths.path_content_database, dir,
+         sizeof(settings->paths.path_content_database));
+   for (i = 0; i < ARRAY_SIZE(files); i++)
+   {
+      FILE *fp;
+      snprintf(path, sizeof(path), "%s/%s", dir, files[i]);
+      fp = fopen(path, "wb");
+      CHECK(fp, "create manual scan fixture %s", path);
+      if (fp)
+         fclose(fp);
+   }
+   for (i = 0; i < 2; i++)
+   {
+      unsigned fixed = i ? 3 : 2;
+      menu_displaylist_build_list(&list, settings, i
+            ? DISPLAYLIST_DROPDOWN_LIST_MANUAL_CONTENT_SCAN_SYSTEM_NAME
+            : DISPLAYLIST_DROPDOWN_LIST_SCAN_DB_SELECT, false);
+      CHECK(list.size == fixed + 2, "manual scan choice count");
+      if (list.size == fixed + 2)
+      {
+         CHECK(string_is_equal(list.list[fixed].path, "Alpha.extra") &&
+               string_is_equal(list.list[fixed + 1].path, "Zoo"),
+               "manual scan choices preserve order and remove the final extension");
+         CHECK(menu_string_store_has(list.strings, list.list[fixed].path) &&
+               menu_string_store_has(list.strings, list.list[fixed + 1].path),
+               "manual scan choices live in the menu string store");
+      }
+   }
+   menu_rows_deinitialize(&list);
+   menu_state_get_ptr()->selection_ptr = selection;
+   strlcpy(settings->paths.path_content_database, saved,
+         sizeof(settings->paths.path_content_database));
+   for (i = 0; i < ARRAY_SIZE(files); i++)
+   {
+      snprintf(path, sizeof(path), "%s/%s", dir, files[i]);
+      remove(path);
+   }
+}
+#endif
+
+static void lane_core_option_dropdown(void)
+{
+   runloop_state_t *runloop = runloop_state_get_ptr();
+   core_option_manager_t *saved = runloop->core_options;
+   struct menu_state *menu = menu_state_get_ptr();
+   size_t previous = menu->selection_ptr;
+   core_option_manager_t manager = {0};
+   struct core_option option = {0};
+   struct retro_core_option_value elems[6] = {0};
+   uint32_t hashes[] = {7, 7, 3, 7, 7, 6};
+   char *labels[] = {"", "Other", "Third", "First match", "Duplicate", "Last"};
+   char *data[] = {"same", "other", "third", "same", "same", "last"};
+   menu_rows_t list = {0};
+   menu_displaylist_info_t info;
+   unsigned i;
+
+   for (i = 0; i < sizeof(elems) / sizeof(elems[0]); i++)
+   {
+      elems[i].value = data[i];
+      elems[i].label = labels[i];
+   }
+   option.vals = elems;
+   option.num_values = ARRAY_SIZE(elems);
+   option.val_hashes = hashes;
+   option.index = 4;
+   manager.opts = &option;
+   manager.size = 1;
+   runloop->core_options = &manager;
+
+   menu_displaylist_info_init(&info);
+   info.list = &list;
+   info.path = "core_option_0";
+   menu_displaylist_ctl(DISPLAYLIST_DROPDOWN_LIST, &info, config_get_ptr());
+   runloop->core_options = saved;
+   CHECK(list.size == 5 && menu->selection_ptr == 2,
+         "skip empty labels and select the first visible matching value");
+   if (list.size == 5)
+   {
+      for (i = 0; i < list.size; i++)
+      {
+         menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)list.list[i].actiondata;
+         CHECK(list.list[i].directory_ptr == i + 1 && cbs && cbs->checked == (i == 2),
+               "preserve core option IDs and isolate the checkmark");
+      }
+      CHECK(list.list[0].actiondata == list.list[1].actiondata &&
+            list.list[3].actiondata == list.list[4].actiondata,
+            "unchecked core options share matching bindings");
+   }
+   menu->selection_ptr = previous;
+   menu_rows_deinitialize(&list);
 }
 
 static void lane_setting_meter(void)
@@ -2343,7 +2536,7 @@ static void lane_settings_search(void)
 {
    settings_t *settings = config_get_ptr();
    menu_search_terms_t terms = {0};
-   file_list_t list = {0};
+   menu_rows_t list = {0};
    unsigned users = settings->uints.input_max_users;
    bool show_video = settings->bools.settings_show_video;
    bool show_audio = settings->bools.settings_show_audio;
@@ -2365,14 +2558,14 @@ static void lane_settings_search(void)
       CHECK(hits == 1,
             "audio latency appears once across Output and Latency");
    }
-   file_list_deinitialize(&list);
+   menu_rows_deinitialize(&list);
    menu_search_set_term(&terms, 0, "scaling pixel edges");
    menu_settings_search_build(&list, settings, &terms);
    i = hdr_list_find(&list, MENU_ENUM_LABEL_VIDEO_SMOOTH);
    CHECK(i < list.size && list.list[i].alt &&
          strstr(list.list[i].alt, "Video / Scaling"),
          "match category and static help, keep the full breadcrumb");
-   file_list_deinitialize(&list);
+   menu_rows_deinitialize(&list);
    settings->uints.input_max_users = 2;
    menu_search_set_term(&terms, 0, "hotkeys");
    menu_settings_search_build(&list, settings, &terms);
@@ -2386,7 +2579,53 @@ static void lane_settings_search(void)
          break;
    }
    CHECK(i < list.size, "hotkey bindings retain the select callback");
-   file_list_deinitialize(&list);
+   if (i < list.size)
+   {
+      const menu_file_list_cbs_t *cbs = (const menu_file_list_cbs_t*)list.list[i].actiondata;
+      unsigned id = cbs->setting->bind_type - MENU_SETTINGS_BIND_BEGIN;
+      struct retro_keybind *bind = input_config_bind_edit(cbs->setting->index_offset, id);
+      struct retro_keybind saved = *bind;
+      menu_entry_t entry;
+      bind->joykey = 16;
+      RETRO_KEYBIND_SET_KEY(bind, RETROK_F1);
+      MENU_ENTRY_INITIALIZE(entry);
+      entry.flags |= MENU_ENTRY_FLAG_VALUE_ENABLED;
+      menu_entry_get_draw(&entry, i, &list);
+      CHECK(entry.bind_key == MENU_SYMBOL_KEY_F1 && strstr(entry.value, "16")
+            && !strstr(entry.value, "f1"), "mixed binding keeps button 16 beside F1: %s", entry.value);
+      menu_entry_get(&entry, 0, i, &list, true);
+      CHECK(!entry.bind_key && strstr(entry.value, "f1"), "text consumers still get the key name");
+      {
+         static const unsigned buttons[] = {
+            RETRO_DEVICE_ID_MOUSE_LEFT, RETRO_DEVICE_ID_MOUSE_RIGHT,
+            RETRO_DEVICE_ID_MOUSE_MIDDLE, RETRO_DEVICE_ID_MOUSE_BUTTON_4,
+            RETRO_DEVICE_ID_MOUSE_BUTTON_5
+         };
+         unsigned n;
+         RETRO_KEYBIND_SET_KEY(bind, RETROK_ESCAPE);
+         for (n = 0; n < ARRAY_SIZE(buttons); n++)
+         {
+            RETRO_KEYBIND_SET_MBUTTON(bind, buttons[n]);
+            menu_entry_get_draw(&entry, i, &list);
+            CHECK(entry.bind_key == (((MENU_SYMBOL_MOUSE_1 + n) << 8) | MENU_SYMBOL_KEY_ESC)
+                  && strstr(entry.value, "16") && !strstr(entry.value, "Mouse"),
+                  "pad, mouse and keyboard survive a mixed binding");
+         }
+         menu_entry_get(&entry, 0, i, &list, true);
+         CHECK(!entry.bind_key && strstr(entry.value,
+               msg_hash_to_str(MENU_ENUM_LABEL_VALUE_INPUT_MOUSE_BUTTON5)),
+               "text consumers still get mouse names");
+      }
+      RETRO_KEYBIND_SET_KEY(bind, RETROK_UNKNOWN);
+      menu_entry_get_draw(&entry, i, &list);
+      CHECK(entry.bind_key == (MENU_SYMBOL_MOUSE_5 << 8) && strstr(entry.value, "16"),
+            "clearing a key keeps mouse and pad bindings");
+      RETRO_KEYBIND_SET_MBUTTON(bind, RETRO_KEYBIND_MBUTTON_NONE);
+      menu_entry_get_draw(&entry, i, &list);
+      CHECK(!entry.bind_key && strstr(entry.value, "16"), "clearing the mouse keeps the pad binding");
+      *bind = saved;
+   }
+   menu_rows_deinitialize(&list);
    terms.size = 2;
    menu_search_set_term(&terms, 0, "  port   1 ");
    menu_search_set_term(&terms, 1, " controls  ");
@@ -2400,7 +2639,59 @@ static void lane_settings_search(void)
          break;
    }
    CHECK(i < list.size, "player one bindings resolve to the correct port");
-   file_list_deinitialize(&list);
+   if (i < list.size)
+   {
+      const menu_file_list_cbs_t *cbs = (const menu_file_list_cbs_t*)list.list[i].actiondata;
+      unsigned id = cbs->setting->bind_type - MENU_SETTINGS_BIND_BEGIN;
+      struct retro_keybind *bind = input_config_bind_edit(0, id);
+      struct retro_keybind saved = *bind;
+      menu_entry_t entry;
+      RETRO_KEYBIND_SET_KEY(bind, RETROK_h);
+      MENU_ENTRY_INITIALIZE(entry);
+      entry.flags |= MENU_ENTRY_FLAG_VALUE_ENABLED;
+      menu_entry_get_draw(&entry, i, &list);
+      CHECK(entry.bind_key == MENU_SYMBOL_KEY_A + 7, "player one bind draws a keyboard H");
+      {
+         unsigned j, pad = settings->uints.input_joypad_index[0];
+         struct retro_keybind *profile = input_autoconf_bind_edit(0, 0);
+         struct retro_keybind backup[RARCH_ANALOG_BIND_LIST_END];
+         settings->uints.input_joypad_index[0] = 0;
+         memcpy(backup, profile, sizeof(backup));
+         for (j = 0; j < RARCH_ANALOG_BIND_LIST_END; j++)
+         {
+            profile[j].joykey  = NO_BTN;
+            profile[j].joyaxis = AXIS_NONE;
+         }
+         bind->joykey  = NO_BTN;
+         bind->joyaxis = AXIS_NEG(0);
+         profile[RARCH_ANALOG_RIGHT_Y_PLUS].joyaxis = AXIS_NEG(0);
+         menu_entry_get_draw(&entry, i, &list);
+         CHECK((entry.bind_key >> 16) == MENU_SYMBOL_AXIS_R_DOWN
+               && (entry.bind_key & 255) == MENU_SYMBOL_KEY_A + 7
+               && strstr(entry.value, "-0"), "inverted physical stick keeps sign and key");
+         profile[RARCH_ANALOG_LEFT_X_MINUS].joyaxis = AXIS_NEG(0);
+         menu_entry_get_draw(&entry, i, &list);
+         CHECK((entry.bind_key >> 16) == MENU_SYMBOL_AXIS_GENERIC,
+               "ambiguous axis has no guessed direction");
+         bind->joyaxis = AXIS_POS(4);
+         profile[RETRO_DEVICE_ID_JOYPAD_L2].joyaxis = AXIS_POS(4);
+         menu_entry_get_draw(&entry, i, &list);
+         CHECK((entry.bind_key >> 16) == MENU_SYMBOL_AXIS_L2, "physical left trigger");
+         bind->joykey = 16;
+         menu_entry_get_draw(&entry, i, &list);
+         CHECK(!(entry.bind_key >> 16), "explicit button takes precedence");
+         bind->joykey  = NO_BTN;
+         bind->joyaxis = AXIS_NONE;
+         profile[id].joyaxis = profile[RARCH_ANALOG_LEFT_Y_MINUS].joyaxis = AXIS_NEG(1);
+         menu_entry_get_draw(&entry, i, &list);
+         CHECK((entry.bind_key >> 16) == MENU_SYMBOL_AXIS_L_UP
+               && strstr(entry.value, "-1 (Auto)"), "automatic axis retains its source");
+         memcpy(profile, backup, sizeof(backup));
+         settings->uints.input_joypad_index[0] = pad;
+      }
+      *bind = saved;
+   }
+   menu_rows_deinitialize(&list);
    terms.size = 1;
    menu_search_set_term(&terms, 0, "port 2 controls");
    menu_settings_search_build(&list, settings, &terms);
@@ -2419,7 +2710,7 @@ static void lane_settings_search(void)
       CHECK(binds > 0, "player two bindings are present");
    }
    settings->uints.input_max_users = users;
-   file_list_deinitialize(&list);
+   menu_rows_deinitialize(&list);
    menu_search_set_term(&terms, 0, "video_smooth");
    menu_settings_search_build(&list, settings, &terms);
    i = hdr_list_find(&list, MENU_ENUM_LABEL_VIDEO_SMOOTH);
@@ -2429,7 +2720,7 @@ static void lane_settings_search(void)
       menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)list.list[i].actiondata;
       rarch_setting_t *s = menu_setting_find_enum(MENU_ENUM_LABEL_VIDEO_SMOOTH);
       struct menu_state *menu = menu_state_get_ptr();
-      file_list_t *stack = MENU_LIST_GET(menu->entries.list, 0);
+      menu_rows_t *stack = MENU_LIST_GET(menu->entries.list, 0);
       CHECK(cbs->setting == s && cbs->action_select, "search keeps setting callbacks");
       if (menu_entries_append(stack, "Settings", "settings", MSG_UNKNOWN,
                MENU_SETTING_ACTION, 0, 0, NULL))
@@ -2441,7 +2732,7 @@ static void lane_settings_search(void)
          frame->data.search = &terms;
          {
             menu_displaylist_info_t info;
-            file_list_t results = {0};
+            menu_rows_t results = {0};
             menu_displaylist_info_init(&info);
             info.list = &results;
             info.path = strdup("1");
@@ -2454,7 +2745,7 @@ static void lane_settings_search(void)
                   == results.size, "leaving search restores the port list");
             frame->data.search = &terms;
             menu_displaylist_info_free(&info);
-            file_list_deinitialize(&results);
+            menu_rows_deinitialize(&results);
          }
          menu_entries_get_title(entry.label, sizeof(entry.label));
          CHECK(strstr(entry.label, "Settings > video_smooth"),
@@ -2464,7 +2755,7 @@ static void lane_settings_search(void)
          CHECK(strstr(entry.sublabel, "Video / Scaling") &&
                strstr(entry.sublabel, "pixel edges"), "breadcrumb preserves help");
          frame->data.search = NULL;
-         file_list_pop(stack, NULL);
+         menu_rows_pop(stack, NULL);
       }
       else
          CHECK(false, "create a search frame");
@@ -2476,12 +2767,12 @@ static void lane_settings_search(void)
          menu_action_handle_setting(cbs->setting, 0, MENU_ACTION_OK, false);
       }
    }
-   file_list_deinitialize(&list);
+   menu_rows_deinitialize(&list);
    settings->bools.settings_show_video = false;
    menu_settings_search_build(&list, settings, &terms);
    CHECK(hdr_list_find(&list, MENU_ENUM_LABEL_NO_SETTINGS_FOUND) == 0,
          "hidden Video category excluded");
-   file_list_deinitialize(&list);
+   menu_rows_deinitialize(&list);
    settings->bools.settings_show_video = show_video;
    settings->bools.settings_show_audio = show_audio;
 }
@@ -2551,6 +2842,12 @@ int main(int argc, char *argv[])
    retroarch_menu_running();
    CHECK(inits > 0, "fixture: the counting init never ran");
 
+   lane_numeric_dropdown();
+   lane_string_dropdown();
+#ifdef HAVE_LIBRETRODB
+   lane_manual_scan_names(dir);
+#endif
+   lane_core_option_dropdown();
    lane_setting_meter();
    lane_settings_search();
    if (argc > 1 && !strcmp(argv[1], "--settings-search"))

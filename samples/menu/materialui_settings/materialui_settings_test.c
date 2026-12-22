@@ -40,7 +40,7 @@ static int reset_result(const char *path, const char *label, unsigned type,
    return 0;
 }
 
-static int browser_details(file_list_t *list, unsigned type, unsigned i,
+static int browser_details(menu_rows_t *list, unsigned type, unsigned i,
       const char *label, const char *path, char *s, size_t len)
 {
    strlcpy(s, "Details", len);
@@ -90,15 +90,26 @@ static bool test_builtin_icons(void)
    return true;
 }
 
+/* OK needs the owning setting label, the option text and its stored value.
+ * A popup click may point at a different row from the menu input's ptr. */
+static int choose_popup(const char *path, const char *label, unsigned type,
+      size_t idx, size_t entry_idx)
+{
+   if (string_is_equal(path, "Option B") && string_is_equal(label, "123")
+         && idx == 1 && entry_idx == 7)
+      edits++;
+   return 0;
+}
+
 int main(void)
 {
    static materialui_handle_t mui;
    static menu_handle_t handle;
    struct menu_state *menu = menu_state_get_ptr();
    menu_list_t lists = {0};
-   file_list_t stack = {0}, results = {0};
-   file_list_t *top = &stack, *rows = &results;
-   struct item_file tab = {0}, row[2] = {0};
+   menu_rows_t stack = {0}, results = {0};
+   menu_rows_t *top = &stack, *rows = &results;
+   struct menu_row tab = {0}, row[2] = {0};
    menu_file_list_cbs_t frame = {0}, cbs = {0};
    menu_search_terms_t search = {0};
    menu_entry_t entry = {0};
@@ -168,6 +179,43 @@ int main(void)
       nodes[i].y = i * 100;
    }
 
+   {
+      static const enum msg_hash_enums empty[] = {
+         MENU_ENUM_LABEL_NO_FAVORITES_AVAILABLE, MENU_ENUM_LABEL_NO_IMAGES_AVAILABLE,
+         MENU_ENUM_LABEL_NO_VIDEOS_AVAILABLE, MENU_ENUM_LABEL_NO_MUSIC_AVAILABLE,
+         MENU_ENUM_LABEL_NO_SHADER_PARAMETERS
+      };
+      for (i = 0; i < ARRAY_SIZE(empty); i++)
+      {
+         cbs.enum_idx = empty[i];
+         results.size = 1;
+         if (materialui_empty_message_icon(&results) == MUI_TEXTURE_LAST
+               || materialui_pointer_on_row(0, &results, 0, 20, 20, 0))
+            return 1;
+         results.size = 2;
+         if (materialui_empty_message_icon(&results) != MUI_TEXTURE_LAST)
+            return 1;
+      }
+      cbs.enum_idx = MSG_UNKNOWN;
+   }
+
+   /* A pending rebuild may leave the selected row at its old position.
+    * Keep the same centre after layout and clamp a stale selection. */
+   mui.last_dims = VIDEO_SCALE_PACK(1280, 100);
+   menu->selection_ptr = 2;
+   nodes[1].y = 0;
+   if (materialui_get_scroll(&mui, disp_get_ptr(), false) != 100.0f)
+      return 1;
+   nodes[1].y = 100;
+   if (materialui_get_scroll(&mui, disp_get_ptr(), true) != 100.0f)
+      return 1;
+   row[1].userdata = NULL;
+   if (materialui_get_scroll(&mui, disp_get_ptr(), true) != 50.0f)
+      return 1;
+   row[1].userdata = &nodes[1];
+   menu->selection_ptr = 0;
+   mui.last_dims = 0;
+
    /* Missing callbacks skip layout work, but both dynamic details
     * and the section prefix of a settings result need line height. */
    {
@@ -193,6 +241,39 @@ int main(void)
       row[0].alt = NULL;
       cbs.setting = NULL;
       settings->bools.menu_show_sublabels = show;
+   }
+
+   /* Both shader pickers use the eye in place of the type badge. */
+   {
+      static const unsigned types[] = {FILE_TYPE_SHADER_PRESET, FILE_TYPE_SHADER};
+      settings_t *settings = config_get_ptr();
+      bool icons = settings->bools.menu_materialui_icons_enable;
+      menu_file_list_cbs_t file = {0};
+      materialui_node_t node = {0};
+      struct menu_row item = {0};
+      menu_rows_t picker = {0};
+      picker.size = 1;
+      picker.list = &item;
+      item.userdata = &node;
+      item.actiondata = &file;
+      item.path = "test";
+      item.label = "";
+      file.enum_idx = MSG_UNKNOWN;
+      settings->bools.menu_materialui_icons_enable = true;
+      for (i = 0; i < ARRAY_SIZE(types); i++)
+      {
+         item.type = types[i];
+         materialui_list_insert(&mui, &picker, item.path, "shaders", "", 0, item.type);
+         menu_cbs_init_bind_get_string_representation(&file, item.path, "", item.type, 0);
+         MENU_ENTRY_INITIALIZE(entry);
+         entry.flags = MENU_ENTRY_FLAG_VALUE_ENABLED;
+         menu_entry_get_draw(&entry, 0, &picker);
+         if (node.icon_type != MUI_ICON_TYPE_INTERNAL || node.icon_texture_index != MUI_TEXTURE_SHADERS
+               || !*entry.value || materialui_get_entry_value_type(&mui, entry.value, false,
+                     item.type, materialui_default_file_type(&entry, entry.value), 0) != MUI_ENTRY_VALUE_NONE)
+            return 1;
+      }
+      settings->bools.menu_materialui_icons_enable = icons;
    }
 
    /* Check the actual badge callbacks against the default renderer.
@@ -326,6 +407,86 @@ int main(void)
       if (edits != 1 || dispatched != MENU_ACTION_RIGHT)
          return 1;
    }
+   {
+      materialui_popup_row_t parent = {0};
+      mui.popup.rows = &parent;
+      mui.popup.x = 40;
+      mui.popup.y = 25;
+      mui.popup.width = 120;
+      mui.popup.slots = 1;
+      mui.popup.row_height = 48;
+      row[1].path = "Option B";
+      row[1].label = "123";
+      row[1].entry_idx = 7;
+      cbs.action_ok = choose_popup;
+      menu->selection_ptr = 0;
+      edits = 0;
+      materialui_wheel_scroll(&mui, 1);
+      if (mui.popup.first != 1 || menu->selection_ptr != 1 ||
+            materialui_popup_hit(&mui.popup, 39, 25) >= 0 ||
+            materialui_popup_hit(&mui.popup, 40, 73) >= 0)
+         return 1;
+      materialui_pointer_down(&mui, 50, 30, 0, &cbs, &entry, 0);
+      materialui_pointer_up(&mui, 50, 30, 0, MENU_INPUT_GESTURE_TAP, &cbs, &entry, 0);
+      if (edits != 1)
+         return 1;
+      mui.popup.rows = NULL;
+   }
+   /* Drive the shared input path with real mouse and touchscreen samples.
+    * A release inside the option list still belongs to the captured slider. */
+   {
+      materialui_popup_row_t parent = {0};
+      struct menu_row values[101] = {{0}};
+      char id[16];
+      rarch_setting_t *opacity;
+      menu->entries.list_settings = menu_setting_new();
+      opacity = menu_setting_find_enum(MENU_ENUM_LABEL_MENU_WALLPAPER_OPACITY);
+      if (!opacity)
+         return 1;
+      snprintf(id, sizeof(id), "%u", (unsigned)opacity->enum_idx);
+      for (i = 0; i < ARRAY_SIZE(values); i++)
+      {
+         values[i].path = i == 50 ? "0.500" : "value";
+         values[i].type = MENU_SETTING_DROPDOWN_SETTING_FLOAT_ITEM;
+         values[i].label = id;
+      }
+      results.list = values;
+      results.size = ARRAY_SIZE(values);
+      parent.entry.enum_idx = opacity->enum_idx;
+      mui.popup.rows = &parent;
+      mui.popup.slots = 4;
+      for (device = MENU_POINTER_MOUSE; device <= MENU_POINTER_TOUCHSCREEN; device++)
+      {
+         *opacity->value.target.fraction = 0.9f;
+         menu->selection_ptr = 90;
+         menu->input_state.pointer.type = (enum menu_pointer_type)device;
+         menu->input_pointer_hw_state.flags = MENU_INP_PTR_FLG_PRESS_SELECT;
+         menu->input_pointer_hw_state.pos = VIDEO_POS_PACK(98, 20);
+         menu_slider_track(&parent.entry, 10, 20, 101, 6, 0.9f);
+         menu_driver_iterate(menu, disp_get_ptr(), anim_get_ptr(), config_get_ptr(), MENU_ACTION_NOOP, 0);
+         menu->input_pointer_hw_state.pos = VIDEO_POS_PACK(60, 60);
+         menu_driver_iterate(menu, disp_get_ptr(), anim_get_ptr(), config_get_ptr(), MENU_ACTION_NOOP, 1);
+         menu->input_pointer_hw_state.flags = 0;
+         if (device == MENU_POINTER_TOUCHSCREEN)
+            menu->input_pointer_hw_state.pos = 0;
+         menu_driver_iterate(menu, disp_get_ptr(), anim_get_ptr(), config_get_ptr(), MENU_ACTION_NOOP, 2);
+         if (fabsf(*opacity->value.target.fraction - 0.5f) > 0.011f
+               || !mui.popup.rows || mui.popup.slider_choice != menu->selection_ptr + 1
+               || strcmp(parent.entry.value, values[menu->selection_ptr].path))
+         {
+            fprintf(stderr, "slider device %u: value %.3f, focus %u, checked %u\n",
+                  device, *opacity->value.target.fraction, (unsigned)menu->selection_ptr,
+                  (unsigned)mui.popup.slider_choice);
+            return 1;
+         }
+      }
+      mui.popup.rows = NULL;
+   }
+   if (materialui_category_icon(MENU_ENUM_LABEL_MENU_FILE_BROWSER_SETTINGS)
+            != MUI_TEXTURE_FILE_BROWSER_SETTINGS
+         || materialui_category_icon(MENU_ENUM_LABEL_SETTINGS_SHOW_FILE_BROWSER)
+            != MUI_TEXTURE_FILE_BROWSER_SETTINGS)
+      return 1;
    if (!test_builtin_icons())
       return 1;
    puts("MaterialUI Settings input and icon tests passed");

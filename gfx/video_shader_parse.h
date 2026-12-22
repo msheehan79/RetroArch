@@ -27,7 +27,6 @@
 #include <retro_miscellaneous.h>
 #include <file/config_file.h>
 #include <file/file_path.h>
-#include <lists/string_list.h>
 
 #include "../configuration.h"
 
@@ -176,7 +175,7 @@ static INLINE void video_shader_param_set(
 
 struct rarch_dir_shader_list
 {
-   struct string_list *shader_list;
+   struct video_shader_path_index *shader_list;
    char *directory;
    char *failed_apply_loaded_path;
    size_t selection;

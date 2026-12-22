@@ -20,6 +20,7 @@
  *  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <array/array_storage.h>
 #include <ctype.h>
 #include <limits.h>
 #include <time.h>
@@ -30,7 +31,7 @@
 #include <math.h>
 
 #include <string/stdstring.h>
-#include <lists/file_list.h>
+#include "../menu_rows.h"
 #include <compat/intrinsics.h>
 #include <compat/strl.h>
 #include <file/file_path.h>
@@ -441,12 +442,29 @@ enum { PIX16_BROWSE_DIR = 0, PIX16_BROWSE_GAME, PIX16_BROWSE_DAT };
 #define PIX16_PICK_ROWS 9
 #define PIX16_WIZ_ROWS ((size_t)((PIX16_FB_HEIGHT - 52 - 70) / 14))
 
+struct pix16_icon_list
+{
+   char *stems;
+   struct retro_array_size stems_size;
+   const char **sorted;
+   size_t count;
+};
+
+struct pix16_wiz_item
+{
+   uint32_t label;
+   uint32_t value;
+   int kind;
+};
+
 typedef struct
 {
-   struct string_list *rows;  /* label; attr.i = PIX16_WR_* */
-   struct string_list *vals;  /* path / name behind each row */
+   struct pix16_wiz_item *rows;
+   struct retro_array_size rows_size;
+   char *row_text;
+   struct retro_array_size row_text_size;
    dir_list_iter_t *walk;     /* folder being read, a slice per frame */
-   struct string_list *walk_list;
+   size_t walk_start, walk_count, walk_files;
    size_t sel, top;
    int hist[PIX16_WIZ_HIST];          /* steps to go back to */
    int hist_n;
@@ -471,7 +489,7 @@ typedef struct pix16_media_view
    uintptr_t texture;
    unsigned dims;
    uint8_t flags;
-   bool active, available, missing, missing_image;
+   bool active, available, missing, missing_image, retained_picture;
    pix16_rect_t preview;
    unsigned preview_dims, aspect;
    char title[NAME_MAX_LENGTH];
@@ -544,10 +562,10 @@ typedef struct
    size_t *arcade_idx;        /* arcade playlists behind one ARCADE tile */
    size_t arcade_count;
    size_t arcade_cap;
-   struct string_list *cnt_files; /* the boot game count, a slice per frame */
+   dir_list_iter_t *cnt_walk; /* the boot game count, a slice per frame */
    RFILE *cnt_fp;
    char *cnt_buf;
-   size_t cnt_idx;
+   size_t cnt_prefix;
    size_t cnt_tail;
    menu_entry_t entry;        /* large: kept off the stack */
    pix16_wiz_t wiz;           /* the Add System wizard */
@@ -646,7 +664,7 @@ typedef struct
    bool mg_open;              /* actions window for one system */
    bool mg_pick;              /* choosing a system to merge into */
    bool mg_icon;              /* the picker is choosing an icon */
-   struct string_list *mg_icons; /* sorted stems while MORE is open */
+   struct pix16_icon_list *mg_icons; /* sorted stems while MORE is open */
    size_t mg_begin;            /* first visible picker row */
    int mg_sel;                /* highlighted row */
    size_t mg_n;               /* rows in the merge picker */
@@ -1195,11 +1213,27 @@ static void pix16_fill(pix16_t *pix, int x, int y, int w, int h,
    int x1 = x + w > pix->clip_x1 ? pix->clip_x1 : x + w;
    int y1 = y + h > pix->clip_y1 ? pix->clip_y1 : y + h;
 
+   if (x0 >= x1)
+      return;
+
+   x0 -= pix->fb_x;
+   x1 -= pix->fb_x;
+   if (x1 - x0 == 2)
+   {
+      for (j = y0; j < y1; j++)
+      {
+         uint16_t *row = pix->fb + (size_t)(j - pix->fb_y) * pix->fb_stride
+               + x0;
+         row[0] = row[1] = color;
+      }
+      return;
+   }
+
    for (j = y0; j < y1; j++)
    {
       uint16_t *row = pix->fb + (size_t)(j - pix->fb_y) * pix->fb_stride;
       for (i = x0; i < x1; i++)
-         row[i - pix->fb_x] = color;
+         row[i] = color;
    }
 }
 
@@ -1207,8 +1241,17 @@ static void pix16_fill(pix16_t *pix, int x, int y, int w, int h,
 static void pix16_panel(pix16_t *pix, int x, int y, int w, int h,
       uint16_t color)
 {
-   pix16_fill(pix, x + PIX16_SHADOW, y + PIX16_SHADOW, w, h,
-         pix->colors[PIX16_C_SHADOW]);
+   uint16_t shadow = pix->colors[PIX16_C_SHADOW];
+
+   /* Only the right and bottom edges survive the opaque panel. */
+   if (w > PIX16_SHADOW && h > PIX16_SHADOW)
+   {
+      pix16_fill(pix, x + w, y + PIX16_SHADOW, PIX16_SHADOW, h, shadow);
+      pix16_fill(pix, x + PIX16_SHADOW, y + h,
+            w - PIX16_SHADOW, PIX16_SHADOW, shadow);
+   }
+   else
+      pix16_fill(pix, x + PIX16_SHADOW, y + PIX16_SHADOW, w, h, shadow);
    pix16_fill(pix, x, y, w, h, color);
 }
 
@@ -1236,15 +1279,10 @@ static INLINE void pix16_glyph_native(pix16_t *pix, int x, int y,
    }
 }
 
-static void pix16_glyph(pix16_t *pix, int x, int y, unsigned char c,
-      uint16_t color, int scale)
+static void pix16_glyph_bits(pix16_t *pix, int x, int y,
+      const uint8_t *bits, uint16_t color, int scale)
 {
    int gx, gy;
-   const uint8_t *bits;
-
-   if (c < 0x20 || c > 0x7E)
-      c = '?';
-   bits = pix->font8x8[c - 0x20];
 
    /* Clip a native-size cell once instead of clipping each lit pixel. */
    if (scale == 1 && x >= pix->clip_x0 && y >= pix->clip_y0
@@ -1265,6 +1303,25 @@ static void pix16_glyph(pix16_t *pix, int x, int y, unsigned char c,
             pix16_fill(pix, x + gx * scale, y + gy * scale,
                   scale, scale, color);
    }
+}
+
+static INLINE void pix16_glyph(pix16_t *pix, int x, int y, unsigned char c,
+      uint16_t color, int scale)
+{
+   if (c < 0x20 || c > 0x7E)
+      c = '?';
+   pix16_glyph_bits(pix, x, y, pix->font8x8[c - 0x20], color, scale);
+}
+
+static size_t pix16_checked_mark(pix16_t *pix, int right, size_t value_len,
+      int y, uint16_t color)
+{
+   static const uint8_t tick[PIX16_GLYPH_H] = {0, 128, 192, 96, 51, 30, 12, 0};
+   int x = right - (int)(value_len + 2) * PIX16_GLYPH_W;
+   bool dropdown = menu_entry_is_dropdown(&pix->entry);
+   pix16_glyph_bits(pix, x, y, dropdown ? tick : pix->font8x8['*' - 0x20],
+         color, 1);
+   return dropdown ? value_len + 2 : value_len;
 }
 
 static uint32_t pix16_utf8_next(const char **sp)
@@ -2054,6 +2111,19 @@ static void pix16_face_icon(pix16_t *pix, int x, int y,
       return;
    edge = pix->conv(0xFF0A0A14);
    body = pix->conv(0xFF3A3A48);
+   if (face >= MENU_SYMBOL_KEY_SLASH)
+   {
+      c = pix->conv(0xFFFFFFFF);
+      for (r = top; r < bottom; r++)
+      {
+         uint16_t *row = pix->fb + (size_t)(y + r - pix->fb_y) * pix->fb_stride;
+         unsigned bits = menu_key_row(g, r);
+         int inset = r == 0 || r == 9;
+         for (k = MAX(left, inset); k < MIN(right, 10 - inset); k++)
+            row[x + k - pix->fb_x] = (bits & (0x200u >> k)) ? c : edge;
+      }
+      return;
+   }
    if (family == MENU_BUTTONS_XBOX && face >= MENU_SYMBOL_A)
    {
       static const uint32_t xbox[] = {
@@ -2098,15 +2168,24 @@ static const char *pix16_button_label(const pix16_t *pix,
    return name;
 }
 
-static const char *pix16_select_name(const pix16_t *pix)
+static const char *pix16_select_name(const pix16_t *pix, enum menu_button_symbol *face)
 {
    const char *name;
    bool narrow = pix16_fb_w < PIX16_WIDE_W;
    if (pix->touch_guide)
       return "...";
    if (pix->guide.keys && !pix->guide.unified)
-      return narrow ? "RSFT" : "RSHIFT";
+   {
+      *face = MENU_SYMBOL_KEY_RSHIFT;
+      return NULL;
+   }
    name = pix16_button_label(pix, MENU_ACTION_INFO);
+   if (pix->guide.keys)
+   {
+      *face = menu_key_symbol_id(name);
+      if (*face != MENU_SYMBOL_NONE)
+         return NULL;
+   }
    if (narrow && string_is_equal_noncase(name, "SELECT"))
       return "SEL";
    return name;
@@ -2124,17 +2203,6 @@ static bool pix16_guide_tight(const pix16_t *pix)
 #define PIX16_PILL_GAP(pix)  (pix16_guide_tight(pix) ? 2 : 3)
 #define PIX16_PAIR_GAP(pix)  (pix16_guide_tight(pix) ? 1 : 2)
 
-/* The menu's own keys for OK and back, used when no pad is
- * connected; shortened in the 4:3 layout */
-static const char *pix16_okback_key(bool ok)
-{
-   if (!ok && menu_input_dialog_get_display_kb())
-      return "ESC";   /* backspace deletes while typing */
-   if (pix16_fb_w < PIX16_WIDE_W)
-      return ok ? "ENTR" : "BK";
-   return ok ? "ENTER" : "BKSP";
-}
-
 static const char *pix16_face_text(const pix16_t *pix, bool ok,
       enum menu_button_symbol *face)
 {
@@ -2143,9 +2211,14 @@ static const char *pix16_face_text(const pix16_t *pix, bool ok,
    if (pix->touch_guide)
       return ok ? ">" : "<";
    if (pix->guide.keys && !pix->guide.unified)
-      return pix16_okback_key(ok);
+   {
+      if (!ok && menu_input_dialog_get_display_kb())
+         return "ESC"; /* Backspace deletes while typing. */
+      *face = ok ? MENU_SYMBOL_KEY_ENTER : MENU_SYMBOL_KEY_BACKSPACE;
+      return NULL;
+   }
    label = pix16_button_label(pix, action);
-   *face = pix->guide.keys ? MENU_SYMBOL_NONE : menu_button_symbol_id(label);
+   *face = pix->guide.keys ? menu_key_symbol_id(label) : menu_button_symbol_id(label);
    return *face == MENU_SYMBOL_NONE ? label : NULL;
 }
 
@@ -2598,14 +2671,14 @@ static void pix16_checkerboard(pix16_t *pix)
  * Menu state helpers
  * ------------------------------------------------------------------ */
 
-static file_list_t *pix16_menu_stack(void)
+static menu_rows_t *pix16_menu_stack(void)
 {
    struct menu_state *menu_st = menu_state_get_ptr();
    menu_list_t *menu_list     = menu_st->entries.list;
    return menu_list ? MENU_LIST_GET(menu_list, 0) : NULL;
 }
 
-static file_list_t *pix16_selection_buf(void)
+static menu_rows_t *pix16_selection_buf(void)
 {
    struct menu_state *menu_st = menu_state_get_ptr();
    menu_list_t *menu_list     = menu_st->entries.list;
@@ -2614,14 +2687,14 @@ static file_list_t *pix16_selection_buf(void)
 
 static size_t pix16_stack_depth(void)
 {
-   file_list_t *stack = pix16_menu_stack();
+   menu_rows_t *stack = pix16_menu_stack();
    return stack ? stack->size : 0;
 }
 
 /* Which tab the bottom of the menu stack belongs to */
 static int pix16_root_tab(void)
 {
-   file_list_t *stack = pix16_menu_stack();
+   menu_rows_t *stack = pix16_menu_stack();
    const char *label;
 
    if (!stack || stack->size < 1)
@@ -2651,8 +2724,8 @@ static bool pix16_content_running(void)
  * then push the new top-level list in place. */
 static int pix16_switch_tab(int target)
 {
-   file_list_t *stack         = pix16_menu_stack();
-   file_list_t *selection_buf = pix16_selection_buf();
+   menu_rows_t *stack         = pix16_menu_stack();
+   menu_rows_t *selection_buf = pix16_selection_buf();
    size_t size;
 
    if (!stack || !selection_buf)
@@ -2671,7 +2744,7 @@ static int pix16_switch_tab(int target)
    if (size < 1)
       return -1;
 
-   file_list_free_label(stack, size - 1);
+   menu_rows_free_label(stack, size - 1);
 
    switch (target)
    {
@@ -2734,7 +2807,7 @@ static bool pix16_same_system(const char *file, const char *db)
 static bool pix16_select_first_system(pix16_t *pix)
 {
    struct menu_state *menu_st = menu_state_get_ptr();
-   file_list_t *list          = pix16_selection_buf();
+   menu_rows_t *list          = pix16_selection_buf();
    size_t i;
 
    if (!list)
@@ -2919,7 +2992,7 @@ static const char *pix16_entry_label(const menu_entry_t *entry)
  * The view lasts until the next use of pix->entry. */
 static const char *pix16_display_label(pix16_t *pix, size_t idx)
 {
-   file_list_t *list = pix16_selection_buf();
+   menu_rows_t *list = pix16_selection_buf();
    MENU_ENTRY_INITIALIZE(pix->entry);
    pix->entry.flags = MENU_ENTRY_FLAG_RICH_LABEL_ENABLED;
    menu_entry_get(&pix->entry, 0, idx, list, true);
@@ -2928,7 +3001,7 @@ static const char *pix16_display_label(pix16_t *pix, size_t idx)
 
 /* Resolve the selected title once with its description. Both views
  * stay live until the next use of pix->entry. */
-static const char *pix16_help_label(pix16_t *pix, file_list_t *list, size_t i)
+static const char *pix16_help_label(pix16_t *pix, menu_rows_t *list, size_t i)
 {
    const char *path;
    MENU_ENTRY_INITIALIZE(pix->entry);
@@ -2952,10 +3025,10 @@ static const char *pix16_help_label(pix16_t *pix, file_list_t *list, size_t i)
 }
 
 /* Both views are consumed before the next row reuses pix->entry. */
-static const char *pix16_list_row(pix16_t *pix, file_list_t *list,
+static const char *pix16_list_row(pix16_t *pix, menu_rows_t *list,
       size_t i, bool split, const char **value)
 {
-   const struct item_file *item = &list->list[i];
+   const struct menu_row *item = &list->list[i];
    const char *path, *badge = NULL;
    MENU_ENTRY_INITIALIZE(pix->entry);
    pix->entry.flags = MENU_ENTRY_FLAG_PATH_ENABLED
@@ -3124,7 +3197,7 @@ static size_t pix16_setting_indicator(pix16_t *pix, int left, int right,
       }
       return 2;
    }
-   if (!selected && !menu_picker_channel(entry))
+   if (!selected && !menu_picker_channel(entry) && !menu_shader_slider(entry))
       return 0;
    if (menu_setting_has_fixed_diagram(entry))
    {
@@ -3296,6 +3369,29 @@ static size_t pix16_draw_row_value(pix16_t *pix, const char *value,
    size_t cols;
    int width;
    const char *meter_sample;
+   size_t key_cols = 0;
+
+   if (pix->entry.bind_key)
+   {
+      uint64_t bits[10];
+      unsigned w = menu_bind_key_pixels(pix->entry.bind_key, bits);
+      int x = right - (int)w;
+      int row, col;
+      int top = y - 1;
+      int start = MAX(0, pix->clip_x0 - x);
+      int end = MIN((int)w, pix->clip_x1 - x);
+      for (row = MAX(0, pix->clip_y0 - top); row < MIN(10, pix->clip_y1 - top); row++)
+      {
+         uint16_t *dst = pix->fb + (size_t)(top + row - pix->fb_y) * pix->fb_stride;
+         for (col = start; col < end; col++)
+            if (bits[row] & (UINT64_C(1) << (w - col - 1)))
+               dst[x + col - pix->fb_x] = color;
+      }
+      key_cols = (w + 3 + PIX16_GLYPH_W - 1) / PIX16_GLYPH_W;
+      if (string_is_empty(value))
+         return key_cols;
+      right = x - 3;
+   }
 
    /* File badges and formatted metadata already have an ASCII
     * column count. Hidden badges never reach this function. */
@@ -3331,6 +3427,7 @@ static size_t pix16_draw_row_value(pix16_t *pix, const char *value,
       size_t limit = (pix->entry.enum_idx >= MENU_ENUM_LABEL_INPUT_HOTKEY_BIND_BEGIN
             && pix->entry.enum_idx < MENU_ENUM_LABEL_INPUT_HOTKEY_BIND_END)
             ? 36 : 24;
+      limit -= key_cols * 2;
       units = pix16_measure_units(value, limit);
       if (units > limit)
          units = limit;
@@ -3338,6 +3435,8 @@ static size_t pix16_draw_row_value(pix16_t *pix, const char *value,
       width = (int)units * PIX16_UNIT_W;
    }
    pix16_text_fit(pix, right - width, y, value, color, cols);
+   if (key_cols)
+      return cols + key_cols;
    if (pix->entry.enum_idx == MENU_ENUM_LABEL_MENU_PIX16_BUTTON_STYLE
          && right - width - left >= 15 * PIX16_GLYPH_W)
    {
@@ -3372,6 +3471,8 @@ static size_t pix16_draw_row_value(pix16_t *pix, const char *value,
       return cols;
    if (menu_picker_channel(&pix->entry))
       cols = MAX(cols, 3);
+   else if (menu_shader_slider(&pix->entry))
+      cols = MAX(cols, pix->entry.spacing);
    else if (selected && (meter_sample = menu_setting_meter_sample(pix->entry.enum_idx)))
    {
       size_t reserve = pix16_measure_units(meter_sample, 24);
@@ -3534,20 +3635,18 @@ static void pix16_draw_tab_bar(pix16_t *pix, int active)
 }
 
 static void pix16_draw_title_bar(pix16_t *pix, const char *title,
-      uint16_t bg, uint16_t fg, bool clock)
+      uint16_t bg, uint16_t fg, bool scroll)
 {
    int x         = PIX16_SAFE;
    int y         = PIX16_SAFE;
    int w         = PIX16_FB_WIDTH - 2 * PIX16_SAFE;
-   size_t max_ch = (size_t)((w - 12 - (clock ? 48 : 0)) / PIX16_GLYPH_W);
+   size_t max_ch = (size_t)((w - 12) / PIX16_GLYPH_W);
 
    pix16_panel(pix, x, y, w, PIX16_BAR_H, bg);
    /* capitals as drawn, from the title itself */
    pix->text_upper = true;
-   pix16_text_fit(pix, x + 6, y + 5, title ? title : "", fg, max_ch);
+   pix16_text_ticker(pix, x + 6, y + 5, title ? title : "", fg, max_ch, scroll);
    pix->text_upper = false;
-   if (clock)
-      pix16_draw_clock(pix, x + w - 6, y + 5, fg);
 }
 
 static void pix16_draw_footer(pix16_t *pix, bool at_root)
@@ -3570,47 +3669,19 @@ static void pix16_draw_browser_status(pix16_t *pix, enum msg_hash_enums message,
          y + (h - PIX16_GLYPH_H) / 2, msg, color, cols);
 }
 
-/* Group IDs can recur in separate runs. Track only the visible run,
- * looking one row beyond each edge to leave clipped brackets open. */
-typedef struct
-{
-   size_t end;
-   unsigned next_group;
-   bool active;
-   bool continues;
-} pix16_group_t;
-
-static void pix16_group_mark(pix16_t *pix, const file_list_t *list,
-      pix16_group_t *run, size_t i, size_t limit, size_t selection,
+static void pix16_group_mark(pix16_t *pix, const menu_rows_t *list,
+      menu_settings_span_t *run, size_t i, size_t limit, size_t selection,
       int x, int y, int h, uint16_t accent, uint16_t dim)
 {
-   int top = 0;
-   int bottom;
-
+   int top, bottom;
+   bool active;
    if (i >= run->end)
-   {
-      /* The previous run stopped on this row and already read its ID. */
-      unsigned group = run->end ? run->next_group : menu_settings_group(list, i);
-      if (run->end || !i || menu_settings_group(list, i - 1) != group)
-         top = 2;
-      run->end = i + 1;
-      while (run->end < limit)
-      {
-         unsigned next = menu_settings_group(list, run->end);
-         if (next != group)
-         {
-            run->next_group = next;
-            break;
-         }
-         run->end++;
-      }
-      run->continues = run->end == limit && limit < list->size
-            && menu_settings_group(list, limit) == group;
-      run->active = selection >= i && selection < run->end;
-   }
-   bottom = i + 1 == run->end && !run->continues ? 2 : 0;
-   pix16_fill(pix, x, y + top, 1, h - top - bottom, run->active ? accent : dim);
-   if (run->active)
+      menu_settings_group_span(list, i, limit, i, run);
+   top    = i == run->first && !run->above ? 2 : 0;
+   bottom = i + 1 == run->end && !run->below ? 2 : 0;
+   active = selection >= run->first && selection < run->end;
+   pix16_fill(pix, x, y + top, 1, h - top - bottom, active ? accent : dim);
+   if (active)
    {
       if (top)
          pix16_fill(pix, x + 1, y + top, 2, 1, accent);
@@ -3675,7 +3746,7 @@ static const char *pix16_core_art_name(const char *display)
    return menu_core_family(display);
 }
 
-static int pix16_core_icon(pix16_t *pix, const struct item_file *row,
+static int pix16_core_icon(pix16_t *pix, const struct menu_row *row,
       int x, int y, int width, int height)
 {
    const char *name;
@@ -3694,8 +3765,8 @@ static void pix16_draw_list(pix16_t *pix, int x, int y, int w, int h,
 {
    size_t i, begin, rows, count;
    struct menu_state *menu_st = menu_state_get_ptr();
-   file_list_t *list          = pix16_selection_buf();
-   pix16_group_t group        = {0};
+   menu_rows_t *list          = pix16_selection_buf();
+   menu_settings_span_t group = {0};
    size_t group_limit         = 0;
    size_t selection           = menu_st->selection_ptr;
    int inner_x                = x + 4;
@@ -3767,14 +3838,13 @@ static void pix16_draw_list(pix16_t *pix, int x, int y, int w, int h,
 
       inset += pix16_core_icon(pix, &list->list[i], inner_x + 12,
             row_y, inner_w - 16, PIX16_ROW_H);
-      if (!string_is_empty(value))
+      if (pix->entry.bind_key || !string_is_empty(value))
          value_len = pix16_draw_row_value(pix, value, inner_x + inset,
                inner_x + inner_w - 4, text_y, val_fg, selected);
 
       if (pix->entry.flags & MENU_ENTRY_FLAG_CHECKED)
-         pix16_glyph(pix,
-               inner_x + inner_w - 4 - (int)(value_len + 2) * PIX16_GLYPH_W,
-               text_y, '*', val_fg, 1);
+         value_len = pix16_checked_mark(pix, inner_x + inner_w - 4,
+               value_len, text_y, val_fg);
 
       if (pix->entry.dropdown_id != MSG_UNKNOWN && inner_w >= 16 * PIX16_GLYPH_W)
       {
@@ -4324,6 +4394,21 @@ static void pix16_art_draw(pix16_t *pix, const struct pix16_art *art,
          uint32_t u = left * dx;
          uint16_t *dst = pix->fb + (size_t)(oy + y - pix->fb_y) * pix->fb_stride
                + (ox + left - pix->fb_x);
+         /* Enlarged sprites can sample the same source row twice.
+          * Test its mask once while preserving each row's background. */
+         if (dh > art->h && y + 1 < bottom &&
+               (unsigned)(y + 1) * art->h / dh == sy)
+         {
+            uint16_t *next = dst + pix->fb_stride;
+            for (; u < stop; dst++, next++, u += dx)
+            {
+               size_t si = u >> 16;
+               if (mask[si])
+                  *next = *dst = px[si];
+            }
+            y++;
+            continue;
+         }
          for (; u < stop; dst++, u += dx)
          {
             size_t si = u >> 16;
@@ -4744,7 +4829,7 @@ static void pix16_mg_kb_cb(void *userdata, const char *str)
 
 /* The directory entry is borrowed until the next retro_readdir().
  * Retain only the stem of each usable system icon. */
-static bool pix16_icon_append(struct string_list *list, const char *name)
+static bool pix16_icon_append(struct pix16_icon_list *list, const char *name)
 {
    static const char *prefixes[] = {
       "input_", "menu_", "core-", "Source Code - ",
@@ -4752,8 +4837,7 @@ static bool pix16_icon_append(struct string_list *list, const char *name)
    static const char *words[] = {
       "content", "tapes", "(beta)", "hack", "cursor", "pointer",
       "setting", "non game", NULL };
-   union string_list_elem_attr attr = {0};
-   size_t i, len = strlen(name);
+   size_t used, i, len = strlen(name);
    if (name[0] == '.' || name[0] == '$' || len <= 4
          || len - 4 >= NAME_MAX_LENGTH
          || !string_is_equal_noncase(name + len - 4, ".png")
@@ -4765,13 +4849,55 @@ static bool pix16_icon_append(struct string_list *list, const char *name)
    for (i = 0; words[i]; i++)
       if (compat_strcasestr(name, words[i]))
          return true;
-   return string_list_append_n(list, name, len - 4, attr);
+   len -= 4;
+   used = list->stems_size.count;
+   if (len + 1 > SIZE_MAX / 4 - used ||
+         RETRO_ARRAY_RESIZE(char, list->stems, list->stems_size, used + len + 1) != used + len + 1)
+      return false;
+   memcpy(list->stems + used, name, len);
+   list->stems[used + len] = '\0';
+   list->count++;
+   return true;
 }
 
-static struct string_list *pix16_icon_scan(void)
+static int pix16_icon_compare(const void *a, const void *b)
+{
+   return dir_list_compare_paths(*(const char *const*)a, *(const char *const*)b, false);
+}
+
+/* Index only after the last append, when the stem buffer can no longer move. */
+static bool pix16_icon_index(struct pix16_icon_list *list)
+{
+   size_t i;
+   const char *stem = list->stems;
+   if (!list->count)
+      return true;
+   if (list->count > SIZE_MAX / sizeof(*list->sorted) ||
+         !(list->sorted = (const char**)malloc(list->count * sizeof(*list->sorted))))
+      return false;
+   for (i = 0; i < list->count; i++)
+   {
+      list->sorted[i] = stem;
+      stem += strlen(stem) + 1;
+   }
+   qsort(list->sorted, list->count, sizeof(*list->sorted), pix16_icon_compare);
+   return true;
+}
+
+static void pix16_icon_free(struct pix16_icon_list *list)
+{
+   if (list)
+   {
+      RETRO_ARRAY_FREE(list->stems, list->stems_size);
+      free(list->sorted);
+      free(list);
+   }
+}
+
+static struct pix16_icon_list *pix16_icon_scan(void)
 {
    settings_t *settings = config_get_ptr();
-   struct string_list *list;
+   struct pix16_icon_list *list;
    struct RDIR *entry;
    char dir[PATH_MAX_LENGTH];
 
@@ -4783,25 +4909,28 @@ static struct string_list *pix16_icon_scan(void)
    entry = retro_opendir_include_hidden(dir, false);
    if (!entry)
       return NULL;
-   list = string_list_new();
+   list = (struct pix16_icon_list*)calloc(1, sizeof(*list));
    while (list && retro_readdir(entry))
    {
       const char *name = retro_dirent_get_name(entry);
       if (name && !retro_dirent_is_dir(entry, NULL) && !pix16_icon_append(list, name))
       {
-         string_list_free(list);
+         pix16_icon_free(list);
          list = NULL;
       }
    }
    retro_closedir(entry);
-   if (list && list->size > 1)
-      dir_list_sort(list, false);
+   if (list && !pix16_icon_index(list))
+   {
+      pix16_icon_free(list);
+      return NULL;
+   }
    return list;
 }
 
 static void pix16_icon_close(pix16_t *pix)
 {
-   string_list_free(pix->mg_icons);
+   pix16_icon_free(pix->mg_icons);
    pix->mg_icons = NULL;
 }
 
@@ -4809,7 +4938,7 @@ static void pix16_icon_close(pix16_t *pix)
 static size_t pix16_mg_pick_count(pix16_t *pix)
 {
    if (pix->mg_icons)
-      return pix->mg_icons->size;
+      return pix->mg_icons->count;
    if (pix->mg_icon)
       return pix->mg_n + 1;              /* the popular list and MORE... */
    return pix->mg_n;
@@ -4824,7 +4953,7 @@ static size_t pix16_merge_slot(const pix16_t *pix, size_t row)
 static const char *pix16_mg_pick_text(pix16_t *pix, size_t row)
 {
    if (pix->mg_icons)
-      return row < pix->mg_icons->size ? pix->mg_icons->elems[row].data : "";
+      return row < pix->mg_icons->count ? pix->mg_icons->sorted[row] : "";
    if (pix->mg_icon)
       return row == 0 ? pix16_msg(MSG_PIX16_MORE) : pix16_systems[row - 1].short_name;
    return pix->order_slots[pix16_merge_slot(pix, row)].label;
@@ -4875,7 +5004,7 @@ static const char *pix16_group_host_of(const char *path)
 
 /* Split only members in the current scan. Empty names are never loaded,
  * so they can mark removals without changing the bucket links. */
-static bool pix16_groups_unmerge(const file_list_t *list, const char *member)
+static bool pix16_groups_unmerge(const menu_rows_t *list, const char *member)
 {
    size_t i, kept = 0;
    bool split = false;
@@ -5216,7 +5345,7 @@ static int pix16_order_name_rank(const char *base, size_t len)
    return -1;
 }
 
-static int pix16_order_rank(const file_list_t *list, size_t idx)
+static int pix16_order_rank(const menu_rows_t *list, size_t idx)
 {
    const char *base;
    if (!pix16_order_n || !list || idx >= list->size || !list->list[idx].path)
@@ -5243,7 +5372,7 @@ static void pix16_grid_insert(size_t *map, size_t i, size_t rank,
       end[k]++;
 }
 
-static void pix16_order_apply(pix16_t *pix, const file_list_t *list)
+static void pix16_order_apply(pix16_t *pix, const menu_rows_t *list)
 {
    size_t i, next = 0;
    size_t *dest;
@@ -5289,7 +5418,7 @@ static void pix16_order_apply(pix16_t *pix, const file_list_t *list)
  * every system the window does not show, kept where it was */
 static bool pix16_order_commit(pix16_t *pix)
 {
-   file_list_t *ol = pix16_selection_buf();
+   menu_rows_t *ol = pix16_selection_buf();
    size_t k, kept = 0;
    size_t visible = pix->order_n;
 
@@ -5351,7 +5480,7 @@ static bool pix16_order_commit(pix16_t *pix)
    return false;
 }
 
-static void pix16_grid_sort(pix16_t *pix, const file_list_t *list);
+static void pix16_grid_sort(pix16_t *pix, const menu_rows_t *list);
 static bool pix16_is_grid_view(void);
 
 /* the tile a grouped playlist sits inside, or PIX16_TOP_NONE */
@@ -5375,7 +5504,7 @@ static bool pix16_has_subs(const pix16_t *pix, size_t host)
 
 static void pix16_grid_build(pix16_t *pix)
 {
-   file_list_t *list = pix16_selection_buf();
+   menu_rows_t *list = pix16_selection_buf();
    size_t i, n = list ? list->size : 0;
    size_t arcade = 0, sub = 0;
 
@@ -5563,7 +5692,7 @@ static int pix16_system_rank(const char *path)
 /* Grid order: the ARCADE tile, then known systems by maker, consoles
  * before handhelds, oldest first; then unknown playlists in RetroArch's
  * (alphabetical) order */
-static void pix16_grid_sort(pix16_t *pix, const file_list_t *list)
+static void pix16_grid_sort(pix16_t *pix, const menu_rows_t *list)
 {
    /* Rank zero is the grouped arcade tile. The table's terminator
     * gives us one extra slot for it. */
@@ -5679,7 +5808,7 @@ static void pix16_tile_info(pix16_t *pix, size_t list_idx,
       {
          /* Actions stores the actual playlist stem. Only probe a
           * second key when the display name differs from it. */
-         const file_list_t *list = pix16_selection_buf();
+         const menu_rows_t *list = pix16_selection_buf();
          const char *path = list && list_idx < list->size ? list->list[list_idx].path : NULL;
          const char *key = path ? path_basename(path) : base;
          size_t len = path ? pix16_order_stem_len(key, NAME_MAX_LENGTH - 1) : strlen(base);
@@ -6468,7 +6597,7 @@ static size_t pix16_mg_rows(pix16_t *pix, int *act)
  * can be seen and acted on from the arrange window */
 static void pix16_order_fill(pix16_t *pix, bool refresh)
 {
-   file_list_t *list = pix16_selection_buf();
+   menu_rows_t *list = pix16_selection_buf();
    size_t i;
    size_t previous = pix->order_n;
    pix->order_n = 0;
@@ -6579,7 +6708,7 @@ static const char *pix16_mg_label(const pix16_t *pix, int act)
 
 static void pix16_mg_open(pix16_t *pix)
 {
-   file_list_t *list = pix16_selection_buf();
+   menu_rows_t *list = pix16_selection_buf();
    size_t idx;
    if (!list || (size_t)pix->order_sel >= pix->order_n)
       return;
@@ -6677,18 +6806,18 @@ static void pix16_mg_apply(pix16_t *pix, int action)
 
 static void pix16_mg_pick_apply(pix16_t *pix, size_t row)
 {
-   file_list_t *list = pix16_selection_buf();
+   menu_rows_t *list = pix16_selection_buf();
    size_t idx;
    char target[NAME_MAX_LENGTH];
 
    if (pix->mg_icon && !pix->mg_icons && row == 0)
    {
-      struct string_list *icons = pix16_icon_scan();
+      struct pix16_icon_list *icons = pix16_icon_scan();
       /* Keep MORE selectable so a download can be retried in place. */
-      if (!icons || !icons->size)
+      if (!icons || !icons->count)
       {
          pix16_notify(pix16_msg(icons ? MSG_PIX16_NO_ITEMS : MSG_MISSING_ASSETS));
-         string_list_free(icons);
+         pix16_icon_free(icons);
          return;
       }
       pix->mg_icons = icons;
@@ -6952,7 +7081,8 @@ static void pix16_draw_order(pix16_t *pix, bool jrpg)
       uint16_t pill_bg = pix->tab_color[PIX16_TAB_SETUP];
       uint16_t pill_fg = pix->tab_fg[PIX16_TAB_SETUP];
       const char *save = pix16_msg(MSG_PIX16_ORDER_SAVE);
-      const char *select_name = pix16_select_name(pix);
+      enum menu_button_symbol face = MENU_SYMBOL_NONE;
+      const char *select_name = pix16_select_name(pix, &face);
       int save_w = pix16_text_w(save);
       pix16_button_t button;
       /* The controller moves rows with Left/Right. Show the resulting
@@ -6984,8 +7114,14 @@ static void pix16_draw_order(pix16_t *pix, bool jrpg)
             PIX16_HIT_ACTION, MENU_ACTION_OK);
       hx += save_w + 10;
       actions_x = hx;
-      hx += pix16_pill(pix, hx, hy, select_name,
-            pix16_text_w(select_name) + PIX16_PILL_PAD(pix), pill_bg, pill_fg) + 4;
+      if (select_name)
+         hx += pix16_pill(pix, hx, hy, select_name,
+               pix16_text_w(select_name) + PIX16_PILL_PAD(pix), pill_bg, pill_fg) + 4;
+      else
+      {
+         pix16_face_icon(pix, hx, hy, face, pix->buttons);
+         hx += 14;
+      }
       if (x + w - 8 > hx)
       {
          const char *actions = pix16_msg(MSG_PIX16_ORDER_ACTIONS);
@@ -7005,7 +7141,7 @@ static void pix16_draw_order(pix16_t *pix, bool jrpg)
 
 static void pix16_draw_arcade_picker(pix16_t *pix, bool jrpg)
 {
-   file_list_t *list = pix16_selection_buf();
+   menu_rows_t *list = pix16_selection_buf();
    size_t cursor, count = pix16_picker_count(pix);
    int row_h  = 14;
    int rows   = count > PIX16_PICK_ROWS ? PIX16_PICK_ROWS : (int)count;
@@ -7474,7 +7610,7 @@ static void pix16_j_tabs(pix16_t *pix, int active, int x, int y, int w, int h)
    }
 }
 
-static void pix16_j_title(pix16_t *pix, const char *title, bool clock,
+static void pix16_j_title(pix16_t *pix, const char *title, bool clock, bool scroll,
       int x, int y, int w, int h)
 {
    int ty        = y + (h - PIX16_GLYPH_H) / 2;
@@ -7482,8 +7618,8 @@ static void pix16_j_title(pix16_t *pix, const char *title, bool clock,
 
    pix16_window(pix, x, y, w, h);
    pix->text_upper = true;
-   pix16_text_fit(pix, x + 10, ty, title ? title : "",
-         pix->colors[PIX16_C_J_GOLD], max_ch);
+   pix16_text_ticker(pix, x + 10, ty, title ? title : "",
+         pix->colors[PIX16_C_J_GOLD], max_ch, scroll);
    pix->text_upper = false;
    if (clock)
       pix16_draw_clock(pix, x + w - 10, ty, pix->colors[PIX16_C_J_TEXT]);
@@ -7621,7 +7757,7 @@ static const struct playlist_entry *pix16_fav_target(void)
 /* A game's Start menu (not in a game): put the toggle under "Run" */
 static void pix16_fav_add_entry(void)
 {
-   file_list_t *list = pix16_selection_buf();
+   menu_rows_t *list = pix16_selection_buf();
    const struct playlist_entry *e;
    size_t k;
    if (     !list || list->size < 1
@@ -7641,11 +7777,11 @@ static void pix16_fav_add_entry(void)
             && string_is_equal(list->list[k].label,
                MENU_ENUM_LABEL_ADD_TO_FAVORITES_PLAYLIST_STR))
       {
-         struct item_file tmp = list->list[k];
+         struct menu_row tmp = list->list[k];
          memmove(&list->list[k], &list->list[k + 1],
-               (list->size - k - 1) * sizeof(struct item_file));
+               (list->size - k - 1) * sizeof(struct menu_row));
          list->list[list->size - 1] = tmp;
-         file_list_pop(list, NULL);
+         menu_rows_pop(list, NULL);
          break;
       }
    if (menu_entries_append(list,
@@ -7655,9 +7791,9 @@ static void pix16_fav_add_entry(void)
          && list->size >= 3)
    {
       /* move it from the end up to row 1 */
-      struct item_file tmp = list->list[list->size - 1];
+      struct menu_row tmp = list->list[list->size - 1];
       memmove(&list->list[2], &list->list[1],
-            (list->size - 2) * sizeof(struct item_file));
+            (list->size - 2) * sizeof(struct menu_row));
       list->list[1] = tmp;
    }
 }
@@ -7712,8 +7848,8 @@ static void pix16_heart(pix16_t *pix, int x, int y)
 static void pix16_j_list(pix16_t *pix, int x, int y, int w, int h, bool split)
 {
    struct menu_state *menu_st = menu_state_get_ptr();
-   file_list_t *list          = pix16_selection_buf();
-   pix16_group_t group        = {0};
+   menu_rows_t *list          = pix16_selection_buf();
+   menu_settings_span_t group = {0};
    size_t group_limit         = 0;
    size_t selection           = menu_st->selection_ptr;
    size_t i, begin, rows, count;
@@ -7808,12 +7944,12 @@ static void pix16_j_list(pix16_t *pix, int x, int y, int w, int h, bool split)
 
       lx += pix16_core_icon(pix, &list->list[i], lx, row_y,
             right - lx, PIX16_J_ROW_H);
-      if (!string_is_empty(value))
+      if (pix->entry.bind_key || !string_is_empty(value))
          value_len = pix16_draw_row_value(pix, value, lx,
                right, ty, pix->colors[PIX16_C_J_VALUE], selected);
       if (pix->entry.flags & MENU_ENTRY_FLAG_CHECKED)
-         pix16_glyph(pix, right - (int)(value_len + 2) * PIX16_GLYPH_W, ty,
-               '*', pix->colors[PIX16_C_J_GOLD], 1);
+         value_len = pix16_checked_mark(pix, right, value_len, ty,
+               pix->colors[PIX16_C_J_GOLD]);
 
       {
          if (     hearts && list->list[i].type == FILE_TYPE_RPL_ENTRY
@@ -7932,7 +8068,7 @@ static bool pix16_is_grid_view(void);
 static size_t pix16_guide_build(pix16_t *pix, pix16_guide_item_t *g)
 {
    struct menu_state *menu_st = menu_state_get_ptr();
-   file_list_t *list          = pix16_selection_buf();
+   menu_rows_t *list          = pix16_selection_buf();
    size_t sel                 = menu_st->selection_ptr;
    size_t n                   = 0;
 
@@ -8000,6 +8136,13 @@ static size_t pix16_guide_build(pix16_t *pix, pix16_guide_item_t *g)
    {
       PIX16_G('A', pix16_msg(MSG_PIX16_GUIDE_OK));
       PIX16_G('B', pix16_msg(MSG_PIX16_GUIDE_BACK));
+      if (list && sel < list->size && pix16_root_tab() == PIX16_TAB_SETUP)
+      {
+         const menu_file_list_cbs_t *cbs = (const menu_file_list_cbs_t*)
+               list->list[sel].actiondata;
+         if (menu_cbs_start_resets_setting(cbs))
+            PIX16_G('R', msg_hash_to_str(MSG_RESET));
+      }
       PIX16_G('L', pix16_stack_depth() <= 1 ? pix16_msg(MSG_PIX16_GUIDE_TABS) : pix16_msg(MSG_PIX16_GUIDE_PAGE));
    }
 #undef PIX16_G
@@ -8017,13 +8160,36 @@ static int pix16_pill(pix16_t *pix, int x, int y, const char *text,
    return w;
 }
 
+static void pix16_measure_guide_button(pix16_t *pix, pix16_button_t *button,
+      enum menu_action action, int pad)
+{
+   if (pix->guide.keys && !pix->guide.unified)
+   {
+      button->face = action == MENU_ACTION_START ? MENU_SYMBOL_KEY_SPACE
+            : action == MENU_ACTION_SCROLL_UP ? MENU_SYMBOL_KEY_PGUP : MENU_SYMBOL_KEY_PGDN;
+      button->text  = NULL;
+      button->width = 10;
+      return;
+   }
+   button->text = pix16_button_label(pix, action);
+   if (pix->guide.keys)
+   {
+      button->face = menu_key_symbol_id(button->text);
+      if (button->face != MENU_SYMBOL_NONE)
+      {
+         button->text  = NULL;
+         button->width = 10;
+         return;
+      }
+   }
+   button->width = pix16_text_w(button->text) + pad;
+}
+
 /* Resolve only this item's controls. Keep the same names, face and
  * pixel advances for the draw pass, even when the guide has pages. */
 static int pix16_guide_item_width(pix16_t *pix, pix16_guide_item_t *it,
       pix16_button_t *right)
 {
-   bool keys;
-   bool narrow = pix16_fb_w < PIX16_WIDE_W;
    int pad = PIX16_PILL_PAD(pix);
    int w;
    it->label_w = pix16_text_w(it->label);
@@ -8042,20 +8208,14 @@ static int pix16_guide_item_width(pix16_t *pix, pix16_guide_item_t *it,
       pix16_measure_face(pix, it->key == 'A', &it->button);
       return w + it->button.width;
    }
-   keys = pix->guide.keys && !pix->guide.unified;
    if (it->key == 'L')
    {
-      it->button.text = keys ? (narrow ? "PGU" : "PGUP")
-            : pix16_button_label(pix, MENU_ACTION_SCROLL_UP);
-      right->text = keys ? (narrow ? "PGD" : "PGDN")
-            : pix16_button_label(pix, MENU_ACTION_SCROLL_DOWN);
-      right->width = pix16_text_w(right->text) + pad;
+      pix16_measure_guide_button(pix, &it->button, MENU_ACTION_SCROLL_UP, pad);
+      pix16_measure_guide_button(pix, right, MENU_ACTION_SCROLL_DOWN, pad);
       w += right->width + PIX16_PAIR_GAP(pix);
    }
    else
-      it->button.text = keys ? (narrow ? "SPC" : "SPACE")
-            : pix16_button_label(pix, MENU_ACTION_START);
-   it->button.width = pix16_text_w(it->button.text) + pad;
+      pix16_measure_guide_button(pix, &it->button, MENU_ACTION_START, pad);
    return w + it->button.width + PIX16_PILL_GAP(pix);
 }
 
@@ -8102,6 +8262,15 @@ static size_t pix16_guide_fit(pix16_t *pix, pix16_guide_t *guide,
    return count;
 }
 
+static int pix16_guide_button(pix16_t *pix, int x, int y,
+      const pix16_button_t *button, uint16_t bg, uint16_t fg)
+{
+   if (button->text)
+      return pix16_pill(pix, x, y, button->text, button->width, bg, fg);
+   pix16_face_icon(pix, x, y, button->face, pix->buttons);
+   return button->width;
+}
+
 static int pix16_draw_guide_items(pix16_t *pix, int x, int y, bool jrpg,
       const pix16_guide_t *guide, size_t first, size_t n)
 {
@@ -8127,22 +8296,25 @@ static int pix16_draw_guide_items(pix16_t *pix, int x, int y, bool jrpg,
                x += pix16_okback(pix, x, y, g[k].key == 'A', jrpg, &g[k].button);
                break;
             case 'L':
-               w = pix16_pill(pix, x, y, g[k].button.text, g[k].button.width,
-                     lr_bg, lr_fg);
+               w = pix16_guide_button(pix, x, y, &g[k].button, lr_bg, lr_fg);
                pix16_hit_add(pix, x, y - 1, w, 13, PIX16_HIT_ACTION, MENU_ACTION_SCROLL_UP);
                x += w + PIX16_PAIR_GAP(pix);
-               w = pix16_pill(pix, x, y, guide->shoulder_r.text,
-                     guide->shoulder_r.width, lr_bg, lr_fg);
+               w = pix16_guide_button(pix, x, y, &guide->shoulder_r, lr_bg, lr_fg);
                pix16_hit_add(pix, x, y - 1, w, 13, PIX16_HIT_ACTION, MENU_ACTION_SCROLL_DOWN);
                x += w + PIX16_PILL_GAP(pix);
                break;
+            case 'R':
             case 'S':
-               x += pix16_pill(pix, x, y, g[k].button.text, g[k].button.width,
-                     lr_bg, lr_fg) + PIX16_PILL_GAP(pix);
+               x += pix16_guide_button(pix, x, y, &g[k].button, lr_bg, lr_fg) + PIX16_PILL_GAP(pix);
                break;
          }
          pix->text_shadow = jrpg;
-         pix16_text(pix, x, y + 1, g[k].label, text, 1, 0);
+         {
+            bool upper = pix->text_upper;
+            pix->text_upper = upper || g[k].key == 'R';
+            pix16_text(pix, x, y + 1, g[k].label, text, 1, 0);
+            pix->text_upper = upper;
+         }
          pix->text_shadow = false;
          x += g[k].label_w;
       }
@@ -8729,7 +8901,7 @@ static void pix16_preview_done(retro_task_t *task, void *data,
    }
 }
 
-static bool pix16_previewable(const struct item_file *item, bool archive)
+static bool pix16_previewable(const struct menu_row *item, bool archive)
 {
    if (archive)
       return (item->type == FILE_TYPE_IMAGEVIEWER || item->type == FILE_TYPE_IMAGE)
@@ -8742,7 +8914,7 @@ static bool pix16_previewable(const struct item_file *item, bool archive)
 }
 
 static void pix16_preview_select(pix16_t *pix, const char *dir,
-      const struct item_file *item, bool archive)
+      const struct menu_row *item, bool archive)
 {
    struct pix16_preview *p = pix->preview;
    char path[PATH_MAX_LENGTH];
@@ -8806,8 +8978,8 @@ static void pix16_preview_blit(pix16_t *pix, const struct texture_image *img,
 static int pix16_browser_panel(pix16_t *pix, int x, int y,
       int width, int h, bool jrpg)
 {
-   file_list_t *stack = pix16_menu_stack();
-   file_list_t *list = pix16_selection_buf();
+   menu_rows_t *stack = pix16_menu_stack();
+   menu_rows_t *list = pix16_selection_buf();
    size_t sel = menu_state_get_ptr()->selection_ptr;
    const char *dir;
    struct pix16_preview *p;
@@ -8823,7 +8995,7 @@ static int pix16_browser_panel(pix16_t *pix, int x, int y,
       return 0;
    archive = menu_browser_archive_label(stack->list[stack->size - 1].label);
    dir = stack->list[stack->size - 1].path;
-   if (string_is_empty(dir) || (!archive &&
+   if (string_is_empty(dir) || (!archive && !pix->media_image.http_movie &&
          ((list->list[0].type != FILE_TYPE_PARENT_DIRECTORY && !list->browser_sortable)
             || path_extension_is_compressed(path_get_extension(dir)))))
       return 0;
@@ -8881,7 +9053,7 @@ static void pix16_j_screen(pix16_t *pix, bool quick, bool at_root,
       int tab, size_t depth)
 {
    struct menu_state *menu_st = menu_state_get_ptr();
-   file_list_t *list          = pix16_selection_buf();
+   menu_rows_t *list          = pix16_selection_buf();
    size_t sel                 = menu_st->selection_ptr;
    int x                      = PIX16_SAFE;
    int y                      = PIX16_SAFE;
@@ -8896,7 +9068,8 @@ static void pix16_j_screen(pix16_t *pix, bool quick, bool at_root,
       int qw = w;   /* full width: long option names fit */
       pix16_fill(pix, 0, 0, PIX16_FB_WIDTH, PIX16_FB_HEIGHT,
             pix->colors[PIX16_C_SCRIM]);
-      pix16_j_title(pix, pix16_msg(MENU_ENUM_LABEL_VALUE_CONTENT_SETTINGS), false, x, y, qw, PIX16_J_BAR_H);
+      pix16_j_title(pix, pix16_msg(MENU_ENUM_LABEL_VALUE_CONTENT_SETTINGS),
+            false, false, x, y, qw, PIX16_J_BAR_H);
       pix16_j_list(pix, x, list_y, qw, bottom - list_y, false);
       pix16_draw_guide_c(pix, x, x + w, guide_y, true);
       return;
@@ -8907,7 +9080,8 @@ static void pix16_j_screen(pix16_t *pix, bool quick, bool at_root,
    if (at_root)
       pix16_j_tabs(pix, tab, x, y, w, PIX16_J_BAR_H);
    else
-      pix16_j_title(pix, pix->shown_title, true, x, y, w, PIX16_J_BAR_H);
+      pix16_j_title(pix, pix->shown_title, true, tab == PIX16_TAB_SETUP,
+            x, y, w, PIX16_J_BAR_H);
 
    if (at_root && pix->opt_back)
       pix16_j_about(pix, x, list_y, w, bottom - PIX16_J_HELP_H - 2 - list_y);
@@ -9391,10 +9565,46 @@ static const pix16_boot_line_t pix16_boot_lines[] = {
 #define PIX16_CNT_CHUNK     16384
 #define PIX16_CNT_BUDGET_US 2000
 #define PIX16_CNT_KEY       "\"path\""
+/* Keep the directory prefix in front of the read buffer. Between files
+ * the buffer holds the borrowed entry name just long enough to open it. */
+static bool pix16_boot_open_playlist(void *ctx, const char *entry, int type)
+{
+   pix16_t *pix = (pix16_t*)ctx;
+   size_t room = PATH_MAX_LENGTH - pix->cnt_prefix;
+   (void)type;
+   if (strlcpy(pix->cnt_buf + pix->cnt_prefix, entry, room) >= room ||
+         !strncmp(path_basename(pix->cnt_buf), "content_", 8))
+      return true;
+   pix->cnt_fp = filestream_open(pix->cnt_buf, RETRO_VFS_FILE_ACCESS_READ,
+         RETRO_VFS_FILE_ACCESS_HINT_NONE);
+   pix->cnt_tail = 0;
+   return true;
+}
+
+/* Return to the frame budget check after each directory entry. */
+static bool pix16_boot_one_entry(void *ctx)
+{
+   (void)ctx;
+   return false;
+}
+
+static void pix16_boot_count_free(pix16_t *pix)
+{
+   if (pix->cnt_fp)
+      filestream_close(pix->cnt_fp);
+   dir_list_iter_free(pix->cnt_walk);
+   free(pix->cnt_buf);
+   pix->cnt_fp   = NULL;
+   pix->cnt_walk = NULL;
+   pix->cnt_buf  = NULL;
+   pix->cnt_done = true;
+}
+
 static void pix16_boot_count_step(pix16_t *pix)
 {
    retro_time_t until;
    size_t klen = sizeof(PIX16_CNT_KEY) - 1;
+   char *chunk;
 
    if (pix->cnt_done)
       return;
@@ -9409,19 +9619,33 @@ static void pix16_boot_count_step(pix16_t *pix)
          pix->boot_systems = (int)pix->grid_count;
       }
       if (settings && !string_is_empty(settings->paths.directory_playlist))
-         pix->cnt_files = dir_list_new(settings->paths.directory_playlist,
-               "lpl", false, false, false, false);
-      if (!pix->cnt_files || !pix->cnt_files->size ||
-            !(pix->cnt_buf = (char*)malloc(PIX16_CNT_CHUNK + klen - 1)))
       {
-         if (pix->cnt_files)
-            string_list_free(pix->cnt_files);
-         pix->cnt_files = NULL;
-         pix->cnt_done = true;
+         const char *dir = settings->paths.directory_playlist;
+         size_t len = strlen(dir);
+         bool slash = dir[len - 1] != '/' && dir[len - 1] != '\\';
+         if (len < PATH_MAX_LENGTH)
+            pix->cnt_walk = dir_list_iter_new_sink(dir, "lpl", false, false,
+                  false, pix16_boot_open_playlist, pix);
+         if (pix->cnt_walk)
+         {
+            pix->cnt_prefix = len + slash;
+            pix->cnt_buf = (char*)malloc(pix->cnt_prefix + PIX16_CNT_CHUNK + klen - 1);
+            if (pix->cnt_buf)
+            {
+               memcpy(pix->cnt_buf, dir, len);
+               if (slash)
+                  pix->cnt_buf[len] = '/';
+            }
+         }
+      }
+      if (!pix->cnt_buf)
+      {
+         pix16_boot_count_free(pix);
          return;
       }
    }
 
+   chunk = pix->cnt_buf + pix->cnt_prefix;
    until = cpu_features_get_time_usec() + PIX16_CNT_BUDGET_US;
    do
    {
@@ -9429,25 +9653,16 @@ static void pix16_boot_count_step(pix16_t *pix)
       char *p, *end;
       if (!pix->cnt_fp)
       {
-         const char *f, *b;
-         if (pix->cnt_idx >= pix->cnt_files->size)
+         if (dir_list_iter_step(pix->cnt_walk, pix16_boot_one_entry, NULL) != 0)
          {
             pix->cnt_done = true;
             break;
          }
-         f = pix->cnt_files->elems[pix->cnt_idx++].data;
-         b = path_basename(f);
-         /* History and Favorites are not a system's games */
-         if (!b || !strncmp(b, "content_", 8))
-            continue;
-         pix->cnt_fp   = filestream_open(f, RETRO_VFS_FILE_ACCESS_READ,
-               RETRO_VFS_FILE_ACCESS_HINT_NONE);
-         pix->cnt_tail = 0;
          continue;
       }
       /* the last few bytes of the previous chunk come first, so a key
        * split between two reads is still found */
-      n = filestream_read(pix->cnt_fp, pix->cnt_buf + pix->cnt_tail,
+      n = filestream_read(pix->cnt_fp, chunk + pix->cnt_tail,
             PIX16_CNT_CHUNK);
       if (n <= 0)
       {
@@ -9455,38 +9670,20 @@ static void pix16_boot_count_step(pix16_t *pix)
          pix->cnt_fp = NULL;
          continue;
       }
-      end = pix->cnt_buf + pix->cnt_tail + n;
-      for (p = pix->cnt_buf; (size_t)(end - p) >= klen; p++)
+      end = chunk + pix->cnt_tail + n;
+      for (p = chunk; (size_t)(end - p) >= klen; p++)
          if (*p == '"' && !memcmp(p, PIX16_CNT_KEY, klen))
          {
             pix->boot_games++;
             p += klen - 1;
          }
-      pix->cnt_tail = (size_t)(end - pix->cnt_buf) < klen - 1
-            ? (size_t)(end - pix->cnt_buf) : klen - 1;
-      memmove(pix->cnt_buf, end - pix->cnt_tail, pix->cnt_tail);
+      pix->cnt_tail = (size_t)(end - chunk) < klen - 1
+            ? (size_t)(end - chunk) : klen - 1;
+      memmove(chunk, end - pix->cnt_tail, pix->cnt_tail);
    } while (cpu_features_get_time_usec() < until);
 
    if (pix->cnt_done)
-   {
-      string_list_free(pix->cnt_files);
-      pix->cnt_files = NULL;
-      free(pix->cnt_buf);
-      pix->cnt_buf = NULL;
-   }
-}
-
-static void pix16_boot_count_free(pix16_t *pix)
-{
-   if (pix->cnt_fp)
-      filestream_close(pix->cnt_fp);
-   if (pix->cnt_files)
-      string_list_free(pix->cnt_files);
-   free(pix->cnt_buf);
-   pix->cnt_fp    = NULL;
-   pix->cnt_files = NULL;
-   pix->cnt_buf   = NULL;
-   pix->cnt_done  = true;
+      pix16_boot_count_free(pix);
 }
 
 /* The text of BIOS line i */
@@ -10699,18 +10896,43 @@ static int pix16_core_cmp(const void *a, const void *b)
 static void pix16_wiz_row(pix16_t *pix, const char *label, int kind,
       const char *val)
 {
-   union string_list_elem_attr a;
-   a.i = kind;
-   string_list_append(pix->wiz.rows, label ? label : "", a);
-   a.i = 0;
-   string_list_append(pix->wiz.vals, val ? val : "", a);
+   pix16_wiz_t *w = &pix->wiz;
+   struct pix16_wiz_item row;
+   size_t start = w->row_text_size.count;
+   size_t count = w->rows_size.count;
+   size_t limit = MIN(SIZE_MAX / 4, UINT32_MAX);
+   size_t label_len = label ? strlen(label) : 0;
+   size_t val_len = val && val != label ? strlen(val) : 0;
+   size_t end;
+
+   if (label_len >= limit - start ||
+         count >= SIZE_MAX / 4 / sizeof(row))
+      return;
+   end = start + label_len + 1;
+   row.kind = kind;
+   row.label = (uint32_t)start;
+   row.value = val == label ? row.label : (uint32_t)(end - 1);
+   if (val_len)
+   {
+      if (val_len >= limit - end)
+         return;
+      row.value = (uint32_t)end;
+      end += val_len + 1;
+   }
+   if (!RETRO_ARRAY_RESERVE(struct pix16_wiz_item, w->rows, w->rows_size, count + 1) ||
+         RETRO_ARRAY_RESIZE(char, w->row_text, w->row_text_size, end) != end)
+      return;
+   memcpy(w->row_text + start, label ? label : "", label_len + 1);
+   if (val_len)
+      memcpy(w->row_text + row.value, val, val_len + 1);
+   w->rows[w->rows_size.count++] = row;
 }
 
 static int pix16_wiz_kind(const pix16_t *pix, size_t i)
 {
-   if (!pix->wiz.rows || i >= pix->wiz.rows->size)
+   if (i >= pix->wiz.rows_size.count)
       return PIX16_WR_INFO;
-   return pix->wiz.rows->elems[i].attr.i;
+   return pix->wiz.rows[i].kind;
 }
 
 /* the row with this value (and kind), or 'def' */
@@ -10720,9 +10942,9 @@ static size_t pix16_wiz_find(const pix16_t *pix, int kind, const char *val,
    size_t i;
    if (!val || !*val)
       return def;
-   for (i = 0; i < pix->wiz.rows->size; i++)
+   for (i = 0; i < pix->wiz.rows_size.count; i++)
       if (     pix16_wiz_kind(pix, i) == kind
-            && string_is_equal(pix->wiz.vals->elems[i].data, val))
+            && string_is_equal(pix->wiz.row_text + pix->wiz.rows[i].value, val))
          return i;
    return def;
 }
@@ -10730,7 +10952,7 @@ static size_t pix16_wiz_find(const pix16_t *pix, int kind, const char *val,
 /* keep the cursor on a row that can be chosen */
 static void pix16_wiz_fix_sel(pix16_t *pix)
 {
-   size_t n = pix->wiz.rows ? pix->wiz.rows->size : 0, i;
+   size_t n = pix->wiz.rows_size.count, i;
    if (!n)
    {
       pix->wiz.sel = 0;
@@ -10825,15 +11047,85 @@ static void pix16_wiz_walk_stop(pix16_t *pix)
          || (pix->press_active && pix->press_kind == PIX16_HIT_WIZARD))
       pix16_cancel_press(pix);
    dir_list_iter_free(pix->wiz.walk);
-   if (pix->wiz.walk_list)
-      string_list_free(pix->wiz.walk_list);
-   pix->wiz.walk      = NULL;
-   pix->wiz.walk_list = NULL;
+   pix->wiz.walk = NULL;
 }
 
 static bool pix16_wiz_walk_budget(void *userdata)
 {
    return cpu_features_get_time_usec() < *(const retro_time_t*)userdata;
+}
+
+/* Append the path directly to its final storage. A type byte precedes it
+ * for sorting. Only directory labels need separate text (the trailing /). */
+static bool pix16_wiz_walk_emit(void *ctx, const char *path, int type)
+{
+   pix16_wiz_t *w = (pix16_wiz_t*)ctx;
+   size_t start, bytes, extra = 0;
+   char label[NAME_MAX_LENGTH + 2];
+   if (type != RARCH_DIRECTORY && w->browse_for == PIX16_BROWSE_DIR)
+   {
+      w->walk_files++;
+      return true;
+   }
+   if (type == RARCH_DIRECTORY)
+   {
+      snprintf(label, sizeof(label), "%s/", path_basename(path));
+      extra = strlen(label) + 1;
+   }
+   start = w->row_text_size.count;
+   bytes = strlen(path) + 2;
+   if (bytes + extra > MIN(SIZE_MAX / 4, UINT32_MAX) - start ||
+         RETRO_ARRAY_RESIZE(char, w->row_text, w->row_text_size, start + bytes + extra) != start + bytes + extra)
+      return false;
+   w->row_text[start] = (char)type;
+   memcpy(w->row_text + start + 1, path, bytes - 1);
+   if (extra)
+      memcpy(w->row_text + start + bytes, label, extra);
+   w->walk_count++;
+   return true;
+}
+
+static int pix16_wiz_walk_cmp(const void *a, const void *b)
+{
+   const char *x = *(const char *const*)a;
+   const char *y = *(const char *const*)b;
+   if (x[-1] != y[-1])
+      return y[-1] - x[-1];
+   return dir_list_compare_paths(x, y, false);
+}
+
+static bool pix16_wiz_walk_publish(pix16_wiz_t *w)
+{
+   const char **order;
+   size_t i, pos = w->walk_start, count = w->walk_count;
+   if (!count)
+      return true;
+   if (count > SIZE_MAX / 4 / sizeof(*w->rows) - w->rows_size.count ||
+         !RETRO_ARRAY_RESERVE(struct pix16_wiz_item, w->rows, w->rows_size, w->rows_size.count + count) ||
+         !(order = (const char**)malloc(count * sizeof(*order))))
+      return false;
+   for (i = 0; i < count; i++)
+   {
+      const char *path = w->row_text + pos + 1;
+      order[i] = path;
+      pos += strlen(path) + 2;
+      if (path[-1] == RARCH_DIRECTORY)
+         pos += strlen(w->row_text + pos) + 1;
+   }
+   qsort(order, count, sizeof(*order), pix16_wiz_walk_cmp);
+   for (i = 0; i < count; i++)
+   {
+      struct pix16_wiz_item row;
+      const char *path = order[i];
+      bool dir = path[-1] == RARCH_DIRECTORY;
+      const char *label = dir ? path + strlen(path) + 1 : path_basename(path);
+      row.kind  = dir ? PIX16_WR_DIR : PIX16_WR_FILE;
+      row.label = (uint32_t)(label - w->row_text);
+      row.value = (uint32_t)(path - w->row_text);
+      w->rows[w->rows_size.count++] = row;
+   }
+   free(order);
+   return true;
 }
 
 /* Reads the folder a slice per frame; when it is all read, its folders
@@ -10842,7 +11134,6 @@ static void pix16_wiz_walk_poll(pix16_t *pix)
 {
    pix16_wiz_t *w     = &pix->wiz;
    retro_time_t until = cpu_features_get_time_usec() + 2000;
-   size_t i, files = 0;
    int ret;
 
    if (!w->walk)
@@ -10852,40 +11143,17 @@ static void pix16_wiz_walk_poll(pix16_t *pix)
    dir_list_iter_free(w->walk);
    w->walk = NULL;
    /* drop the READING row */
-   if (w->rows && w->rows->size)
-   {
-      w->rows->size--;
-      free(w->rows->elems[w->rows->size].data);
-      w->vals->size--;
-      free(w->vals->elems[w->vals->size].data);
-   }
-   if (ret > 0 && w->walk_list)
-   {
-      dir_list_sort(w->walk_list, true);
-      for (i = 0; i < w->walk_list->size; i++)
-      {
-         const char *p = w->walk_list->elems[i].data;
-         char label[NAME_MAX_LENGTH + 2];
-         if (w->walk_list->elems[i].attr.i == RARCH_DIRECTORY)
-         {
-            snprintf(label, sizeof(label), "%s/", path_basename(p));
-            pix16_wiz_row(pix, label, PIX16_WR_DIR, p);
-         }
-         else if (w->browse_for == PIX16_BROWSE_DIR)
-            files++;
-         else
-            pix16_wiz_row(pix, path_basename(p), PIX16_WR_FILE, p);
-      }
-   }
-   if (files)
+   if (w->rows_size.count && w->rows[w->rows_size.count - 1].kind == PIX16_WR_INFO)
+      w->rows_size.count--;
+   if (ret < 0 || !pix16_wiz_walk_publish(w))
+      w->row_text_size.count = w->walk_start;
+   else if (w->walk_files)
    {
       char note[64];
       snprintf(note, sizeof(note), pix16_msg(MSG_PIX16_WIZ_FILES),
-            (unsigned)files);
+            (unsigned)w->walk_files);
       pix16_wiz_row(pix, note, PIX16_WR_INFO, NULL);
    }
-   string_list_free(w->walk_list);
-   w->walk_list = NULL;
    if (*w->hint)
    {
       w->sel     = pix16_wiz_find(pix, PIX16_WR_DIR, w->hint, w->sel);
@@ -10932,16 +11200,10 @@ static bool pix16_wiz_build(pix16_t *pix)
    bool keep             = true;
 
    pix16_wiz_walk_stop(pix);
-   if (w->rows)
-      string_list_free(w->rows);
-   if (w->vals)
-      string_list_free(w->vals);
-   w->rows = string_list_new();
-   w->vals = string_list_new();
-   w->sel  = 0;
-   w->top  = 0;
-   if (!w->rows || !w->vals)
-      return true;
+   w->rows_size.count = 0;
+   w->row_text_size.count = 0;
+   w->sel = 0;
+   w->top = 0;
 
    switch (w->step)
    {
@@ -10973,26 +11235,27 @@ static bool pix16_wiz_build(pix16_t *pix)
             pix16_wiz_row(pix, pix16_msg(MSG_PIX16_WIZ_NO_CORES), PIX16_WR_INFO, NULL);
          /* the last core used, else the first core (not the download row) */
          w->sel = pix16_wiz_find(pix, PIX16_WR_CORE, w->core_path,
-               (n && w->rows->size > n) ? w->rows->size - n : 0);
+               (n && w->rows_size.count > n) ? w->rows_size.count - n : 0);
          break;
       }
       case PIX16_WIZ_SYSTEM:
       {
          core_info_t *ci = pix16_wiz_core(pix);
-         size_t i;
-         if (ci && ci->databases_list)
-            for (i = 0; i < ci->databases_list->size; i++)
-            {
-               char name[NAME_MAX_LENGTH];
-               strlcpy(name, ci->databases_list->elems[i].data, sizeof(name));
-               if (string_is_equal_noncase(path_get_extension(name), "rdb"))
-                  path_remove_extension(name);
-               pix16_safe_name(name);
-               if (*name && pix16_wiz_find(pix, PIX16_WR_SYS, name,
-                        (size_t)-1) == (size_t)-1)
-                  pix16_wiz_row(pix, name, PIX16_WR_SYS, name);
-            }
-         if (w->rows->size == 0 && ci && ci->systemname && *ci->systemname)
+         const char *cursor = ci ? ci->databases : NULL;
+         const char *db;
+         size_t len;
+         while ((db = core_info_next_token(&cursor, &len)))
+         {
+            char name[NAME_MAX_LENGTH];
+            core_info_copy_token(name, sizeof(name), db, len);
+            if (string_is_equal_noncase(path_get_extension(name), "rdb"))
+               path_remove_extension(name);
+            pix16_safe_name(name);
+            if (*name && pix16_wiz_find(pix, PIX16_WR_SYS, name,
+                     (size_t)-1) == (size_t)-1)
+               pix16_wiz_row(pix, name, PIX16_WR_SYS, name);
+         }
+         if (w->rows_size.count == 0 && ci && ci->systemname && *ci->systemname)
          {
             char name[NAME_MAX_LENGTH];
             if (ci->system_manufacturer && *ci->system_manufacturer)
@@ -11009,7 +11272,7 @@ static bool pix16_wiz_build(pix16_t *pix)
       }
       case PIX16_WIZ_PLACE:
       {
-         file_list_t *list = pix16_selection_buf();
+         menu_rows_t *list = pix16_selection_buf();
          size_t k;
          pix16_wiz_row(pix, pix16_msg(MSG_PIX16_WIZ_HOME), PIX16_WR_HOME, NULL);
          pix16_wiz_row(pix, pix16_msg(MSG_PIX16_WIZ_INSIDE_ARCADE), PIX16_WR_ARCADE, "ARCADE");
@@ -11056,7 +11319,7 @@ static bool pix16_wiz_build(pix16_t *pix)
          if (!*w->dir)
          {
             /* the drives / storage the frontend knows of */
-            file_list_t drives;
+            menu_rows_t drives;
             size_t d;
             memset(&drives, 0, sizeof(drives));
             frontend_driver_parse_drive_list(&drives, false);
@@ -11064,8 +11327,8 @@ static bool pix16_wiz_build(pix16_t *pix)
                if (!string_is_empty(drives.list[d].path))
                   pix16_wiz_row(pix, drives.list[d].path, PIX16_WR_DIR,
                         drives.list[d].path);
-            file_list_deinitialize(&drives);
-            if (!w->rows->size)
+            menu_rows_deinitialize(&drives);
+            if (!w->rows_size.count)
                pix16_wiz_row(pix, "/", PIX16_WR_DIR, "/");
             if (settings && !string_is_empty(settings->paths.directory_menu_content))
                pix16_wiz_row(pix, pix16_msg(MSG_PIX16_WIZ_START_FOLDER), PIX16_WR_DIR,
@@ -11086,12 +11349,17 @@ static bool pix16_wiz_build(pix16_t *pix)
             }
             else if (w->browse_for == PIX16_BROWSE_DAT)
                filter = "dat|xml";
-            if (     (w->walk_list = string_list_new())
-                  && (w->walk = dir_list_iter_new(w->dir, filter, true,
-                        settings && settings->bools.show_hidden_files,
-                        false, false, w->walk_list)))
+            w->walk = dir_list_iter_new_path_sink(w->dir, filter, true,
+                  settings && settings->bools.show_hidden_files, false,
+                  pix16_wiz_walk_emit, w);
+            if (w->walk)
+            {
                pix16_wiz_row(pix, pix16_msg(MSG_PIX16_WIZ_READING),
                      PIX16_WR_INFO, NULL);
+               w->walk_start = w->row_text_size.count;
+               w->walk_count = 0;
+               w->walk_files = 0;
+            }
             else
                pix16_wiz_walk_stop(pix);
          }
@@ -11210,12 +11478,8 @@ static void pix16_wiz_close(pix16_t *pix)
 {
    pix16_wiz_walk_stop(pix);
    pix->wiz.open = false;
-   if (pix->wiz.rows)
-      string_list_free(pix->wiz.rows);
-   if (pix->wiz.vals)
-      string_list_free(pix->wiz.vals);
-   pix->wiz.rows = NULL;
-   pix->wiz.vals = NULL;
+   RETRO_ARRAY_FREE(pix->wiz.rows, pix->wiz.rows_size);
+   RETRO_ARRAY_FREE(pix->wiz.row_text, pix->wiz.row_text_size);
 }
 
 /* after the games folder / the game was picked */
@@ -11403,7 +11667,7 @@ static void pix16_wiz_parent(pix16_t *pix)
 static void pix16_wiz_input(pix16_t *pix, enum menu_action action)
 {
    pix16_wiz_t *w = &pix->wiz;
-   size_t n       = w->rows ? w->rows->size : 0;
+   size_t n       = w->rows_size.count;
    size_t i;
 
    switch (action)
@@ -11461,8 +11725,8 @@ static void pix16_wiz_input(pix16_t *pix, enum menu_action action)
       case MENU_ACTION_OK:
       {
          int kind        = pix16_wiz_kind(pix, w->sel);
-         const char *lbl = (w->sel < n) ? w->rows->elems[w->sel].data : "";
-         const char *val = (w->sel < n) ? w->vals->elems[w->sel].data : "";
+         const char *lbl = (w->sel < n) ? w->row_text + w->rows[w->sel].label : "";
+         const char *val = (w->sel < n) ? w->row_text + w->rows[w->sel].value : "";
          if (kind != PIX16_WR_INFO)
             pix16_sfx(PIX16_SFX_OK);
          switch (kind)
@@ -11605,7 +11869,7 @@ static void pix16_draw_wizard(pix16_t *pix, bool jrpg)
    int y = PIX16_SAFE + 10;
    int cols = (PIX16_WIZ_W - 24) / PIX16_GLYPH_W;
    int row_y0 = y + 64;
-   size_t n = w->rows ? w->rows->size : 0, k;
+   size_t n = w->rows_size.count, k;
    char step[24];
    const char *sub = "";
    uint16_t gold = jrpg ? pix->colors[PIX16_C_J_GOLD] : pix->colors[PIX16_C_YELLOW];
@@ -11615,7 +11879,7 @@ static void pix16_draw_wizard(pix16_t *pix, bool jrpg)
 
    pix16_clear_hits(pix);
    pix16_wiz_walk_poll(pix);
-   n = w->rows ? w->rows->size : 0;
+   n = w->rows_size.count;
 
    if (jrpg)
    {
@@ -11682,7 +11946,7 @@ static void pix16_draw_wizard(pix16_t *pix, bool jrpg)
       if (a >= n)
          break;
       kind  = pix16_wiz_kind(pix, a);
-      label = w->rows->elems[a].data;
+      label = w->row_text + w->rows[a].label;
       sel   = (a == w->sel && kind != PIX16_WR_INFO);
       if (kind == PIX16_WR_INFO)
       {
@@ -12462,6 +12726,7 @@ static void pix16_media_publish(pix16_t *pix)
       else
       {
          view.available = true;
+         view.retained_picture = true;
          view.texture = pix->previous_picture.texture;
          view.dims = pix->previous_picture.dims;
          view.flags = pix->previous_picture.flags;
@@ -12501,33 +12766,34 @@ static void pix16_media_close(pix16_t *pix, bool reset)
  * texture loans still refer to it after the fullscreen controls close. */
 static void pix16_media_back(pix16_t *pix)
 {
-   file_list_t *stack = pix16_menu_stack();
-   file_list_t *list = pix16_selection_buf();
+   menu_rows_t *stack = pix16_menu_stack();
+   menu_rows_t *list = pix16_selection_buf();
    size_t sel = menu_state_get_ptr()->selection_ptr;
    settings_t *settings = config_get_ptr();
    bool tiles = settings->uints.menu_file_browser_view == MENU_FILE_BROWSER_VIEW_TILES;
    gfx_thumbnail_t *image = &pix->media_image;
 
-   bool playing = image->anim_player
-         && (image->flags & GFX_THUMB_FLAG_ANIM_ACTIVE)
+   bool remote = image->http_movie && menu_driver_http_movie_selected(image);
+   bool playing = (GFX_WEB_MOVIE(image) || (image->anim_player
+         && (image->flags & GFX_THUMB_FLAG_ANIM_ACTIVE)))
          && !(image->flags & GFX_THUMB_FLAG_MEDIA_ENDED);
 
    if (stack && stack->size > 1 && list && sel < list->size
          && disp_get_ptr()->dispctx && disp_get_ptr()->dispctx->draw
          && !pix->fmt_565 && image->texture
          && ((tiles && playing) || (!tiles
-               && (list->browser_sortable || list->list[0].type == FILE_TYPE_PARENT_DIRECTORY)
+               && (remote || list->browser_sortable || list->list[0].type == FILE_TYPE_PARENT_DIRECTORY)
                && (playing ? settings->bools.menu_file_browser_list_autoplay
                            : menu_media_selected_is_image(menu_state_get_ptr())))))
    {
-      const struct item_file *top = &stack->list[stack->size - 1];
+      const struct menu_row *top = &stack->list[stack->size - 1];
       if (!string_is_empty(top->path) && !menu_browser_archive_label(top->label))
       {
          struct pix16_preview *p;
          pix16_preview_drop(pix);
          pix16_preview_select(pix, top->path, &list->list[sel], false);
          p = pix->preview;
-         if (p && gfx_thumbnail_has_file(image, p->path))
+         if (p && (remote || gfx_thumbnail_has_file(image, p->path)))
          {
             /* A completed still can move straight to the list poster.
              * Leave the normal scroll delay in place if it cannot move. */
@@ -12563,6 +12829,8 @@ static void pix16_media_back(pix16_t *pix)
 static bool pix16_media_open(pix16_t *pix)
 {
    struct menu_state *menu_st = menu_state_get_ptr();
+   if (menu_driver_http_movie_row(NULL))
+      return false;
    if (pix->media_active && menu_media_selected_is_image(menu_st))
       gfx_thumbnail_take_still(&pix->previous_picture, &pix->media_image);
    else if (pix->previous_picture.texture)
@@ -12613,8 +12881,8 @@ static void pix16_media_update(pix16_t *pix, unsigned dims)
    if (pix->media.settings_open && !menu_dirwalk_pending()
          && !MENU_ENTRIES_NEEDS_REFRESH(menu_st))
    {
-      file_list_t *stack = MENU_LIST_GET(menu_st->entries.list, 0);
-      file_list_t *list = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
+      menu_rows_t *stack = MENU_LIST_GET(menu_st->entries.list, 0);
+      menu_rows_t *list = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
       if (stack && stack->size == pix->media.settings_depth && list
             && pix->media.settings_selection < list->size
             && (uintptr_t)stack->list[stack->size - 1].path == pix->media.settings_parent)
@@ -12661,6 +12929,11 @@ static void pix16_preview_update(pix16_t *pix)
       return;
    if (p->live)
    {
+      if (pix->media_image.http_movie && !menu_driver_http_movie_selected(&pix->media_image))
+      {
+         pix16_preview_drop(pix);
+         return;
+      }
       gfx_thumbnail_animate(&pix->media_image, now);
       if (p->box.w)
          pix16_media_publish(pix);
@@ -12797,7 +13070,7 @@ static bool pix16_media_frame(pix16_t *pix, video_frame_info_t *info,
       pix16_preview_frame(view, info, fullscreen);
       return false;
    }
-   menu_media_controls_frame(&pix->media);
+   menu_media_controls_frame(&pix->media, view->retained_picture);
    if (view->missing) menu_driver_media_startup_ready(menu_driver_media_startup_token());
    if (!display->dispctx) return true;
    if (video->current_video && video->current_video->set_viewport)
@@ -12886,7 +13159,7 @@ static bool pix16_media_wheel(void *data, int notches)
    if (pix->wiz.open && !pix->media_active)
    {
       pix16_wiz_t *w = &pix->wiz;
-      size_t count = w->rows ? w->rows->size : 0;
+      size_t count = w->rows_size.count;
       w->sel = pix16_list_wheel(pix, &w->top, w->sel, count, PIX16_WIZ_ROWS, notches);
       pix16_wiz_fix_sel(pix);
       return true;
@@ -12930,7 +13203,7 @@ static bool pix16_media_wheel(void *data, int notches)
    if (!pix->media_active && !pix->opt_back && !MENU_ENTRIES_NEEDS_REFRESH(menu_st)
          && pix->wheel_list)
    {
-      file_list_t *list = pix16_selection_buf();
+      menu_rows_t *list = pix16_selection_buf();
       if (list && list->size == pix->scroll_count)
       {
          menu_st->selection_ptr = pix16_list_wheel(pix, &menu_st->entries.begin,
@@ -12986,8 +13259,24 @@ static void pix16_grid_label(void *ctx, unsigned dims, int x, int y, int height,
 {
    pix16_t *pix = (pix16_t*)ctx;
    if (height >= 9)
-      pix16_text(pix, x + pix->view_x - 7 * PIX16_GLYPH_W / 2,
-            y + pix->view_y - 4, hex, pix->conv(argb), 1, 7);
+      pix16_text(pix, x + pix->view_x - (int)strlen(hex) * PIX16_GLYPH_W / 2,
+            y + pix->view_y - 4, hex, pix->conv(argb), 1, (unsigned)strlen(hex));
+}
+
+#include "../menu_overlay_blend.h"
+
+static void pix16_canvas_span(void *ctx, unsigned dims, int x, int y,
+      unsigned w, uint32_t color)
+{
+   pix16_t *pix = (pix16_t*)ctx;
+   int end;
+   x += pix->view_x;
+   y += pix->view_y;
+   end = MIN(x + (int)w, pix->clip_x1);
+   x = MAX(x, pix->clip_x0);
+   if (x < end && y >= pix->clip_y0 && y < pix->clip_y1)
+      menu_overlay_blend(pix->fb + (size_t)(y - pix->fb_y) * pix->fb_stride
+            + (x - pix->fb_x), (unsigned)(end - x), color, pix->conv);
 }
 
 static void pix16_grid_rect(void *ctx, unsigned dims, int x, int y,
@@ -13022,7 +13311,7 @@ static void pix16_render(void *data, unsigned dims, bool is_idle)
    if (!retro_atomic_load_relaxed_int(&pix->media_resources_tried)
          && (pix->media_active || pix->media.settings_open || menu_tiles_in_browser()))
       pix16_prepare_media_resources(pix);
-   if (menu_tiles_update(&pix->media, dims, pix->media_active || pix->media.settings_open,
+   if (menu_tiles_update(&pix->media, dims, pix->media_active, false,
             &pix->media_image, &pix->media_secondary))
    {
       /* Tiles draw directly behind the cached software menu texture. */
@@ -13125,7 +13414,7 @@ static void pix16_render(void *data, unsigned dims, bool is_idle)
       else if (pix->launch_state == PIX16_LAUNCH_RUNNING && !running
             && !MENU_ENTRIES_NEEDS_REFRESH(menu_st))
       {
-         file_list_t *list = pix16_selection_buf();
+         menu_rows_t *list = pix16_selection_buf();
          pix->launch_state = PIX16_LAUNCH_NONE;
          if (     pix16_stack_depth() == pix->auto_run_depth
                && list && list->size > 0
@@ -13213,7 +13502,7 @@ static void pix16_render(void *data, unsigned dims, bool is_idle)
          pix->flags &= ~PIX16_FLAG_AUTO_RUN;
          if (pix16_stack_depth() == pix->auto_run_depth)
          {
-            file_list_t *list = pix16_selection_buf();
+            menu_rows_t *list = pix16_selection_buf();
             if (list && list->size > 0
                   && list->list[0].type == FILE_TYPE_PLAYLIST_ENTRY)
             {
@@ -13465,7 +13754,7 @@ static void pix16_render(void *data, unsigned dims, bool is_idle)
             hl_bg = bg;
             hl_fg = fg;
          }
-         pix16_draw_title_bar(pix, pix->shown_title, bg, fg, false);
+         pix16_draw_title_bar(pix, pix->shown_title, bg, fg, tab == PIX16_TAB_SETUP);
       }
 
       if (systems)
@@ -13474,7 +13763,7 @@ static void pix16_render(void *data, unsigned dims, bool is_idle)
       {
          int desc_y = footer_y - PIX16_GAP - PIX16_DESC_H;
          size_t sel = menu_st->selection_ptr;
-         file_list_t *list = pix16_selection_buf();
+         menu_rows_t *list = pix16_selection_buf();
 
          int h = desc_y - PIX16_GAP - list_y;
          int side = at_root ? 0 : pix16_browser_panel(pix, PIX16_SAFE,
@@ -13508,7 +13797,7 @@ static void pix16_render(void *data, unsigned dims, bool is_idle)
 
    if (pix->game_menu_open)
    {
-      file_list_t *gl = pix16_selection_buf();
+      menu_rows_t *gl = pix16_selection_buf();
       if (     !gl || pix->game_menu_idx >= gl->size
             || gl->list[pix->game_menu_idx].type != FILE_TYPE_RPL_ENTRY)
          pix->game_menu_open = false;   /* list changed under us */
@@ -13580,7 +13869,8 @@ static void pix16_render(void *data, unsigned dims, bool is_idle)
          own = pix16_launch_effect(pix, p_disp, t);
    }
 
-   menu_grid_draw(pix, p_disp->framebuf_dims, MENU_GRID_PIX16, pix16_grid_rect, pix16_grid_label);
+   menu_grid_draw(pix, p_disp->framebuf_dims, MENU_GRID_PIX16, pix16_grid_rect, pix16_grid_label,
+         pix16_canvas_span);
 
    /* The sampled launch image, unlike the menu, excludes the cursor. */
    if (!pix->swirl_active || (!own && !pix->launch_fx_in_upload))
@@ -13946,17 +14236,28 @@ static int pix16_environ(enum menu_environ_cb type, void *data,
       pix->flags |= PIX16_FLAG_FORCE_REDRAW;
       return 0;
    }
-   if (type == MENU_ENVIRON_OPEN_CLIPBOARD_IMAGE || type == MENU_ENVIRON_OPEN_HTTP_MOVIE)
+   if (type == MENU_ENVIRON_HAS_HTTP_MOVIE)
+      return gfx_thumbnail_has_file(&pix->media_image, (const char*)data)
+            && pix->media_image.http_movie ? 0 : -1;
+   if (type == MENU_ENVIRON_OPEN_CLIPBOARD_IMAGE || type == MENU_ENVIRON_OPEN_HTTP_MOVIE
+         || type == MENU_ENVIRON_OPEN_MUSIC)
    {
       if (type == MENU_ENVIRON_OPEN_HTTP_MOVIE)
       {
-#if defined(HAVE_NETWORKING) && !defined(__EMSCRIPTEN__)
+#ifdef HAVE_NETWORKING
          if (!gfx_thumbnail_request_http_movie((const char*)data, &pix->media_image))
 #endif
             return -1;
       }
       else
-      if (!gfx_thumbnail_show_image(&pix->media_image, (struct texture_image*)data))
+      if (type == MENU_ENVIRON_OPEN_MUSIC)
+      {
+#ifdef HAVE_AUDIOMIXER
+         if (!gfx_thumbnail_request_music_file((const char*)data, &pix->media_image))
+#endif
+            return -1;
+      }
+      else if (!gfx_thumbnail_show_image(&pix->media_image, (struct texture_image*)data))
          return -1;
       gfx_thumbnail_reset(&pix->media_secondary);
       gfx_thumbnail_reset(&pix->previous_picture);
@@ -13965,7 +14266,7 @@ static int pix16_environ(enum menu_environ_cb type, void *data,
       pix->media_active = true;
       pix->media_bytes = 0;
       pix->media_wait_image = false;
-      strlcpy(pix->media_title, type == MENU_ENVIRON_OPEN_HTTP_MOVIE
+      strlcpy(pix->media_title, type != MENU_ENVIRON_OPEN_CLIPBOARD_IMAGE
             ? path_basename((const char*)data) : msg_hash_to_str(MENU_ENUM_LABEL_VALUE_IMAGE),
             sizeof(pix->media_title));
       pix->flags |= PIX16_FLAG_FORCE_REDRAW;
@@ -13973,6 +14274,8 @@ static int pix16_environ(enum menu_environ_cb type, void *data,
    }
    if (type == MENU_ENVIRON_QUERY_FULLSCREEN_THUMBNAILS)
       return pix->media_active ? 0 : -1;
+   if (type == MENU_ENVIRON_FULLSCREEN_PRESET_APPLIED)
+      return menu_media_controls_preset_applied(&pix->media) ? 0 : -1;
    if (type == MENU_ENVIRON_FULLSCREEN_SHADERS)
       return menu_media_controls_toggle_shaders(&pix->media) ? 0 : -1;
    if (type == MENU_ENVIRON_RESET_HORIZONTAL_LIST)
@@ -14038,66 +14341,93 @@ static void pix16_navigation_set(void *data, bool scroll)
  * RUN / LOAD SAVE window
  * ------------------------------------------------------------------ */
 
-/* Newest save state in one folder for a content name; updates *best */
-static void pix16_scan_states(const char *dir, const char *name,
-      int *slot, time_t *best)
+struct pix16_state_search
 {
-   struct string_list *files;
-   size_t i, nlen = strlen(name);
+   const char *name;
+   char *path;
+   size_t name_len;
+   size_t prefix;
+   time_t best;
+   int slot;
+};
 
-   if (string_is_empty(dir) || !path_is_directory(dir))
-      return;
-   if (!(files = dir_list_new(dir, NULL, false, false, false, false)))
-      return;
-
-   for (i = 0; i < files->size; i++)
-   {
-      const char *full = files->elems[i].data;
-      const char *base = path_basename(full);
-      const char *suf;
-      struct stat st;
-      int this_slot;
-
-      if (!base || strncmp(base, name, nlen) || strncmp(base + nlen, ".state", 6))
-         continue;
-      suf = base + nlen + 6;
-      if (*suf == '\0')
-         this_slot = 0;                       /* name.state  -> slot 0 */
-      else if (string_is_equal(suf, ".auto"))
-         this_slot = -1;                      /* name.state.auto */
-      else
-      {
-         char *end = NULL;
-         long v    = strtol(suf, &end, 10);   /* name.stateN -> slot N */
-         if (!end || *end || v < 0 || v > 999)
-            continue;
-         this_slot = (int)v;
-      }
-      if (stat(full, &st) != 0)
-         continue;
-      if (*slot == PIX16_SLOT_NONE || st.st_mtime > *best)
-      {
-         *slot = this_slot;
-         *best = st.st_mtime;
-      }
-   }
-   string_list_free(files);
+static bool pix16_state_path(struct pix16_state_search *search, const char *entry)
+{
+   size_t room = PATH_MAX_LENGTH - search->prefix;
+   return strlcpy(search->path + search->prefix, entry, room) < room;
 }
 
-/* The same, in every sub-folder of dir (per-core state folders) */
-static void pix16_scan_state_subdirs(const char *dir, const char *name,
-      int *slot, time_t *best)
+static bool pix16_visit_state(void *ctx, const char *entry, int type)
 {
-   struct string_list *entries;
-   size_t i;
+   struct pix16_state_search *search = (struct pix16_state_search*)ctx;
+   const char *base, *suffix;
+   struct stat st;
+   int slot;
+   (void)type;
+
+   if (!pix16_state_path(search, entry))
+      return true;
+   base = path_basename(search->path);
+   if (strncmp(base, search->name, search->name_len) ||
+         strncmp(base + search->name_len, ".state", 6))
+      return true;
+   suffix = base + search->name_len + 6;
+   if (!*suffix)
+      slot = 0;
+   else if (string_is_equal(suffix, ".auto"))
+      slot = -1;
+   else
+   {
+      char *end;
+      long v = strtol(suffix, &end, 10);
+      if (*end || v < 0 || v > 999)
+         return true;
+      slot = (int)v;
+   }
+   if (stat(search->path, &st) == 0 &&
+         (search->slot == PIX16_SLOT_NONE || st.st_mtime > search->best))
+   {
+      search->slot = slot;
+      search->best = st.st_mtime;
+   }
+   return true;
+}
+
+static void pix16_scan_states(struct pix16_state_search *search,
+      const char *dir, bool subdirs);
+
+static bool pix16_visit_state_subdir(void *ctx, const char *entry, int type)
+{
+   struct pix16_state_search *search = (struct pix16_state_search*)ctx;
+   (void)type;
+   if (pix16_state_path(search, entry))
+      pix16_scan_states(search, search->path, false);
+   return true;
+}
+
+static void pix16_scan_states(struct pix16_state_search *search,
+      const char *dir, bool subdirs)
+{
+   dir_list_iter_t *iter;
+   size_t saved_prefix = search->prefix;
+   size_t len;
    if (string_is_empty(dir) || !path_is_directory(dir))
       return;
-   if (!(entries = dir_list_new(dir, NULL, true, false, false, false)))
+   len = strlen(dir);
+   if (len >= PATH_MAX_LENGTH)
       return;
-   for (i = 0; i < entries->size; i++)
-      if (path_is_directory(entries->elems[i].data))
-         pix16_scan_states(entries->elems[i].data, name, slot, best);
-   string_list_free(entries);
+   iter = dir_list_iter_new_sink(dir, NULL, subdirs, false, false,
+         subdirs ? pix16_visit_state_subdir : pix16_visit_state, search);
+   if (!iter)
+      return;
+   if (dir != search->path)
+      memcpy(search->path, dir, len);
+   if (dir[len - 1] != '/' && dir[len - 1] != '\\')
+      search->path[len++] = '/';
+   search->prefix = len;
+   dir_list_iter_step(iter, NULL, NULL);
+   dir_list_iter_free(iter);
+   search->prefix = saved_prefix;
 }
 
 /* Most recently written save state for a playlist entry, following
@@ -14109,16 +14439,15 @@ static int pix16_find_last_state(const struct playlist_entry *e)
    char content_dir_name[NAME_MAX_LENGTH];
    const char *core_name = NULL;
    core_info_t *core_info = NULL;
-   int slot               = PIX16_SLOT_NONE;
-   time_t best            = 0;
+   struct pix16_state_search search = {0};
    char *hash, *content, *base_dir, *dir, *dir2;
    char *buf;
 
    if (!e || string_is_empty(e->path))
-      return slot;
+      return PIX16_SLOT_NONE;
    /* four path buffers: too big for the stack */
    if (!(buf = (char*)malloc(4 * PATH_MAX_LENGTH)))
-      return slot;
+      return PIX16_SLOT_NONE;
    content  = buf;
    base_dir = buf + PATH_MAX_LENGTH;
    dir      = buf + 2 * PATH_MAX_LENGTH;
@@ -14150,40 +14479,46 @@ static int pix16_find_last_state(const struct playlist_entry *e)
 
    /* the plain folder, plus the per-content-folder and per-core
     * sub-folders RetroArch may be sorting states into */
-   pix16_scan_states(base_dir, name, &slot, &best);
+   /* The content path is no longer needed. Reuse its buffer for entries
+    * throughout the scan, including the one level of per-core folders. */
+   search.path = content;
+   search.name = name;
+   search.name_len = strlen(name);
+   search.slot = PIX16_SLOT_NONE;
+   pix16_scan_states(&search, base_dir, false);
    if (*content_dir_name)
    {
       fill_pathname_join_special(dir, base_dir, content_dir_name, PATH_MAX_LENGTH);
-      pix16_scan_states(dir, name, &slot, &best);
+      pix16_scan_states(&search, dir, false);
       if (core_name)
       {
          fill_pathname_join_special(dir2, dir, core_name, PATH_MAX_LENGTH);
-         pix16_scan_states(dir2, name, &slot, &best);
+         pix16_scan_states(&search, dir2, false);
       }
    }
    if (core_name)
    {
       fill_pathname_join_special(dir, base_dir, core_name, PATH_MAX_LENGTH);
-      pix16_scan_states(dir, name, &slot, &best);
+      pix16_scan_states(&search, dir, false);
    }
    else
    {
       /* core unknown (no core info file): look in every core folder */
-      pix16_scan_state_subdirs(base_dir, name, &slot, &best);
+      pix16_scan_states(&search, base_dir, true);
       if (*content_dir_name)
       {
          fill_pathname_join_special(dir, base_dir, content_dir_name, PATH_MAX_LENGTH);
-         pix16_scan_state_subdirs(dir, name, &slot, &best);
+         pix16_scan_states(&search, dir, true);
       }
    }
    free(buf);
-   return slot;
+   return search.slot;
 }
 
 /* Opens the window for the game at list index idx */
 static void pix16_game_menu_open(pix16_t *pix, size_t idx)
 {
-   file_list_t *list                  = pix16_selection_buf();
+   menu_rows_t *list                  = pix16_selection_buf();
    playlist_t *playlist               = playlist_get_cached();
    const struct playlist_entry *pe    = NULL;
 
@@ -14359,7 +14694,7 @@ static size_t pix16_letter_jump(pix16_t *pix, size_t sel, size_t n, int dir)
 static bool pix16_fast_scroll(pix16_t *pix, enum menu_action action)
 {
    struct menu_state *menu_st = menu_state_get_ptr();
-   file_list_t *list          = pix16_selection_buf();
+   menu_rows_t *list          = pix16_selection_buf();
    size_t sel, n, page;
    bool letters;
 
@@ -14524,7 +14859,7 @@ static int pix16_menu_entry_action(void *userdata, menu_entry_t *entry,
    /* Add to / Remove from Favorites */
    if (pix && action == MENU_ACTION_OK)
    {
-      file_list_t *fl = pix16_selection_buf();
+      menu_rows_t *fl = pix16_selection_buf();
       size_t fs       = menu_state_get_ptr()->selection_ptr;
       if (     fl && fs < fl->size && fl->list[fs].label
             && string_is_equal(fl->list[fs].label, PIX16_FAV_LABEL))
@@ -14542,7 +14877,7 @@ static int pix16_menu_entry_action(void *userdata, menu_entry_t *entry,
    if (     pix && action == MENU_ACTION_OK && pix->qm_full
          && menu_is_running_quick_menu())
    {
-      file_list_t *ql = pix16_selection_buf();
+      menu_rows_t *ql = pix16_selection_buf();
       size_t qs       = menu_state_get_ptr()->selection_ptr;
       if (     ql && qs < ql->size && ql->list[qs].label
             && string_is_equal(ql->list[qs].label, MENU_ENUM_LABEL_CLOSE_CONTENT_STR))
@@ -14576,7 +14911,7 @@ static int pix16_menu_entry_action(void *userdata, menu_entry_t *entry,
    if (pix && !menu_is_running_quick_menu()
          && (action == MENU_ACTION_OK || action == MENU_ACTION_START))
    {
-      file_list_t *list = pix16_selection_buf();
+      menu_rows_t *list = pix16_selection_buf();
       if (     !pix->game_menu_open
             && list && i < list->size
             && list->list[i].type == FILE_TYPE_RPL_ENTRY)
@@ -14760,7 +15095,7 @@ static int pix16_menu_entry_action(void *userdata, menu_entry_t *entry,
                {
                   size_t cursor = pix16_picker_seek(pix, pix->arcade_sel);
                   size_t idx = pix16_picker_next(pix, &cursor);
-                  file_list_t *list = pix16_selection_buf();
+                  menu_rows_t *list = pix16_selection_buf();
                   if (list && idx < list->size)
                   {
                      pix->arcade_open = false;
@@ -15268,7 +15603,7 @@ static void pix16_pointer_focus(pix16_t *pix, const pix16_hit_t *hit)
 static void pix16_scroll_drag_to(pix16_t *pix, int y)
 {
    struct menu_state *menu_st = menu_state_get_ptr();
-   file_list_t *list = pix16_selection_buf();
+   menu_rows_t *list = pix16_selection_buf();
    int travel = pix->scroll_track - pix->scroll_thumb_h;
    int at = y - pix->scroll_top - pix->scroll_grab;
    size_t begin;
@@ -15276,7 +15611,7 @@ static void pix16_scroll_drag_to(pix16_t *pix, int y)
    switch (pix->scroll_target)
    {
       case PIX16_HIT_WIZARD:
-         valid = pix->wiz.open && pix->wiz.rows && pix->wiz.rows->size == pix->scroll_count;
+         valid = pix->wiz.open && pix->wiz.rows && pix->wiz.rows_size.count == pix->scroll_count;
          break;
       case PIX16_HIT_ARCADE:
          valid = pix->arcade_open && list && pix16_picker_count(pix) == pix->scroll_count;

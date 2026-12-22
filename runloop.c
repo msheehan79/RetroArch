@@ -65,7 +65,6 @@
 #include <string/stdstring.h>
 #include <dynamic/dylib.h>
 #include <file/config_file.h>
-#include <lists/string_list.h>
 #include <memalign.h>
 #include <retro_math.h>
 #include <retro_timers.h>
@@ -410,7 +409,7 @@ static void runloop_game_ai_think_cb(void *userdata,
 
 #define SYMBOL_DUMMY(x) inst->x = libretro_dummy_##x
 
-#ifdef HAVE_FFMPEG
+#ifdef HAVE_FFMPEG_CORE
 #define SYMBOL_FFMPEG(x) inst->x = libretro_ffmpeg_##x
 #endif
 
@@ -2626,6 +2625,17 @@ bool runloop_set_system_av_info(const struct retro_system_av_info *info)
    return false;
 }
 
+#ifndef HAVE_MICROPHONE
+/* The microphone interface's version 2 get_mic_status, in a build
+ * without microphone support */
+static enum retro_capture_status RETRO_CALLCONV runloop_mic_status_none(
+      const retro_microphone_t *microphone)
+{
+   (void)microphone;
+   return RETRO_CAPTURE_STATUS_NO_DEVICE;
+}
+#endif
+
 bool runloop_environment_inst(unsigned slot, unsigned cmd, void *data)
 {
    unsigned p;
@@ -3940,6 +3950,7 @@ bool runloop_environment_inst(unsigned slot, unsigned cmd, void *data)
          RARCH_LOG("[Environ] GET_CAMERA_INTERFACE.\n");
          cb->start                        = driver_camera_start;
          cb->stop                         = driver_camera_stop;
+         camera_st->v2                    = false;
 
          /* The planar callback sits past the end of the struct an
           * older core allocated; its caps bit says the field exists */
@@ -3949,6 +3960,40 @@ bool runloop_environment_inst(unsigned slot, unsigned cmd, void *data)
             (cb->caps & (UINT64_C(1) << RETRO_CAMERA_BUFFER_PLANAR))
             ? cb->frame_planar : NULL;
          camera_st->active                = (cb->caps != 0);
+         break;
+      }
+
+      case RETRO_ENVIRONMENT_GET_CAMERA_INTERFACE_V2:
+      {
+         struct retro_camera_callback_v2 *cb =
+            (struct retro_camera_callback_v2*)data;
+         camera_driver_state_t *camera_st = camera_state_get_ptr();
+
+         /* Frames go to instance 0's callbacks */
+         if (slot != CORE_INSTANCE_MAIN_SLOT || !cb
+               || cb->interface_version < 2)
+            return false;
+
+         RARCH_LOG("[Environ] GET_CAMERA_INTERFACE_V2.\n");
+         cb->interface_version            = 2;
+         cb->start                        = driver_camera_start;
+         cb->stop                         = driver_camera_stop;
+         cb->get_status                   = camera_driver_get_status;
+         cb->get_frame_info               = camera_driver_get_frame_info;
+
+         memset(&camera_st->cb, 0, sizeof(camera_st->cb));
+         camera_st->cb.caps                  = cb->caps;
+         camera_st->cb.width                 = cb->width;
+         camera_st->cb.height                = cb->height;
+         camera_st->cb.start                 = driver_camera_start;
+         camera_st->cb.stop                  = driver_camera_stop;
+         camera_st->cb.frame_raw_framebuffer = cb->frame_raw_framebuffer;
+         camera_st->cb.frame_opengl_texture  = cb->frame_opengl_texture;
+         camera_st->cb.frame_planar          = cb->frame_planar;
+         camera_st->cb.initialized           = cb->initialized;
+         camera_st->cb.deinitialized         = cb->deinitialized;
+         camera_st->v2                       = true;
+         camera_st->active                   = (cb->caps != 0);
          break;
       }
 
@@ -4189,7 +4234,7 @@ bool runloop_environment_inst(unsigned slot, unsigned cmd, void *data)
                sys_info->mmaps.num_descriptors = 0;
                if (count)
                {
-                  if (count > (size_t)-1 / sizeof(*descriptors))
+                  if ((size_t)count > (size_t)-1 / sizeof(*descriptors))
                      return false;
                   if (!(descriptors = (struct retro_memory_descriptor*)
                            malloc(count * sizeof(*descriptors))))
@@ -4990,6 +5035,7 @@ bool runloop_environment_inst(unsigned slot, unsigned cmd, void *data)
             struct retro_microphone_interface* microphone = (struct retro_microphone_interface *)data;
             microphone_driver_state_t *mic_st             = microphone_state_get_ptr();
             const microphone_driver_t *driver             = mic_st->driver;
+            unsigned version;
 
             RARCH_LOG("[Environ] GET_MICROPHONE_INTERFACE.\n");
 
@@ -4997,17 +5043,35 @@ bool runloop_environment_inst(unsigned slot, unsigned cmd, void *data)
                return false;
             /* User didn't provide a pointer for a response, what can we do? */
 
-            if (microphone->interface_version != RETRO_MICROPHONE_INTERFACE_VERSION)
+            version = microphone->interface_version;
+            if (     version != RETRO_MICROPHONE_INTERFACE_VERSION
+                  && version != RETRO_MICROPHONE_INTERFACE_VERSION_2)
             {
-               RARCH_ERR("[Environ] Core requested unexpected microphone interface version %u, only %u is available.\n",
-                  microphone->interface_version,
-                  RETRO_MICROPHONE_INTERFACE_VERSION);
+               RARCH_ERR("[Environ] Core requested unexpected microphone interface version %u, only %u and %u are available.\n",
+                  version,
+                  RETRO_MICROPHONE_INTERFACE_VERSION,
+                  RETRO_MICROPHONE_INTERFACE_VERSION_2);
 
                return false;
             }
 
-            /* Initialize the interface... */
-            memset(microphone, 0, sizeof(*microphone));
+            /* Initialize the interface... no further than the version
+             * asked for reaches: a version 1 core's struct ends at
+             * read_mic. */
+            memset(microphone, 0,
+                  (version >= RETRO_MICROPHONE_INTERFACE_VERSION_2)
+                  ? sizeof(*microphone)
+                  : offsetof(struct retro_microphone_interface, get_mic_status));
+
+            /* Version 2 answers even when it will not capture, with the
+             * reason in get_mic_status and the rest left NULL. */
+            if (version >= RETRO_MICROPHONE_INTERFACE_VERSION_2)
+            {
+               microphone->interface_version = RETRO_MICROPHONE_INTERFACE_VERSION_2;
+               microphone->get_mic_status    = microphone_driver_get_mic_status;
+               if (microphone_driver_get_mic_status(NULL) != RETRO_CAPTURE_STATUS_STOPPED)
+                  break;
+            }
 
             /* If the null driver is active... */
             if (driver == &microphone_null)
@@ -5033,7 +5097,8 @@ bool runloop_environment_inst(unsigned slot, unsigned cmd, void *data)
                return false;
             }
 
-            microphone->interface_version = RETRO_MICROPHONE_INTERFACE_VERSION;
+            if (version < RETRO_MICROPHONE_INTERFACE_VERSION_2)
+               microphone->interface_version = RETRO_MICROPHONE_INTERFACE_VERSION;
             microphone->open_mic          = microphone_driver_open_mic;
             microphone->close_mic         = microphone_driver_close_mic;
             microphone->get_params        = microphone_driver_get_effective_params;
@@ -5045,6 +5110,15 @@ bool runloop_environment_inst(unsigned slot, unsigned cmd, void *data)
          {
             struct retro_microphone_interface* microphone = (struct retro_microphone_interface *)data;
             RARCH_LOG("[Environ] GET_MICROPHONE_INTERFACE.\n");
+
+            /* Version 2 says why: this build has no microphone support */
+            if (microphone && microphone->interface_version == RETRO_MICROPHONE_INTERFACE_VERSION_2)
+            {
+               memset(microphone, 0, sizeof(*microphone));
+               microphone->interface_version = RETRO_MICROPHONE_INTERFACE_VERSION_2;
+               microphone->get_mic_status    = runloop_mic_status_none;
+               break;
+            }
 
             if (microphone)
                microphone->interface_version = 0;
@@ -5890,7 +5964,7 @@ bool runloop_init_libretro_symbols(
          CORE_SYMBOLS(SYMBOL_DUMMY);
          break;
       case CORE_TYPE_FFMPEG:
-#ifdef HAVE_FFMPEG
+#ifdef HAVE_FFMPEG_CORE
          CORE_SYMBOLS(SYMBOL_FFMPEG);
 #endif
          break;
@@ -6121,6 +6195,9 @@ static void uninit_libretro_symbols(
    audio_st->callback.set_state             = NULL;
    runloop_state_free(runloop_st);
    camera_st->active                        = false;
+   camera_st->v2                            = false;
+   camera_st->init_failed                   = false;
+   camera_st->frame_sequence                = 0;
    loc_st->active                           = false;
 
    /* Core has finished utilising the input driver;
@@ -6600,7 +6677,6 @@ static bool runloop_path_init_subsystem(runloop_state_t *runloop_st)
          for (j = 0; j < info->roms[i].num_memory; j++)
          {
             char ext[32];
-            union string_list_elem_attr attr;
             char savename[NAME_MAX_LENGTH];
             char path[PATH_MAX_LENGTH];
             size_t _len = 0;
@@ -6611,7 +6687,7 @@ static bool runloop_path_init_subsystem(runloop_state_t *runloop_st)
             ext[++_len]  = '\0';
             strlcpy(ext + _len, mem->extension, sizeof(ext) - _len);
             fill_pathname(savename,
-                  runloop_st->subsystem_fullpaths->elems[i].data, "",
+                  subsystem_path_at(runloop_st->subsystem_fullpaths, i), "",
                   sizeof(savename));
 
             if (path_is_directory(savefile_dir))
@@ -6628,9 +6704,7 @@ static bool runloop_path_init_subsystem(runloop_state_t *runloop_st)
                msg_hash_to_str(MSG_REDIRECTING_SAVEFILE_TO),
                path);
 
-            attr.i = mem->type;
-            string_list_append((struct string_list*)savefile_ptr_get(),
-                  path, attr);
+            savefile_add(path, mem->type);
          }
       }
    }
@@ -7933,7 +8007,7 @@ void runloop_pause_checks(void)
    video_st->frame_delay_pause      = true;
 }
 
-struct string_list *path_get_subsystem_list(void)
+struct subsystem_paths *path_get_subsystem_list(void)
 {
    runloop_state_t *runloop_st = &runloop_state;
    return runloop_st->subsystem_fullpaths;
@@ -8177,9 +8251,9 @@ bool core_options_remove_override(bool game_specific)
             continue;
 
          /* Set current config value from file entry */
-         for (j = 0; j < option->vals->size; j++)
+         for (j = 0; j < option->num_values; j++)
          {
-            if (string_is_equal(option->vals->elems[j].data, entry->value))
+            if (string_is_equal(option->vals[j].value, entry->value))
             {
                option->index = j;
                break;
@@ -9854,7 +9928,7 @@ static enum runloop_state_enum runloop_check_state(
                && !runloop_st->content_switching)
       {
          menu_list_t *menu_list    = menu_st->entries.list;
-         file_list_t *menu_stack   = menu_list ? MENU_LIST_GET(menu_list, (unsigned)0) : NULL;
+         menu_rows_t *menu_stack   = menu_list ? MENU_LIST_GET(menu_list, (unsigned)0) : NULL;
          const char *deferred_path = menu ? menu->deferred_path : NULL;
          const char *flush_target  = MENU_ENUM_LABEL_MAIN_MENU_STR;
          size_t stack_offset       = 1;
@@ -12442,8 +12516,8 @@ bool core_load_game(retro_ctx_load_content_info_t *load_info)
 #endif
    if (load_info && load_info->special)
       game_loaded = runloop_st->current_core.retro_load_game_special(
-            load_info->special->id, load_info->info, load_info->content->size);
-   else if (load_info && (load_info->content->elems[0].data && *load_info->content->elems[0].data))
+            load_info->special->id, load_info->info, load_info->count);
+   else if (load_info && (load_info->first_path && *load_info->first_path))
       game_loaded = runloop_st->current_core.retro_load_game(load_info->info);
    else if (content_get_flags() & CONTENT_ST_FLAG_CORE_DOES_NOT_NEED_CONTENT)
       game_loaded = runloop_st->current_core.retro_load_game(NULL);
@@ -13404,7 +13478,7 @@ void runloop_path_deinit_subsystem(void)
 {
    runloop_state_t *runloop_st  = &runloop_state;
    if (runloop_st->subsystem_fullpaths)
-      string_list_free(runloop_st->subsystem_fullpaths);
+      free(runloop_st->subsystem_fullpaths);
    runloop_st->subsystem_fullpaths = NULL;
 }
 
@@ -13413,29 +13487,75 @@ static void runloop_path_join_names(char *s, size_t len,
       const char *const *paths, unsigned count)
 {
    unsigned i;
-   union string_list_elem_attr attr;
-   struct string_list names = {0};
+   size_t used = 0;
 
-   string_list_initialize(&names);
-   attr.i = 0;
+   if (!len)
+      return;
+   for (i = 0; i < count && used < len - 1; i++)
+   {
+      const char *base, *dot;
+      size_t n;
+      if (i)
+      {
+         n = strlcpy(s + used, " + ", len - used);
+         if (n >= len - used - 1)
+            return;
+         used += n;
+      }
+
+      base = path_basename(paths[i]);
+      dot  = strrchr(base, '.');
+      n    = dot ? (size_t)(dot - base) : strlen(base);
+      if (n > len - used - 1)
+         n = len - used - 1;
+      memcpy(s + used, base, n);
+      used += n;
+   }
+   s[used] = '\0';
+}
+
+/* The source paths can be cleared before unload. Keep the fixed list
+ * and its own copies together until runloop_path_deinit_subsystem(). */
+static struct subsystem_paths *runloop_subsystem_paths(
+      const char *const *paths, size_t count)
+{
+   struct subsystem_paths *list;
+   uint32_t *offsets;
+   char *strings;
+   size_t bytes = 0;
+   size_t header;
+   unsigned i;
+   if (count > (SIZE_MAX - sizeof(*list)) / sizeof(uint32_t))
+      return NULL;
+   header = sizeof(*list) + count * sizeof(uint32_t);
    for (i = 0; i < count; i++)
    {
-      char *dot;
-      if (     string_list_append(&names, path_basename(paths[i]), attr)
-            && (dot = strrchr(names.elems[names.size - 1].data, '.')))
-         *dot = '\0';
+      size_t len = strlen(paths[i]);
+      if (len >= UINT32_MAX - bytes || len >= SIZE_MAX - header - bytes)
+         return NULL;
+      bytes += len + 1;
    }
-
-   *s = '\0';
-   string_list_join_concat(s, len, &names, " + ");
-   string_list_deinitialize(&names);
+   list = (struct subsystem_paths*)malloc(header + bytes);
+   if (!list)
+      return NULL;
+   list->size  = (uint32_t)count;
+   list->bytes = (uint32_t)bytes;
+   offsets = (uint32_t*)(list + 1);
+   strings = (char*)(offsets + count);
+   bytes = 0;
+   for (i = 0; i < count; i++)
+   {
+      size_t len = strlen(paths[i]) + 1;
+      offsets[i] = (uint32_t)bytes;
+      memcpy(strings + bytes, paths[i], len);
+      bytes += len;
+   }
+   return list;
 }
 
 void runloop_path_set_special(char **argv, unsigned num_content)
 {
-   size_t i;
    char str[PATH_MAX_LENGTH];
-   union string_list_elem_attr attr;
    bool is_dir                         = false;
    runloop_state_t         *runloop_st = &runloop_state;
    const char *savestate_dir           = runloop_st->savestate_dir;
@@ -13443,12 +13563,8 @@ void runloop_path_set_special(char **argv, unsigned num_content)
    /* First content file is the significant one. */
    runloop_path_set_basename(argv[0]);
 
-   runloop_st->subsystem_fullpaths     = string_list_new();
-
-   attr.i = 0;
-
-   for (i = 0; i < num_content; i++)
-      string_list_append(runloop_st->subsystem_fullpaths, argv[i], attr);
+   runloop_st->subsystem_fullpaths = runloop_subsystem_paths(
+         (const char *const*)argv, num_content);
 
    runloop_path_join_names(str, sizeof(str), (const char *const*)argv,
          num_content);

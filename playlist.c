@@ -28,8 +28,7 @@
 #include <streams/file_stream.h>
 #include <file/file_path.h>
 #include <file/archive_file.h>
-#include <lists/string_list.h>
-#include <lists/file_list.h>
+#include "menu/menu_rows.h"
 #include <formats/rjson.h>
 #include <formats/rjson_stream.h>
 #include <retro_atomic.h>
@@ -105,7 +104,7 @@ struct content_playlist
     * does not grow it; one replaced is left in its block. Released
     * with the playlist, or by the last playlist_lend() still holding
     * it. NULL until the first is read. */
-   struct file_list_strings *strings;
+   struct menu_string_store *strings;
 
    playlist_manual_scan_record_t scan_record; /* ptr alignment */
    playlist_config_t config;                  /* size_t alignment */
@@ -677,7 +676,7 @@ static bool playlist_entries_fit(playlist_t *playlist, size_t n)
  * and goes with it; any other is the entry's own allocation */
 static void playlist_str_free(const playlist_t *playlist, char *s)
 {
-   if (s && !(playlist && file_list_strings_has(playlist->strings, s)))
+   if (s && !(playlist && menu_string_store_has(playlist->strings, s)))
       free(s);
 }
 
@@ -689,10 +688,10 @@ static char *playlist_str_read_len(playlist_t *playlist, const char *s,
 {
    char *out;
    if (!playlist->strings)
-      playlist->strings = file_list_strings_new((size_t)(
+      playlist->strings = menu_string_store_new((size_t)(
             playlist->file_size > 0 && playlist->file_size < (1 << 20)
             ? playlist->file_size : (1 << 20)));
-   if ((out = file_list_strings_dup_len(playlist->strings, s, len)))
+   if ((out = menu_string_store_dup_len(playlist->strings, s, len)))
       return out;
    playlist->flags |= CNT_PLAYLIST_FLG_STRINGS_SET;
    return strdup(s);
@@ -820,7 +819,7 @@ static void playlist_free_entry(const playlist_t *playlist,
    playlist_str_free(playlist, entry->runtime_str);
    playlist_str_free(playlist, entry->last_played_str);
    if (entry->subsystem_roms)
-      string_list_free(entry->subsystem_roms);
+      free(entry->subsystem_roms);
    if (entry->path_id)
       playlist_path_id_free(entry->path_id);
 
@@ -1776,9 +1775,6 @@ bool playlist_content_path_is_valid(const char *path)
       char archive_path[PATH_MAX_LENGTH];
       const char *delim                  = path_get_archive_delim(path);
       size_t _len                        = 0;
-      struct string_list *archive_list   = NULL;
-      const char *content_file           = NULL;
-      bool content_found                 = false;
 
       if (!delim)
          return false;
@@ -1795,37 +1791,7 @@ bool playlist_content_path_is_valid(const char *path)
       if (!path_is_valid(archive_path))
          return false;
 
-      /* Check if file exists inside archive */
-      if (!(archive_list = file_archive_get_file_list(archive_path, NULL)))
-         return false;
-
-      /* > Get playlist entry content file name
-       *   (sans archive file path) */
-      content_file = delim;
-      content_file++;
-
-      if (content_file && *content_file)
-      {
-         size_t i;
-
-         /* > Loop over archive file contents */
-         for (i = 0; i < archive_list->size; i++)
-         {
-            const char *archive_file = archive_list->elems[i].data;
-            if (!archive_file || !*archive_file)
-               continue;
-            if (string_is_equal(content_file, archive_file))
-            {
-               content_found = true;
-               break;
-            }
-         }
-      }
-
-      /* Clean up */
-      string_list_free(archive_list);
-
-      return content_found;
+      return file_archive_has_member(archive_path, delim + 1);
    }
    /* This is a 'normal' path - just check if
     * it's valid */
@@ -1919,14 +1885,20 @@ static bool playlist_push_new_entry(playlist_t *playlist,
       playlist_path_id_t *path_id,
       const char *real_core_path, const char *core_name)
 {
-   size_t i;
+   struct subsystem_paths *roms = NULL;
 
    if (playlist->config.capacity == 0)
       return false;
 
+   if (entry->subsystem_roms && !(roms = subsystem_paths_copy(entry->subsystem_roms)))
+      return false;
+
    /* full, the last entry makes way */
    if (!playlist_entries_push_front(playlist))
-      return false; /* out of memory */
+   {
+      free(roms);
+      return false;
+   }
 
    {
       playlist->entries[0].path               = NULL;
@@ -1972,15 +1944,7 @@ static bool playlist_push_new_entry(playlist_t *playlist,
       if (entry->subsystem_name && *entry->subsystem_name)
          playlist->entries[0].subsystem_name  = strdup(entry->subsystem_name);
 
-      if (entry->subsystem_roms)
-      {
-         union string_list_elem_attr attributes = {0};
-
-         playlist->entries[0].subsystem_roms    = string_list_new();
-
-         for (i = 0; i < entry->subsystem_roms->size; i++)
-            string_list_append(playlist->entries[0].subsystem_roms, entry->subsystem_roms->elems[i].data, attributes);
-      }
+      playlist->entries[0].subsystem_roms = roms;
    }
 
    playlist->flags   |= CNT_PLAYLIST_FLG_MOD;
@@ -2129,25 +2093,26 @@ bool playlist_push(playlist_t *playlist,
       if (entry->subsystem_roms)
       {
          unsigned j;
-         const struct string_list *roms = playlist->entries[i].subsystem_roms;
+         const struct subsystem_paths *roms = playlist->entries[i].subsystem_roms;
          bool                   unequal = false;
 
-         if (entry->subsystem_roms->size != roms->size)
+         if (!roms || entry->subsystem_roms->size != roms->size)
             continue;
 
          for (j = 0; j < entry->subsystem_roms->size; j++)
          {
             char real_rom_path[PATH_MAX_LENGTH];
 
-            if (entry->subsystem_roms->elems[j].data && *entry->subsystem_roms->elems[j].data)
+            const char *path = subsystem_path_at(entry->subsystem_roms, j);
+            if (*path)
             {
-               strlcpy(real_rom_path, entry->subsystem_roms->elems[j].data, sizeof(real_rom_path));
+               strlcpy(real_rom_path, path, sizeof(real_rom_path));
                path_resolve_realpath(real_rom_path, sizeof(real_rom_path), true);
             }
             else
                real_rom_path[0] = '\0';
 
-            if (!playlist_path_equal(real_rom_path, roms->elems[j].data,
+            if (!playlist_path_equal(real_rom_path, subsystem_path_at(roms, j),
                      &playlist->config))
             {
                unequal = true;
@@ -2734,12 +2699,8 @@ static void playlist_write_json_entry(rjsonwriter_t *writer,
 
       for (j = 0; j < entry->subsystem_roms->size; j++)
       {
-         const struct string_list *roms = entry->subsystem_roms;
          rjsonwriter_add_spaces(writer, 8);
-         rjsonwriter_add_string(writer,
-               (roms->elems[j].data && *roms->elems[j].data)
-               ? roms->elems[j].data
-               : "");
+         rjsonwriter_add_string(writer, subsystem_path_at(entry->subsystem_roms, j));
 
          if (j < entry->subsystem_roms->size - 1)
          {
@@ -3078,14 +3039,20 @@ void playlist_free(playlist_t *playlist)
 
    /* A task borrowing the entry strings may hold the store on: the
     * last one out frees it */
-   file_list_strings_release(playlist->strings);
+   menu_string_store_release(playlist->strings);
    free(playlist);
+}
+
+void playlist_lend_strings(playlist_t *playlist, struct menu_rows *list)
+{
+   if (playlist && playlist->strings)
+      menu_rows_borrow_strings(list, playlist->strings);
 }
 
 playlist_lend_t *playlist_lend(playlist_t *playlist)
 {
    size_t i;
-   const struct file_list_strings *store;
+   const struct menu_string_store *store;
    playlist_lend_t *lend;
    bool all_stored;
 
@@ -3104,7 +3071,7 @@ playlist_lend_t *playlist_lend(playlist_t *playlist)
    all_stored = store && !(playlist->flags & CNT_PLAYLIST_FLG_STRINGS_SET);
    if (store)
    {
-      file_list_strings_retain(playlist->strings);
+      menu_string_store_retain(playlist->strings);
       lend->held = playlist->strings;
    }
    for (i = 0; i < playlist->entries_len; i++)
@@ -3126,12 +3093,12 @@ playlist_lend_t *playlist_lend(playlist_t *playlist)
          /* Lent as they are, unless set after load: those may be
           * freed by the next update, so they are copied */
          if (     s && *s && !all_stored
-               && !file_list_strings_has(store, s))
+               && !menu_string_store_has(store, s))
          {
             if (     !lend->own
-                  && !(lend->own = file_list_strings_new(0)))
+                  && !(lend->own = menu_string_store_new(0)))
                goto error;
-            if (!(s = file_list_strings_dup(lend->own, s)))
+            if (!(s = menu_string_store_dup(lend->own, s)))
                goto error;
          }
          *dst[j] = s;
@@ -3149,8 +3116,8 @@ void playlist_lend_free(playlist_lend_t *lend)
 {
    if (!lend)
       return;
-   file_list_strings_release(lend->held);
-   file_list_strings_release(lend->own);
+   menu_string_store_release(lend->held);
+   menu_string_store_release(lend->own);
    free(lend->rows);
    free(lend);
 }
@@ -3176,7 +3143,7 @@ void playlist_clear(playlist_t *playlist)
    }
    playlist->entries_len = 0;
    /* No entry is left to point into the store */
-   file_list_strings_release(playlist->strings);
+   menu_string_store_release(playlist->strings);
    playlist->strings     = NULL;
    playlist->flags      &= ~CNT_PLAYLIST_FLG_STRINGS_SET;
 }
@@ -3310,12 +3277,8 @@ static bool JSONStringHandler(void *context, const char *pValue, size_t len)
    {
       if (len && (pValue && *pValue))
       {
-         union string_list_elem_attr attr = {0};
-
-         if (!pCtx->current_entry->subsystem_roms)
-            pCtx->current_entry->subsystem_roms = string_list_new();
-
-         string_list_append(pCtx->current_entry->subsystem_roms, pValue, attr);
+         if (!subsystem_paths_append(&pCtx->current_entry->subsystem_roms, pValue))
+            return false;
       }
    }
    else if ((pCtx->flags & JSON_CTX_FLG_IN_ITEMS)
@@ -4151,19 +4114,11 @@ static int playlist_parse_step_autofix(playlist_parse_t *p,
          if (     (entry->subsystem_roms)
                && (entry->subsystem_roms->size > 0))
          {
-            struct string_list* subsystem_roms_new_paths = string_list_new();
-            union string_list_elem_attr attributes       = { 0 };
-
-            if (!subsystem_roms_new_paths)
-            {
-               p->res   = false;
-               p->phase = PLAYLIST_PARSE_PHASE_ERROR;
-               return -1;
-            }
+            struct subsystem_paths *subsystem_roms_new_paths = NULL;
 
             for (j = 0; j < entry->subsystem_roms->size; j++)
             {
-               const char* subsystem_rom_path = entry->subsystem_roms->elems[j].data;
+               const char* subsystem_rom_path = subsystem_path_at(entry->subsystem_roms, j);
 
                if (!subsystem_rom_path || !*subsystem_rom_path)
                   continue;
@@ -4175,10 +4130,16 @@ static int playlist_parse_step_autofix(playlist_parse_t *p,
                      playlist->base_content_directory, p->oldref_len,
                      playlist->config.base_content_directory, p->newref_len,
                      sizeof(tmp_entry_path));
-               string_list_append(subsystem_roms_new_paths, tmp_entry_path, attributes);
+               if (!subsystem_paths_append(&subsystem_roms_new_paths, tmp_entry_path))
+               {
+                  free(subsystem_roms_new_paths);
+                  p->res   = false;
+                  p->phase = PLAYLIST_PARSE_PHASE_ERROR;
+                  return -1;
+               }
             }
 
-            string_list_free(entry->subsystem_roms);
+            free(entry->subsystem_roms);
             entry->subsystem_roms = subsystem_roms_new_paths;
          }
       }

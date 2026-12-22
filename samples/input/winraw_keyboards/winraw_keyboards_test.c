@@ -72,6 +72,8 @@
 /* ---- the list of devices, as the test says ---------------------- */
 static struct { HANDLE h; DWORD type; } fake_devs[16];
 static unsigned fake_devs_n;
+static unsigned identity_calls;
+static bool fail_list;
 static unsigned list_calls;   /* times the list was fetched */
 
 static UINT WINAPI fake_GetRawInputDeviceList(PRAWINPUTDEVICELIST list,
@@ -80,6 +82,8 @@ static UINT WINAPI fake_GetRawInputDeviceList(PRAWINPUTDEVICELIST list,
    unsigned i;
    (void)size;
    list_calls++;
+   if (fail_list)
+      return (UINT)-1;
    if (!list)
    {
       *count = fake_devs_n;
@@ -107,6 +111,7 @@ static void fake_device_strings(HANDLE hnd, char *path,
       char *container, char *compat, char *desc, char *parents)
 {
    unsigned i;
+   identity_calls++;
    parents[0] = '\0';
    for (i = 0; i < dev_says_n; i++)
       if (dev_says[i].h == hnd)
@@ -485,6 +490,7 @@ int main(void)
    devices(3, K(2), M(1), K(1));
    wr = (winraw_input_t*)winraw_init("null");
    CHECK(list_calls == 1, "startup made %u device list calls, want one", list_calls);
+   CHECK(identity_calls == 3, "startup queried %u identities, want three", identity_calls);
    CHECK(wr != NULL, "the driver did not start");
    CHECK(packed_names == 3, "mouse and keyboard tasks should each own one block");
    if (!wr)
@@ -502,11 +508,28 @@ int main(void)
    key(K(1), 0x1E, true);
    key(K(2), 0x30, true);
    winraw_poll(wr);
-   CHECK(wr->kb_keys[0x1E] && wr->kb_keys[0x30], "the two keyboards' keys are not both down");
+   CHECK(winraw_kb_own_pressed(wr->kb_keys, 0x1E) && winraw_kb_own_pressed(wr->kb_keys, 0x30), "the two keyboards' keys are not both down");
+   fail_list = true;
+   winraw_handle_message(WM_TIMER, WIN32_HOTPLUG_TIMER_ID, 0);
+   winraw_poll(wr);
+   CHECK(wr->kb_retry && wr->kb_cnt == 2
+         && winraw_kb_own_pressed(wr->kb_keys, 0x1E) && !wr->kev_n,
+         "failed enumeration released a held keyboard");
+   fail_list = false;
+   wr->kb_refresh_tick = 0;
+   wr->mouse_unknown = M(1);
+   wr->mouse_unknown_seen = true;
+   calls = list_calls;
+   identity_calls = 0;
+   winraw_poll(wr);
+   CHECK(!wr->kb_retry && list_calls == calls + 1 && identity_calls == 3
+         && winraw_kb_own_pressed(wr->kb_keys, 0x1E),
+         "combined retry made %u reads and %u queries", list_calls - calls, identity_calls);
+   wr->kb_refresh_tick = 0;
    key(K(1), 0x1E, false);
    key(K(2), 0x30, false);
    winraw_poll(wr);
-   CHECK(!wr->kb_keys[0x1E] && !wr->kb_keys[0x30], "the two keyboards' keys are not both up");
+   CHECK(!winraw_kb_own_pressed(wr->kb_keys, 0x1E) && !winraw_kb_own_pressed(wr->kb_keys, 0x30), "the two keyboards' keys are not both up");
    printf("   ok   both feed the one key state\n");
 
    /* ---- a third keyboard is plugged in --------------------------- */
@@ -521,7 +544,7 @@ int main(void)
          "a key from a new keyboard: %u listed, want 3 with the new one last", wr->kb_cnt);
    CHECK(names() == 3 && kb_clears == clears + 1,
          "the frontend has %u keyboard names after it, want 3", names());
-   CHECK(wr->kb_keys[0x20], "the new keyboard's first key was lost");
+   CHECK(winraw_kb_own_pressed(wr->kb_keys, 0x20), "the new keyboard's first key was lost");
    key(K(3), 0x20, false);
    winraw_poll(wr);
    printf("   ok   a keyboard plugged in: in the list after the poll its first key came in, and that key was not lost\n");
@@ -728,18 +751,18 @@ int main(void)
    CHECK(held_row < WINRAW_KB_RAW_MAX
          && winraw_kb_own_pressed(wr->kb_down[held_row], SC_KEY_B)
          && port_key(1, RETROK_b), "the surviving keyboard kept its key row");
-   CHECK(!wr->kb_keys[SC_KEY_A] && key_ups[SC_KEY_A] == 1,
+   CHECK(!winraw_kb_own_pressed(wr->kb_keys, SC_KEY_A) && key_ups[SC_KEY_A] == 1,
          "the key held on the unplugged keyboard: down %d, key-up events %u, want 0 and 1",
-         wr->kb_keys[SC_KEY_A], key_ups[SC_KEY_A]);
-   CHECK(wr->kb_keys[SC_KEY_F] && key_ups[SC_KEY_F] == 0,
+         winraw_kb_own_pressed(wr->kb_keys, SC_KEY_A), key_ups[SC_KEY_A]);
+   CHECK(winraw_kb_own_pressed(wr->kb_keys, SC_KEY_F) && key_ups[SC_KEY_F] == 0,
          "the key another keyboard still holds: down %d, key-up events %u, want 1 and 0",
-         wr->kb_keys[SC_KEY_F], key_ups[SC_KEY_F]);
+         winraw_kb_own_pressed(wr->kb_keys, SC_KEY_F), key_ups[SC_KEY_F]);
    /* the second port's keyboard is now K(6); the first port's is as it was */
    CHECK(!pad_b(1) && !pad_b(2), "a port still reads the key that went with the keyboard");
    key(K(1), SC_KEY_F, false);
    key(K(6), SC_KEY_B, false);
    winraw_poll(wr);
-   CHECK(!wr->kb_keys[SC_KEY_B] && !port_key(1, RETROK_b),
+   CHECK(!winraw_kb_own_pressed(wr->kb_keys, SC_KEY_B) && !port_key(1, RETROK_b),
          "the renumbered keyboard released its key");
    printf("   ok   a key held on a keyboard when it is unplugged is let go, with a key-up, unless another keyboard holds it\n");
 
@@ -852,7 +875,7 @@ int main(void)
    CHECK(pad_b(0), "let go on one part and held on the other: the port given the keyboard read it up");
    key(K(20), SC_KEY_A, false);
    winraw_poll(wr);
-   CHECK(!pad_b(0) && !wr->kb_keys[SC_KEY_A], "let go on both parts: still down");
+   CHECK(!pad_b(0) && !winraw_kb_own_pressed(wr->kb_keys, SC_KEY_A), "let go on both parts: still down");
    /* the mouse's keys: no listed keyboard's, and still every keyboard's */
    key(K(40), SC_KEY_A, true);
    winraw_poll(wr);
@@ -985,7 +1008,7 @@ int main(void)
       stub_settings.bools.input_keyboard_background = false;
       winraw_poll(wr); /* the setting is taken at the end of a poll */
       winraw_poll(wr);
-      CHECK(!wr->kb_keys[SC_KEY_A],
+      CHECK(!winraw_kb_own_pressed(wr->kb_keys, SC_KEY_A),
             "turning the setting off with another window active left a key held");
       retro_atomic_store_release_int(&winraw_focus_flag, 1);
       winraw_poll(wr);
@@ -1002,16 +1025,16 @@ int main(void)
          raw[i].dwType  = RIM_TYPEKEYBOARD;
          raw[i].hDevice = K(100 + i);
       }
-      winraw_keyboards_list(wr, raw, ARRAY_SIZE(raw));
+      winraw_apply_devices(wr, NULL, NULL, raw, ARRAY_SIZE(raw));
       row = wr->kb_row[0];
       key(wr->kbs[0], SC_KEY_A, true);
       CHECK(winraw_kb_own_pressed(wr->kb_down[row], SC_KEY_A),
             "oldest keyboard did not hold A at capacity");
       raw[ARRAY_SIZE(raw) - 1].hDevice = K(200);
-      winraw_keyboards_list(wr, raw, ARRAY_SIZE(raw));
+      winraw_apply_devices(wr, NULL, NULL, raw, ARRAY_SIZE(raw));
       CHECK(wr->kb_cnt == ARRAY_SIZE(raw) && wr->kb_row[0] == row
             && !winraw_kb_own_pressed(wr->kb_down[row], SC_KEY_A)
-            && !wr->kb_keys[SC_KEY_A], "replacement inherited a held key");
+            && !winraw_kb_own_pressed(wr->kb_keys, SC_KEY_A), "replacement inherited a held key");
    }
 
    /* Keep all the mouse handles, but format only the pins the
@@ -1025,19 +1048,44 @@ int main(void)
          raw[i].dwType  = RIM_TYPEMOUSE;
          raw[i].hDevice = M(100 + i);
       }
-      /* Fail each scratch allocation and then the persistent table. */
-      for (fail_at = 1; fail_at <= 3; fail_at++)
+      /* Fail the shared scratch allocation and then the persistent table. */
+      for (fail_at = 1; fail_at <= 2; fail_at++)
       {
          allocations = releases = 0;
-         CHECK(!winraw_init_devices(&mice, &count, raw, ARRAY_SIZE(raw))
+         CHECK(!winraw_apply_devices(NULL, &mice, &count, raw, ARRAY_SIZE(raw))
                && !mice && !count && releases == fail_at - 1,
                "allocation %u failed, released %u buffers", fail_at, releases);
       }
       fail_at = 0;
-      CHECK(winraw_init_devices(&mice, &count, raw, ARRAY_SIZE(raw))
+      allocations = 0;
+      CHECK(winraw_apply_devices(NULL, &mice, &count, raw, ARRAY_SIZE(raw))
             && count == ARRAY_SIZE(raw) && mouse_pin_count == MAX_INPUT_DEVICES
             && mice[0].hnd == raw[ARRAY_SIZE(raw) - 1].hDevice,
             "mouse handles %u, pin inputs %u", count, mouse_pin_count);
+      CHECK(allocations == 3, "large mouse list used %u allocations", allocations);
+      free(mice);
+   }
+
+   /* Mouse grouping needs even the keyboard beyond the raw key cap.
+    * Only the newest raw keyboards get rows, still oldest first. */
+   {
+      RAWINPUTDEVICELIST raw[WINRAW_KB_RAW_MAX + 2];
+      winraw_mouse_t *mice = NULL;
+      unsigned i, count = 0;
+      for (i = 0; i < ARRAY_SIZE(raw); i++)
+      {
+         raw[i].dwType  = RIM_TYPEKEYBOARD;
+         raw[i].hDevice = K(300 + i);
+      }
+      raw[0].dwType  = RIM_TYPEMOUSE;
+      raw[0].hDevice = M(300);
+      identity_calls = 0;
+      CHECK(winraw_apply_devices(wr, &mice, &count, raw, ARRAY_SIZE(raw))
+            && count == 1 && identity_calls == ARRAY_SIZE(raw)
+            && wr->kb_cnt == WINRAW_KB_RAW_MAX
+            && wr->kbs[0] == raw[WINRAW_KB_RAW_MAX].hDevice
+            && wr->kbs[WINRAW_KB_RAW_MAX - 1] == raw[1].hDevice,
+            "combined snapshot lost keyboard ordering at capacity");
       free(mice);
    }
 

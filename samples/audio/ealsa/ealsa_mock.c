@@ -78,7 +78,10 @@ struct m_ctl_elem_value
 static char refine_why_buf[128];
 static ealsa_mock_caps_t caps;
 static int      fds, next_fd = 5, started, paused, prepares, xrun_pending, nonblock_open;
-static int      frozen, fail_prepare;
+static int      frozen, fail_prepare, delay_error;
+static unsigned delay_errors_left, start_errors_left;
+static int start_error;
+static int negative_delay_once;
 static size_t   xrun_at;
 static unsigned eintr_pending, interrupted_writes, scripted_polls, polls;
 static int poll_result;
@@ -105,7 +108,9 @@ void ealsa_mock_reset(ealsa_mock_caps_t *c)
 {
    if (c) caps = *c; else caps_default();
    fds = started = paused = prepares = xrun_pending = nonblock_open = 0;
-   fail_prepare = 0; frozen = 0; eintr_pending = interrupted_writes = 0; scripted_polls = 0; polls = 0;
+   start_errors_left = 0;
+   negative_delay_once = 0;
+   delay_error = 0; fail_prepare = 0; frozen = 0; eintr_pending = interrupted_writes = 0; scripted_polls = 0; polls = 0;
    took_rate = took_channels = took_period = took_buffer = 0;
    took_format = -1; committed = 0; queued = written = 0;
    first_len = 0; chmap_reads = 0;
@@ -122,6 +127,18 @@ void ealsa_mock_inject_xruns(unsigned count, size_t after_frames)
    xrun_pending = count;
    xrun_at = written + after_frames;
 }
+void ealsa_mock_negative_delay_once(void) { negative_delay_once = 1; }
+void ealsa_mock_delay_error(int err, unsigned count)
+{
+   delay_error = err;
+   delay_errors_left = count;
+}
+void ealsa_mock_start_error(int err, unsigned count)
+{
+   start_error = err;
+   start_errors_left = count;
+}
+
 void ealsa_mock_fail_next_prepare(void) { fail_prepare = 1; }
 void ealsa_mock_freeze(int on) { frozen = on; }
 void ealsa_mock_interrupt_writes(unsigned n) { interrupted_writes = n; }
@@ -150,6 +167,8 @@ size_t ealsa_mock_first_bytes(void *out, size_t len)
    return len;
 }
 unsigned ealsa_mock_chmap_reads(void) { return chmap_reads; }
+
+int ealsa_mock_opened_nonblocking(void) { return nonblock_open; }
 
 int ealsa_mock_open(const char *path, int flags)
 {
@@ -308,13 +327,26 @@ int ealsa_mock_ioctl(int fd, unsigned long req, void *arg)
          sw_taken = *(struct m_sw_params*)arg;
          return 0;
       case M_IOCTL_DELAY:
-         *(m_sframes_t*)arg = (m_sframes_t)queued;
+         if (delay_error && delay_errors_left)
+         {
+            delay_errors_left--;
+            errno = delay_error;
+            return -1;
+         }
+         *(m_sframes_t*)arg = negative_delay_once ? -1 : (m_sframes_t)queued;
+         negative_delay_once = 0;
          return 0;
       case M_IOCTL_PREPARE:
          if (fail_prepare) { fail_prepare = 0; errno = EIO; return -1; }
          prepares++; started = 0; queued = 0;
          return 0;
       case M_IOCTL_START:
+         if (start_errors_left)
+         {
+            start_errors_left--;
+            errno = start_error;
+            return -1;
+         }
          if (!committed) { errno = EBADFD; return -1; }
          started = 1;
          return 0;

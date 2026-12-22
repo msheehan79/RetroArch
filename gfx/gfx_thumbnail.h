@@ -272,9 +272,13 @@ typedef struct
    unsigned document_page;
    bool spread;
    bool clipboard_image;
+   bool http_movie;
    struct gfx_spread_reader *reader;
    struct gfx_spread_job *spread_job;
    void *music_player; /* explicit fullscreen music only; never a preview */
+#if defined(__EMSCRIPTEN__) && defined(HAVE_NETWORKING)
+   struct gfx_web_movie *web_movie;
+#endif
    void *dvd_player; /* explicit fullscreen DVD viewer */
    void *music_gpu; /* main-owned hold on the displayed scene */
    void *anim_lifetime;
@@ -346,9 +350,13 @@ static INLINE void gfx_thumbnail_init_blank(gfx_thumbnail_t *t)
    t->document_page = 0;
    t->spread = false;
    t->clipboard_image = false;
+   t->http_movie = false;
    t->reader = NULL;
    t->spread_job = NULL;
    t->music_player    = NULL;
+#if defined(__EMSCRIPTEN__) && defined(HAVE_NETWORKING)
+   t->web_movie = NULL;
+#endif
    t->dvd_player      = NULL;
    retro_atomic_int_init(&t->display_aspect, 0);
    t->music_gpu       = NULL;
@@ -573,7 +581,12 @@ bool gfx_thumbnail_document_chapter(void *thumbnail, bool next);
 void gfx_thumbnail_document_boundary(void *thumbnail, bool last);
 bool gfx_thumbnail_document_step(void *thumbnail, bool next);
 
-#if defined(HAVE_NETWORKING) && !defined(__EMSCRIPTEN__)
+#if defined(HAVE_NETWORKING) && defined(__EMSCRIPTEN__)
+#define GFX_WEB_MOVIE(t) ((t)->web_movie)
+#else
+#define GFX_WEB_MOVIE(t) NULL
+#endif
+#ifdef HAVE_NETWORKING
 bool gfx_thumbnail_request_http_movie(const char *url, gfx_thumbnail_t *thumbnail);
 #endif
 
@@ -828,10 +841,11 @@ void gfx_thumbnail_draw_shader(
       float alpha, float scale_factor,
       gfx_thumbnail_shadow_t *shadow);
 
-/* Draw independently of the thumbnail fade animation. */
-void gfx_thumbnail_draw_shader_opaque(void *userdata, unsigned video_dims,
-      gfx_thumbnail_t *thumbnail, float x, float y, unsigned dims,
-      enum gfx_thumbnail_alignment alignment, float scale_factor);
+/* Centre and pan a viewer image. Opaque draws ignore fade and shadow. */
+struct gfx_media_view;
+void gfx_thumbnail_draw_media(const struct gfx_media_view *view, bool opaque,
+      void *userdata, unsigned video_dims, gfx_thumbnail_t *thumbnail,
+      float x, float y, unsigned dims, float alpha, gfx_thumbnail_shadow_t *shadow);
 
 gfx_thumbnail_state_t *gfx_thumb_get_ptr(void);
 

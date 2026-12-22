@@ -111,11 +111,10 @@ typedef struct
 
 typedef struct
 {
-   /* xstate as the poll left it, lent to the readers (input_pad_view.h):
+   /* The pad as the poll left it, lent to the readers (input_pad_view.h):
     * the buttons by their index, the d-pad as hat 0, axes 0-3 the
     * sticks and 4 and 5 the triggers */
    input_pad_view_t view;
-   XINPUT_STATE xstate;
    bool         connected;
 } xinput_joypad_state;
 
@@ -130,7 +129,6 @@ static dylib_t g_xinput_dll = NULL;
 #endif
 /* Guide button may or may not be available */
 static bool g_xinput_guide_button_supported = false;
-static unsigned g_xinput_num_buttons        = 0;
 static XInputSetState_t g_XInputSetState;
 static XInputGetStateEx_t g_XInputGetStateEx;
 #ifdef _XBOX1
@@ -139,34 +137,12 @@ static XINPUT_FEEDBACK     g_xinput_rumble_states[4];
 static XINPUT_VIBRATION    g_xinput_rumble_states[4];
 #endif
 static xinput_joypad_state g_xinput_states[4];
-static bool xinput_active_port[4] = {0};
 
 /* the rumble writer, shared with the hybrid driver */
 #include "xinput_rumble_writer.h"
 
 static unsigned xinput_hotplug_index = 0;
 static unsigned xinput_poll_counter  = 0;
-
-/* Buttons are provided by XInput as bits of a uint16.
- * Map from rarch button index (0..10) to a mask to
- * bitwise-& the buttons against.
- * dpad is handled separately. */
-static const uint16_t button_index_to_bitmap_code[] =  {
-   XINPUT_GAMEPAD_A,
-   XINPUT_GAMEPAD_B,
-   XINPUT_GAMEPAD_X,
-   XINPUT_GAMEPAD_Y,
-   XINPUT_GAMEPAD_LEFT_SHOULDER,
-   XINPUT_GAMEPAD_RIGHT_SHOULDER,
-   XINPUT_GAMEPAD_START,
-   XINPUT_GAMEPAD_BACK,
-   XINPUT_GAMEPAD_LEFT_THUMB,
-   XINPUT_GAMEPAD_RIGHT_THUMB
-#ifndef _XBOX
-   ,
-   XINPUT_GAMEPAD_GUIDE
-#endif
-};
 
 #ifndef __XINPUT_JOYPAD_INL_H
 #define __XINPUT_JOYPAD_INL_H
@@ -207,30 +183,26 @@ static bool load_xinput_dll(void)
 }
 #endif
 
-/* The view of what the poll read into @st->xstate */
-static void xinput_joypad_make_view(xinput_joypad_state *st)
+static void xinput_joypad_make_view(input_pad_view_t *v,
+      const XINPUT_GAMEPAD *pad)
 {
-   unsigned i;
-   const XINPUT_GAMEPAD *pad = &st->xstate.Gamepad;
-   input_pad_view_t *v       = &st->view;
-   uint32_t bits             = 0;
-   int16_t sticks[4];
+   unsigned buttons = pad->wButtons;
+   unsigned mapped;
 
-   for (i = 0; i < g_xinput_num_buttons; i++)
-      if (pad->wButtons & button_index_to_bitmap_code[i])
-         bits |= (1u << i);
-   v->buttons.data[0] = bits;
-   v->hats            = (uint16_t)(
-           ((pad->wButtons & XINPUT_GAMEPAD_DPAD_UP)    ? 1 : 0)
-         | ((pad->wButtons & XINPUT_GAMEPAD_DPAD_DOWN)  ? 2 : 0)
-         | ((pad->wButtons & XINPUT_GAMEPAD_DPAD_LEFT)  ? 4 : 0)
-         | ((pad->wButtons & XINPUT_GAMEPAD_DPAD_RIGHT) ? 8 : 0));
-   sticks[0]          = pad->sThumbLX;
-   sticks[1]          = pad->sThumbLY;
-   sticks[2]          = pad->sThumbRX;
-   sticks[3]          = pad->sThumbRY;
-   for (i = 0; i < 4; i++)
-      v->axes[i]      = (sticks[i] == -32768) ? -32767 : sticks[i];
+   /* A B X Y, shoulders, Start Back L3 R3. Guide already occupies
+    * bit 10 when the extended state function is available. */
+   mapped = ((buttons & 0xf000) >> 12)
+         | ((buttons & 0x0300) >> 4) | ((buttons & 0x00f0) << 2);
+#ifndef _XBOX
+   if (g_xinput_guide_button_supported)
+      mapped |= buttons & XINPUT_GAMEPAD_GUIDE;
+#endif
+   v->buttons.data[0] = mapped;
+   v->hats            = (uint16_t)(buttons & 0x000f);
+   v->axes[0]         = (pad->sThumbLX == -32768) ? -32767 : pad->sThumbLX;
+   v->axes[1]         = (pad->sThumbLY == -32768) ? -32767 : pad->sThumbLY;
+   v->axes[2]         = (pad->sThumbRX == -32768) ? -32767 : pad->sThumbRX;
+   v->axes[3]         = (pad->sThumbRY == -32768) ? -32767 : pad->sThumbRY;
    /* a trigger, 0 to 255, as 0 to 32767 */
    v->axes[4]         = (int16_t)(pad->bLeftTrigger  * 32767 / 255);
    v->axes[5]         = (int16_t)(pad->bRightTrigger * 32767 / 255);
@@ -325,14 +297,6 @@ static void *xinput_joypad_init(void *data)
    /* Zero out the states. */
    for (i = 0; i < 4; ++i)
    {
-      g_xinput_states[i].xstate.dwPacketNumber        = 0;
-      g_xinput_states[i].xstate.Gamepad.wButtons      = 0;
-      g_xinput_states[i].xstate.Gamepad.bLeftTrigger  = 0;
-      g_xinput_states[i].xstate.Gamepad.bRightTrigger = 0;
-      g_xinput_states[i].xstate.Gamepad.sThumbLX      = 0;
-      g_xinput_states[i].xstate.Gamepad.sThumbLY      = 0;
-      g_xinput_states[i].xstate.Gamepad.sThumbRX      = 0;
-      g_xinput_states[i].xstate.Gamepad.sThumbRY      = 0;
       memset(&g_xinput_states[i].view, 0, sizeof(g_xinput_states[i].view));
       g_xinput_states[i].connected                    =
          !(g_XInputGetStateEx(i, &dummy_state) == ERROR_DEVICE_NOT_CONNECTED);
@@ -347,9 +311,6 @@ static void *xinput_joypad_init(void *data)
 #else
       goto error;
 #endif
-
-   for (i = 0; i < 4; ++i)
-      xinput_active_port[i] = false;
 
    for (j = 0; j < MAX_USERS; j++)
    {
@@ -370,19 +331,9 @@ static void *xinput_joypad_init(void *data)
       }
    }
 
-   for (i = 0; i < MAX_USERS; ++i)
-   {
-      int xuser = pad_index_to_xuser_index(i);
-      if (xuser >= 0 && xuser < 4)
-         xinput_active_port[xuser] = true;
-   }
-
 #ifdef __WINRT__
 succeeded:
 #endif
-   /* non-hat button. */
-   g_xinput_num_buttons = g_xinput_guide_button_supported ? 11 : 10;
-
 #ifdef XINPUT_RUMBLE_THREAD
    xinput_rumble_start();
 #endif
@@ -390,9 +341,6 @@ succeeded:
    return (void*)-1;
 
 error:
-   /* non-hat button. */
-   g_xinput_num_buttons = g_xinput_guide_button_supported ? 11 : 10;
-
    return NULL;
 }
 
@@ -415,14 +363,6 @@ static void xinput_joypad_destroy(void)
 
    for (i = 0; i < 4; ++i)
    {
-      g_xinput_states[i].xstate.dwPacketNumber = 0;
-      g_xinput_states[i].xstate.Gamepad.wButtons = 0;
-      g_xinput_states[i].xstate.Gamepad.bLeftTrigger = 0;
-      g_xinput_states[i].xstate.Gamepad.bRightTrigger = 0;
-      g_xinput_states[i].xstate.Gamepad.sThumbLX = 0;
-      g_xinput_states[i].xstate.Gamepad.sThumbLY = 0;
-      g_xinput_states[i].xstate.Gamepad.sThumbRX = 0;
-      g_xinput_states[i].xstate.Gamepad.sThumbRY = 0;
       memset(&g_xinput_states[i].view, 0, sizeof(g_xinput_states[i].view));
       g_xinput_states[i].connected = false;
    }
@@ -477,115 +417,64 @@ static int16_t xinput_joypad_state_func(
 
 static void xinput_joypad_poll(void)
 {
-   int i;
+   unsigned i;
+   unsigned probe_port = 4;
+   bool scan_all = false;
 #ifdef __WINRT__
-   bool has_active_ports = false;
+   scan_all = true;
+   /* UWP can expose its first controllers after startup. */
+   for (i = 0; i < 4; i++)
+      if (g_xinput_states[i].connected)
+         scan_all = false;
 #endif
 
-   /* Hotplugging detection: scanning one port at a time every few frames,
-    * to avoid polling overload and framerate drops. */
-   xinput_poll_counter++;
-   if (xinput_poll_counter >= 15)
+   /* Fold the rotating hotplug probe into the normal read. */
+   if (++xinput_poll_counter >= 15)
    {
       xinput_poll_counter = 0;
-      if (!xinput_active_port[xinput_hotplug_index])
+      /* Spend the probe on an idle slot. Live pads already get a read. */
+      for (i = 0; i < 4; i++)
       {
-         XINPUT_STATE tmp_state;
-         DWORD result = g_XInputGetStateEx(xinput_hotplug_index, &tmp_state);
-         if (result == ERROR_SUCCESS)
+         unsigned slot = xinput_hotplug_index;
+         xinput_hotplug_index = (slot + 1) % 4;
+         if (!g_xinput_states[slot].connected)
          {
-            const char *name = xinput_joypad_name(xinput_hotplug_index);
-            int32_t vid = 0;
-            int32_t pid = 0;
-            input_autoconfigure_connect(
-                  name,
-                  NULL, NULL,
-                  xinput_joypad.ident,
-                  xinput_hotplug_index,
-                  vid,
-                  pid);
-
-            xinput_active_port[xinput_hotplug_index] = true;
+            probe_port = slot;
+            break;
          }
       }
-      xinput_hotplug_index = (xinput_hotplug_index + 1) % 4;
    }
 
-#ifdef __WINRT__
-   for (i = 0; i < 4; ++i)
-   {
-      if (xinput_active_port[i])
-         has_active_ports = true;
-   }
-#endif
-
-   for (i = 0; i < 4; ++i)
+   for (i = 0; i < 4; i++)
    {
       DWORD status;
       XINPUT_STATE tmp_xstate;
-      bool success, new_connected;
-      xinput_joypad_state *state;
-      /* On UWP, controllers may become available after initialization.
-       * If no ports are currently active, we need to poll all ports
-       * to catch any late arriving controllers. */
-#ifdef __WINRT__
-      if (!xinput_active_port[i] && has_active_ports)
+      xinput_joypad_state *state = &g_xinput_states[i];
+
+      if (!state->connected && i != probe_port && !scan_all)
          continue;
-#else
-      if (!xinput_active_port[i])
-         continue;
-#endif
 
-      state          = &g_xinput_states[i];
-      /* Read into a temporary: XInputGetStateEx() writing directly
-       * into the cached state would leave it indeterminate if the
-       * call fails partway. */
-      status         = g_XInputGetStateEx(i, &tmp_xstate);
-      success        = status == ERROR_SUCCESS;
-      new_connected  = status != ERROR_DEVICE_NOT_CONNECTED;
-
-      if (success)
-         state->xstate = tmp_xstate;
-      else
+      status = g_XInputGetStateEx(i, &tmp_xstate);
+      if (status == ERROR_SUCCESS)
       {
-         /* The pad is still considered connected for any status
-          * other than ERROR_DEVICE_NOT_CONNECTED (access denied,
-          * busy, transient failures during device arbitration),
-          * so the cached state would otherwise keep reporting
-          * whatever was held at the time of the last good read -
-          * including the Gamepad.wButtons D-pad bits, which
-          * xinput_joypad_button() consumes with no staleness
-          * check. Treat an unreadable pad as having nothing
-          * pressed. */
-         state->xstate.dwPacketNumber        = 0;
-         state->xstate.Gamepad.wButtons      = 0;
-         state->xstate.Gamepad.bLeftTrigger  = 0;
-         state->xstate.Gamepad.bRightTrigger = 0;
-         state->xstate.Gamepad.sThumbLX      = 0;
-         state->xstate.Gamepad.sThumbLY      = 0;
-         state->xstate.Gamepad.sThumbRX      = 0;
-         state->xstate.Gamepad.sThumbRY      = 0;
-      }
-      xinput_joypad_make_view(state);
-
-      if (new_connected != state->connected)
-      {
-         /* Normally, dinput handles device insertion/removal for us, but
-          * since dinput is not available on UWP we have to do it ourselves */
-         /* Also note that on UWP, the controllers are not available on startup
-          * and are instead 'plugged in' a moment later because Microsoft reasons */
-         /* TODO: This may be bad for performance? */
-         if (new_connected)
+         xinput_joypad_make_view(&state->view, &tmp_xstate.Gamepad);
+         if (!state->connected)
          {
-            /* This is kinda ugly, but it's the same thing that dinput does */
-            xinput_joypad_destroy();
-            xinput_joypad_init(NULL);
-            return;
+            state->connected = true;
+            input_autoconfigure_connect(xinput_joypad_name(i),
+                  NULL, NULL, xinput_joypad.ident, i, 0, 0);
          }
-
-         state->connected = new_connected;
-         if (!success)
-            input_autoconfigure_disconnect(i, xinput_joypad_name(i));
+      }
+      else if (state->connected)
+      {
+         /* A transient error leaves the pad connected but unreadable. */
+         memset(&state->view, 0, sizeof(state->view));
+         if (status == ERROR_DEVICE_NOT_CONNECTED)
+         {
+            const char *name = xinput_joypad_name(i);
+            state->connected = false;
+            input_autoconfigure_disconnect(i, name);
+         }
       }
    }
 }

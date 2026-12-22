@@ -11,6 +11,15 @@ void menu_settings_icon_render(uint32_t *p, unsigned glyph)
    memset(p, 0, MENU_ART_SIZE * MENU_ART_SIZE * sizeof(*p));
    switch (glyph)
    {
+      case MENU_GLYPH_FILE_BROWSER:
+         /* Folder tab and two inset adjustment sliders. */
+         OZ_BOX(22,20,10,5,3,false);
+         OZ_BOX(32,34,20,15,3,false);
+         OZ_BOX(32,29,14,1.5,1.5,true);
+         OZ_DISC(26,29,3.5,true);
+         OZ_BOX(32,39,14,1.5,1.5,true);
+         OZ_DISC(38,39,3.5,true);
+         break;
       case MENU_GLYPH_STATE_STACK:
          /* Stacked save slots, with the front slot labelled. */
          OZ_BOX(32,12,13,2,2,false);
@@ -1854,6 +1863,81 @@ static bool menu_art_console(uint32_t *p, unsigned id)
    }
 }
 
+/* Only redraw the small ZX ROM pack indicators in browser tiles.
+ * The file viewer and full-size pictures keep the decoded image. */
+void menu_tiles_media_icon(const char *path, struct texture_image *image)
+{
+   const char *name;
+   char parent[7];
+   uint32_t *p;
+   unsigned i;
+   bool cassette, drive;
+   bool rgba = image->supports_rgba;
+   if (!image->pixels || image->width > 64 || image->height > 64 || !path)
+      return;
+   name = path_basename(path);
+   if (name - path < 7 || (name - path > 7 && !PATH_CHAR_IS_SLASH(name[-8])))
+      return;
+   memcpy(parent, name - 7, 6);
+   parent[6] = '\0';
+   if (!string_is_equal_noncase(parent, "zxroms"))
+      return;
+   cassette = string_is_equal_noncase(name, "cassette.bmp");
+   drive    = string_is_equal_noncase(name, "microdrive.bmp");
+   if (!cassette && !drive && !string_is_equal_noncase(name, "plus3disk.bmp"))
+      return;
+
+   p = (uint32_t*)calloc(MENU_ART_SIZE * MENU_ART_SIZE, sizeof(*p));
+   if (!p)
+      return;
+   if (cassette)
+   {
+      static const ozone_point_t lip[] = {{10,52},{14,43},{50,43},{54,52}};
+      OZ_BOX(32,32,31,20,3,false);
+      OZ_BOX(32,28,26,11,2,true);
+      OZ_BOX(32,29,21,6,6,false);
+      OZ_DISC(18,29,3.8,true);
+      OZ_DISC(46,29,3.8,true);
+      OZ_BOX(32,29,7,2.5,1,true);
+      OZ_POLY(lip,true);
+      for (i = 0; i < 2; i++)
+      {
+         OZ_DISC(5+54*i,16,1.3,true);
+         OZ_DISC(5+54*i,48,1.3,true);
+         OZ_DISC(17+30*i,48,1.6,false);
+         OZ_DISC(24+16*i,48,1.1,false);
+      }
+   }
+   else if (drive)
+   {
+      OZ_BOX(32,32,22,30,5,false);
+      OZ_BOX(32,9,13,4,2,true);
+      OZ_DISC(32,9,2.5,false);
+      OZ_BOX(32,34,19,17,2,true);
+      OZ_BOX(32,20,8,1.5,1,false);
+      OZ_BOX(13,19,4,7,2,false);
+      OZ_BOX(10,19,3,4,1,true);
+      OZ_BOX(32,56,12,1,1,true);
+   }
+   else
+   {
+      OZ_BOX(32,32,22,30,3,false);
+      OZ_BOX(32,16,2.5,10,2.5,true);
+      OZ_DISC(32,34,6,true);
+      OZ_BOX(32,34,3,3,.5,false);
+      OZ_BOX(32,52,17,7,1,true);
+      OZ_BOX(32,50,13,1,1,false);
+      OZ_BOX(29,54,10,1,1,false);
+   }
+   ozone_icon_resolve(p);
+   for (i = 0; i < MENU_ART_SIZE * MENU_ART_SIZE; i++)
+      p[i] = (p[i] & 0xff000000u) | (rgba ? 0x00bca342u : 0x0042a3bcu);
+   image_texture_free(image);
+   image->pixels = p;
+   image->width = image->height = MENU_ART_SIZE;
+   image->supports_rgba = rgba;
+}
+
 #undef OZ_BOX
 #undef OZ_DISC
 #undef OZ_POLY
@@ -1948,8 +2032,18 @@ static void menu_art_material(uint32_t *p, unsigned id)
          if (!((src[0] | src[1] | src[2] | src[3] |
                   src[side] | src[side+1] | src[side+2] | src[side+3]) >> 24))
          {
-            for (j = 0; j < 3; j++)
-               row[x+j] = (row[x+j] & 0xff000000u) | base;
+            row[x]   = (row[x]   & 0xff000000u) | base;
+            row[x+1] = (row[x+1] & 0xff000000u) | base;
+            row[x+2] = (row[x+2] & 0xff000000u) | base;
+            continue;
+         }
+         /* A fully covered block needs no averaging or blending. */
+         if ((src[0] & src[1] & src[2] & src[3] &
+                  src[side] & src[side+1] & src[side+2] & src[side+3]) >= 0xff000000u)
+         {
+            row[x]   |= 0xffffffu;
+            row[x+1] |= 0xffffffu;
+            row[x+2] |= 0xffffffu;
             continue;
          }
          left = (src[0] >> 24) + (src[side] >> 24);
@@ -2003,6 +2097,17 @@ static void menu_art_material(uint32_t *p, unsigned id)
    }
 }
 
+#if MENU_ART_SIZE > 128
+static INLINE bool menu_art_empty_row(const uint32_t *p)
+{
+   unsigned x;
+   uint32_t bits = 0;
+   for (x = 0; x < MENU_ART_SIZE; x++)
+      bits |= p[x];
+   return !(bits >> 24);
+}
+#endif
+
 /* Find enclosed controls in the sampled shell. A four-connected fill
  * keeps gaps between grips transparent. The low bits temporarily hold
  * the control colour, leaving the coverage byte intact for bevels. */
@@ -2011,7 +2116,7 @@ static void menu_art_hardware(uint32_t *p, unsigned id, enum menu_art_style styl
    const unsigned side = MENU_ART_SIZE;
    const unsigned count = side*side;
    const unsigned step = style == MENU_ART_SPRITE ? side/48 : side/96;
-   uint32_t accent = menu_art_accent(id);
+   uint32_t accent;
    uint32_t shell = 0xd5dce5;
    unsigned i, first = 0, limit;
    if (style == MENU_ART_SILVER)
@@ -2024,16 +2129,17 @@ static void menu_art_hardware(uint32_t *p, unsigned id, enum menu_art_style styl
       {
          unsigned x;
          uint32_t tone = (248 - 32*(i/side)/side)*0x010101u;
+         uint32_t delta = tone ^ 0xa8a8a8u;
          for (x = 0; x < side; x++)
          {
             unsigned pos = i+x;
-            /* Each neighbour's alpha high bit selects a full RGB mask.
-             * A missing upper neighbour takes priority over the shadow. */
+            /* Start with white RGB and preserve alpha. The lower neighbour
+             * selects the XOR difference for shadow or tone. Without an
+             * upper neighbour the highlight stays white. */
             uint32_t above = 0u - (p[pos-offset] >> 31);
             uint32_t below = 0u - (p[pos+offset] >> 31);
-            uint32_t color = (tone & below) | (0xa8a8a8u & ~below);
-            color |= 0xffffffu & ~above;
-            p[pos] = (p[pos] & 0xff000000u) | color;
+            uint32_t shade = (0xffffffu ^ 0xa8a8a8u) ^ (delta & below);
+            p[pos] = (p[pos] | 0xffffffu) ^ (shade & above);
          }
       }
       for (; i < count; i++)
@@ -2041,6 +2147,7 @@ static void menu_art_hardware(uint32_t *p, unsigned id, enum menu_art_style styl
                (p[i-offset] < 0x80000000u ? 0xffffffu : 0xa8a8a8u);
       return;
    }
+   accent = menu_art_accent(id);
    switch (id)
    {
       case MENU_PLATFORM_PS2:
@@ -2085,6 +2192,19 @@ static void menu_art_hardware(uint32_t *p, unsigned id, enum menu_art_style styl
       p[i] = (p[i] & 0xff000000u) | ((p[i] & p[i-step*side]) >> 31);
    /* Leave one empty row on each side so the exterior stays connected
     * across the full width of the icon. */
+#if MENU_ART_SIZE > 128
+   /* Reduce a whole row at a time on large icons. The shorter scan
+    * on 128-pixel targets is cheaper with the early exit below. */
+   while (first < side && menu_art_empty_row(p + first*side))
+      first++;
+   if (first)
+      first--;
+   limit = side;
+   while (limit > first+1 && menu_art_empty_row(p + (limit-1)*side))
+      limit--;
+   if (limit < side)
+      limit++;
+#else
    while (first < count && !p[first])
       first++;
    first /= side;
@@ -2093,6 +2213,7 @@ static void menu_art_hardware(uint32_t *p, unsigned id, enum menu_art_style styl
    for (i = count; i > (first+1)*side && !p[i-1]; i--)
       ;
    limit = MIN(side, (i+side-1)/side+1);
+#endif
    for (i = first*side; i < limit*side; i++)
    {
       unsigned pending = i, region = count;
@@ -2332,6 +2453,12 @@ static bool menu_system_outline(uint32_t *p, unsigned id)
          else
          {
             unsigned j;
+#if defined(__GNUC__) && __GNUC__ >= 8 && !defined(__clang__) \
+      && defined(__OPTIMIZE__) && !defined(__OPTIMIZE_SIZE__)
+            /* Unroll the parity scan so GCC can keep the eight masks
+             * in registers for the colour conversion at -O2. */
+#pragma GCC unroll 8
+#endif
             for (j = 0; j < 8; j++)
             {
                uint32_t mask = p[j];

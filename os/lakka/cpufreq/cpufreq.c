@@ -18,7 +18,6 @@
 #include <time.h>
 #include <string.h>
 #include <file/file_path.h>
-#include <lists/string_list.h>
 #include <lists/dir_list.h>
 #include <streams/file_stream.h>
 #include <string/stdstring.h>
@@ -60,16 +59,88 @@ static bool readparse_uint32(const char *path, uint32_t *value)
    return true;
 }
 
-static struct string_list* readparse_list(const char *path)
+static char *read_list_text(const char *path)
 {
    char *tmpbuf;
-   struct string_list* ret;
    if (!filestream_read_file(path, (void**)&tmpbuf, NULL))
       return NULL;
    string_remove_all_chars(tmpbuf, '\n');
-   ret = string_split(tmpbuf, " ");
-   free(tmpbuf);
-   return ret;
+   return tmpbuf;
+}
+
+static void read_governors(cpu_scaling_driver_t *driver, const char *path)
+{
+   char *p = driver->available_governors = read_list_text(path);
+   while (p && *p)
+   {
+      p += strspn(p, " ");
+      if (!*p)
+         break;
+      driver->governor_count++;
+      p += strcspn(p, " ");
+      if (*p)
+         *p++ = '\0';
+   }
+}
+
+const char *get_cpu_scaling_adjacent_governor(const cpu_scaling_driver_t *driver,
+      const char *current, bool forward)
+{
+   const char *p = driver->available_governors;
+   const char *previous = NULL;
+   size_t i;
+   if (!current)
+      return NULL;
+   for (i = 0; i < driver->governor_count; i++)
+   {
+      p += strspn(p, " ");
+      if (string_is_equal_case_insensitive(p, current))
+      {
+         if (!forward)
+            return previous;
+         /* Preserve the menu's existing forward selection limit. */
+         if (i + 2 >= driver->governor_count)
+            return NULL;
+         p += strlen(p) + 1;
+         return p + strspn(p, " ");
+      }
+      previous = p;
+      p += strlen(p) + 1;
+   }
+   return NULL;
+}
+
+static uint32_t *read_frequencies(const char *path)
+{
+   char *text = read_list_text(path);
+   char *p;
+   uint32_t *freqs;
+   size_t count = 0;
+   if (!text)
+      return NULL;
+
+   for (p = text; *p; p++)
+      if (*p != ' ' && (p == text || p[-1] == ' '))
+         count++;
+
+   /* The step lookup reads one frequency ahead and stops at zero. */
+   freqs = calloc(count + 1, sizeof(*freqs));
+   if (freqs)
+   {
+      uint32_t *out = freqs;
+      char *save;
+      for (p = strtok_r(text, " ", &save); p; p = strtok_r(NULL, " ", &save))
+      {
+         uint32_t freq = (uint32_t)atol(p);
+         *out++ = freq;
+         if (abs_min_freq > freq || abs_min_freq == 1)
+            abs_min_freq = freq;
+         if (abs_max_freq < freq || abs_max_freq == ~0U)
+            abs_max_freq = freq;
+      }
+   }
+   free(text);
+   return freqs;
 }
 
 static void free_drivers(cpu_scaling_driver_t **d)
@@ -86,7 +157,7 @@ static void free_drivers(cpu_scaling_driver_t **d)
             free(drv->scaling_governor);
          if (drv->available_freqs)
             free(drv->available_freqs);
-         string_list_free(drv->available_governors);
+         free(drv->available_governors);
 
          free(drv);
       }
@@ -100,25 +171,27 @@ cpu_scaling_driver_t **get_cpu_scaling_drivers(bool can_update)
        !scaling_drivers))
    {
       /* Parse /sys/devices/system/cpu/cpufreq/ policies */
-      int i, j, pc;
-      struct string_list *policy_dir = dir_list_new(CPU_POLICIES_DIR, NULL,
-        true, false, false, false);
-      if (!policy_dir)
+      size_t i, pc, count;
+      cpu_scaling_driver_t **drivers;
+      uint32_t previous_min = abs_min_freq;
+      uint32_t previous_max = abs_max_freq;
+      dir_list_sorted_paths_t *policies = dir_list_sorted_paths_new(
+            CPU_POLICIES_DIR, NULL, true, false, &count);
+      if (!policies)
          return NULL;
-      dir_list_sort(policy_dir, false);
-
-      /* Delete the previous list of drivers */
-      free_drivers(scaling_drivers);
-
-      scaling_drivers = (cpu_scaling_driver_t**)calloc(
-         (policy_dir->size + 1), sizeof(cpu_scaling_driver_t*));
-      for (i = 0, pc = 0; i < policy_dir->size; i++)
+      drivers = (cpu_scaling_driver_t**)calloc(count + 1, sizeof(*drivers));
+      if (!drivers)
+      {
+         dir_list_sorted_paths_free(policies);
+         return NULL;
+      }
+      for (i = 0, pc = 0; i < count; i++)
       {
          uint32_t polid;
          cpu_scaling_driver_t *drv;
-         struct string_list *tmplst;
          char fpath[PATH_MAX_LENGTH];
-         char *fname = strrchr(policy_dir->elems[i].data, '/');
+         const char *policy = dir_list_sorted_path_at(policies, i);
+         const char *fname = strrchr(policy, '/');
 
          if (!fname)
             continue;
@@ -139,22 +212,30 @@ cpu_scaling_driver_t **get_cpu_scaling_drivers(bool can_update)
          }
 
          drv = calloc(1, sizeof(cpu_scaling_driver_t));
+         if (!drv)
+         {
+            abs_min_freq = previous_min;
+            abs_max_freq = previous_max;
+            free_drivers(drivers);
+            dir_list_sorted_paths_free(policies);
+            return NULL;
+         }
          drv->policy_id = polid;
 
          /* Read all nodes with freq info */
-         fill_pathname_join(fpath, policy_dir->elems[i].data,
+         fill_pathname_join(fpath, policy,
             "scaling_cur_freq", sizeof(fpath));
          readparse_uint32(fpath, &drv->current_frequency);
 
-         fill_pathname_join(fpath, policy_dir->elems[i].data,
+         fill_pathname_join(fpath, policy,
             "cpuinfo_min_freq", sizeof(fpath));
          readparse_uint32(fpath, &drv->min_cpu_freq);
 
-         fill_pathname_join(fpath, policy_dir->elems[i].data,
+         fill_pathname_join(fpath, policy,
             "cpuinfo_max_freq", sizeof(fpath));
          readparse_uint32(fpath, &drv->max_cpu_freq);
 
-         fill_pathname_join(fpath, policy_dir->elems[i].data,
+         fill_pathname_join(fpath, policy,
             "scaling_min_freq", sizeof(fpath));
          readparse_uint32(fpath, &drv->min_policy_freq);
 
@@ -164,47 +245,35 @@ cpu_scaling_driver_t **get_cpu_scaling_drivers(bool can_update)
          if (abs_max_freq < drv->max_cpu_freq || abs_max_freq == ~0U)
             abs_max_freq = drv->max_cpu_freq;
 
-         fill_pathname_join(fpath, policy_dir->elems[i].data,
+         fill_pathname_join(fpath, policy,
             "scaling_max_freq", sizeof(fpath));
          readparse_uint32(fpath, &drv->max_policy_freq);
 
-         fill_pathname_join(fpath, policy_dir->elems[i].data,
+         fill_pathname_join(fpath, policy,
             "scaling_available_governors", sizeof(fpath));
-         drv->available_governors = readparse_list(fpath);
+         read_governors(drv, fpath);
 
-         fill_pathname_join(fpath, policy_dir->elems[i].data,
+         fill_pathname_join(fpath, policy,
             "affected_cpus", sizeof(fpath));
          filestream_read_file(fpath, (void**)&drv->affected_cpus, NULL);
          string_remove_all_chars(drv->affected_cpus, '\n');
 
-         fill_pathname_join(fpath, policy_dir->elems[i].data,
+         fill_pathname_join(fpath, policy,
             "scaling_governor", sizeof(fpath));
          filestream_read_file(fpath, (void**)&drv->scaling_governor, NULL);
          string_remove_all_chars(drv->scaling_governor, '\n');
 
          /* This is not available in many platforms! */
-         fill_pathname_join(fpath, policy_dir->elems[i].data,
+         fill_pathname_join(fpath, policy,
             "scaling_available_frequencies", sizeof(fpath));
-         tmplst = readparse_list(fpath);
-         if (tmplst)
-         {
-            drv->available_freqs = calloc(tmplst->size, sizeof(uint32_t));
-            for (j = 0; j < tmplst->size; j++)
-            {
-               uint32_t freq = (uint32_t)atol(tmplst->elems[j].data);
-               drv->available_freqs[j] = freq;
-               if (abs_min_freq > freq || abs_min_freq == 1)
-                  abs_min_freq = freq;
-               if (abs_max_freq < freq || abs_max_freq == ~0U)
-                  abs_max_freq = freq;
-            }
-            string_list_free(tmplst);
-         }
+         drv->available_freqs = read_frequencies(fpath);
 
          /* Move to the list */
-         scaling_drivers[pc++] = drv;
+         drivers[pc++] = drv;
       }
-      dir_list_free(policy_dir);
+      dir_list_sorted_paths_free(policies);
+      free_drivers(scaling_drivers);
+      scaling_drivers = drivers;
       last_update = time(NULL);
    }
    return scaling_drivers;

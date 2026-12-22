@@ -23,7 +23,7 @@
 #include <boolean.h>
 #include <retro_common_api.h>
 
-#include <lists/file_list.h>
+#include "menu_rows.h"
 
 #include "../setting_list.h"
 #include "../gfx/video_windows.h"
@@ -96,6 +96,14 @@ void menu_setting_entry_pending(void);
 
 unsigned menu_setting_latency_request(enum msg_hash_enums id, unsigned value);
 
+bool menu_setting_plain_integer(const rarch_setting_t *setting);
+
+size_t menu_setting_float_repr(rarch_setting_t *setting, char *s, size_t len);
+
+bool menu_setting_bind_draw(rarch_setting_t *setting, char *s, size_t len, uint32_t *key);
+size_t menu_setting_string_repr(rarch_setting_t *setting, char *s, size_t len);
+
+bool menu_setting_opens_choice_list(const rarch_setting_t *setting);
 rarch_setting_t *menu_setting_find_enum(enum msg_hash_enums enum_idx);
 
 int menu_action_handle_setting(rarch_setting_t *setting,
@@ -121,6 +129,8 @@ enum setting_type menu_setting_get_browser_selection_type(
       rarch_setting_t *setting);
 
 void setting_generic_handle_change(rarch_setting_t *setting);
+bool menu_setting_start_resets(const rarch_setting_t *setting);
+
 bool menu_setting_reset_to_default(rarch_setting_t *setting);
 
 /**

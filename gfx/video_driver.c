@@ -329,7 +329,7 @@ VIDEO_NOINLINE static void video_driver_scanline_after_frame(video_driver_state_
 
 typedef struct
 {
-   struct string_list *list;
+   const struct gfx_gpu_names *list;
    enum gfx_ctx_api api;
 } gfx_api_gpu_map;
 
@@ -3694,21 +3694,28 @@ static char *video_driver_gpu_name_setting(enum gfx_ctx_api api)
    return NULL;
 }
 
+const char *video_driver_gpu_device_name(enum gfx_ctx_api api, int index)
+{
+   const struct gfx_gpu_names *devices = video_driver_get_gpu_api_devices(api);
+   return devices && index >= 0 && (size_t)index < devices->size
+      ? gfx_gpu_name_at(devices, index) : NULL;
+}
+
 void video_driver_gpu_index_select(enum gfx_ctx_api api, int index)
 {
    char *saved = video_driver_gpu_name_setting(api);
-   struct string_list *list = video_driver_get_gpu_api_devices(api);
+   const struct gfx_gpu_names *list = video_driver_get_gpu_api_devices(api);
 
    /* Past the list names no device; the saved one is still followed */
    if (!saved || (index > 0 && (!list || (size_t)index >= list->size)))
       return;
-   strlcpy(saved, index > 0 ? list->elems[index].data : "",
+   strlcpy(saved, index > 0 ? gfx_gpu_name_at(list, index) : "",
          NAME_MAX_LENGTH);
    config_get_ptr()->flags |= SETTINGS_FLG_MODIFIED;
 }
 
 int video_driver_gpu_index_resolve(enum gfx_ctx_api api, int index,
-      struct string_list *list)
+      const struct gfx_gpu_names *list)
 {
    size_t i;
    char *saved = video_driver_gpu_name_setting(api);
@@ -3724,13 +3731,15 @@ int video_driver_gpu_index_resolve(enum gfx_ctx_api api, int index,
    }
    if (saved && *saved)
    {
+      const char *name;
       /* Still where it was */
       if (     index < (int)list->size
-            && string_is_equal(list->elems[index].data, saved))
+            && string_is_equal(gfx_gpu_name_at(list, index), saved))
          return index;
       /* Moved: follow the device, not the position */
-      for (i = 0; i < list->size; i++)
-         if (string_is_equal(list->elems[i].data, saved))
+      name = gfx_gpu_name_at(list, 0);
+      for (i = 0; i < list->size; i++, name += strlen(name) + 1)
+         if (string_is_equal(name, saved))
          {
             RARCH_WARN("[Video] GPU \"%s\" is now #%u, not #%d; using it.\n",
                   saved, (unsigned)i, index);
@@ -3746,7 +3755,7 @@ int video_driver_gpu_index_resolve(enum gfx_ctx_api api, int index,
    if (index < (int)list->size)
    {
       if (saved)
-         strlcpy(saved, list->elems[index].data, NAME_MAX_LENGTH);
+         strlcpy(saved, gfx_gpu_name_at(list, index), NAME_MAX_LENGTH);
       return index;
    }
    RARCH_WARN("[Video] GPU index %d is past the %u device(s) there are; using the first.\n",
@@ -3755,7 +3764,7 @@ int video_driver_gpu_index_resolve(enum gfx_ctx_api api, int index,
 }
 
 void video_driver_set_gpu_api_devices(
-      enum gfx_ctx_api api, struct string_list *list)
+      enum gfx_ctx_api api, const struct gfx_gpu_names *list)
 {
    int i;
 
@@ -3769,7 +3778,7 @@ void video_driver_set_gpu_api_devices(
    }
 }
 
-struct string_list* video_driver_get_gpu_api_devices(enum gfx_ctx_api api)
+const struct gfx_gpu_names *video_driver_get_gpu_api_devices(enum gfx_ctx_api api)
 {
    int i;
 
@@ -7087,9 +7096,10 @@ static bool video_driver_windows_place(video_driver_state_t *video_st,
    in->mapless        = running && !video_st->views.num_views
       && !video_st->views_split.num_views;
 #ifdef HAVE_OVERLAY
-   in->overlay        = settings->bools.input_overlay_touch_screen
-      && input_driver_overlay_shown();
+   in->overlay = input_driver_overlay_target_secondary(
+         settings->bools.input_overlay_touch_screen, &in->overlay_any_display);
 #else
+   in->overlay_any_display = false;
    in->overlay        = false;
 #endif
 #ifdef _3DS
@@ -7588,10 +7598,10 @@ static VIDEO_NOINLINE const video_windows_frame_t *video_driver_windows_frame(
 #ifdef HAVE_OVERLAY
          /* The overlay across a screen's own window on another touch
           * monitor, whose touches are then the overlay's */
-         if (     settings->bools.input_overlay_touch_screen
-               && input_driver_overlay_shown())
+         if (input_driver_overlay_target_secondary(
+                  settings->bools.input_overlay_touch_screen, &in.overlay_any_display))
             placed->ui_window = video_windows_overlay_window(list, count,
-                  out->settings, placed, out->core.num_screens);
+                  out->settings, placed, out->core.num_screens, in.overlay_any_display);
          if (placed->ui_window)
             placed->ui |= VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_OVERLAY);
 #endif

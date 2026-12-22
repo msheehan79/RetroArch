@@ -172,19 +172,9 @@ void gfx_thumbnail_document_boundary(void *user, bool last) {}
 void gfx_thumbnail_leave_spread(gfx_thumbnail_t *thumbnail) { (void)thumbnail; }
 bool gfx_thumbnail_toggle_spread(void *user, const char *path) { return false; }
 bool gfx_thumbnail_scroll_spread(void *user, float rows) { return false; }
-void gfx_thumbnail_get_draw_dimensions(gfx_thumbnail_t *thumbnail,
-      unsigned dims, float scale, float *w, float *h)
-{
-   *w = VIDEO_SCALE_W(dims) * scale;
-   *h = VIDEO_SCALE_H(dims) * scale;
-}
-void gfx_thumbnail_draw_shader(void *user, unsigned video_dims,
-      gfx_thumbnail_t *thumbnail, float x, float y, unsigned dims,
-      enum gfx_thumbnail_alignment alignment, float alpha, float scale,
-      gfx_thumbnail_shadow_t *shadow) {}
-void gfx_thumbnail_draw_shader_opaque(void *user, unsigned video_dims,
-      gfx_thumbnail_t *thumbnail, float x, float y, unsigned dims,
-      enum gfx_thumbnail_alignment alignment, float scale) {}
+void gfx_thumbnail_draw_media(const struct gfx_media_view *view, bool opaque,
+      void *userdata, unsigned video_dims, gfx_thumbnail_t *thumbnail,
+      float x, float y, unsigned dims, float alpha, gfx_thumbnail_shadow_t *shadow) {}
 unsigned rpdf_pages(const struct rpdf *pdf) { (void)pdf; return 3; }
 unsigned rpdf_chapters(const struct rpdf *pdf) { (void)pdf; return 0; }
 bool gfx_thumbnail_document_chapter(void *user, bool next)
@@ -204,10 +194,10 @@ bool gfx_thumbnail_take_completed(gfx_thumbnail_t *t)
 /* As menu_driver.c pops a page */
 void menu_entries_pop_stack(size_t *ptr, size_t idx, bool animate)
 {
-   file_list_t *stack = MENU_LIST_GET(test_menu.entries.list, idx);
+   menu_rows_t *stack = MENU_LIST_GET(test_menu.entries.list, idx);
    (void)ptr;
    if (stack->size > 1)
-      file_list_pop(stack, NULL);
+      menu_rows_pop(stack, NULL);
    if (animate)
       test_menu.flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
 }
@@ -239,7 +229,7 @@ bool gfx_thumbnail_set_content_image(gfx_thumbnail_path_data_t *p,
 size_t menu_update_fullscreen_thumbnail_label(char *s, size_t len,
       bool is_quick_menu, const char *title)
 {
-   file_list_t *list = MENU_LIST_GET_SELECTION(test_menu.entries.list, 0);
+   menu_rows_t *list = MENU_LIST_GET_SELECTION(test_menu.entries.list, 0);
    const char *name  = list->list[test_menu.selection_ptr].path;
    (void)title;
    if (!viewer_opening || is_quick_menu) abort();
@@ -309,10 +299,10 @@ static void folder_queue(void)
 {
    static menu_list_t lists;
    static menu_ctx_driver_t driver;
-   file_list_t *selection[1], *stack[1];
+   menu_rows_t *selection[1], *stack[1];
    menu_media_queue_t *queue;
-   selection[0] = (file_list_t*)calloc(1, sizeof(file_list_t));
-   stack[0] = (file_list_t*)calloc(1, sizeof(file_list_t));
+   selection[0] = (menu_rows_t*)calloc(1, sizeof(menu_rows_t));
+   stack[0] = (menu_rows_t*)calloc(1, sizeof(menu_rows_t));
    CHECK(selection[0] && stack[0]);
    lists.selection_buf = selection; lists.selection_buf_size = 1;
    lists.menu_stack = stack; lists.menu_stack_size = 1;
@@ -320,13 +310,13 @@ static void folder_queue(void)
    test_menu.driver_ctx = &driver;
    test_menu.userdata = &test_menu;
    driver.navigation_set = navigated;
-   CHECK(file_list_append(stack[0], "/shows", "", FILE_TYPE_DIRECTORY, 0, 0));
-   CHECK(file_list_append(selection[0], "episode10.mp4", "", FILE_TYPE_MOVIE, 0, 0));
-   CHECK(file_list_append(selection[0], "episode2.mp4", "", FILE_TYPE_MOVIE, 0, 0));
-   CHECK(file_list_append(selection[0], "cover.png", "", FILE_TYPE_IMAGE, 0, 0));
-   CHECK(file_list_append(selection[0], "episode1.mp4", "", FILE_TYPE_MOVIE, 0, 0));
-   CHECK(file_list_append(selection[0], "episode3.webm", "", FILE_TYPE_MOVIE, 0, 0));
-   CHECK(file_list_append(selection[0], "directory4.mp4", "", FILE_TYPE_DIRECTORY, 0, 0));
+   CHECK(menu_rows_append(stack[0], "/shows", "", FILE_TYPE_DIRECTORY, 0, 0));
+   CHECK(menu_rows_append(selection[0], "episode10.mp4", "", FILE_TYPE_MOVIE, 0, 0));
+   CHECK(menu_rows_append(selection[0], "episode2.mp4", "", FILE_TYPE_MOVIE, 0, 0));
+   CHECK(menu_rows_append(selection[0], "cover.png", "", FILE_TYPE_IMAGE, 0, 0));
+   CHECK(menu_rows_append(selection[0], "episode1.mp4", "", FILE_TYPE_MOVIE, 0, 0));
+   CHECK(menu_rows_append(selection[0], "episode3.webm", "", FILE_TYPE_MOVIE, 0, 0));
+   CHECK(menu_rows_append(selection[0], "directory4.mp4", "", FILE_TYPE_DIRECTORY, 0, 0));
    test_menu.selection_ptr = 1;
    queue = menu_media_queue_new(&test_menu);
    CHECK(queue);
@@ -335,7 +325,7 @@ static void folder_queue(void)
    CHECK(test_menu.selection_ptr == 1 && !navigations);
    selection[0]->list[4].type = FILE_TYPE_MOVIE;
    CHECK(menu_media_queue_step(queue, &test_menu, 1) && test_menu.selection_ptr == 4);
-   CHECK(file_list_append(selection[0], "episode4.mp4", "", FILE_TYPE_MOVIE, 0, 0));
+   CHECK(menu_rows_append(selection[0], "episode4.mp4", "", FILE_TYPE_MOVIE, 0, 0));
    CHECK(menu_media_queue_step(queue, &test_menu, 1) && test_menu.selection_ptr == 0);
    CHECK(!menu_media_queue_step(queue, &test_menu, 1));
    CHECK(menu_media_queue_step(queue, &test_menu, -1) && test_menu.selection_ptr == 4);
@@ -347,7 +337,7 @@ static void folder_queue(void)
    CHECK(!menu_media_queue_step(queue, &test_menu, 1));
    menu_media_queue_free(queue);
    CHECK(!menu_media_queue_new(&test_menu));
-   file_list_free(selection[0]); file_list_free(stack[0]);
+   menu_rows_free(selection[0]); menu_rows_free(stack[0]);
    test_menu.entries.list = NULL;
    test_menu.driver_ctx = NULL;
 }
@@ -356,23 +346,23 @@ static void folder_queue(void)
 static void music_folder_queue(void)
 {
    menu_list_t lists;
-   file_list_t *selection[1], *stack[1];
+   menu_rows_t *selection[1], *stack[1];
    menu_media_queue_t *queue;
    memset(&lists, 0, sizeof(lists));
-   selection[0] = (file_list_t*)calloc(1, sizeof(file_list_t));
-   stack[0] = (file_list_t*)calloc(1, sizeof(file_list_t));
+   selection[0] = (menu_rows_t*)calloc(1, sizeof(menu_rows_t));
+   stack[0] = (menu_rows_t*)calloc(1, sizeof(menu_rows_t));
    CHECK(selection[0] && stack[0]);
    lists.selection_buf = selection; lists.selection_buf_size = 1;
    lists.menu_stack = stack; lists.menu_stack_size = 1;
    test_menu.entries.list = &lists;
    test_settings.bools.multimedia_builtin_mediaplayer_enable = true;
-   CHECK(file_list_append(stack[0], "/album", "", FILE_TYPE_DIRECTORY, 0, 0));
-   CHECK(file_list_append(selection[0], "track10.flac", "", FILE_TYPE_MUSIC, 0, 0));
-   CHECK(file_list_append(selection[0], "track2.wav", "", FILE_TYPE_MUSIC, 0, 0));
-   CHECK(file_list_append(selection[0], "track1.mp3", "", FILE_TYPE_MUSIC, 0, 0));
-   CHECK(file_list_append(selection[0], "track3.mp4", "", FILE_TYPE_MOVIE, 0, 0));
-   CHECK(file_list_append(selection[0], "track4.flac", "", FILE_TYPE_DIRECTORY, 0, 0));
-   CHECK(file_list_append(selection[0], "track5.aac", "", FILE_TYPE_MUSIC, 0, 0));
+   CHECK(menu_rows_append(stack[0], "/album", "", FILE_TYPE_DIRECTORY, 0, 0));
+   CHECK(menu_rows_append(selection[0], "track10.flac", "", FILE_TYPE_MUSIC, 0, 0));
+   CHECK(menu_rows_append(selection[0], "track2.wav", "", FILE_TYPE_MUSIC, 0, 0));
+   CHECK(menu_rows_append(selection[0], "track1.mp3", "", FILE_TYPE_MUSIC, 0, 0));
+   CHECK(menu_rows_append(selection[0], "track3.mp4", "", FILE_TYPE_MOVIE, 0, 0));
+   CHECK(menu_rows_append(selection[0], "track4.flac", "", FILE_TYPE_DIRECTORY, 0, 0));
+   CHECK(menu_rows_append(selection[0], "track5.aac", "", FILE_TYPE_MUSIC, 0, 0));
    test_menu.selection_ptr = 1;
    queue = menu_media_queue_new(&test_menu);
    CHECK(queue && menu_media_queue_directions(queue) == 3);
@@ -389,7 +379,7 @@ static void music_folder_queue(void)
    }
    test_settings.bools.multimedia_builtin_mediaplayer_enable = false;
    CHECK(!menu_media_queue_new(&test_menu));
-   file_list_free(selection[0]); file_list_free(stack[0]);
+   menu_rows_free(selection[0]); menu_rows_free(stack[0]);
    test_menu.entries.list = NULL;
 }
 #endif
@@ -404,22 +394,22 @@ static void viewer_title(void)
    static menu_list_t lists;
    static gfx_thumbnail_path_data_t paths;
    gfx_thumbnail_t left, right;
-   file_list_t *selection[1], *stack[1];
+   menu_rows_t *selection[1], *stack[1];
    char title[64];
    memset(&left, 0, sizeof(left));
    memset(&right, 0, sizeof(right));
-   selection[0] = (file_list_t*)calloc(1, sizeof(file_list_t));
-   stack[0] = (file_list_t*)calloc(1, sizeof(file_list_t));
+   selection[0] = (menu_rows_t*)calloc(1, sizeof(menu_rows_t));
+   stack[0] = (menu_rows_t*)calloc(1, sizeof(menu_rows_t));
    CHECK(selection[0] && stack[0]);
    lists.selection_buf = selection; lists.selection_buf_size = 1;
    lists.menu_stack = stack; lists.menu_stack_size = 1;
    test_menu.entries.list = &lists;
    test_menu.thumbnail_path_data = &paths;
-   CHECK(file_list_append(stack[0], "/pics", "", FILE_TYPE_DIRECTORY, 0, 0));
-   CHECK(file_list_append(selection[0], "first.png", "", FILE_TYPE_IMAGEVIEWER, 0, 0));
-   CHECK(file_list_append(selection[0], "second.jpg", "", FILE_TYPE_IMAGEVIEWER, 0, 0));
-   CHECK(file_list_append(selection[0], "folder", "", FILE_TYPE_DIRECTORY, 0, 0));
-   CHECK(file_list_append(selection[0], "third.gif", "", FILE_TYPE_IMAGEVIEWER, 0, 0));
+   CHECK(menu_rows_append(stack[0], "/pics", "", FILE_TYPE_DIRECTORY, 0, 0));
+   CHECK(menu_rows_append(selection[0], "first.png", "", FILE_TYPE_IMAGEVIEWER, 0, 0));
+   CHECK(menu_rows_append(selection[0], "second.jpg", "", FILE_TYPE_IMAGEVIEWER, 0, 0));
+   CHECK(menu_rows_append(selection[0], "folder", "", FILE_TYPE_DIRECTORY, 0, 0));
+   CHECK(menu_rows_append(selection[0], "third.gif", "", FILE_TYPE_IMAGEVIEWER, 0, 0));
    viewer_opening = true;
    /* OK opens the viewer on the first image */
    test_menu.selection_ptr = 0;
@@ -455,7 +445,7 @@ static void viewer_title(void)
    CHECK(menu_media_open_selected_file(&test_menu, &left, &right, NULL, 0));
    CHECK(viewer_requests == 6);
    viewer_opening = false;
-   file_list_free(selection[0]); file_list_free(stack[0]);
+   menu_rows_free(selection[0]); menu_rows_free(stack[0]);
    test_menu.entries.list = NULL;
    test_menu.thumbnail_path_data = NULL;
 }
@@ -687,7 +677,7 @@ static void menu_transport(void)
    menu_media_controls_update(m, &target, 640, 480, &pointer, 1012);
    quads = captions = 0;
    drawing = true;
-   menu_media_controls_frame(m);
+   menu_media_controls_frame(m, false);
    menu_media_controls_draw(m, &test_display, NULL, VIDEO_SCALE_PACK(640,480), &font);
    drawing = false;
    /* Seven text buttons, playback time and the timeline hover time. */
@@ -696,7 +686,7 @@ static void menu_transport(void)
    menu_media_controls_cancel(m);
    CHECK(!menu_media_controls_release(m, (unsigned)x, (unsigned)y, 1013));
    drawing = true;
-   menu_media_controls_frame(m);
+   menu_media_controls_frame(m, false);
    menu_media_controls_draw(m, &test_display, NULL, VIDEO_SCALE_PACK(640,480), &font);
    drawing = false;
    CHECK(quads == old_quads);
@@ -730,7 +720,7 @@ bool gfx_surface_submit_image_now_borrowed(gfx_surface_t *surface,
    if (image && image->pixels)
    {
       unsigned i, partial = 0, solid = 0;
-      CHECK(image->width == 96 && image->height == 96);
+      CHECK(image->width == 192 && image->height == 192);
       for (i = 0; i < image->width * image->height; i++)
       {
          unsigned alpha = image->pixels[i] >> 24;
@@ -1087,7 +1077,7 @@ static void menu_preferences(void)
    CHECK(menu_media_controls_action(m, MENU_ACTION_RIGHT, 2));
    CHECK(f.last_seek == 12000000);
    drawing = true;
-   menu_media_controls_frame(m);
+   menu_media_controls_frame(m, false);
    menu_media_controls_draw(m, &test_display, NULL, VIDEO_SCALE_PACK(640, 480), &font);
    drawing = false;
    CHECK(seek_captions == 3);
@@ -1228,18 +1218,18 @@ static void settings_button(void)
    gfx_media_view_t view;
    fake_player_t player;
    menu_list_t lists;
-   file_list_t *stack[1];
+   menu_rows_t *stack[1];
    unsigned paused;
    memset(&media, 0, sizeof(media));
    memset(&target, 0, sizeof(target));
    memset(&player, 0, sizeof(player));
    memset(&lists, 0, sizeof(lists));
    memset(&view, 0, sizeof(view));
-   stack[0] = (file_list_t*)calloc(1, sizeof(file_list_t));
+   stack[0] = (menu_rows_t*)calloc(1, sizeof(menu_rows_t));
    CHECK(stack[0]);
    lists.menu_stack = stack; lists.menu_stack_size = 1;
    test_menu.entries.list = &lists;
-   CHECK(file_list_append(stack[0], "/shows", "", FILE_TYPE_DIRECTORY, 0, 0));
+   CHECK(menu_rows_append(stack[0], "/shows", "", FILE_TYPE_DIRECTORY, 0, 0));
    player.available = player.state.seekable = true;
    player.state.duration_us = 10000000;
    media.settings_hide = settings_hide;
@@ -1283,17 +1273,17 @@ static void settings_button(void)
       menu_media_controls_context_reset(&media, true);
       CHECK(gfx_media_controls_consume(&media.mailbox, &view));
       CHECK(view.settings_preview && !view.visible);
-      CHECK(file_list_append(stack[0], "/settings", "", 0, 0, 0));
+      CHECK(menu_rows_append(stack[0], "/settings", "", 0, 0, 0));
       menu_media_controls_settings_iterate(&media);
       CHECK(media.settings_open && !media.settings_returning);
       CHECK(!menu_media_controls_update(&media, &target, 640, 480, NULL, 3));
-      CHECK(file_list_append(stack[0], "/nested", "", 0, 0, 0));
+      CHECK(menu_rows_append(stack[0], "/nested", "", 0, 0, 0));
       menu_media_controls_settings_iterate(&media);
       CHECK(media.settings_open);
-      file_list_pop(stack[0], NULL);
+      menu_rows_pop(stack[0], NULL);
       menu_media_controls_settings_iterate(&media);
       CHECK(media.settings_open);
-      file_list_pop(stack[0], NULL);
+      menu_rows_pop(stack[0], NULL);
       settings_walk_pending = true;
       menu_media_controls_settings_iterate(&media);
       CHECK(media.settings_open && settings_shown == paused);
@@ -1321,7 +1311,7 @@ static void settings_button(void)
    CHECK(media.statusbars_active && media.controls.statusbars_hidden);
    settings_refused = false;
    menu_media_controls_cancel(&media);
-   file_list_free(stack[0]);
+   menu_rows_free(stack[0]);
    test_menu.entries.list = NULL;
 }
 
@@ -1453,7 +1443,7 @@ static void queued_display_source(void)
 {
    static menu_media_controls_t media;
    menu_list_t lists;
-   file_list_t *selection[1], *stack[1];
+   menu_rows_t *selection[1], *stack[1];
    gfx_media_target_t target;
    fake_player_t players[2];
    unsigned dims;
@@ -1462,16 +1452,16 @@ static void queued_display_source(void)
    memset(&lists, 0, sizeof(lists));
    memset(&target, 0, sizeof(target));
    memset(players, 0, sizeof(players));
-   selection[0] = (file_list_t*)calloc(1, sizeof(file_list_t));
-   stack[0] = (file_list_t*)calloc(1, sizeof(file_list_t));
+   selection[0] = (menu_rows_t*)calloc(1, sizeof(menu_rows_t));
+   stack[0] = (menu_rows_t*)calloc(1, sizeof(menu_rows_t));
    CHECK(selection[0] && stack[0]);
    lists.selection_buf = selection; lists.selection_buf_size = 1;
    lists.menu_stack = stack; lists.menu_stack_size = 1;
    test_menu.entries.list = &lists;
    test_menu.selection_ptr = 0;
-   CHECK(file_list_append(stack[0], "/shows", "", FILE_TYPE_DIRECTORY, 0, 0));
-   CHECK(file_list_append(selection[0], "episode1.mp4", "", FILE_TYPE_MOVIE, 0, 0));
-   CHECK(file_list_append(selection[0], "episode2.mp4", "", FILE_TYPE_MOVIE, 0, 0));
+   CHECK(menu_rows_append(stack[0], "/shows", "", FILE_TYPE_DIRECTORY, 0, 0));
+   CHECK(menu_rows_append(selection[0], "episode1.mp4", "", FILE_TYPE_MOVIE, 0, 0));
+   CHECK(menu_rows_append(selection[0], "episode2.mp4", "", FILE_TYPE_MOVIE, 0, 0));
    media.queue = menu_media_queue_new(&test_menu);
    CHECK(media.queue);
    players[0].available = true;
@@ -1521,7 +1511,7 @@ static void queued_display_source(void)
    menu_media_controls_update(&media, &target, 640, 480, NULL, 5);
    CHECK(!menu_media_controls_display(&dims, &hz));
    menu_media_controls_cancel(&media);
-   file_list_free(selection[0]); file_list_free(stack[0]);
+   menu_rows_free(selection[0]); menu_rows_free(stack[0]);
    test_menu.entries.list = NULL;
    test_settings.bools.media_player_crt_switch = false;
 }
@@ -1768,7 +1758,7 @@ static void audio_toolbar(bool shaders)
       memset(&font, 0, sizeof(font));
       font.size = 20.0f;
       drawing = true;
-      menu_media_controls_frame(menu);
+      menu_media_controls_frame(menu, false);
       menu_media_controls_draw(menu, &test_display, NULL, VIDEO_SCALE_PACK(640, 480), &font);
       drawing = false;
       CHECK(audio_captions == 3);
@@ -2009,7 +1999,7 @@ static void subtitles_without_transport(void)
    gfx_media_subtitle_publish(&media->subtitle_mailbox, &view);
    before = captions;
    drawing = true;
-   menu_media_controls_frame(media);
+   menu_media_controls_frame(media, false);
    menu_media_controls_draw(media, &test_display, NULL, VIDEO_SCALE_PACK(640, 480), &font);
    drawing = false;
    CHECK(!media->view.visible && captions == before + 2);
@@ -2045,7 +2035,7 @@ static void subtitles_without_transport(void)
    gfx_media_subtitle_publish(&media->subtitle_mailbox, NULL);
    before = captions;
    drawing = true;
-   menu_media_controls_frame(media);
+   menu_media_controls_frame(media, false);
    menu_media_controls_draw(media, &test_display, NULL, VIDEO_SCALE_PACK(640, 480), &font);
    drawing = false;
    CHECK(captions == before);
@@ -2469,9 +2459,9 @@ static void image_navigation(void)
    }
    {
       menu_list_t lists = {0};
-      struct item_file pdfs[2] = {{0}};
-      file_list_t files = {0};
-      file_list_t *selection[1];
+      struct menu_row pdfs[2] = {{0}};
+      menu_rows_t files = {0};
+      menu_rows_t *selection[1];
       selection[0] = &files;
       pdfs[0].path = "first.pdf";
       pdfs[1].path = "second.pdf";
@@ -2573,18 +2563,18 @@ static void movie_toggle(void)
    gfx_media_target_t target;
    fake_player_t player;
    menu_list_t lists;
-   file_list_t *stack[1];
+   menu_rows_t *stack[1];
    unsigned opened = settings_opened;
    memset(&target, 0, sizeof(target));
    memset(&player, 0, sizeof(player));
    memset(&lists, 0, sizeof(lists));
-   stack[0] = (file_list_t*)calloc(1, sizeof(file_list_t));
+   stack[0] = (menu_rows_t*)calloc(1, sizeof(menu_rows_t));
    CHECK(media && stack[0]);
    if (!media || !stack[0])
       goto cleanup;
    lists.menu_stack = stack; lists.menu_stack_size = 1;
    test_menu.entries.list = &lists;
-   CHECK(file_list_append(stack[0], "/shows", "", FILE_TYPE_DIRECTORY, 0, 0));
+   CHECK(menu_rows_append(stack[0], "/shows", "", FILE_TYPE_DIRECTORY, 0, 0));
    player.available = true;
    media->settings_hide = settings_hide;
    media->settings_show = settings_show;
@@ -2605,9 +2595,9 @@ static void movie_toggle(void)
    CHECK(menu_media_controls_toggle_shaders(media));
    CHECK(settings_opened == ++opened && media->settings_open);
    CHECK(!player.pauses && !player.seeks);
-   CHECK(file_list_append(stack[0], "/shaders", "", 0, 0, 0));
-   CHECK(file_list_append(stack[0], "/parameters", "", 0, 0, 0));
-   CHECK(menu_media_controls_toggle_shaders(media));
+   CHECK(menu_rows_append(stack[0], "/shaders", "", 0, 0, 0));
+   CHECK(menu_rows_append(stack[0], "/presets", "", 0, 0, 0));
+   CHECK(menu_media_controls_preset_applied(media));
    CHECK(stack[0]->size == 1 && settings_opened == opened);
    test_menu.flags &= ~MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
    /* and from the page its Settings button opened */
@@ -2617,7 +2607,8 @@ static void movie_toggle(void)
    media->controls.focus = 6;
    CHECK(gfx_media_controls_action(&media->controls, GFX_MEDIA_ACTIVATE, 4));
    CHECK(settings_opened == ++opened && media->settings_open);
-   CHECK(file_list_append(stack[0], "/settings", "", 0, 0, 0));
+   CHECK(menu_rows_append(stack[0], "/settings", "", 0, 0, 0));
+   CHECK(!menu_media_controls_preset_applied(media));
    CHECK(menu_media_controls_toggle_shaders(media));
    CHECK(stack[0]->size == 1 && settings_opened == opened);
    test_menu.flags &= ~MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
@@ -2627,7 +2618,7 @@ cleanup:
    test_display.dispctx = NULL;
    test_menu.entries.list = NULL;
    if (stack[0])
-      file_list_deinitialize(stack[0]);
+      menu_rows_deinitialize(stack[0]);
    free(stack[0]);
    free(media);
 }
@@ -2640,7 +2631,7 @@ static void picture_shaders(void)
    gfx_thumbnail_t *primary = (gfx_thumbnail_t*)calloc(1, sizeof(*primary));
    gfx_thumbnail_t *secondary = (gfx_thumbnail_t*)calloc(1, sizeof(*secondary));
    menu_list_t lists;
-   file_list_t *stack[1], *selection[1];
+   menu_rows_t *stack[1], *selection[1];
    gfx_media_rect_t button;
    unsigned i, side, opened = settings_opened;
    const enum menu_action viewer_keys[] = {
@@ -2650,8 +2641,8 @@ static void picture_shaders(void)
       MENU_ACTION_RIGHT, MENU_ACTION_OK, MENU_ACTION_CANCEL
    };
    memset(&lists, 0, sizeof(lists));
-   stack[0] = (file_list_t*)calloc(1, sizeof(file_list_t));
-   selection[0] = (file_list_t*)calloc(1, sizeof(file_list_t));
+   stack[0] = (menu_rows_t*)calloc(1, sizeof(menu_rows_t));
+   selection[0] = (menu_rows_t*)calloc(1, sizeof(menu_rows_t));
    CHECK(media && primary && secondary && stack[0] && selection[0]);
    if (!media || !primary || !secondary || !stack[0] || !selection[0])
       goto cleanup;
@@ -2659,8 +2650,8 @@ static void picture_shaders(void)
    lists.selection_buf = selection; lists.selection_buf_size = 1;
    test_menu.entries.list = &lists;
    test_menu.selection_ptr = 0;
-   CHECK(file_list_append(stack[0], "/pictures", "", FILE_TYPE_DIRECTORY, 0, 0));
-   CHECK(file_list_append(selection[0], "a.png", "", FILE_TYPE_IMAGEVIEWER, 0, 0));
+   CHECK(menu_rows_append(stack[0], "/pictures", "", FILE_TYPE_DIRECTORY, 0, 0));
+   CHECK(menu_rows_append(selection[0], "a.png", "", FILE_TYPE_IMAGEVIEWER, 0, 0));
    snprintf(paths.content_path, sizeof(paths.content_path), "/pictures/a.png");
    test_menu.thumbnail_path_data = &paths;
    context.media_shader_draw = thumbnail_shader_draw;
@@ -2726,7 +2717,7 @@ static void picture_shaders(void)
          CHECK(media->controls.mouse_tip);
          menu_media_controls_thumbnail(media, primary, secondary, true,
                640, 480, &mouse, 5500000);
-         menu_media_controls_frame(media);
+         menu_media_controls_frame(media, false);
          CHECK(media->view.visible && media->view.mouse_tip && media->view.hover == 2);
          CHECK(menu_media_tip_label(&media->view, 2) == MENU_ENUM_LABEL_VALUE_MEDIA_MULTI_VIEW);
          mouse.pos = VIDEO_POS_PACK(0, 0);
@@ -2749,8 +2740,8 @@ static void picture_shaders(void)
       CHECK(menu_media_controls_toggle_shaders(media));
       CHECK(settings_opened == ++opened && media->settings_open);
       CHECK(!menu_media_controls_toggle_shaders(media));
-      CHECK(file_list_append(stack[0], "/shaders", "", 0, 0, 0));
-      CHECK(file_list_append(stack[0], "/parameters", "", 0, 0, 0));
+      CHECK(menu_rows_append(stack[0], "/shaders", "", 0, 0, 0));
+      CHECK(menu_rows_append(stack[0], "/parameters", "", 0, 0, 0));
       CHECK(menu_media_controls_toggle_shaders(media));
       CHECK(stack[0]->size == 1 && settings_opened == opened);
       CHECK(test_menu.flags & MENU_ST_FLAG_ENTRIES_NEED_REFRESH);
@@ -2782,9 +2773,9 @@ cleanup:
    test_menu.thumbnail_path_data = NULL;
    test_menu.entries.list = NULL;
    if (stack[0])
-      file_list_deinitialize(stack[0]);
+      menu_rows_deinitialize(stack[0]);
    if (selection[0])
-      file_list_deinitialize(selection[0]);
+      menu_rows_deinitialize(selection[0]);
    free(stack[0]);
    free(selection[0]);
    free(primary);
@@ -2810,7 +2801,7 @@ static void statusbars(void)
    CHECK(!m->controls.statusbars_hidden);
    CHECK(!menu_media_controls_update(m, &target, 640, 480, NULL, 3000099));
    CHECK(menu_media_controls_update(m, &target, 640, 480, NULL, 3000100));
-   menu_media_controls_frame(m);
+   menu_media_controls_frame(m, false);
    CHECK(m->view.statusbars_hidden && !m->view.visible);
    /* Image navigation must not wake hidden bars, with or without a
     * shader toolbar target. These keys still belong to file navigation. */
@@ -2880,6 +2871,21 @@ static void statusbars(void)
    CHECK(m->controls.statusbars_hidden);
    menu_media_controls_cancel(m);
    memset(&target, 0, sizeof(target));
+   /* The old picture stays on screen across a gap in input targets. */
+   m->controls.target.user = &player;
+   m->controls.target.image = true;
+   m->controls.visible = true;
+   m->controls.layout.button_count = 4;
+   gfx_media_controls_publish(&m->controls, &m->mailbox);
+   menu_media_controls_frame(m, false);
+   gfx_media_controls_publish(NULL, &m->mailbox);
+   menu_media_controls_frame(m, true);
+   CHECK(m->view.image && m->view.visible && m->view.layout.button_count == 4);
+   m->controls.layout.button_count = 3;
+   gfx_media_controls_publish(&m->controls, &m->mailbox);
+   menu_media_controls_frame(m, false);
+   CHECK(m->view.image && m->view.layout.button_count == 3);
+   menu_media_controls_cancel(m);
    /* Movies and music use the same policy even while paused. */
    for (kind = 0; kind < 2; kind++)
    {
@@ -2897,7 +2903,7 @@ static void statusbars(void)
       CHECK(!m->controls.statusbars_hidden);
       menu_media_controls_update(m, &target, 640, 480, NULL, 103000000);
       CHECK(m->controls.statusbars_hidden && m->controls.visible);
-      menu_media_controls_frame(m);
+      menu_media_controls_frame(m, false);
       CHECK(m->view.statusbars_hidden && m->view.playback.paused);
       /* Movie/music transport navigation keeps its normal wake behavior. */
       menu_media_controls_action(m, MENU_ACTION_RIGHT, 103000001);

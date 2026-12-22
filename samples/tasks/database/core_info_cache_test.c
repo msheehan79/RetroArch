@@ -58,12 +58,6 @@ bool retroarch_override_setting_is_set(unsigned enum_idx, void *data)
    return false;
 }
 
-struct string_list *dir_list_new_special(const char *input_dir,
-      enum dir_list_type type, const char *filter, bool show_hidden_files)
-{
-   (void)input_dir; (void)type; (void)filter; (void)show_hidden_files;
-   return NULL;
-}
 
 void ui_companion_driver_notify_refresh(void) { }
 
@@ -166,7 +160,7 @@ static int check_many_cores(const char *root)
          return 1;
       _len = (size_t)snprintf(text, sizeof(text),
             "display_name = \"Core %d\"\nsupported_extensions = \"a%d|b\"\n"
-            "firmware_count = %d\n", c, c, c % 7);
+            "notes = \"|one||two|\"\nfirmware_count = %d\n", c, c, c % 7);
       for (f = 0; f < c % 7; f++)
          _len += (size_t)snprintf(text + _len, sizeof(text) - _len,
                "firmware%d_path = \"bios/c%d_%d.bin\"\n"
@@ -195,6 +189,18 @@ static int check_many_cores(const char *root)
             fprintf(stderr, "FAIL  core_info_cache: core %d wrong on %s start\n",
                   c, pass ? "cached" : "first");
             return 1;
+         }
+         {
+            const char *one = core_info_next_note(info, NULL);
+            const char *two = one ? core_info_next_note(info, one) : NULL;
+            if (!one || strcmp(one, "one") || !two || strcmp(two, "two")
+                  || core_info_next_note(info, two)
+                  || info->notes_size != sizeof("|one||two|") - 1)
+            {
+               fprintf(stderr, "FAIL  notes changed on %s start\n",
+                     pass ? "cached" : "first");
+               return 1;
+            }
          }
          for (f = 0; f < c % 7; f++)
          {

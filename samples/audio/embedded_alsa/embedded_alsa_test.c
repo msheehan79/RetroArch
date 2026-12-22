@@ -27,6 +27,8 @@ static int mock_poll(void *fds, unsigned n, int timeout);
 #define ealsa_close(fd)             mock_close((fd))
 #define ealsa_poll(fds, n, timeout) mock_poll((void*)(fds), (n), (timeout))
 
+#include "../ealsa/device_dir_test.h"
+#include "../../../configuration.h"
 #include "../../../audio/drivers/alsa.c"
 
 static unsigned failures = 0;
@@ -194,6 +196,8 @@ int main(void)
    unsigned new_rate;
    size_t i;
 
+   config_get_ptr()->uints.audio_format_negotiation = AUDIO_FORMAT_NEGOTIATION_FLOAT;
+
    printf("embedded alsa:\n");
 
    printf("   a device that is not there is not opened\n");
@@ -336,20 +340,23 @@ int main(void)
       drv->free(h);
    }
 
+   device_dir_fixture(1);
    printf("   the device list is what the kernel exposes\n");
    dev_reset();
    {
-      struct string_list *l = (struct string_list*)drv->device_list_new(NULL);
+      struct audio_device_list *l = (struct audio_device_list*)drv->device_list_new(NULL);
       CHECK(l != NULL, "no list");
       if (l)
       {
-         printf("      %u device(s): %s\n", (unsigned)l->size, l->size ? l->elems[0].data : "-");
-         CHECK(l->size == 1, "%u devices for a machine with one", (unsigned)l->size);
-         CHECK(l->size && !strcmp(l->elems[0].data, "0,0"), "the device is not named 0,0");
+         printf("      %u device(s): %s\n", (unsigned)l->size, l->size ? l->entries[0].name : "-");
+         CHECK(l->size == 4 && !strcmp(l->entries[0].name, "0,0")
+               && !strcmp(l->entries[1].name, "0,2") && !strcmp(l->entries[2].name, "0,12")
+               && !strcmp(l->entries[3].name, "10,9"), "incorrect playback device list");
          drv->device_list_free(NULL, l);
       }
       CHECK(dev.open == 0, "the listing left %d handle(s) open", dev.open);
    }
+   device_dir_fixture(0);
 
    if (failures) { printf("%u failure(s)\n", failures); return 1; }
    printf("embedded alsa: the driver negotiates, writes, recovers and reports\n");

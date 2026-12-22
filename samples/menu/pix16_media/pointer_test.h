@@ -46,6 +46,7 @@ static void pix16_test_keyboard_guide(pix16_t *pix, struct menu_state *menu)
       RETRO_DEVICE_ID_JOYPAD_START, RETRO_DEVICE_ID_JOYPAD_SELECT
    };
    unsigned keys[ARRAY_SIZE(ids)];
+   enum menu_button_symbol face = MENU_SYMBOL_NONE;
    unsigned pad = menu->legend_pad;
    unsigned profile = menu->legend_profile;
    unsigned port = menu->legend_port;
@@ -158,7 +159,18 @@ static void pix16_test_keyboard_guide(pix16_t *pix, struct menu_state *menu)
    item.key = 'S';
    pix16_guide_item_width(pix, &item, &right);
    CHECK("unbound keys do not advertise Start or Select",
-         string_is_equal(item.button.text, "-") && string_is_equal(pix16_select_name(pix), "-"));
+         string_is_equal(item.button.text, "-") && string_is_equal(pix16_select_name(pix, &face), "-"));
+   {
+      struct retro_keybind *start = input_config_bind_edit(0, RETRO_DEVICE_ID_JOYPAD_START);
+      struct retro_keybind *select_key = input_config_bind_edit(0, RETRO_DEVICE_ID_JOYPAD_SELECT);
+      RETRO_KEYBIND_SET_KEY(start, RETROK_x);
+      RETRO_KEYBIND_SET_KEY(select_key, RETROK_7);
+      pix16_guide_item_width(pix, &item, &right);
+      CHECK("remapped Start and Select use keyboard keycaps",
+            !item.button.text && item.button.width == 10
+            && item.button.face == MENU_SYMBOL_KEY_A + ('X' - 'A')
+            && !pix16_select_name(pix, &face) && face == MENU_SYMBOL_KEY_0 + 7);
+   }
    for (i = 0; i < ARRAY_SIZE(ids); i++)
    {
       struct retro_keybind *bind = input_config_bind_edit(0, ids[i]);
@@ -205,9 +217,9 @@ static void pix16_pointer_test(struct menu_state *menu_st, const char *fixture)
    int x = 0, y = 0;
    char playlist[512];
    FILE *playlist_file;
-   file_list_t *list;
-   file_list_t *stack = pix16_menu_stack();
-   file_list_clear(stack);
+   menu_rows_t *list;
+   menu_rows_t *stack = pix16_menu_stack();
+   menu_rows_clear(stack);
    menu_entries_append(stack, "", MENU_ENUM_LABEL_PLAYLISTS_TAB_STR,
          MENU_ENUM_LABEL_PLAYLISTS_TAB, MENU_PLAYLISTS_TAB, 0, 0, NULL);
    menu_st->flags &= ~MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
@@ -538,7 +550,7 @@ static void pix16_pointer_test(struct menu_state *menu_st, const char *fixture)
       CHECK("preview decoded without opening media", pix->preview
             && pix->preview->image && !pix->media_active);
       menu_entries_clear(list);
-      file_list_pop(stack, NULL);
+      menu_rows_pop(stack, NULL);
       menu_st->selection_ptr = 0;
       pix16_populate_entries(pix, NULL, NULL, 0);
       CHECK("preview reset on leaving directory", !pix->preview && !pix->preview_available);
@@ -1463,12 +1475,12 @@ static void pix16_pointer_test(struct menu_state *menu_st, const char *fixture)
                CHECK("order Actions has a pointer target", i < pix->hit_count);
                pix->mg_open = true;
                pix16_mg_apply(pix, PIX16_MG_ICON);
-               pix->mg_icons = string_list_new();
+               pix->mg_icons = (struct pix16_icon_list*)calloc(1, sizeof(*pix->mg_icons));
                CHECK("icon list allocated", pix->mg_icons != NULL);
                if (pix->mg_icons)
                {
                   static const char long_icon[] =
-                        "Maker - A long system name with several variants and a dotted suffix.V2.PNG";
+                        "Maker - Z long system name with several variants and a dotted suffix.V2.PNG";
                   char file[48];
                   pix16_icon_append(pix->mg_icons, "INPUT_button - A.png");
                   pix16_icon_append(pix->mg_icons, "Maker - System.txt");
@@ -1479,6 +1491,7 @@ static void pix16_pointer_test(struct menu_state *menu_st, const char *fixture)
                         break;
                   }
                   pix16_icon_append(pix->mg_icons, long_icon);
+                  CHECK("icon index built", pix16_icon_index(pix->mg_icons));
                   CHECK("icon list filters non-system files and exceeds 1200 rows",
                         pix16_mg_pick_count(pix) == 1202);
                   menu_st->driver_ctx->wheel_scroll(pix, 2000);
@@ -1563,9 +1576,22 @@ static void pix16_pointer_test(struct menu_state *menu_st, const char *fixture)
                pix16_wiz_t *w = &pix->wiz;
                w->open = true;
                w->step = PIX16_WIZ_BROWSE;
-               w->rows = string_list_new();
-               w->vals = string_list_new();
                w->top = w->sel = 0;
+               w->walk_start = w->row_text_size.count;
+               w->walk_count = w->walk_files = 0;
+               w->browse_for = PIX16_BROWSE_GAME;
+               CHECK("wizard buffers pending paths",
+                     pix16_wiz_walk_emit(w, "/games/z.bin", RARCH_PLAIN_FILE)
+                     && pix16_wiz_walk_emit(w, "/games/Arcade", RARCH_DIRECTORY)
+                     && pix16_wiz_walk_emit(w, "/games/a.bin", RARCH_PLAIN_FILE)
+                     && !w->rows_size.count);
+               CHECK("wizard publishes directories first with their full paths",
+                     pix16_wiz_walk_publish(w) && w->rows_size.count == 3
+                     && string_is_equal(w->row_text + w->rows[0].label, "Arcade/")
+                     && string_is_equal(w->row_text + w->rows[1].value, "/games/a.bin")
+                     && string_is_equal(w->row_text + w->rows[2].label, "z.bin"));
+               w->rows_size.count = 0;
+               w->row_text_size.count = 0;
                for (i = 0; i < 40; i++)
                   pix16_wiz_row(pix, "folder/", PIX16_WR_DIR, "folder");
                pix16_wiz_row(pix, "3 files", PIX16_WR_INFO, NULL);

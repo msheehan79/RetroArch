@@ -16,7 +16,6 @@
 #include <compat/strl.h>
 #include <file/file_path.h>
 #include <string/stdstring.h>
-#include <lists/string_list.h>
 
 #ifdef HAVE_CONFIG_H
 #include "../../config.h"
@@ -304,7 +303,7 @@ static int action_left_mainmenu(unsigned type, const char *label,
       if ((selection != 0) || menu_nav_wraparound_enable)
       {
          menu_list_t *menu_list        = menu_st->entries.list;
-         file_list_t *selection_buf    = menu_list ? MENU_LIST_GET_SELECTION(menu_list, 0) : NULL;
+         menu_rows_t *selection_buf    = menu_list ? MENU_LIST_GET_SELECTION(menu_list, 0) : NULL;
 
          if (menu_st->driver_ctx && menu_st->driver_ctx->list_cache)
             menu_st->driver_ctx->list_cache(menu_st->userdata,
@@ -677,8 +676,7 @@ static int cpu_policy_freq_managed_tweak(unsigned type, const char *label,
 static int cpu_policy_freq_managed_gov(unsigned type, const char *label,
       bool wraparound)
 {
-   int pidx;
-   bool refresh = false;
+   const char *governor;
    cpu_scaling_opts_t opts;
    enum cpu_scaling_mode mode = get_cpu_scaling_mode(&opts);
    cpu_scaling_driver_t **drivers = get_cpu_scaling_drivers(false);
@@ -690,24 +688,20 @@ static int cpu_policy_freq_managed_gov(unsigned type, const char *label,
    switch (atoi(label))
    {
       case 0:
-         pidx = string_list_find_elem(drivers[0]->available_governors,
-               opts.main_policy);
-         if (pidx > 1)
+         governor = get_cpu_scaling_adjacent_governor(drivers[0],
+               opts.main_policy, false);
+         if (governor)
          {
-            strlcpy(opts.main_policy,
-                  drivers[0]->available_governors->elems[pidx-2].data,
-                  sizeof(opts.main_policy));
+            strlcpy(opts.main_policy, governor, sizeof(opts.main_policy));
             set_cpu_scaling_mode(mode, &opts);
          }
          break;
       case 1:
-         pidx = string_list_find_elem(drivers[0]->available_governors,
-               opts.menu_policy);
-         if (pidx > 1)
+         governor = get_cpu_scaling_adjacent_governor(drivers[0],
+               opts.menu_policy, false);
+         if (governor)
          {
-            strlcpy(opts.menu_policy,
-                  drivers[0]->available_governors->elems[pidx-2].data,
-                  sizeof(opts.menu_policy));
+            strlcpy(opts.menu_policy, governor, sizeof(opts.menu_policy));
             set_cpu_scaling_mode(mode, &opts);
          }
          break;
@@ -740,12 +734,11 @@ static int cpu_policy_freq_tweak(unsigned type, const char *label,
          break;
       case MENU_SETTINGS_CPU_POLICY_SET_GOVERNOR:
          {
-            int pidx = string_list_find_elem(drivers[policyid]->available_governors,
-                  drivers[policyid]->scaling_governor);
-            if (pidx > 1)
+            const char *governor = get_cpu_scaling_adjacent_governor(drivers[policyid],
+                  drivers[policyid]->scaling_governor, false);
+            if (governor)
             {
-               set_cpu_scaling_governor(drivers[policyid],
-                     drivers[policyid]->available_governors->elems[pidx-2].data);
+               set_cpu_scaling_governor(drivers[policyid], governor);
             }
             break;
          }
@@ -819,7 +812,7 @@ static int action_left_video_gpu_index(unsigned type, const char *label,
 #ifdef HAVE_VULKAN
       case GFX_CTX_VULKAN_API:
       {
-         struct string_list *list = video_driver_get_gpu_api_devices(api);
+         const struct gfx_gpu_names *list = video_driver_get_gpu_api_devices(api);
 
          if (list && list->size)
          {
@@ -849,7 +842,7 @@ static int action_left_video_gpu_index(unsigned type, const char *label,
       case GFX_CTX_OPENGL_API:
       case GFX_CTX_OPENGL_ES_API:
       {
-         struct string_list *list = video_driver_get_gpu_api_devices(api);
+         const struct gfx_gpu_names *list = video_driver_get_gpu_api_devices(api);
 
          if (list && list->size)
          {
@@ -868,7 +861,7 @@ static int action_left_video_gpu_index(unsigned type, const char *label,
 #ifdef HAVE_D3D10
       case GFX_CTX_DIRECT3D10_API:
       {
-         struct string_list *list = video_driver_get_gpu_api_devices(api);
+         const struct gfx_gpu_names *list = video_driver_get_gpu_api_devices(api);
 
          if (list && list->size)
          {
@@ -896,7 +889,7 @@ static int action_left_video_gpu_index(unsigned type, const char *label,
 #ifdef HAVE_D3D11
       case GFX_CTX_DIRECT3D11_API:
       {
-         struct string_list *list = video_driver_get_gpu_api_devices(api);
+         const struct gfx_gpu_names *list = video_driver_get_gpu_api_devices(api);
 
          if (list && list->size)
          {
@@ -924,7 +917,7 @@ static int action_left_video_gpu_index(unsigned type, const char *label,
 #ifdef HAVE_D3D12
       case GFX_CTX_DIRECT3D12_API:
       {
-         struct string_list *list = video_driver_get_gpu_api_devices(api);
+         const struct gfx_gpu_names *list = video_driver_get_gpu_api_devices(api);
 
          if (list && list->size)
          {
@@ -952,7 +945,7 @@ static int action_left_video_gpu_index(unsigned type, const char *label,
 #ifdef HAVE_METAL
       case GFX_CTX_METAL_API:
       {
-         struct string_list *list = video_driver_get_gpu_api_devices(api);
+         const struct gfx_gpu_names *list = video_driver_get_gpu_api_devices(api);
 
          if (list && list->size)
          {

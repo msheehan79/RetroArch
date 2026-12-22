@@ -27,7 +27,6 @@
 #include <compat/strl.h>
 #include <file/file_path.h>
 #include <file/file_watch.h>
-#include <lists/string_list.h>
 #include <retro_miscellaneous.h>
 #include <string/stdstring.h>
 
@@ -95,7 +94,8 @@ bool file_watch_supported(void)
    return true;
 }
 
-file_watch_t *file_watch_new(struct string_list *paths, int event_mask)
+file_watch_t *file_watch_new_iter(size_t count, file_watch_next_path_t next,
+      void *ctx, int event_mask)
 {
    file_watch_t *watch;
    uint32_t inotify_mask = 0;
@@ -103,7 +103,7 @@ file_watch_t *file_watch_new(struct string_list *paths, int event_mask)
    int fd;
    size_t i;
 
-   if (!paths || paths->size == 0 || !file_watch_supported())
+   if (!next || count == 0 || !file_watch_supported())
       return NULL;
 
    fd = inotify_init();
@@ -123,7 +123,7 @@ file_watch_t *file_watch_new(struct string_list *paths, int event_mask)
    }
    watch->fd = fd;
 
-   if (!(watch->wds = (int*)calloc(paths->size, sizeof(int))))
+   if (!(watch->wds = (int*)calloc(count, sizeof(int))))
    {
       free(watch);
       close(fd);
@@ -149,9 +149,9 @@ file_watch_t *file_watch_new(struct string_list *paths, int event_mask)
 
    watch->mask = inotify_mask;
 
-   for (i = 0; i < paths->size; i++)
+   for (i = 0; i < count; i++)
    {
-      int wd = inotify_add_watch(fd, paths->elems[i].data, inotify_mask);
+      int wd = inotify_add_watch(fd, next(ctx), inotify_mask);
 
       if (wd < 0)
          continue;
@@ -337,14 +337,15 @@ void file_watch_free(file_watch_t *watch)
    free(watch);
 }
 
-file_watch_t *file_watch_new(struct string_list *paths, int event_mask)
+file_watch_t *file_watch_new_iter(size_t count, file_watch_next_path_t next,
+      void *ctx, int event_mask)
 {
    file_watch_t *watch;
    unsigned long vnode_flags = 0;
    unsigned armed            = 0;
    size_t i;
 
-   if (!paths || paths->size == 0)
+   if (!next || count == 0)
       return NULL;
 
    if (!(watch = (file_watch_t*)calloc(1, sizeof(*watch))))
@@ -352,7 +353,7 @@ file_watch_t *file_watch_new(struct string_list *paths, int event_mask)
 
    watch->queue       = dispatch_get_global_queue(
          DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
-   watch->watch_count = paths->size;
+   watch->watch_count = count;
    /* watch was calloc'd, so event_count and last_seen are already
     * zero-bit; but plain assignment to a retro_atomic_int_t is
     * illegal under the C11 stdatomic backend, so use the init
@@ -361,7 +362,7 @@ file_watch_t *file_watch_new(struct string_list *paths, int event_mask)
    watch->last_seen   = 0;
 
    if (!(watch->watches = (file_watch_entry_t*)calloc(
-         paths->size, sizeof(file_watch_entry_t))))
+         count, sizeof(file_watch_entry_t))))
    {
       free(watch);
       return NULL;
@@ -376,9 +377,9 @@ file_watch_t *file_watch_new(struct string_list *paths, int event_mask)
    if (event_mask & FILE_WATCH_EVENT_FILE_DELETED)
       vnode_flags |= DISPATCH_VNODE_DELETE;
 
-   for (i = 0; i < paths->size; i++)
+   for (i = 0; i < count; i++)
    {
-      const char *path = paths->elems[i].data;
+      const char *path = next(ctx);
       int fd           = open(path, O_EVTONLY);
 
       watch->watches[i].fd         = fd;
@@ -463,6 +464,7 @@ bool file_watch_poll(file_watch_t *watch)
 
 #include <windows.h>
 
+#include <array/array_storage.h>
 #include <encodings/utf.h>
 
 /* Windows watches directories, not files, so the watched paths are
@@ -484,7 +486,8 @@ typedef struct file_watch_dir
    HANDLE evt;                 /* manual-reset completion event */
    OVERLAPPED ovl;
    char *buf;                  /* notification buffer, heap-owned */
-   struct string_list *names;  /* watched basenames within this dir */
+   char *names;                /* packed NUL-terminated basenames */
+   struct retro_array_size names_size;
 } file_watch_dir_t;
 
 struct file_watch
@@ -565,8 +568,7 @@ void file_watch_free(file_watch_t *watch)
             CloseHandle(d->evt);
          if (d->buf)
             free(d->buf);
-         if (d->names)
-            string_list_free(d->names);
+         RETRO_ARRAY_FREE(d->names, d->names_size);
          if (d->dir_path)
             free(d->dir_path);
       }
@@ -575,7 +577,8 @@ void file_watch_free(file_watch_t *watch)
    free(watch);
 }
 
-file_watch_t *file_watch_new(struct string_list *paths, int event_mask)
+file_watch_t *file_watch_new_iter(size_t count, file_watch_next_path_t next,
+      void *ctx, int event_mask)
 {
    file_watch_t *watch = NULL;
    char *dir_scratch   = NULL;
@@ -584,7 +587,7 @@ file_watch_t *file_watch_new(struct string_list *paths, int event_mask)
    unsigned j;
    size_t i;
 
-   if (!paths || paths->size == 0)
+   if (!next || count == 0)
       return NULL;
 
    /* The rename bits are needed even for pure write watching, because
@@ -604,7 +607,7 @@ file_watch_t *file_watch_new(struct string_list *paths, int event_mask)
    watch->notify_filter = filter;
 
    if (!(watch->dirs = (file_watch_dir_t*)
-         calloc(paths->size, sizeof(*watch->dirs))))
+         calloc(count, sizeof(*watch->dirs))))
    {
       free(watch);
       return NULL;
@@ -618,14 +621,13 @@ file_watch_t *file_watch_new(struct string_list *paths, int event_mask)
    }
 
    /* Group the watched files by parent directory. */
-   for (i = 0; i < paths->size; i++)
+   for (i = 0; i < count; i++)
    {
-      const char *path     = paths->elems[i].data;
+      const char *path     = next(ctx);
       const char *base     = path_basename_nocompression(path);
       file_watch_dir_t *d  = NULL;
-      union string_list_elem_attr attr;
+      size_t used, len;
 
-      attr.i = 0;
       fill_pathname_basedir(dir_scratch, path, PATH_MAX_LENGTH);
 
       for (j = 0; j < watch->dir_count; j++)
@@ -642,16 +644,14 @@ file_watch_t *file_watch_new(struct string_list *paths, int event_mask)
          d = &watch->dirs[watch->dir_count];
          if (!(d->dir_path = strdup(dir_scratch)))
             continue;
-         if (!(d->names = string_list_new()))
-         {
-            free(d->dir_path);
-            d->dir_path = NULL;
-            continue;
-         }
          watch->dir_count++;
       }
 
-      string_list_append(d->names, base, attr);
+      used = d->names_size.count;
+      len  = strlen(base) + 1;
+      if (len <= SIZE_MAX - used &&
+            RETRO_ARRAY_RESIZE(char, d->names, d->names_size, used + len) == used + len)
+         memcpy(d->names + used, base, len);
    }
 
    free(dir_scratch);
@@ -760,34 +760,26 @@ bool file_watch_poll(file_watch_t *watch)
             {
                size_t name_chars = fni->FileNameLength / sizeof(WCHAR);
 
-               if (name_chars > 0 && name_chars <= MAX_PATH)
+               if (name_chars > 0 && name_chars <= MAX_PATH &&
+                     file_watch_action_matches(watch->flags, fni->Action))
                {
-                  wchar_t name_w[MAX_PATH + 1];
-                  /* UTF-8 needs at most three octets per UTF-16 code
-                   * unit (surrogate pairs use four octets for two
-                   * units). */
+                  /* A UTF-16 unit needs at most three UTF-8 bytes. */
                   char name_utf8[MAX_PATH * 3 + 1];
-
-                  memcpy(name_w, fni->FileName,
-                        name_chars * sizeof(WCHAR));
-                  name_w[name_chars] = L'\0';
-                  name_utf8[0]       = '\0';
-
-                  if (utf16_to_char_string((const uint16_t*)name_w,
-                        name_utf8, sizeof(name_utf8))
-                        && file_watch_action_matches(watch->flags,
-                              fni->Action))
+                  size_t len;
+                  if (utf16_conv_utf8((uint8_t*)name_utf8, &len,
+                           (const uint16_t*)fni->FileName, name_chars))
                   {
-                     size_t k;
-
-                     for (k = 0; k < d->names->size; k++)
+                     size_t pos = 0;
+                     name_utf8[len] = '\0';
+                     while (pos < d->names_size.count)
                      {
-                        if (string_is_equal_noncase(
-                              d->names->elems[k].data, name_utf8))
+                        const char *name = d->names + pos;
+                        if (string_is_equal_noncase(name, name_utf8))
                         {
                            matched = true;
                            break;
                         }
+                        pos += strlen(name) + 1;
                      }
                   }
                }
@@ -828,9 +820,12 @@ bool file_watch_supported(void)
    return false;
 }
 
-file_watch_t *file_watch_new(struct string_list *paths, int event_mask)
+file_watch_t *file_watch_new_iter(size_t count, file_watch_next_path_t next,
+      void *ctx, int event_mask)
 {
-   (void)paths;
+   (void)count;
+   (void)next;
+   (void)ctx;
    (void)event_mask;
    return NULL;
 }

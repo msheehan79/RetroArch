@@ -2,6 +2,7 @@
 #define SHADER_MEDIA_TEST_H
 
 #include "../../../menu/menu_shader.h"
+#include "../../../menu/menu_cbs.h"
 #if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
 
 static bool media_shader_colour(unsigned red, unsigned green, unsigned blue)
@@ -121,7 +122,7 @@ static void media_shader_check(struct menu_state *menu_st, test_viewer_t *viewer
    CHECK("disabling the preset keeps the existing image texture",
          test_showing(viewer) && MEDIA_SAME());
    {
-      file_list_t *stack = MENU_LIST_GET(menu_st->entries.list, 0);
+      menu_rows_t *stack = MENU_LIST_GET(menu_st->entries.list, 0);
       char *label = stack->list[stack->size - 1].label;
       /* Exercise refresh bookkeeping without leaving the image browser. */
       stack->list[stack->size - 1].label = (char*)MENU_ENUM_LABEL_SHADER_OPTIONS_STR;
@@ -133,14 +134,12 @@ static void media_shader_check(struct menu_state *menu_st, test_viewer_t *viewer
       menu_st->flags &= ~MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
    }
    {
-      file_list_t *stack = MENU_LIST_GET(menu_st->entries.list, 0);
+      menu_rows_t *stack = MENU_LIST_GET(menu_st->entries.list, 0);
       size_t depth = stack->size;
       unsigned tick;
-      CHECK("the picture has its Shaders toolbar",
-            movie ? viewer->media.controls.target.shaders
-               && !viewer->media.controls.target.image
-            : viewer->media.controls.target.image
-               && viewer->media.controls.layout.button_count == 1);
+      CHECK("the viewer offers its Shaders toolbar action",
+            viewer->media.controls.target.shaders
+            && viewer->media.controls.target.image == !movie);
       CHECK("menu toggle is the viewer's", command_event(CMD_EVENT_MENU_TOGGLE, NULL));
       CHECK("menu toggle opens the picture's shader options",
             viewer->media.settings_open && !test_showing(viewer)
@@ -182,6 +181,94 @@ static void media_shader_check(struct menu_state *menu_st, test_viewer_t *viewer
             test_showing(viewer) && stack->size == depth
             && MEDIA_SAME()
             && thumbnail->status == GFX_THUMBNAIL_STATUS_AVAILABLE);
+      {
+         menu_file_list_cbs_t cbs = {0};
+         unsigned view = config_get_ptr()->uints.menu_file_browser_view;
+         char folder[PATH_MAX_LENGTH];
+         const char *name = path_basename(reload);
+         const char *label = MENU_ENUM_LABEL_VIDEO_SHADER_PRESET_STR;
+         fill_pathname_basedir(folder, reload, sizeof(folder));
+         render(menu_st);
+         if (!movie)
+         {
+            gfx_media_target_t *target = &viewer->media.controls.target;
+            CHECK("enter dual view", target->spread
+                  && target->spread(target->user, target->source_path));
+            for (tick = 0; tick < 300 && !thumbnail->spread; tick++)
+            {
+               task_queue_check();
+               render(menu_st);
+            }
+            CHECK("dual view ready", thumbnail->spread);
+            texture = thumbnail->texture;
+         }
+         CHECK("open the viewer shader picker",
+               command_event(CMD_EVENT_MENU_TOGGLE, NULL)
+               && viewer->media.settings_open
+               && menu_rows_append(stack, folder, label, 0, 0, 0));
+         {
+            menu_rows_t rows = {0};
+            menu_rows_t *saved = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
+            size_t selection = menu_st->selection_ptr;
+            CHECK("create picker parent", menu_rows_append(&rows, "..", "",
+                     FILE_TYPE_PARENT_DIRECTORY, 0, 0));
+            CHECK("create preset row", menu_rows_append(&rows, name, "",
+                     FILE_TYPE_SHADER_PRESET, 0, 0));
+            menu_st->entries.list->selection_buf[0] = &rows;
+            menu_st->selection_ptr = 1;
+            test_prepare(viewer);
+            config_get_ptr()->uints.menu_file_browser_view = MENU_FILE_BROWSER_VIEW_TILES;
+            render(menu_st);
+            CHECK("preset picker uses Tiles and retains the viewer",
+                  menu_tiles_grid_active() && viewer->media.settings_open && MEDIA_SAME());
+            CHECK("preset OK reaches the picker without reopening the picture",
+                  test_action(viewer, MENU_ACTION_OK) == MENU_ACTION_OK
+                  && !test_showing(viewer));
+            menu_st->entries.list->selection_buf[0] = saved;
+            menu_st->selection_ptr = selection;
+            menu_rows_deinitialize(&rows);
+         }
+         menu_cbs_init_bind_ok(&cbs, name, "", FILE_TYPE_SHADER_PRESET,
+               0, label, strlen(label));
+         CHECK("selecting a preset unwinds the entire picker",
+               cbs.action_ok && !cbs.action_ok(name, "", FILE_TYPE_SHADER_PRESET, 0, 0)
+               && stack->size == depth);
+         for (tick = 0; tick < 300 && !test_showing(viewer); tick++)
+         {
+            task_queue_check();
+            menu_driver_iterate(menu_st, disp_get_ptr(), anim_get_ptr(),
+                  config_get_ptr(), MENU_ACTION_NOOP, cpu_features_get_time_usec());
+            render(menu_st);
+         }
+         render(menu_st);
+         CHECK("preset restores viewer controls without an inset",
+               test_showing(viewer) && MEDIA_SAME()
+               && (movie || thumbnail->spread)
+               && !viewer->media.settings_open && !viewer->media.controls.settings_preview
+               && viewer->media.controls.target.user);
+         config_get_ptr()->uints.menu_file_browser_view = view;
+      }
+      {
+         menu_input_pointer_t saved = menu_st->input_state.pointer;
+         settings_t *settings = config_get_ptr();
+         unsigned mode = settings->uints.media_player_statusbars;
+         bool hide = settings->bools.media_player_statusbars_windowed_hide;
+         settings->uints.media_player_statusbars = 0;
+         settings->bools.media_player_statusbars_windowed_hide = false;
+         menu_st->input_state.pointer.type = MENU_POINTER_MOUSE;
+         menu_st->input_state.pointer.flags = 0;
+         render(menu_st);
+         viewer->media.statusbars_activity = menu_st->current_time_us - 3000000;
+         render(menu_st);
+         CHECK("status bars hide after preset selection", viewer->media.statusbars_auto_hidden);
+         menu_st->input_state.pointer.pos ^= 1;
+         render(menu_st);
+         CHECK("pointer motion reveals status bars after preset selection",
+               !viewer->media.controls.statusbars_hidden);
+         menu_st->input_state.pointer = saved;
+         settings->uints.media_player_statusbars = mode;
+         settings->bools.media_player_statusbars_windowed_hide = hide;
+      }
       CHECK("Back then leaves the viewer", test_action(viewer, MENU_ACTION_CANCEL)
             == MENU_ACTION_NOOP && !test_showing(viewer));
    }

@@ -81,8 +81,19 @@ static retro_time_t harness_time_usec(void)
 {
    return fake_clock ? fake_now : cpu_features_get_time_usec();
 }
+#include <rthreads/retro_eventcount.h>
+static retro_eventcount_t *tracked_retry_event;
+static unsigned retry_parks;
+static bool test_commit_wait(retro_eventcount_t *ec, int key, int64_t timeout_us)
+{
+   if (ec == tracked_retry_event)
+      retry_parks++;
+   return retro_eventcount_commit_wait_timeout(ec, key, timeout_us);
+}
+#define retro_eventcount_commit_wait_timeout test_commit_wait
 #define cpu_features_get_time_usec   harness_time_usec
 #include "../../../audio/audio_driver.c"
+#undef retro_eventcount_commit_wait_timeout
 #undef cpu_features_get_time_usec
 static struct audio_pipeline_stretch *transport_test_new(unsigned rate,
       unsigned channels, bool floating, uint32_t search,
@@ -1941,6 +1952,9 @@ static void enable_integer_pcm(audio_driver_state_t *st)
 
 static void check_wide_pcm_destination(void)
 {
+   static float synth[66];
+   extern bool test_silent_synth;
+   extern unsigned test_synth_renders;
    static const float gains[] = {1.0f, 0.75f, 2.0f, 0.0f};
    static audio_driver_t driver;
    audio_driver_state_t *st = &audio_driver_st;
@@ -1948,10 +1962,10 @@ static void check_wide_pcm_destination(void)
    unsigned i, pass;
    for (i = 0; i < ARRAY_SIZE(input); i++)
       input[i] = (int16_t)(i * 997 - 32768);
-   for (pass = 0; pass < 2 * ARRAY_SIZE(gains); pass++)
+   for (pass = 0; pass < 4 * ARRAY_SIZE(gains); pass++)
    {
       struct audio_front_view view;
-      float gain = gains[pass / 2];
+      float gain = gains[(pass / 2) % ARRAY_SIZE(gains)];
       CHECK(up(false, AUDIO_LAYOUT_STEREO, false), "PCM destination stand-up");
       enable_integer_pcm(st);
       driver = scripted;
@@ -1969,7 +1983,13 @@ static void check_wide_pcm_destination(void)
       memset(scratch, 0xa5, sizeof(scratch));
       memset(st->output_samples_int16, 0x5a, sizeof(scratch));
       audio_driver_render_fronts(&view, scratch, input, 6);
+      st->synth_buf = synth;
+      test_silent_synth = pass >= 2 * ARRAY_SIZE(gains);
+      test_synth_renders = 0;
       audio_driver_flush_view(st, 1.0f, scratch, 66, false, false, false, &view);
+      CHECK(test_synth_renders == (unsigned)test_silent_synth, "silent synth render count");
+      test_silent_synth = false;
+      st->synth_buf = NULL;
       CHECK(cap_frames == 33, "PCM destination frame count");
       for (i = 0; i < 66; i++)
          expected[i] = i < 6 ? 0 : input[i / 2 * 6 + i % 2];
@@ -2769,6 +2789,20 @@ static void pending_output_case(bool floating, bool stereo)
                   "pending output let SRC overwrite owned scratch");
          }
          CHECK(!st->pipe_pending_bytes, "pending output did not progress");
+         if (partial && block == 0)
+         {
+            size_t held = retro_spsc_read_avail(&st->pipe_ring);
+            short_no_room = true;
+            AUDIO_FLAGS_SET(st, AUDIO_FLAG_NONBLOCK);
+            retry_parks = 0;
+            tracked_retry_event = &st->pipe_data;
+            audio_driver_pipeline_consume(st);
+            tracked_retry_event = NULL;
+            CHECK(retry_parks == 1 && retro_spsc_read_avail(&st->pipe_ring) == held,
+                  "first nonblocking pass spun or consumed unwritable source");
+            AUDIO_FLAGS_CLEAR(st, AUDIO_FLAG_NONBLOCK);
+            short_no_room = false;
+         }
          audio_driver_pipeline_consume(st);
          CHECK(!st->extra.render_source, "consumer retained a released ring span");
          if (!stereo)
@@ -2781,7 +2815,17 @@ static void pending_output_case(bool floating, bool stereo)
             CHECK(bytes > 0 && saved != NULL, "short write was not retained");
             if (saved && bytes) memcpy(saved, pointer, bytes);
             short_no_room = true;
+            AUDIO_FLAGS_SET(st, AUDIO_FLAG_NONBLOCK);
+            tracked_retry_event = &st->pipe_data;
+            retry_parks = 0;
+            retro_atomic_store_release_int(&st->pipe_wake, 1);
             audio_driver_pipeline_consume(st);
+            CHECK(!retry_parks && !retro_atomic_load_acquire_int(&st->pipe_wake),
+                  "pending retry did not yield to a control wake");
+            audio_driver_pipeline_consume(st);
+            CHECK(retry_parks == 1, "pending retry spun on zero nonblocking readiness");
+            tracked_retry_event = NULL;
+            AUDIO_FLAGS_CLEAR(st, AUDIO_FLAG_NONBLOCK);
             short_no_room = false;
             CHECK(st->pipe_pending == pointer && st->pipe_pending_bytes == bytes,
                   "unwritable device changed pending ownership");
@@ -3855,8 +3899,14 @@ static void transport_scheduler_cases(void)
          tail = retro_atomic_load_relaxed_size(&st->pipe_ring.tail);
          scripted_threaded.wait_writable = short_device_wait;
          short_no_room = true;
+         AUDIO_FLAGS_SET(st, AUDIO_FLAG_NONBLOCK);
+         tracked_retry_event = &st->pipe_data;
+         retry_parks = 0;
          CHECK(audio_driver_callback() && retro_atomic_load_relaxed_size(&st->pipe_ring.tail) == tail,
                "scheduler consumed source without device room");
+         CHECK(retry_parks == 1, "transport spun with queued source and no device room");
+         tracked_retry_event = NULL;
+         AUDIO_FLAGS_CLEAR(st, AUDIO_FLAG_NONBLOCK);
          short_no_room = false;
          scripted_threaded.write = short_device_write;
          short_zero = true; short_fail = false;
@@ -4660,12 +4710,21 @@ static void surround_pcm_dispatch_case(uint64_t features, unsigned layout)
 static void gather_fronts_case(void)
 {
    int16_t input[8 * 17 + 1], output[2 * 17 + 2];
+   float mixed[36], synth[34];
    unsigned ch, n, i;
+   for (i = 0; i < 34; i++)
+      synth[i] = ((int)i - 13) / 32.0f;
    for (i = 0; i < 8 * 17 + 1; i++)
       input[i] = (int16_t)(i * 5917);
    for (ch = 3; ch <= 8; ch++)
       for (n = 0; n <= 17; n++)
       {
+         mixed[0] = mixed[2 * n + 1] = 9.0f;
+         audio_gather_pcm_pair_f32(mixed + 1, input + 1, ch, n, 1.75f, synth, true);
+         CHECK(mixed[0] == 9.0f && mixed[2 * n + 1] == 9.0f, "mixed pair bounds");
+         for (i = 0; i < 2 * n; i++)
+            CHECK(mixed[i + 1] == input[1 + (i / 2) * ch + i % 2]
+                  * (1.75f / 32768.0f) + synth[i] * 1.75f, "mixed pair gather");
          output[0] = output[2 * n + 1] = 123;
          audio_gather_fronts_s16(output + 1, input + 1, ch, n);
          CHECK(output[0] == 123 && output[2 * n + 1] == 123, "front pair bounds");

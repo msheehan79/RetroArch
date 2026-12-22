@@ -188,6 +188,7 @@ static MUI_ICON_ATTR bool mui_icon_draw(uint32_t *out, int id)
             mui_icon_band(out, 40 + i, 96 - half, 96 + half, MUI_ICON_SOLID);
          }
          break;
+      case MUI_TEXTURE_FILE_BROWSER_SETTINGS:
       case MUI_TEXTURE_FOLDER:
          MUI_ICON_BOX(16, 48, 160, 112);
          /* The tab raises just the top left corner by 16 pixels.
@@ -212,6 +213,16 @@ static MUI_ICON_ATTR bool mui_icon_draw(uint32_t *out, int id)
                out[(48 + i) * MUI_ICON_SIDE + 175 - x] =
                out[(159 - i) * MUI_ICON_SIDE + 16 + x] =
                out[(159 - i) * MUI_ICON_SIDE + 175 - x] = color;
+            }
+         }
+         if (id == MUI_TEXTURE_FILE_BROWSER_SETTINGS)
+         {
+            /* Cut two adjustment sliders into the folder face. */
+            for (i = 0; i < 2; i++)
+            {
+               int y = 84 + 40 * i;
+               mui_icon_rounded(out, 40, y - 6, 112, 12, 6, MUI_ICON_CLEAR);
+               mui_icon_rounded(out, 58 + 48 * i, y - 14, 28, 28, 14, MUI_ICON_CLEAR);
             }
          }
          break;
@@ -535,6 +546,10 @@ static MUI_ICON_ATTR int mui_icon_coverage(int d, int rise, int unit)
    return (int)((255L * area + rise * unit) / (2 * rise * unit));
 }
 
+#if defined(_MSC_VER) && _MSC_VER == 1400
+/* VC8's /O2 backend crashes on the resume icon in Griffin builds. */
+#pragma optimize("", off)
+#endif
 static MUI_ICON_ATTR void mui_icon_nav(uint32_t *out, int id)
 {
    int i, j;
@@ -621,6 +636,9 @@ static MUI_ICON_ATTR void mui_icon_nav(uint32_t *out, int id)
       }
    }
 }
+#if defined(_MSC_VER) && _MSC_VER == 1400
+#pragma optimize("", on)
+#endif
 
 static MUI_ICON_ATTR unsigned mui_icon_edge(double v)
 {

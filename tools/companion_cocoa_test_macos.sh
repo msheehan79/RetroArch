@@ -30,7 +30,7 @@ CSRCS="ui/companion/companion_core.c \
        ui/companion/test/companion_core_stubs.c \
        ui/companion/test/companion_cheats_stubs.c \
        ui/companion/test/companion_core_test.c \
-       playlist.c core_option_manager.c $LC/lists/nested_list.c $LC/file/config_file_io.c \
+       playlist.c core_option_manager.c $LC/file/config_file_io.c \
        $LC/formats/json/rjson.c $LC/formats/image_texture.c $LC/streams/image_texture_file.c $LC/formats/image_transfer.c \
        $LC/formats/image_texture_scale.c $LC/formats/image/image_yuv_blit.c $LC/gfx/scaler/scaler.c $LC/gfx/scaler/scaler_filter.c \
        $LC/gfx/scaler/scaler_int.c $LC/gfx/scaler/pixconv.c \
@@ -42,7 +42,7 @@ CSRCS="ui/companion/companion_core.c \
        $LC/streams/trans_stream_pipe.c $LC/streams/trans_stream_zlib.c $LC/streams/trans_stream_deflate.c \
        $LC/vfs/vfs_implementation.c $LC/file/file_path.c $LC/file/file_path_io.c $LC/file/config_file.c \
        $LC/file/archive_file.c $LC/file/archive_file_zlib.c $LC/file/retro_dirent.c \
-       $LC/lists/dir_list.c $LC/lists/string_list.c $LC/lists/file_list.c \
+       $LC/lists/dir_list.c $LC/lists/string_list.c menu/menu_rows.c \
        $LC/string/stdstring.c $LC/string/rstrtod.c $LC/compat/compat_strl.c $LC/compat/compat_strldup.c \
        $LC/compat/compat_posix_string.c $LC/compat/compat_strcasestr.c $LC/compat/fopen_utf8.c \
        $LC/encodings/encoding_utf.c $LC/encodings/encoding_crc32.c $LC/encodings/encoding_deflate.c \

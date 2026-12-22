@@ -41,7 +41,6 @@
 #include <formats/image.h>
 #include <streams/image_texture_file.h>
 #include <lists/dir_list.h>
-#include <lists/string_list.h>
 #include <streams/file_stream.h>
 #include <string/stdstring.h>
 #include <vfs/vfs_implementation.h>
@@ -75,7 +74,7 @@
 #include "../../tasks/task_file_transfer.h"
 #include "../../gfx/gfx_thumbnail_results.h"
 #ifdef HAVE_MENU
-#include <lists/file_list.h>
+#include "../../menu/menu_rows.h"
 #include "../../menu/menu_driver.h"
 #include "../../menu/menu_cbs.h"
 #include "../../menu/menu_displaylist.h"
@@ -102,6 +101,12 @@ static void companion_core_download_orphan(companion_core_t *core);
 static companion_core_t *companion_core_scan_owner = NULL;
 #endif
 
+struct companion_playlist_file
+{
+   char *path;
+   char *name;
+};
+
 struct companion_core
 {
    companion_callbacks_t cb;
@@ -120,9 +125,8 @@ struct companion_core
    uint8_t shortcut_rows;
 
    /* Playlist files (*.lpl) in the playlist directory. */
-   struct string_list *playlist_files;
-   /* Display names, parallel to playlist_files. */
-   char **playlist_names;
+   struct companion_playlist_file *playlist_files;
+   size_t playlist_file_count;
 
    /* Selected playlist. */
    playlist_t *playlist;
@@ -131,7 +135,7 @@ struct companion_core
    /* The thumbnail store's generation its playlists were pushed under */
    unsigned results_gen;
    /* Files appended before it: held, by path only */
-   struct string_list *appended;
+   struct companion_rows *appended;
 
    /* File the selected playlist was loaded from (select_playlist_path
     * may name a file outside the playlist directory). */
@@ -153,13 +157,13 @@ struct companion_core
    size_t all_next;
 
    /* File-system browser listing. */
-   struct string_list *browse;
+   struct companion_rows *browse;
    /* The search every listing is made with: folded terms, each ended by
     * a NUL, the last by two (NULL: the folder as it is). */
    char *browse_pattern;
-   /* Deletes finished on the worker, path and outcome (attr.b), told
+   /* Deletes finished on the worker, path and outcome (attr), told
     * from iterate() in order. */
-   struct string_list *delete_done;
+   struct companion_rows *delete_done;
    char browse_dir[PATH_MAX_LENGTH];
    /* Per entry of @browse: size and mtime, gathered with the listing. */
    uint64_t *browse_size;
@@ -171,7 +175,7 @@ struct companion_core
    struct companion_browse_job
    {
       char dir[PATH_MAX_LENGTH];
-      struct string_list *list;
+      struct companion_rows *list;
       uint64_t *size;
       int64_t  *mtime;
       /* A search of @dir (as browse_pattern), or NULL. */
@@ -213,7 +217,7 @@ struct companion_core
    /* Each menu action list as last built and which of its entries show;
     * the entries' calls go to the one built last. An INFO entry's value
     * is written here and lent out (companion_core_actions_file). */
-   file_list_t *actions[COMPANION_ACTIONS_COUNT];
+   menu_rows_t *actions[COMPANION_ACTIONS_COUNT];
    uint8_t action_idx[COMPANION_ACTIONS_COUNT][32];
    uint8_t action_count[COMPANION_ACTIONS_COUNT];
    uint8_t action_list;
@@ -233,17 +237,6 @@ struct companion_core
 
 /* --- Helpers --------------------------------------------------------- */
 
-static void companion_core_free_playlist_names(companion_core_t *core)
-{
-   size_t i;
-   if (!core->playlist_names || !core->playlist_files)
-      return;
-   for (i = 0; i < core->playlist_files->size; i++)
-      free(core->playlist_names[i]);
-   free(core->playlist_names);
-   core->playlist_names = NULL;
-}
-
 static void companion_core_clear_playlist(companion_core_t *core)
 {
    size_t i;
@@ -257,7 +250,7 @@ static void companion_core_clear_playlist(companion_core_t *core)
       playlist_free(core->playlist);
       core->playlist = NULL;
    }
-   string_list_free(core->appended);
+   companion_rows_free(core->appended);
    core->appended = NULL;
    for (i = 0; i < core->all_n; i++)
       if (core->all_lists[i])
@@ -469,24 +462,22 @@ void companion_core_free(companion_core_t *core)
       companion_core_scan_owner = NULL;
 #endif
    companion_core_clear_playlist(core);
-   companion_core_free_playlist_names(core);
-   if (core->playlist_files)
-      string_list_free(core->playlist_files);
+   free(core->playlist_files);
    companion_core_browse_worker_stop(core);
    if (core->browse)
-      string_list_free(core->browse);
+      companion_rows_free(core->browse);
    free(core->browse_size);
    free(core->browse_mtime);
    free(core->browse_pattern);
    if (core->delete_done)
-      string_list_free(core->delete_done);
+      companion_rows_free(core->delete_done);
    free(core->opt_rows);
    free(core->opt_open);
 #ifdef HAVE_MENU
    {
       unsigned l;
       for (l = 0; l < COMPANION_ACTIONS_COUNT; l++)
-         file_list_free(core->actions[l]);
+         menu_rows_free(core->actions[l]);
    }
 #endif
    free(core);
@@ -856,49 +847,39 @@ static bool companion_core_opt_row_add(companion_core_t *core,
 /* An option the menu would list: visible, named, with values */
 static bool companion_core_opt_shown(const struct core_option *option)
 {
-   return option && option->visible && option->vals && option->vals->size
+   return option && option->visible && option->vals && option->num_values
       && option->desc && *option->desc;
 }
 
 static void companion_core_opt_layout(companion_core_t *core,
       core_option_manager_t *o)
 {
-   size_t i, n;
+   size_t i;
 
    core->opt_rows_count = 0;
    core->opt_serial     = o ? o->serial : 0;
-   if (!o || !o->option_map)
+   if (!o)
       return;
 
-   n = nested_list_get_size(o->option_map);
-   for (i = 0; i < n; i++)
+   for (i = 0; i < o->size; i++)
    {
-      nested_list_item_t *item         = nested_list_get_item_idx(
-            o->option_map, i);
-      const struct core_option *option = (const struct core_option*)
-         nested_list_item_get_value(item);
-      if (option)
+      const struct core_option *option = &o->opts[i];
+      const struct core_category *category = option->category;
+      if (!category)
       {
          if (companion_core_opt_shown(option))
-            companion_core_opt_row_add(core, NULL, (size_t)(option - o->opts),
-                  (size_t)-1);
+            companion_core_opt_row_add(core, NULL, i, (size_t)-1);
       }
-      else if (item)
+      else if (category->first_member == i + 1)
       {
-         size_t j, heading      = core->opt_rows_count;
-         const char *cat        = nested_list_item_get_id(item);
-         nested_list_t *members = nested_list_item_get_children(item);
-         if (!cat || !*cat || !members
-               || !companion_core_opt_row_add(core, cat, 0, (size_t)-1))
+         uint32_t member;
+         size_t heading = core->opt_rows_count;
+         if (!companion_core_opt_row_add(core, category->key, 0, (size_t)-1))
             continue;
-         for (j = 0; j < nested_list_get_size(members); j++)
-         {
-            option = (const struct core_option*)nested_list_item_get_value(
-                  nested_list_get_item_idx(members, j));
-            if (companion_core_opt_shown(option))
-               companion_core_opt_row_add(core, NULL, (size_t)(option - o->opts),
-                     heading);
-         }
+         for (member = category->first_member; member;
+               member = o->opts[member - 1].next_member)
+            if (companion_core_opt_shown(&o->opts[member - 1]))
+               companion_core_opt_row_add(core, NULL, member - 1, heading);
          /* a category with nothing to show is not listed */
          if (core->opt_rows_count == heading + 1)
             core->opt_rows_count = heading;
@@ -1039,7 +1020,7 @@ size_t companion_core_option_value_count(companion_core_t *core, size_t i)
    (void)core;
    if (!o || i >= o->size || !o->opts[i].vals)
       return 0;
-   return o->opts[i].vals->size;
+   return o->opts[i].num_values;
 }
 
 const char *companion_core_option_value_label(companion_core_t *core, size_t i, size_t v)
@@ -1050,7 +1031,7 @@ const char *companion_core_option_value_label(companion_core_t *core, size_t i, 
    if (!o || i >= o->size)
       return "";
    opt = &o->opts[i];
-   if (!opt->vals || v >= opt->vals->size)
+   if (!opt->vals || v >= opt->num_values)
       return "";
    return core_option_value_label(opt, v);
 }
@@ -1068,7 +1049,7 @@ void companion_core_option_set(companion_core_t *core, size_t i, size_t v)
 {
    core_option_manager_t *o = companion_core_opts();
    (void)core;
-   if (!o || i >= o->size || !o->opts[i].vals || v >= o->opts[i].vals->size)
+   if (!o || i >= o->size || !o->opts[i].vals || v >= o->opts[i].num_values)
       return;
    core_option_manager_set_val(o, i, v, true);
 }
@@ -1089,15 +1070,15 @@ size_t companion_core_actions_build(companion_core_t *core,
 {
 #ifdef HAVE_MENU
    size_t i;
-   file_list_t *list;
+   menu_rows_t *list;
    uint8_t *count, *idx;
    settings_t *settings = config_get_ptr();
    if (!core || (unsigned)which >= COMPANION_ACTIONS_COUNT)
       return 0;
    if (core->actions[which])
-      file_list_deinitialize(core->actions[which]);
-   else if (!(core->actions[which] = (file_list_t*)calloc(1,
-               sizeof(file_list_t))))
+      menu_rows_deinitialize(core->actions[which]);
+   else if (!(core->actions[which] = (menu_rows_t*)calloc(1,
+               sizeof(menu_rows_t))))
       return 0;
    list              = core->actions[which];
    count             = &core->action_count[which];
@@ -1175,7 +1156,7 @@ size_t companion_core_actions_file(companion_core_t *core,
 static const menu_file_list_cbs_t *companion_core_action_cbs(
       companion_core_t *core, size_t i, size_t *idx)
 {
-   const file_list_t *list = core ? core->actions[core->action_list] : NULL;
+   const menu_rows_t *list = core ? core->actions[core->action_list] : NULL;
    if (!list || i >= core->action_count[core->action_list])
       return NULL;
    *idx = core->action_idx[core->action_list][i];
@@ -1215,7 +1196,7 @@ const char *companion_core_action(companion_core_t *core, size_t i,
    size_t idx;
    enum companion_action_kind k;
    const menu_file_list_cbs_t *cbs = companion_core_action_cbs(core, i, &idx);
-   const struct item_file *item;
+   const struct menu_row *item;
    if (s && len)
       *s = '\0';
    if (!cbs)
@@ -1295,7 +1276,7 @@ bool companion_core_action_run(companion_core_t *core, size_t i,
 {
 #ifdef HAVE_MENU
    size_t idx;
-   const struct item_file *item;
+   const struct menu_row *item;
    rarch_setting_t *setting;
    const menu_file_list_cbs_t *cbs = companion_core_action_cbs(core, i, &idx);
    if (!cbs)
@@ -1912,60 +1893,74 @@ bool companion_core_shader_preset_load(companion_core_t *core,
 bool companion_core_playlist_is_hidden(companion_core_t *core, const char *path)
 {
    settings_t *settings = config_get_ptr();
-   struct string_list *list;
+   const char *entry = settings->arrays.desktop_menu_hidden_playlists;
    const char *name;
-   size_t i;
-   bool found = false;
+   size_t name_len;
    (void)core;
-   if (string_is_empty(path)
-         || string_is_empty(settings->arrays.desktop_menu_hidden_playlists))
+   if (string_is_empty(path) || !*entry)
       return false;
-   name = path_basename(path);
-   if (!(list = string_split(settings->arrays.desktop_menu_hidden_playlists, ",")))
-      return false;
-   for (i = 0; i < list->size && !found; i++)
-      found = string_is_equal(list->elems[i].data, name);
-   string_list_free(list);
-   return found;
+   name     = path_basename(path);
+   name_len = strlen(name);
+   while (*entry)
+   {
+      size_t len = strcspn(entry, ",");
+      if (len && len == name_len && !memcmp(entry, name, len))
+         return true;
+      entry += len;
+      if (*entry)
+         entry++;
+   }
+   return false;
 }
 
 void companion_core_playlist_set_hidden(companion_core_t *core,
       const char *path, bool hidden)
 {
    settings_t *settings = config_get_ptr();
-   struct string_list *list, *out;
-   union string_list_elem_attr attr;
+   char *setting = settings->arrays.desktop_menu_hidden_playlists;
+   size_t capacity = sizeof(settings->arrays.desktop_menu_hidden_playlists);
+   char *write = setting;
+   const char *read = setting;
    const char *name;
-   size_t i;
+   char *saved = NULL;
+   size_t name_len;
    (void)core;
    if (string_is_empty(path))
       return;
    name = path_basename(path);
-   /* string_split drops empty parts, so a stray comma cannot survive a
-    * round trip; an empty setting starts an empty list. */
-   list = string_is_empty(settings->arrays.desktop_menu_hidden_playlists)
-      ? string_list_new()
-      : string_split(settings->arrays.desktop_menu_hidden_playlists, ",");
-   if (!list)
-      return;
-   /* No remove in the list API: build the new list by appending every
-    * name that is not this one, then this one when hiding. */
-   if (!(out = string_list_new()))
+   /* Keep a name borrowed from the setting valid during compaction. */
+   if ((uintptr_t)name - (uintptr_t)setting < capacity)
    {
-      string_list_free(list);
-      return;
+      if (!(saved = strdup(name)))
+         return;
+      name = saved;
    }
-   attr.i = 0;
-   for (i = 0; i < list->size; i++)
-      if (!string_is_equal(list->elems[i].data, name))
-         string_list_append(out, list->elems[i].data, attr);
-   if (hidden)
-      string_list_append(out, name, attr);
-   string_list_free(list);
-   settings->arrays.desktop_menu_hidden_playlists[0] = '\0';
-   string_list_join_concat(settings->arrays.desktop_menu_hidden_playlists,
-         sizeof(settings->arrays.desktop_menu_hidden_playlists), out, ",");
-   string_list_free(out);
+   name_len = strlen(name);
+   while (*read)
+   {
+      size_t len = strcspn(read, ",");
+      const char *next = read + len;
+      if (*next)
+         next++;
+      if (len && (len != name_len || memcmp(read, name, len)))
+      {
+         if (write != setting)
+            *write++ = ',';
+         if (write != read)
+            memmove(write, read, len);
+         write += len;
+      }
+      read = next;
+   }
+   if (hidden && (size_t)(write - setting) < capacity - 1)
+   {
+      if (write != setting)
+         *write++ = ',';
+      strlcpy(write, name, capacity - (size_t)(write - setting));
+   }
+   else
+      *write = '\0';
+   free(saved);
 }
 
 /* --- rename / add files / thumbnail install ------------------------------ */
@@ -2012,69 +2007,72 @@ static bool companion_core_push_entry(playlist_t *playlist,
       playlist_dedup_t *dedup, const char *content_path, const char *label,
       const char *core_path, const char *core_name, const char *db_name);
 
-static size_t companion_core_add_one(companion_core_t *core,
-      playlist_t *pl, playlist_dedup_t *dedup, const char *path,
-      const char *db_name, const char *core_path, const char *core_name,
-      int depth)
+struct companion_playlist_import
 {
-   size_t added = 0;
+   playlist_t *pl;
+   playlist_dedup_t *dedup;
+   const char *db_name;
+   const char *core_path;
+   const char *core_name;
+   size_t added;
+   unsigned depth;
+};
+
+static bool companion_core_add_path(void *ctx, const char *path, bool is_dir)
+{
+   struct companion_playlist_import *scan = (struct companion_playlist_import*)ctx;
+   /* Import follows filesystem directories, including Apple frameworks
+    * which the directory listing presents as files. */
+   (void)is_dir;
    if (path_is_directory(path))
    {
-      struct string_list *list;
-      size_t i;
-      if (depth > 32)
-         return 0;
-      list = dir_list_new(path, NULL, true, false, false, false);
-      if (!list)
-         return 0;
-      for (i = 0; i < list->size; i++)
-         added += companion_core_add_one(core, pl, dedup,
-               list->elems[i].data, db_name, core_path, core_name,
-               depth + 1);
-      string_list_free(list);
-      return added;
+      if (scan->depth <= 32)
+      {
+         scan->depth++;
+         dir_list_visit_children(path, false, companion_core_add_path, scan);
+         scan->depth--;
+      }
    }
-   if (!path_is_valid(path))
-      return 0;
+   else if (path_is_valid(path))
    {
       char label[NAME_MAX_LENGTH];
       fill_pathname(label, path_basename(path), "", sizeof(label));
-      if (companion_core_push_entry(pl, dedup, path, label,
-               core_path ? core_path : "DETECT",
-               core_name ? core_name : "DETECT", db_name))
-         added++;
+      if (companion_core_push_entry(scan->pl, scan->dedup, path, label,
+               scan->core_path, scan->core_name, scan->db_name))
+         scan->added++;
    }
-   return added;
+   return true;
 }
 
 size_t companion_core_playlist_add_files(companion_core_t *core,
       const char *playlist_path, const char *const *paths, size_t n,
       const char *core_path, const char *core_name)
 {
-   playlist_t *pl;
-   playlist_dedup_t *dedup;
+   struct companion_playlist_import scan = {0};
    char db_name[NAME_MAX_LENGTH];
-   size_t i, added = 0;
+   size_t i;
    if (!core || string_is_empty(playlist_path) || !paths || !n)
       return 0;
    if (string_is_equal(playlist_path, COMPANION_ALL_PLAYLISTS_TOKEN))
       return 0;
-   pl = companion_core_playlist_open_private(core, playlist_path);
-   if (!pl)
+   scan.pl = companion_core_playlist_open_private(core, playlist_path);
+   if (!scan.pl)
       return 0;
    strlcpy(db_name, path_basename(playlist_path), sizeof(db_name));
+   scan.db_name = db_name;
+   scan.core_path = core_path ? core_path : "DETECT";
+   scan.core_name = core_name ? core_name : "DETECT";
    /* NULL on failure: every add then takes the full push */
-   if ((dedup = playlist_dedup_init()))
-      playlist_dedup_seed_step(dedup, pl, NULL, NULL);
+   if ((scan.dedup = playlist_dedup_init()))
+      playlist_dedup_seed_step(scan.dedup, scan.pl, NULL, NULL);
    for (i = 0; i < n; i++)
       if (paths[i] && *paths[i])
-         added += companion_core_add_one(core, pl, dedup, paths[i],
-               db_name, core_path, core_name, 0);
-   playlist_dedup_free(dedup);
-   companion_core_playlist_release(core, pl, true, added > 0);
-   if (added && string_is_equal(companion_core_selected_playlist_path(core), playlist_path))
+         companion_core_add_path(&scan, paths[i], false);
+   playlist_dedup_free(scan.dedup);
+   companion_core_playlist_release(core, scan.pl, true, scan.added > 0);
+   if (scan.added && string_is_equal(companion_core_selected_playlist_path(core), playlist_path))
       companion_core_select_playlist_path(core, playlist_path); /* reload */
-   return added;
+   return scan.added;
 }
 
 bool companion_core_thumbnail_install(companion_core_t *core,
@@ -2206,9 +2204,9 @@ static void companion_core_all_add(companion_core_t *core, playlist_t *pl)
 static bool companion_core_all_next(companion_core_t *core)
 {
    playlist_config_t *cfg = &core->playlist_cfg;
-   while (core->playlist_files && core->all_next < core->playlist_files->size)
+   while (core->playlist_files && core->all_next < core->playlist_file_count)
    {
-      const char *path = core->playlist_files->elems[core->all_next++].data;
+      const char *path = core->playlist_files[core->all_next++].path;
       companion_core_playlist_config_init(cfg, path);
       core->pending_parse = playlist_parse_begin(cfg);
       if (core->pending_parse)
@@ -2287,7 +2285,7 @@ static void companion_core_push_matches(companion_core_t *core)
    for (i = 0; core->appended && i < core->appended->size; i++)
    {
       companion_core_playlist_config_init(&core->playlist_cfg,
-            core->appended->elems[i].data);
+            core->appended->rows[i].text);
       companion_core_push_match(&core->playlist_cfg, NULL);
    }
 }
@@ -2358,33 +2356,47 @@ void companion_core_refresh_playlists(companion_core_t *core)
    if (!core)
       return;
 
-   companion_core_free_playlist_names(core);
-   if (core->playlist_files)
-   {
-      string_list_free(core->playlist_files);
-      core->playlist_files = NULL;
-   }
-
+   free(core->playlist_files);
+   core->playlist_files      = NULL;
+   core->playlist_file_count = 0;
    if (!string_is_empty(dir))
-      core->playlist_files = dir_list_new(dir,
-            "lpl", false, true, false, false);
-
-   if (core->playlist_files && core->playlist_files->size > 0)
    {
-      dir_list_sort(core->playlist_files, false);
-      core->playlist_names = (char**)calloc(
-            core->playlist_files->size, sizeof(char*));
-      if (core->playlist_names)
+      size_t count;
+      dir_list_sorted_paths_t *paths = dir_list_sorted_paths_new(
+            dir, "lpl", false, true, &count);
+      if (paths && count && count <= SIZE_MAX / sizeof(*core->playlist_files))
       {
-         for (i = 0; i < core->playlist_files->size; i++)
+         size_t bytes = count * sizeof(*core->playlist_files);
+         for (i = 0; i < count; i++)
          {
-            const char *base = path_basename(
-                  core->playlist_files->elems[i].data);
-            core->playlist_names[i] = strdup(base ? base : "");
-            if (core->playlist_names[i])
-               path_remove_extension(core->playlist_names[i]);
+            const char *path = dir_list_sorted_path_at(paths, i);
+            size_t row_bytes = strlen(path) + strlen(path_basename(path)) + 2;
+            if (row_bytes > SIZE_MAX - bytes)
+               break;
+            bytes += row_bytes;
+         }
+         if (i == count && (core->playlist_files =
+                  (struct companion_playlist_file*)malloc(bytes)))
+         {
+            char *out = (char*)(core->playlist_files + count);
+            for (i = 0; i < count; i++)
+            {
+               const char *path = dir_list_sorted_path_at(paths, i);
+               const char *base = path_basename(path);
+               size_t path_len  = strlen(path) + 1;
+               size_t name_len  = strlen(base) + 1;
+               core->playlist_files[i].path = out;
+               memcpy(out, path, path_len);
+               out += path_len;
+               core->playlist_files[i].name = out;
+               memcpy(out, base, name_len);
+               path_remove_extension(out);
+               out += name_len;
+            }
+            core->playlist_file_count = count;
          }
       }
+      dir_list_sorted_paths_free(paths);
    }
 
    /* The previously selected playlist may have moved or vanished;
@@ -2479,10 +2491,10 @@ static bool companion_core_playlist_map_ex(companion_core_t *core, size_t idx,
    if (core->playlist_files)
    {
       seen = 0;
-      for (i = 0; i < core->playlist_files->size; i++)
+      for (i = 0; i < core->playlist_file_count; i++)
       {
          if (companion_core_playlist_is_hidden(core,
-                  core->playlist_files->elems[i].data) != hidden_only)
+                  core->playlist_files[i].path) != hidden_only)
             continue;
          if (seen == idx)
          {
@@ -2527,7 +2539,7 @@ const char *companion_core_playlist_name(companion_core_t *core, size_t i)
       return NULL;
    if (special)
       return msg_hash_to_str(companion_core_special_label(r));
-   return core->playlist_names ? core->playlist_names[r] : NULL;
+   return core->playlist_files[r].name;
 }
 
 const char *companion_core_playlist_path(companion_core_t *core, size_t i)
@@ -2542,7 +2554,7 @@ const char *companion_core_playlist_path(companion_core_t *core, size_t i)
       return NULL;
    if (special)
       return companion_core_special_path(core, r);
-   return core->playlist_files->elems[r].data;
+   return core->playlist_files[r].path;
 }
 
 /* --- Hidden playlists, new and delete ---------------------------------- */
@@ -2566,7 +2578,7 @@ const char *companion_core_hidden_name(companion_core_t *core, size_t i)
       return NULL;
    if (special)
       return msg_hash_to_str(companion_core_special_label(r));
-   return core->playlist_names ? core->playlist_names[r] : NULL;
+   return core->playlist_files[r].name;
 }
 
 const char *companion_core_hidden_path(companion_core_t *core, size_t i)
@@ -2577,7 +2589,7 @@ const char *companion_core_hidden_path(companion_core_t *core, size_t i)
       return NULL;
    if (special)
       return companion_core_special_path(core, r);
-   return core->playlist_files->elems[r].data;
+   return core->playlist_files[r].path;
 }
 
 bool companion_core_playlist_new(companion_core_t *core, const char *name,
@@ -2713,7 +2725,7 @@ bool companion_core_select_playlist_path(companion_core_t *core,
 bool companion_core_append_playlist_path(companion_core_t *core,
       const char *path)
 {
-   union string_list_elem_attr attr;
+   int attr;
 
    if (!core || string_is_empty(path))
       return false;
@@ -2722,11 +2734,11 @@ bool companion_core_append_playlist_path(companion_core_t *core,
       return companion_core_select_path(core, path, false);
    if (core->playlist)
    {
-      attr.i = 0;
+      attr = 0;
       if (!core->appended)
-         core->appended = string_list_new();
+         core->appended = companion_rows_new();
       if (     !core->appended
-            || !string_list_append(core->appended,
+            || !companion_rows_append(core->appended,
                playlist_get_conf_path(core->playlist), attr))
          return companion_core_select_path(core, path, false);
       playlist_free(core->playlist);
@@ -3464,24 +3476,26 @@ size_t companion_core_launch_options(companion_core_t *core,
 
 /* --- Core information panel -------------------------------------------- */
 
-/* Append a single (key, value) row.  status applies to value->attr.i. */
+/* Append a single (key, value) row.  status applies to value->type. */
 static void cc_info_append_row(
-      struct string_list *keys,
-      struct string_list *values,
+      struct companion_rows *keys,
+      struct companion_rows *values,
       const char *key, const char *value,
       enum companion_core_info_row_status status)
 {
-   union string_list_elem_attr attr;
-   attr.i = 0;
-   string_list_append(keys, key ? key : "", attr);
-   attr.i = (int)status;
-   string_list_append(values, value ? value : "", attr);
+   int attr;
+   attr = 0;
+   if (!companion_rows_append(keys, key ? key : "", attr))
+      return;
+   attr = (int)status;
+   if (!companion_rows_append(values, value ? value : "", attr))
+      keys->size--;
 }
 
 /* Append a row whose key is "<msg_hash>:" and whose value is plain. */
 static void cc_info_append_kv(
-      struct string_list *keys,
-      struct string_list *values,
+      struct companion_rows *keys,
+      struct companion_rows *values,
       enum msg_hash_enums label_enum, const char *value)
 {
    char key[256];
@@ -3493,33 +3507,26 @@ static void cc_info_append_kv(
 
 /* Append a row built from a list of strings joined by ", ". */
 static void cc_info_append_joined(
-      struct string_list *keys,
-      struct string_list *values,
+      struct companion_rows *keys,
+      struct companion_rows *values,
       enum msg_hash_enums label_enum,
-      const struct string_list *src)
+      const char *src)
 {
    char buf[NAME_MAX_LENGTH * 4];
-   size_t i, _len = 0;
-   buf[0] = '\0';
-   for (i = 0; i < src->size; i++)
-   {
-      _len += strlcpy(buf + _len, src->elems[i].data, sizeof(buf) - _len);
-      if (i < src->size - 1)
-         _len += strlcpy_lit(buf + _len, ", ", sizeof(buf) - _len);
-   }
+   core_info_format_list(buf, sizeof(buf), src);
    cc_info_append_kv(keys, values, label_enum, buf);
 }
 
 /* Collect a list of human-readable rows describing the currently-selected
- * core. Output: two parallel string_lists. values->elems[i].attr.i holds
+ * core. Output: two parallel row lists. values->rows[i].type holds
  * a qt_core_info_row_status for that row.
  *
  * Returns false if no core is selected or its info isn't loaded; in that
  * case a single row with the "no info available" message is appended. */
 bool companion_core_core_info_rows(
       const char *current_core_path,
-      struct string_list *keys,
-      struct string_list *values)
+      struct companion_rows *keys,
+      struct companion_rows *values)
 {
    size_t i;
    core_info_t *core_info = NULL;
@@ -3551,26 +3558,26 @@ bool companion_core_core_info_rows(
             MENU_ENUM_LABEL_VALUE_CORE_INFO_SYSTEM_MANUFACTURER,
             core_info->system_manufacturer);
 
-   if (core_info->categories_list)
+   if (core_info->categories)
       cc_info_append_joined(keys, values,
             MENU_ENUM_LABEL_VALUE_CORE_INFO_CATEGORIES,
-            core_info->categories_list);
-   if (core_info->authors_list)
+            core_info->categories);
+   if (core_info->authors)
       cc_info_append_joined(keys, values,
             MENU_ENUM_LABEL_VALUE_CORE_INFO_AUTHORS,
-            core_info->authors_list);
-   if (core_info->permissions_list)
+            core_info->authors);
+   if (core_info->permissions)
       cc_info_append_joined(keys, values,
             MENU_ENUM_LABEL_VALUE_CORE_INFO_PERMISSIONS,
-            core_info->permissions_list);
-   if (core_info->licenses_list)
+            core_info->permissions);
+   if (core_info->licenses)
       cc_info_append_joined(keys, values,
             MENU_ENUM_LABEL_VALUE_CORE_INFO_LICENSES,
-            core_info->licenses_list);
-   if (core_info->supported_extensions_list)
+            core_info->licenses);
+   if (core_info->supported_extensions)
       cc_info_append_joined(keys, values,
             MENU_ENUM_LABEL_VALUE_CORE_INFO_SUPPORTED_EXTENSIONS,
-            core_info->supported_extensions_list);
+            core_info->supported_extensions);
 
    if (core_info->firmware_count > 0)
    {
@@ -3678,11 +3685,12 @@ bool companion_core_core_info_rows(
       }
    }
 
-   if (core_info->notes && core_info->note_list)
+   if (core_info->notes_size)
    {
-      for (i = 0; i < core_info->note_list->size; i++)
+      const char *note = NULL;
+      while ((note = core_info_next_note(core_info, note)))
          cc_info_append_row(keys, values,
-               "", core_info->note_list->elems[i].data,
+               "", note,
                COMPANION_CORE_INFO_ROW_NOTE_NO_KEY);
    }
 
@@ -4016,33 +4024,55 @@ static bool companion_core_search_match(const char *pattern,
    return true;
 }
 
-/* Takes the last pending folder off @pending, handing its string over. */
-static char *companion_core_walk_pop(struct string_list *pending)
+/* Each pending directory owns its path until the worker finishes it. */
+struct companion_walk_dir
 {
-   char *dir = pending->elems[pending->size - 1].data;
-   pending->elems[pending->size - 1].data = NULL;
-   pending->size--;
-   return dir;
+   struct companion_walk_dir *next;
+};
+
+static bool companion_walk_push(struct companion_walk_dir **head, const char *path)
+{
+   size_t len = strlen(path) + 1;
+   struct companion_walk_dir *dir;
+   if (len > SIZE_MAX - sizeof(*dir) ||
+         !(dir = (struct companion_walk_dir*)malloc(sizeof(*dir) + len)))
+      return false;
+   memcpy(dir + 1, path, len);
+   dir->next = *head;
+   *head = dir;
+   return true;
+}
+
+static void companion_walk_clear(struct companion_walk_dir *head)
+{
+   while (head)
+   {
+      struct companion_walk_dir *next = head->next;
+      free(head);
+      head = next;
+   }
 }
 
 /* The matches of @job's search under @job->dir, never through a link;
  * NULL when superseded between entries or out of memory. */
-static struct string_list *companion_core_browse_search_walk(
+static struct companion_rows *companion_core_browse_search_walk(
       companion_core_t *core, struct companion_browse_job *job)
 {
-   union string_list_elem_attr attr;
-   struct string_list *list    = string_list_new();
-   struct string_list *pending = string_list_new();
+   int attr;
+   struct companion_rows *list    = companion_rows_new();
+   struct companion_walk_dir *pending = NULL;
    char *full                  = (char*)malloc(PATH_MAX_LENGTH);
-   bool ok                     = list && pending && full;
-   attr.i = 0;
+   bool ok                     = list && full;
+   attr = 0;
    if (ok)
-      ok = string_list_append(pending, job->dir, attr);
-   while (ok && pending->size)
+      ok = companion_walk_push(&pending, job->dir);
+   while (ok && pending)
    {
-      char *dir = companion_core_walk_pop(pending);
+      struct companion_walk_dir *item = pending;
+      const char *dir = (const char*)(item + 1);
       libretro_vfs_implementation_dir *rdir =
          retro_vfs_opendir_impl(dir, false);
+      pending = item->next;
       while (ok && rdir && retro_vfs_readdir_impl(rdir))
       {
          const char *name = retro_vfs_dirent_get_name_impl(rdir);
@@ -4058,31 +4088,31 @@ static struct string_list *companion_core_browse_search_walk(
          is_dir = retro_vfs_dirent_is_dir_impl(rdir);
          if (companion_core_search_match(job->pattern, name))
          {
-            attr.i = is_dir ? RARCH_DIRECTORY
+            attr = is_dir ? RARCH_DIRECTORY
                : path_is_compressed_file(full) ? RARCH_COMPRESSED_ARCHIVE
                : RARCH_PLAIN_FILE;
-            ok = string_list_append(list, full, attr);
+            ok = companion_rows_append(list, full, attr);
          }
          if (ok && is_dir && !retro_vfs_dirent_is_link_impl(rdir))
          {
-            attr.i = 0;
-            ok     = string_list_append(pending, full, attr);
+            attr = 0;
+            ok     = companion_walk_push(&pending, full);
          }
       }
       if (rdir)
          retro_vfs_closedir_impl(rdir);
-      free(dir);
+      free(item);
    }
    free(full);
-   if (pending)
-      string_list_free(pending);
+   companion_walk_clear(pending);
    if (!ok)
    {
       if (list)
-         string_list_free(list);
+         companion_rows_free(list);
       return NULL;
    }
-   dir_list_sort(list, true);
+   if (list->size > 1)
+      qsort(list->rows, list->size, sizeof(*list->rows), companion_row_compare);
    return list;
 }
 
@@ -4091,8 +4121,9 @@ static struct string_list *companion_core_browse_search_walk(
  * Not superseded: a delete that was asked for is carried through. */
 static bool companion_core_remove_tree(const char *path)
 {
-   union string_list_elem_attr attr;
-   struct string_list *pending, *dirs;
+   int attr;
+   struct companion_walk_dir *pending = NULL;
+   struct companion_rows *dirs;
    char *full;
    bool ok = true;
    size_t i;
@@ -4100,18 +4131,19 @@ static bool companion_core_remove_tree(const char *path)
    if (retro_vfs_path_is_link_impl(path) || !path_is_directory(path))
       return filestream_delete(path) == 0;
 
-   pending = string_list_new();
-   dirs    = string_list_new();
+   dirs    = companion_rows_new();
    full    = (char*)malloc(PATH_MAX_LENGTH);
-   attr.i  = 0;
-   if (!pending || !dirs || !full || !string_list_append(pending, path, attr))
+   attr  = 0;
+   if (!dirs || !full || !companion_walk_push(&pending, path))
       ok = false;
    /* folders in the order found, a parent ahead of what is in it */
-   while (ok && pending->size)
+   while (ok && pending)
    {
-      char *dir = companion_core_walk_pop(pending);
+      struct companion_walk_dir *item = pending;
+      const char *dir = (const char*)(item + 1);
       libretro_vfs_implementation_dir *rdir;
-      ok   = string_list_append(dirs, dir, attr);
+      pending = item->next;
+      ok   = companion_rows_append(dirs, dir, attr);
       rdir = ok ? retro_vfs_opendir_impl(dir, true) : NULL;
       while (rdir && retro_vfs_readdir_impl(rdir))
       {
@@ -4122,7 +4154,7 @@ static bool companion_core_remove_tree(const char *path)
          if (     !retro_vfs_dirent_is_link_impl(rdir)
                &&  retro_vfs_dirent_is_dir_impl(rdir))
          {
-            if (!string_list_append(pending, full, attr))
+            if (!companion_walk_push(&pending, full))
                ok = false;
          }
          else if (filestream_delete(full) != 0)
@@ -4130,25 +4162,24 @@ static bool companion_core_remove_tree(const char *path)
       }
       if (rdir)
          retro_vfs_closedir_impl(rdir);
-      free(dir);
+      free(item);
    }
    /* the deepest first */
    if (dirs)
       for (i = dirs->size; i-- > 0; )
-         if (filestream_delete(dirs->elems[i].data) != 0)
+         if (filestream_delete(dirs->rows[i].text) != 0)
             ok = false;
    free(full);
-   if (pending)
-      string_list_free(pending);
+   companion_walk_clear(pending);
    if (dirs)
-      string_list_free(dirs);
+      companion_rows_free(dirs);
    return ok;
 }
 
 static void companion_core_browse_enumerate(companion_core_t *core,
       struct companion_browse_job *job)
 {
-   struct string_list *list;
+   struct companion_rows *list;
    size_t i, n;
 
    if (job->remove)
@@ -4158,14 +4189,14 @@ static void companion_core_browse_enumerate(companion_core_t *core,
    if (!job->dir[0])
    {
       /* the drive list */
-      union string_list_elem_attr attr;
+      int attr;
       unsigned mask = (unsigned)GetLogicalDrives();
       char drv[4];
       int  d;
-      list = string_list_new();
+      list = companion_rows_new();
       if (!list)
          goto fail;
-      attr.i = RARCH_DIRECTORY;
+      attr = RARCH_DIRECTORY;
       for (d = 0; d < 26; d++)
       {
          if (!(mask & (1u << d)))
@@ -4174,7 +4205,7 @@ static void companion_core_browse_enumerate(companion_core_t *core,
          drv[1] = ':';
          drv[2] = '\\';
          drv[3] = '\0';
-         string_list_append(list, drv, attr);
+         companion_rows_append(list, drv, attr);
       }
    }
    else
@@ -4186,10 +4217,11 @@ static void companion_core_browse_enumerate(companion_core_t *core,
    }
    else
    {
-      list = dir_list_new(job->dir, NULL, true, false, true, false);
+      list = companion_rows_read(job->dir, false, true);
       if (!list)
          goto fail;
-      dir_list_sort(list, true);
+      if (list->size > 1)
+         qsort(list->rows, list->size, sizeof(*list->rows), companion_row_compare);
    }
    /* Every listing carries its metadata arrays (a drive list's are
     * zero): the sort comparators and accessors index them freely. */
@@ -4198,23 +4230,23 @@ static void companion_core_browse_enumerate(companion_core_t *core,
    job->mtime = (int64_t*)calloc(n ? n : 1, sizeof(int64_t));
    if (!job->size || !job->mtime)
    {
-      string_list_free(list);
+      companion_rows_free(list);
       goto fail;
    }
    for (i = 0; i < n; i++)
    {
-      const char *p = list->elems[i].data;
+      const char *p = list->rows[i].text;
 #ifdef _WIN32
       if (strlen(p) <= 3 && p[1] == ':')
          continue; /* a drive root: nothing to stat */
 #endif
       companion_core_stat(p,
-            list->elems[i].attr.i == RARCH_DIRECTORY, &job->size[i], &job->mtime[i]);
+            list->rows[i].type == RARCH_DIRECTORY, &job->size[i], &job->mtime[i]);
       /* superseded? stop enumerating this directory, after one stat
        * at most, so the UI thread's join returns at once */
       if (retro_atomic_load_acquire_int(&core->browse_gen) != job->gen)
       {
-         string_list_free(list);
+         companion_rows_free(list);
          goto fail;
       }
    }
@@ -4244,7 +4276,7 @@ static void companion_core_browse_job_free(struct companion_browse_job *job)
    if (!job)
       return;
    if (job->list)
-      string_list_free(job->list);
+      companion_rows_free(job->list);
    free(job->size);
    free(job->mtime);
    free(job->pattern);
@@ -4261,12 +4293,12 @@ static void companion_core_browse_job_finish(companion_core_t *core,
       return;
    if (job->remove)
    {
-      union string_list_elem_attr attr;
-      attr.b = job->removed;
+      int attr;
+      attr = job->removed;
       if (!core->delete_done)
-         core->delete_done = string_list_new();
+         core->delete_done = companion_rows_new();
       if (core->delete_done)
-         string_list_append(core->delete_done, job->remove, attr);
+         companion_rows_append(core->delete_done, job->remove, attr);
    }
    companion_core_browse_job_free(job);
 }
@@ -4274,14 +4306,14 @@ static void companion_core_browse_job_finish(companion_core_t *core,
 static void companion_core_delete_tell(companion_core_t *core)
 {
    /* taken first: a callback may ask for another delete */
-   struct string_list *done = core->delete_done;
+   struct companion_rows *done = core->delete_done;
    size_t i;
    core->delete_done = NULL;
    for (i = 0; i < done->size; i++)
       if (core->cb.on_delete_finished)
-         core->cb.on_delete_finished(core->ud, done->elems[i].data,
-               done->elems[i].attr.b);
-   string_list_free(done);
+         core->cb.on_delete_finished(core->ud, done->rows[i].text,
+               done->rows[i].type);
+   companion_rows_free(done);
 }
 
 /* Join the worker (if any) and drop its job. */
@@ -4307,7 +4339,7 @@ static void companion_core_browse_worker_stop(companion_core_t *core)
  * caller, so the arrays being sorted sit in statics for the comparator. */
 static struct
 {
-   struct string_list *list;
+   struct companion_rows *list;
    const uint64_t *size;
    const int64_t  *mtime;
    enum companion_browse_column col;
@@ -4317,9 +4349,9 @@ static struct
 static int companion_core_browse_cmp(const void *a, const void *b)
 {
    size_t ia = *(const size_t*)a, ib = *(const size_t*)b;
-   const struct string_list_elem *ea = &cb_sort.list->elems[ia];
-   const struct string_list_elem *eb = &cb_sort.list->elems[ib];
-   bool da = ea->attr.i == RARCH_DIRECTORY, db = eb->attr.i == RARCH_DIRECTORY;
+   const struct companion_row *ea = &cb_sort.list->rows[ia];
+   const struct companion_row *eb = &cb_sort.list->rows[ib];
+   bool da = ea->type == RARCH_DIRECTORY, db = eb->type == RARCH_DIRECTORY;
    int r = 0;
 
    /* Folders before files, whatever the column or direction. */
@@ -4334,7 +4366,7 @@ static int companion_core_browse_cmp(const void *a, const void *b)
          break;
       case COMPANION_BROWSE_SORT_TYPE:
          if (!da)
-            r = strcasecmp(path_get_extension(ea->data), path_get_extension(eb->data));
+            r = strcasecmp(path_get_extension(ea->text), path_get_extension(eb->text));
          break;
       case COMPANION_BROWSE_SORT_DATE:
          if (cb_sort.mtime)
@@ -4344,23 +4376,23 @@ static int companion_core_browse_cmp(const void *a, const void *b)
          break;
    }
    if (r == 0)
-      r = strcasecmp(path_basename(ea->data), path_basename(eb->data));
+      r = strcasecmp(path_basename(ea->text), path_basename(eb->text));
    return cb_sort.desc ? -r : r;
 }
 
 /* Reorder @list / @size / @mtime in place by the core's sort setting. */
 static void companion_core_browse_apply_sort(companion_core_t *core,
-      struct string_list *list, uint64_t *size, int64_t *mtime)
+      struct companion_rows *list, uint64_t *size, int64_t *mtime)
 {
    size_t n, i, *idx;
-   struct string_list_elem *elems;
+   struct companion_row *elems;
    uint64_t *nsize;
    int64_t  *nmtime;
    if (!list || list->size < 2)
       return;
    n     = list->size;
    idx   = (size_t*)malloc(n * sizeof(*idx));
-   elems = (struct string_list_elem*)malloc(n * sizeof(*elems));
+   elems = (struct companion_row*)malloc(n * sizeof(*elems));
    nsize = size  ? (uint64_t*)malloc(n * sizeof(*nsize))  : NULL;
    nmtime= mtime ? (int64_t*)malloc(n * sizeof(*nmtime))  : NULL;
    if (!idx || !elems || (size && !nsize) || (mtime && !nmtime))
@@ -4378,11 +4410,11 @@ static void companion_core_browse_apply_sort(companion_core_t *core,
    qsort(idx, n, sizeof(*idx), companion_core_browse_cmp);
    for (i = 0; i < n; i++)
    {
-      elems[i] = list->elems[idx[i]];
+      elems[i] = list->rows[idx[i]];
       if (nsize)  nsize[i]  = size[idx[i]];
       if (nmtime) nmtime[i] = mtime[idx[i]];
    }
-   memcpy(list->elems, elems, n * sizeof(*elems));
+   memcpy(list->rows, elems, n * sizeof(*elems));
    if (nsize)  memcpy(size,  nsize,  n * sizeof(*nsize));
    if (nmtime) memcpy(mtime, nmtime, n * sizeof(*nmtime));
    free(idx); free(elems); free(nsize); free(nmtime);
@@ -4392,7 +4424,7 @@ static void companion_core_browse_apply_sort(companion_core_t *core,
 /* Test hook: sort @list with @size / @mtime (either may be NULL, as a
  * listing built without metadata would be) by @column. */
 void companion_core_test_sort_listing(companion_core_t *core,
-      struct string_list *list, uint64_t *size, int64_t *mtime,
+      struct companion_rows *list, uint64_t *size, int64_t *mtime,
       enum companion_browse_column column, bool ascending)
 {
    core->browse_sort_col  = column;
@@ -4441,7 +4473,7 @@ static void companion_core_browse_install(companion_core_t *core,
    if (core->browse_sort_col != COMPANION_BROWSE_SORT_NAME || core->browse_sort_desc)
       companion_core_browse_apply_sort(core, job->list, job->size, job->mtime);
    if (core->browse)
-      string_list_free(core->browse);
+      companion_rows_free(core->browse);
    free(core->browse_size);
    free(core->browse_mtime);
    core->browse       = job->list;
@@ -4741,7 +4773,7 @@ size_t companion_core_browse_dir_count(companion_core_t *core)
       return 0;
    /* Sorted directories-first, so count the leading directories. */
    for (i = 0; i < core->browse->size; i++)
-      if (core->browse->elems[i].attr.i != RARCH_DIRECTORY)
+      if (core->browse->rows[i].type != RARCH_DIRECTORY)
          break;
    n = i;
    if (companion_core_browse_has_parent(core))
@@ -4760,7 +4792,7 @@ size_t companion_core_browse_count(companion_core_t *core)
    return n;
 }
 
-/* Maps a public index to a browse->elems index, or -1 for the parent. */
+/* Maps a public index to a browse->rows index, or -1 for the parent. */
 static long companion_core_browse_real(companion_core_t *core, size_t i)
 {
    if (companion_core_browse_has_parent(core))
@@ -4783,7 +4815,7 @@ const char *companion_core_browse_name(companion_core_t *core, size_t i)
    if ((size_t)r >= core->browse->size)
       return NULL;
    {
-      const char *p = core->browse->elems[r].data;
+      const char *p = core->browse->rows[r].text;
       const char *b = path_basename(p);
 #ifdef _WIN32
       /* A drive root: name it like the Qt companion's tree does, the
@@ -4817,7 +4849,7 @@ const char *companion_core_browse_path(companion_core_t *core, size_t i)
       return core->browse_dir; /* parent handled in _activate */
    if ((size_t)r >= core->browse->size)
       return NULL;
-   return core->browse->elems[r].data;
+   return core->browse->rows[r].text;
 }
 
 bool companion_core_browse_is_dir(companion_core_t *core, size_t i)
@@ -4830,7 +4862,7 @@ bool companion_core_browse_is_dir(companion_core_t *core, size_t i)
       return true; /* parent */
    if ((size_t)r >= core->browse->size)
       return false;
-   return core->browse->elems[r].attr.i == RARCH_DIRECTORY;
+   return core->browse->rows[r].type == RARCH_DIRECTORY;
 }
 
 int companion_core_browse_activate(companion_core_t *core, size_t i,
@@ -4885,13 +4917,13 @@ int companion_core_browse_activate(companion_core_t *core, size_t i,
    if ((size_t)r >= core->browse->size)
       return -1;
 
-   if (core->browse->elems[r].attr.i == RARCH_DIRECTORY)
+   if (core->browse->rows[r].type == RARCH_DIRECTORY)
       return companion_core_browse_open(core,
-            core->browse->elems[r].data) ? 0 : -1;
+            core->browse->rows[r].text) ? 0 : -1;
 
    /* A file: load it. */
    {
-      const char *file = core->browse->elems[r].data;
+      const char *file = core->browse->rows[r].text;
       if (content && content_len)
          strlcpy(content, file, content_len);
 
@@ -5709,7 +5741,7 @@ void companion_core_notify_thumbnails(companion_core_t *core,
       /* or an appended one */
       n = core->appended ? core->appended->size : 0;
       for (i = 0; i < n; i++)
-         if (string_is_equal(playlist_path, core->appended->elems[i].data))
+         if (string_is_equal(playlist_path, core->appended->rows[i].text))
             break;
       if (i == n)
          return;
@@ -5727,6 +5759,23 @@ playlist_t *companion_core_playlist_open_private(companion_core_t *core,
    return playlist_init(cfg);
 }
 
+struct companion_archive_member
+{
+   char *name;
+   size_t capacity;
+   size_t length;
+   unsigned count;
+};
+
+static void companion_core_first_member(const char *name, void *ctx)
+{
+   struct companion_archive_member *member = (struct companion_archive_member*)ctx;
+   if (!member->count)
+      member->length = strlcpy(member->name, name, member->capacity);
+   if (member->count < 2)
+      member->count++;
+}
+
 size_t companion_core_resolve_content_path(companion_core_t *core,
       const char *path, char *s, size_t len)
 {
@@ -5740,17 +5789,20 @@ size_t companion_core_resolve_content_path(companion_core_t *core,
 
    _len = strlcpy(s, path, len);
 
-   if (path_is_compressed_file(path))
+   if (_len < len - 1 && path_is_compressed_file(path))
    {
-      struct string_list *list = file_archive_get_file_list(path, NULL);
-      if (list)
+      struct companion_archive_member member;
+      /* Keep the archive path terminated until the complete listing
+       * confirms that the borrowed name was the only member. */
+      member.name     = s + _len + 1;
+      member.capacity = len - _len - 1;
+      member.length   = 0;
+      member.count    = 0;
+      if (file_archive_visit_names(path, companion_core_first_member, &member)
+            && member.count == 1)
       {
-         if (list->size == 1 && _len + 1 < len)
-         {
-            s[_len++] = '#';
-            _len     += strlcpy(s + _len, list->elems[0].data, len - _len);
-         }
-         string_list_free(list);
+         s[_len++] = '#';
+         _len += member.length;
       }
    }
    return _len;

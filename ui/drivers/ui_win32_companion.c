@@ -60,7 +60,6 @@
 #include <file/file_path.h>
 #include <formats/image.h>
 #include <streams/image_texture_file.h>
-#include <lists/string_list.h>
 #include <compat/msvc.h>
 #include <string/stdstring.h>
 
@@ -1841,6 +1840,7 @@ typedef struct ui_companion_win32_wimp
    /* Which repository subdirectory the icon view and boxart pane show;
     * from desktop_menu_thumbnail_type, boxart default. */
    const char *thumb_subdir;
+   ULONG playlist_watch;
    bool started;   /* initial_playlist applied once after the first list */
    /* Load Core window (non-modal: a DialogBox would run its own loop). */
    HWND cores_hwnd;
@@ -3787,19 +3787,19 @@ static LRESULT CALLBACK cw_float_wndproc(HWND hwnd, UINT msg,
  * pane is shown and when the core changes. */
 static void cw_info_fill(ui_companion_win32_wimp_t *w)
 {
-   struct string_list *keys, *values;
+   struct companion_rows *keys, *values;
    size_t i;
    LVITEMA item;
 
    if (!w || !w->info || !w->dock.shown[COMPANION_DOCK_CORE_INFO])
       return;
 
-   keys   = string_list_new();
-   values = string_list_new();
+   keys   = companion_rows_new();
+   values = companion_rows_new();
    if (!keys || !values)
    {
-      string_list_free(keys);
-      string_list_free(values);
+      companion_rows_free(keys);
+      companion_rows_free(values);
       return;
    }
 
@@ -3815,8 +3815,8 @@ static void cw_info_fill(ui_companion_win32_wimp_t *w)
       /* Qt renders each row as "Key: value" on one line; do the same in
        * a single column so nothing is cut at a column boundary. */
       char line[1024];
-      const char *k = keys->elems[i].data   ? keys->elems[i].data   : "";
-      const char *v = values->elems[i].data ? values->elems[i].data : "";
+      const char *k = keys->rows[i].text   ? keys->rows[i].text   : "";
+      const char *v = values->rows[i].text ? values->rows[i].text : "";
       if (*k && *v)
          snprintf(line, sizeof(line), "%s %s", k, v);
       else
@@ -3829,8 +3829,8 @@ static void cw_info_fill(ui_companion_win32_wimp_t *w)
    }
    SendMessageA(w->info, WM_SETREDRAW, TRUE, 0);
 
-   string_list_free(keys);
-   string_list_free(values);
+   companion_rows_free(keys);
+   companion_rows_free(values);
 }
 
 /* Scale @img to fit @maxw x @maxh preserving aspect, as a 32-bit DIB. */
@@ -4103,6 +4103,7 @@ static void cw_info_toggle(ui_companion_win32_wimp_t *w)
  * notification of the control that asked */
 #define CW_WM_CONTROLS     (WM_APP + 0x0515)
 /* Shader Options: look at the shader again */
+#define CW_WM_PLAYLIST_DIR (WM_APP + 0x0517)
 #define CW_WM_SHADERS      (WM_APP + 0x0516)
 
 /* Run loop thread only: put one line into the edit. */
@@ -9288,6 +9289,64 @@ static void cw_playlist_delete(ui_companion_win32_wimp_t *w)
       cw_status_set(w, "Could not delete the playlist");
 }
 
+static void cw_playlist_watch_stop(ui_companion_win32_wimp_t *w, HWND hwnd)
+{
+   if (w && w->playlist_watch)
+   {
+      SHChangeNotifyDeregister(w->playlist_watch);
+      w->playlist_watch = 0;
+      KillTimer(hwnd, CW_WM_PLAYLIST_DIR);
+   }
+}
+
+static void cw_playlist_watch_start(ui_companion_win32_wimp_t *w, HWND hwnd)
+{
+   wchar_t *dir;
+   wchar_t full[MAX_PATH];
+   DWORD length;
+   LPITEMIDLIST pidl;
+   SHChangeNotifyEntry entry;
+   if (!w || w->playlist_watch)
+      return;
+   dir = utf8_to_utf16_string_alloc(config_get_ptr()->paths.directory_playlist);
+   if (!dir)
+      return;
+   length = GetFullPathNameW(dir, MAX_PATH, full, NULL);
+   pidl = length && length < MAX_PATH ? ILCreateFromPathW(full) : NULL;
+   free(dir);
+   if (!pidl)
+      return;
+   entry.pidl = pidl;
+   entry.fRecursive = FALSE;
+   w->playlist_watch = SHChangeNotifyRegister(hwnd,
+         SHCNRF_InterruptLevel | SHCNRF_ShellLevel,
+         SHCNE_CREATE | SHCNE_DELETE | SHCNE_RENAMEITEM | SHCNE_UPDATEDIR,
+         CW_WM_PLAYLIST_DIR, 1, &entry);
+   ILFree(pidl);
+}
+
+static void cw_playlist_directory_refresh(ui_companion_win32_wimp_t *w)
+{
+   size_t i;
+   int pick = 0;
+   int row = ListView_GetNextItem(w->playlists, -1, LVNI_SELECTED);
+   const char *path = row < 0 || w->browse_mode ? NULL
+      : companion_core_playlist_path(w->core, (size_t)row);
+   char *saved = path ? strdup(path) : NULL;
+   companion_core_refresh_playlists(w->core);
+   if (saved)
+      for (i = 0; i < companion_core_playlist_count(w->core); i++)
+         if (string_is_equal(saved, companion_core_playlist_path(w->core, i)))
+         {
+            pick = (int)i;
+            break;
+         }
+   free(saved);
+   if (row >= 0 && !w->browse_mode)
+      ListView_SetItemState(w->playlists, pick, LVIS_SELECTED | LVIS_FOCUSED,
+            LVIS_SELECTED | LVIS_FOCUSED);
+}
+
 static LRESULT CALLBACK cw_wndproc(HWND hwnd, UINT msg,
       WPARAM wparam, LPARAM lparam)
 {
@@ -9303,6 +9362,28 @@ static LRESULT CALLBACK cw_wndproc(HWND hwnd, UINT msg,
       case WM_SYSCOLORCHANGE:
          /* Windows' app theme ("ImmersiveColorSet") or colours */
          cw_theme_update(false);
+         break;
+      case WM_SHOWWINDOW:
+         if (wparam)
+         {
+            cw_playlist_watch_start(w, hwnd);
+            if (w && w->started)
+               cw_playlist_directory_refresh(w);
+         }
+         else
+            cw_playlist_watch_stop(w, hwnd);
+         break;
+      case CW_WM_PLAYLIST_DIR:
+         if (w && w->playlist_watch)
+            SetTimer(hwnd, CW_WM_PLAYLIST_DIR, 100, NULL);
+         return 0;
+      case WM_TIMER:
+         if (wparam == CW_WM_PLAYLIST_DIR && w && w->playlist_watch)
+         {
+            KillTimer(hwnd, CW_WM_PLAYLIST_DIR);
+            cw_playlist_directory_refresh(w);
+            return 0;
+         }
          break;
       case CW_WM_LOG_LINE:
          cw_log_commit(w, (const char*)lparam);
@@ -9374,6 +9455,7 @@ static LRESULT CALLBACK cw_wndproc(HWND hwnd, UINT msg,
          ShowWindow(hwnd, SW_HIDE);
          return 0;
       case WM_DESTROY:
+         cw_playlist_watch_stop(w, hwnd);
          win32_sizemove_abort(hwnd);
          break;
 
@@ -10861,7 +10943,7 @@ ui_companion_driver_t ui_companion_wimp_win32 = {
    ui_companion_win32_wimp_get_main_window,
    ui_companion_win32_wimp_log_msg,
    ui_companion_win32_wimp_is_active,
-   NULL, /* get_app_icons */
+   NULL, /* has_app_icons */
    NULL, /* set_app_icon */
    NULL, /* get_app_icon_texture */
    NULL, /* browser_window: platform driver's */

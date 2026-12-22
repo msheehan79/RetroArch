@@ -27,40 +27,48 @@ program = r'''
 typedef int menu_ctx_list_t;
 typedef int menu_file_list_cbs_t;
 typedef int rarch_setting_t;
-typedef struct { unsigned size; } file_list_t;
+typedef struct { unsigned size; } menu_rows_t;
 enum msg_hash_enums { MSG_UNKNOWN };
 struct menu_state { struct { void *list; } entries; };
 static struct menu_state menu_driver_state;
-static file_list_t settings_scan;
+static menu_rows_t settings_scan;
 #define MENU_LIST_GET(a,b) NULL
 static int menu_cbs_pool, value;
 static unsigned live, fail_cbs, fail_list, continued, owned_calls;
 static char *expected_owned;
+static menu_file_list_cbs_t *menu_cbs_shared_row(
+      const struct menu_state *menu, const menu_rows_t *stack,
+      const menu_rows_t *list, const char *label, enum msg_hash_enums id,
+      unsigned type)
+{
+   assert(list->size);
+   return &value;
+}
 static menu_file_list_cbs_t *menu_cbs_alloc(void)
 { if (fail_cbs) return NULL; live++; return &value; }
 static void mempool_free(int *pool, void *p)
 { (void)pool; (void)p; assert(live); live--; }
-static bool file_list_append(file_list_t *list, const char *p, const char *l,
+static bool menu_rows_append(menu_rows_t *list, const char *p, const char *l,
       unsigned t, size_t d, size_t e)
 {
    (void)p; (void)l; (void)t; (void)d; (void)e;
    if (fail_list) return false;
    list->size++; return true;
 }
-static bool file_list_insert(file_list_t *list, const char *p, const char *l,
+static bool menu_rows_insert(menu_rows_t *list, const char *p, const char *l,
       unsigned t, size_t d, size_t e, size_t i)
-{ (void)i; return file_list_append(list,p,l,t,d,e); }
-static bool file_list_append_owned(file_list_t *list, char *p, const char *l,
+{ (void)i; return menu_rows_append(list,p,l,t,d,e); }
+static bool menu_rows_append_owned(menu_rows_t *list, char *p, const char *l,
       unsigned t, size_t d, size_t e)
 {
    assert(p == expected_owned);
    owned_calls++;
-   return file_list_append(list,p,l,t,d,e);
+   return menu_rows_append(list,p,l,t,d,e);
 }
 ''' + '\n'.join(functions) + r'''
 int main(void)
 {
-   file_list_t list;
+   menu_rows_t list;
    char path[] = "p";
    unsigned operation, failure, initial;
    expected_owned = path;
@@ -92,6 +100,16 @@ int main(void)
             mempool_free(&menu_cbs_pool, &value);
          }
       }
+   /* A matched dropdown needs no fresh block. Failure to append the
+    * row must leave the previous binding alone. */
+   list.size = 1;
+   fail_cbs = fail_list = 1;
+   continued = 0;
+   assert(!menu_entries_append_internal(&list,path,NULL,"l",MSG_UNKNOWN,0,0,0,NULL,true));
+   assert(!continued && !live && list.size == 1);
+   fail_list = 0;
+   assert(menu_entries_append_internal(&list,path,NULL,"l",MSG_UNKNOWN,0,0,0,NULL,true));
+   assert(continued == 1 && !live && list.size == 2);
    puts("PASS: menu append/owned append/prepend allocation failures and success controls");
    return 0;
 }

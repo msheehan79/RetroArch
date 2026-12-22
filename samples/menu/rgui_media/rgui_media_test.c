@@ -268,12 +268,36 @@ static uint32_t media_archive_picture(struct menu_state *menu_st)
    return media_archive_hash(image->data, (size_t)VIDEO_SCALE_W(image->dims) * VIDEO_SCALE_H(image->dims) * 2);
 }
 
+/* Vary the clipped span and the checker origin on a padded surface. */
+static bool media_test_checker_fill(void)
+{
+   uint16_t pixels[7][12];
+   unsigned x, y, left, mask;
+   for (mask = 1; mask <= 2; mask++)
+      for (left = 0; left < 10; left++)
+      {
+         memset(pixels, 0, sizeof(pixels));
+         rgui_fill_rect(&pixels[0][0], 12, VIDEO_SCALE_PACK(10, 7),
+               left, 1, 12, 7, 1, 2, mask == 2);
+         for (y = 0; y < 7; y++)
+            for (x = 0; x < 12; x++)
+            {
+               unsigned expected = 0;
+               if (y && x >= left && x < 10)
+                  expected = ((x ^ y) & mask) ? 2 : 1;
+               if (pixels[y][x] != expected)
+                  return false;
+            }
+      }
+   return true;
+}
+
 int main(int argc, char **argv)
 {
    struct menu_state *menu_st;
    gfx_display_t *display;
    rgui_t *rgui;
-   file_list_t *list, *stack;
+   menu_rows_t *list, *stack;
    menu_entry_t *entry;
    settings_t *settings;
    char *rarch_argv[4];
@@ -297,6 +321,7 @@ int main(int argc, char **argv)
 #endif
    setvbuf(stdout, NULL, _IONBF, 0);
    if (argc != 3) return 2;
+   MEDIA_CHECK("checker fills preserve phase and padding", media_test_checker_fill());
    native_gpu=getenv("MEDIA_TEST_GPU")!=NULL;
    gpu_surface=getenv("MEDIA_TEST_GPU_SURFACE")!=NULL;
    if (gpu_surface && !native_gpu) return 2;
@@ -565,14 +590,14 @@ int main(int argc, char **argv)
    list = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
    stack = MENU_LIST_GET(menu_st->entries.list, 0);
    fill_pathname_basedir(directory, argv[1], sizeof(directory));
-   file_list_clear(list); file_list_clear(stack);
+   menu_rows_clear(list); menu_rows_clear(stack);
    MEDIA_CHECK("file-browser stack installed", menu_entries_append(stack, directory,
          MENU_ENUM_LABEL_FAVORITES_STR, MENU_ENUM_LABEL_FAVORITES,
          FILE_TYPE_DIRECTORY, 0, 0, NULL));
    if (folder)
       MEDIA_CHECK("folder movies installed", media_folder_install(menu_st, list, directory, argv[1]));
    else
-      MEDIA_CHECK("movie entry installed", file_list_append(list, path_basename(argv[1]),
+      MEDIA_CHECK("movie entry installed", menu_rows_append(list, path_basename(argv[1]),
             "", FILE_TYPE_MOVIE, 0, 0));
    menu_st->selection_ptr = folder ? 1 : 0; menu_st->current_time_us = native_gpu?cpu_features_get_time_usec():1000000;
    rgui->flags &= ~(RGUI_FLAG_IS_PLAYLIST | RGUI_FLAG_IS_EXPLORE_LIST | RGUI_FLAG_IS_QUICK_MENU);

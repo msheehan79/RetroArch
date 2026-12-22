@@ -27,7 +27,6 @@
 #include <boolean.h>
 #include <retro_common_api.h>
 #include <formats/image.h>
-#include <lists/string_list.h>
 #include <queues/task_queue.h>
 #include <retro_miscellaneous.h>
 
@@ -70,9 +69,9 @@ static INLINE bool menu_entry_is_filename(unsigned type)
 
 /* Drivers that hide all browser badges can skip the value request.
  * Size and date metadata use the same callbacks and must stay enabled. */
-static INLINE bool menu_entry_has_browser_badge(const file_list_t *list, size_t i)
+static INLINE bool menu_entry_has_browser_badge(const menu_rows_t *list, size_t i)
 {
-   const struct item_file *item;
+   const struct menu_row *item;
    const menu_file_list_cbs_t *cbs;
    if (!list->browser_sortable && !list->browser_preview)
       return false;
@@ -407,9 +406,9 @@ enum menu_settings_type
 
 struct menu_list
 {
-   file_list_t **menu_stack;
+   menu_rows_t **menu_stack;
    size_t menu_stack_size;
-   file_list_t **selection_buf;
+   menu_rows_t **selection_buf;
    size_t selection_buf_size;
 };
 
@@ -424,7 +423,8 @@ typedef struct menu_ctx_load_image
 enum menu_thumbnail_refresh_reason
 {
    MENU_THUMBNAIL_REFRESH_CONTENT,
-   MENU_THUMBNAIL_REFRESH_TYPE
+   MENU_THUMBNAIL_REFRESH_TYPE,
+   MENU_THUMBNAIL_REFRESH_ICON
 };
 
 typedef struct menu_ctx_driver
@@ -469,18 +469,18 @@ typedef struct menu_ctx_driver
    /* Initializes a new menu list. */
    bool  (*lists_init)(void*);
    void  (*list_insert)(void *userdata,
-         file_list_t *list, const char *, const char *, const char *, size_t,
+         menu_rows_t *list, const char *, const char *, const char *, size_t,
          unsigned);
    int   (*list_prepend)(void *userdata,
-         file_list_t *list, const char *, const char *, size_t);
-   void  (*list_free)(file_list_t *list, size_t, size_t);
-   void  (*list_clear)(file_list_t *list);
+         menu_rows_t *list, const char *, const char *, size_t);
+   void  (*list_free)(menu_rows_t *list, size_t, size_t);
+   void  (*list_clear)(menu_rows_t *list);
    void  (*list_cache)(void *data, enum menu_list_type, unsigned);
    int   (*list_push)(void *data, void *userdata, menu_displaylist_info_t*, unsigned);
    size_t(*list_get_selection)(void *data);
    size_t(*list_get_size)(void *data, enum menu_list_type type);
    void *(*list_get_entry)(void *data, enum menu_list_type type, unsigned i);
-   void  (*list_set_selection)(void *data, file_list_t *list);
+   void  (*list_set_selection)(void *data, menu_rows_t *list);
    int   (*bind_init)(menu_file_list_cbs_t *cbs,
          const char *path, const char *label, unsigned type, size_t idx);
    /* Load an image for use by the menu driver */
@@ -625,6 +625,9 @@ struct menu_state
    uint32_t legend_held[MAX_USERS]; /* pad below, mapped keys above */
    uint16_t legend_keys;
    uint16_t legend_sticks[MAX_USERS];
+#ifdef HAVE_OVERLAY
+   uint8_t overlay_clip_keys, overlay_clip_held;
+#endif
    bool legend_keyboard;
    bool legend_pointer;
    menu_input_t input_state;               /* retro_time_t alignment */
@@ -844,7 +847,7 @@ size_t menu_explore_state_entry_count(const explore_state_t *state);
 uintptr_t menu_explore_get_entry_icon(unsigned type);
 ssize_t menu_explore_get_entry_playlist_index(unsigned type,
       playlist_t **playlist, const struct playlist_entry **entry,
-      file_list_t *list, size_t *list_pos, size_t *list_size);
+      menu_rows_t *list, size_t *list_pos, size_t *list_size);
 ssize_t menu_explore_set_playlist_thumbnail(unsigned type,
       gfx_thumbnail_path_data_t *thumbnail_path_data); /* returns list index */
 void menu_explore_push_thumbnail_match(playlist_t *playlist);
@@ -869,7 +872,7 @@ bool menu_driver_ctl(enum rarch_menu_ctl_state state, void *data);
 
 void menu_driver_frame(bool menu_is_alive, video_frame_info_t *video_info);
 
-int menu_driver_deferred_push_content_list(file_list_t *list);
+int menu_driver_deferred_push_content_list(menu_rows_t *list);
 
 bool menu_driver_init(bool video_is_threaded);
 
@@ -941,6 +944,7 @@ enum menu_grid_style
 };
 
 typedef void (*menu_grid_rect_t)(void *, unsigned, int, int, unsigned, unsigned, uint32_t);
+typedef void (*menu_grid_span_t)(void *, unsigned, int, int, unsigned, uint32_t);
 typedef void (*menu_grid_label_t)(void *, unsigned, int, int, int, const char *, uint32_t);
 bool menu_grid_open(unsigned *draft);
 bool menu_grid_captures_pointer(void);
@@ -949,12 +953,23 @@ void menu_picker_tracks_clear(void);
 void menu_picker_track(const menu_entry_t *entry, int x, int y,
       int width, int radius, int marker, int thumb);
 bool menu_picker_set_channel(unsigned row, unsigned value);
-void menu_grid_draw(void *ctx, unsigned dims, enum menu_grid_style style, menu_grid_rect_t rect, menu_grid_label_t label);
+#ifdef HAVE_OVERLAY
+bool menu_overlay_canvas_open(unsigned *selection);
+bool menu_overlay_canvas_clip_key(bool down, bool paste, bool command);
+#endif
+void menu_grid_draw(void *ctx, unsigned dims, enum menu_grid_style style, menu_grid_rect_t rect, menu_grid_label_t label, menu_grid_span_t blend);
 void menu_grid_gpu(gfx_display_t *disp, void *userdata, unsigned dims, enum menu_grid_style style, font_data_t *font);
 
 /* Opaque ARGB for the selected color or an adjacent palette swatch. */
 uint32_t menu_picker_neighbor(int delta);
 uint32_t menu_setting_color_preview(const menu_entry_t *entry);
+/* Plain choices have no preview ID but share the same saved marker. */
+static INLINE bool menu_entry_is_dropdown(const menu_entry_t *entry)
+{
+   return entry->type >= MENU_SETTING_DROPDOWN_ITEM
+       && entry->type <= MENU_SETTING_DROPDOWN_SETTING_UINT_ITEM_SPECIAL;
+}
+
 static INLINE bool menu_picker_channel(const menu_entry_t *entry)
 {
    return entry->enum_idx >= MENU_ENUM_LABEL_VALUE_PICKER_RED
@@ -967,6 +982,28 @@ static INLINE uint32_t menu_picker_sample(const menu_entry_t *entry,
 {
    unsigned shift = 8 * (MENU_ENUM_LABEL_VALUE_PICKER_BLUE - entry->enum_idx);
    return (rgb & ~(255u << shift)) | (value << shift);
+}
+
+static INLINE const char *menu_shader_value_format(float v)
+{
+   /* Keep ordinary hundredths aligned despite float rounding. */
+   float cents = v * 100.0f;
+   float error;
+   if (!(v > -1000000.0f && v < 1000000.0f))
+      return "%.7g";
+   error = cents - (int)(cents + (cents < 0 ? -0.5f : 0.5f));
+   return error > -0.0001f && error < 0.0001f ? "%.2f" : "%.7g";
+}
+
+static INLINE bool menu_shader_parameter_type(unsigned type)
+{
+   return type >= MENU_SETTINGS_SHADER_PARAMETER_0
+         && type <= MENU_SETTINGS_SHADER_PRESET_PARAMETER_LAST;
+}
+
+static INLINE bool menu_shader_slider(const menu_entry_t *entry)
+{
+   return menu_shader_parameter_type(entry->type) && entry->shader_fraction >= 0.0f;
 }
 
 static INLINE bool menu_setting_is_stream_gain(const menu_entry_t *entry)
@@ -1349,9 +1386,21 @@ static INLINE bool menu_setting_has_zero_center(enum msg_hash_enums id)
        || id == MENU_ENUM_LABEL_MENU_XMB_TITLE_MARGIN_HORIZONTAL_OFFSET;
 }
 
-bool menu_settings_groups_at_root(const file_list_t *stack, size_t root);
-bool menu_has_settings_groups(const file_list_t *stack, unsigned root_type);
-unsigned menu_settings_group(const file_list_t *list, size_t i);
+bool menu_settings_groups_at_root(const menu_rows_t *stack, size_t root);
+bool menu_has_settings_groups(const menu_rows_t *stack, unsigned root_type);
+unsigned menu_settings_group(const menu_rows_t *list, size_t i);
+
+/* Zero-initialize for a new viewport. Advance to end for the next group,
+ * or start at the focused row to visit only its contiguous neighbours. */
+typedef struct menu_settings_span
+{
+   size_t first, end;
+   unsigned next_group;
+   bool above, below;
+} menu_settings_span_t;
+
+void menu_settings_group_span(const menu_rows_t *list, size_t begin,
+      size_t limit, size_t row, menu_settings_span_t *span);
 
 bool menu_entry_is_settings_link(const menu_entry_t *entry);
 static INLINE bool menu_setting_is_choice_for(enum msg_hash_enums id, unsigned type)
@@ -1420,7 +1469,7 @@ void menu_setting_meter_draw(gfx_display_t *disp, void *userdata,
 
 bool menu_settings_search_enabled(const char *label);
 bool menu_settings_search_active(void);
-unsigned menu_settings_search_build(file_list_t *out, settings_t *settings,
+unsigned menu_settings_search_build(menu_rows_t *out, settings_t *settings,
       const menu_search_terms_t *terms);
 /* Returns true if search filter is enabled for the specified menu list. */
 bool menu_driver_search_filter_enabled(const char *label, unsigned type);
@@ -1455,11 +1504,12 @@ struct menu_drop_row
 
 struct menu_file_drop
 {
-   struct string_list files;
+   char *data; /* First path, text, or encoded image bytes. */
+   size_t count;
    int x, y;
    bool text;
    bool url;
-   size_t image_size; /* Encoded image in the first list element. */
+   size_t image_size;
 };
 
 bool menu_drop_hits_thumbnail(const struct menu_file_drop *drop,
@@ -1467,13 +1517,11 @@ bool menu_drop_hits_thumbnail(const struct menu_file_drop *drop,
       enum gfx_thumbnail_alignment alignment);
 bool menu_thumbnail_replace(const struct menu_file_drop *drop, const char *shown,
       const gfx_thumbnail_path_data_t *entry);
-struct string_list *menu_driver_drop_new(int x, int y);
-
-/* Queues a file list from menu_driver_drop_new() for dispatch on
- * the next menu frame. Any thread; takes ownership of @payload.
- * Returns false when the menu is not open, so the caller can fall
- * back to its own handling. */
-bool menu_driver_drop(struct string_list *payload);
+struct menu_file_drop *menu_driver_drop_files_new(int x, int y);
+bool menu_driver_drop_add_path(struct menu_file_drop *drop, const char *path);
+void menu_driver_drop_discard(struct menu_file_drop *drop);
+/* Transfers ownership, including when the menu rejects the drop. */
+bool menu_driver_drop_files(struct menu_file_drop *drop);
 bool menu_driver_accepts_drop_text(void);
 bool menu_picker_parse_hex(const char *text, size_t len, void *userdata);
 void menu_picker_stage_rgb(unsigned rgb);
@@ -1491,13 +1539,17 @@ bool menu_path_setting_store(rarch_setting_t *setting, const char *path);
 bool menu_mixer_load_slot(unsigned slot, const char *source);
 #endif
 bool menu_driver_paste_load_content(void);
-unsigned menu_http_directory_rows(file_list_t *list);
+unsigned menu_http_directory_rows(menu_rows_t *list);
 bool menu_driver_copy_viewer_image(void);
 void menu_driver_release_viewer_image(void);
+/* Allocate a writable image payload. Free it on failure or pass it
+ * to menu_driver_drop_files() to transfer ownership. */
+struct menu_file_drop *menu_driver_drop_image_new(size_t size, int x, int y,
+      char **bytes);
 bool menu_driver_drop_image(const void *data, size_t size, int x, int y);
 bool menu_driver_drop_text(const char *text, size_t len, int x, int y);
 
-/* As menu_driver_drop(), for the file:// entries of a text/uri-list.
+/* As menu_driver_drop_files(), for the file:// entries of a text/uri-list.
  * Decodes @list in place. */
 bool menu_driver_drop_uri_list(char *list, int x, int y);
 
@@ -1513,7 +1565,7 @@ int generic_menu_entry_action(void *userdata, menu_entry_t *entry, size_t i, enu
 
 void menu_entries_build_scroll_indices(
       struct menu_state *menu_st,
-      file_list_t *list);
+      menu_rows_t *list);
 
 /* Teardown function for the menu driver. */
 void menu_driver_destroy(
@@ -1570,6 +1622,15 @@ bool menu_driver_media_open(const char *path);
 bool menu_driver_open_external_image(const char *path);
 /* Whether menu_driver_media_open() would take path; queues nothing. */
 bool menu_driver_media_can_open(const char *path);
+#ifdef HAVE_NETWORKING
+struct gfx_anim_preview;
+struct gfx_anim_preview *menu_driver_take_http_preview(const char *url);
+bool menu_driver_http_movie_row(const char *url);
+bool menu_driver_http_movie_selected(const gfx_thumbnail_t *thumbnail);
+#else
+#define menu_driver_http_movie_row(url) false
+#define menu_driver_http_movie_selected(t) false
+#endif
 /* Queue content no single core claims: the menu opens on it in the file
  * browser and offers the cores that support it. */
 bool menu_driver_detect_core_open(const char *path);
@@ -1722,11 +1783,148 @@ enum menu_button_symbol
    MENU_SYMBOL_A,
    MENU_SYMBOL_B,
    MENU_SYMBOL_X,
-   MENU_SYMBOL_Y
+   MENU_SYMBOL_Y,
+   MENU_SYMBOL_KEY_SLASH,
+   MENU_SYMBOL_KEY_ENTER,
+   MENU_SYMBOL_KEY_BACKSPACE,
+   MENU_SYMBOL_KEY_LEFT,
+   MENU_SYMBOL_KEY_RIGHT,
+   MENU_SYMBOL_KEY_UP,
+   MENU_SYMBOL_KEY_DOWN,
+   MENU_SYMBOL_KEY_SPACE,
+   MENU_SYMBOL_KEY_DELETE,
+   MENU_SYMBOL_KEY_PGUP,
+   MENU_SYMBOL_KEY_PGDN,
+   MENU_SYMBOL_KEY_RSHIFT,
+   MENU_SYMBOL_KEY_A,
+   MENU_SYMBOL_KEY_Z = MENU_SYMBOL_KEY_A + 25,
+   MENU_SYMBOL_KEY_0,
+   MENU_SYMBOL_KEY_9 = MENU_SYMBOL_KEY_0 + 9,
+   MENU_SYMBOL_KEY_PLUS,
+   MENU_SYMBOL_KEY_MINUS,
+   MENU_SYMBOL_KEY_ASTERISK,
+   MENU_SYMBOL_KEY_DIVIDE,
+   MENU_SYMBOL_KEY_EQUALS,
+   MENU_SYMBOL_KEY_PERIOD,
+   MENU_SYMBOL_KEY_COMMA,
+   MENU_SYMBOL_KEY_BACKQUOTE,
+   MENU_SYMBOL_KEY_BACKSLASH,
+   MENU_SYMBOL_KEY_SEMICOLON,
+   MENU_SYMBOL_KEY_COLON,
+   MENU_SYMBOL_KEY_QUOTE,
+   MENU_SYMBOL_KEY_QUOTEDBL,
+   MENU_SYMBOL_KEY_LEFTBRACKET,
+   MENU_SYMBOL_KEY_RIGHTBRACKET,
+   MENU_SYMBOL_KEY_LEFTPAREN,
+   MENU_SYMBOL_KEY_RIGHTPAREN,
+   MENU_SYMBOL_KEY_CARET,
+   MENU_SYMBOL_KEY_UNDERSCORE,
+   MENU_SYMBOL_KEY_EXCLAIM,
+   MENU_SYMBOL_KEY_HASH,
+   MENU_SYMBOL_KEY_DOLLAR,
+   MENU_SYMBOL_KEY_AMPERSAND,
+   MENU_SYMBOL_KEY_LESS,
+   MENU_SYMBOL_KEY_GREATER,
+   MENU_SYMBOL_KEY_QUESTION,
+   MENU_SYMBOL_KEY_AT,
+   MENU_SYMBOL_KEY_EURO,
+   MENU_SYMBOL_KEY_SHIFT_ARROW,
+   MENU_SYMBOL_KEY_ESC,
+   MENU_SYMBOL_KEY_TAB,
+   MENU_SYMBOL_KEY_F1,
+   MENU_SYMBOL_KEY_F15 = MENU_SYMBOL_KEY_F1 + 14,
+   MENU_SYMBOL_KEY_KP0,
+   MENU_SYMBOL_KEY_KP9 = MENU_SYMBOL_KEY_KP0 + 9,
+   MENU_SYMBOL_KEY_KP_PERIOD,
+   MENU_SYMBOL_KEY_KP_DIVIDE,
+   MENU_SYMBOL_KEY_KP_MULTIPLY,
+   MENU_SYMBOL_KEY_KP_MINUS,
+   MENU_SYMBOL_KEY_KP_PLUS,
+   MENU_SYMBOL_KEY_KP_ENTER,
+   MENU_SYMBOL_KEY_KP_EQUALS,
+   MENU_SYMBOL_KEY_CLEAR,
+   MENU_SYMBOL_KEY_PAUSE,
+   MENU_SYMBOL_KEY_INSERT,
+   MENU_SYMBOL_KEY_HOME,
+   MENU_SYMBOL_KEY_END,
+   MENU_SYMBOL_KEY_NUMLOCK,
+   MENU_SYMBOL_KEY_CAPSLOCK,
+   MENU_SYMBOL_KEY_SCROLLOCK,
+   MENU_SYMBOL_KEY_RIGHT_SHIFT,
+   MENU_SYMBOL_KEY_LSHIFT,
+   MENU_SYMBOL_KEY_RCTRL,
+   MENU_SYMBOL_KEY_LCTRL,
+   MENU_SYMBOL_KEY_RALT,
+   MENU_SYMBOL_KEY_LALT,
+   MENU_SYMBOL_KEY_RMETA,
+   MENU_SYMBOL_KEY_LMETA,
+   MENU_SYMBOL_KEY_LSUPER,
+   MENU_SYMBOL_KEY_RSUPER,
+   MENU_SYMBOL_KEY_MODE,
+   MENU_SYMBOL_KEY_COMPOSE,
+   MENU_SYMBOL_KEY_HELP,
+   MENU_SYMBOL_KEY_PRINT,
+   MENU_SYMBOL_KEY_SYSREQ,
+   MENU_SYMBOL_KEY_BREAK,
+   MENU_SYMBOL_KEY_MENU,
+   MENU_SYMBOL_KEY_POWER,
+   MENU_SYMBOL_KEY_UNDO,
+   MENU_SYMBOL_KEY_OEM_102,
+   MENU_SYMBOL_KEY_BROWSER_BACK,
+   MENU_SYMBOL_KEY_BROWSER_FORWARD,
+   MENU_SYMBOL_KEY_BROWSER_REFRESH,
+   MENU_SYMBOL_KEY_BROWSER_STOP,
+   MENU_SYMBOL_KEY_BROWSER_SEARCH,
+   MENU_SYMBOL_KEY_BROWSER_FAVORITES,
+   MENU_SYMBOL_KEY_BROWSER_HOME,
+   MENU_SYMBOL_KEY_VOLUME_MUTE,
+   MENU_SYMBOL_KEY_VOLUME_DOWN,
+   MENU_SYMBOL_KEY_VOLUME_UP,
+   MENU_SYMBOL_KEY_MEDIA_NEXT,
+   MENU_SYMBOL_KEY_MEDIA_PREV,
+   MENU_SYMBOL_KEY_MEDIA_STOP,
+   MENU_SYMBOL_KEY_MEDIA_PLAY_PAUSE,
+   MENU_SYMBOL_KEY_LAUNCH_MAIL,
+   MENU_SYMBOL_KEY_LAUNCH_MEDIA,
+   MENU_SYMBOL_KEY_LAUNCH_APP1,
+   MENU_SYMBOL_KEY_LAUNCH_APP2,
+   MENU_SYMBOL_MOUSE_1,
+   MENU_SYMBOL_MOUSE_5 = MENU_SYMBOL_MOUSE_1 + 4,
+   /* Same order as RARCH_ANALOG_LEFT_X_PLUS through RIGHT_Y_MINUS. */
+   MENU_SYMBOL_AXIS_L_RIGHT,
+   MENU_SYMBOL_AXIS_L_LEFT,
+   MENU_SYMBOL_AXIS_L_DOWN,
+   MENU_SYMBOL_AXIS_L_UP,
+   MENU_SYMBOL_AXIS_R_RIGHT,
+   MENU_SYMBOL_AXIS_R_LEFT,
+   MENU_SYMBOL_AXIS_R_DOWN,
+   MENU_SYMBOL_AXIS_R_UP,
+   MENU_SYMBOL_AXIS_L2,
+   MENU_SYMBOL_AXIS_R2,
+   MENU_SYMBOL_AXIS_GENERIC,
+   MENU_SYMBOL_INSTALLED
 };
 
+unsigned menu_bind_key_symbol(unsigned key);
+unsigned menu_bind_key_pixels(unsigned binding, uint64_t rows[10]);
+unsigned menu_bind_key_width(unsigned binding);
+
+void menu_bind_key_draw(gfx_display_t *display, void *userdata, unsigned dims,
+      unsigned id, float x, float center_y, float height, uint32_t color);
+enum menu_button_symbol menu_key_symbol_id(const char *label);
 enum menu_button_symbol menu_button_symbol_id(const char *label);
 const uint8_t *menu_button_pixels(enum menu_button_symbol id);
+
+/* Ten-pixel keycap for the software menus. The six-bit legend sits
+ * inside a clipped outline with a thicker bottom edge. */
+static INLINE unsigned menu_key_row(const uint8_t *pixels, unsigned row)
+{
+   if (!row || row == 9)
+      return 0x1fe;
+   if (row == 8)
+      return 0x3ff;
+   return 0x201 | (row >= 2 ? pixels[row - 2] << 2 : 0);
+}
 
 /* Shared face glyphs write directly into the display's vertex lend. */
 #define MENU_BUTTON_STROKE_VERTICES 18 /* Core and two antialiased edges */
@@ -1858,6 +2056,11 @@ extern menu_ctx_driver_t menu_ctx_ozone;
 extern menu_ctx_driver_t menu_ctx_rgui;
 extern menu_ctx_driver_t menu_ctx_pix16;
 extern menu_ctx_driver_t menu_ctx_mui;
+#ifdef HAVE_MATERIALUI
+rarch_setting_t *materialui_popup_slider(void *data, enum msg_hash_enums id,
+      const menu_rows_t *choices);
+void materialui_popup_slider_changed(struct menu_state *menu_st, rarch_setting_t *setting);
+#endif
 extern menu_ctx_driver_t menu_ctx_xmb;
 
 /* The camera preview. A menu driver shows it in a thumbnail of its own

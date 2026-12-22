@@ -24,7 +24,6 @@
 #include <boolean.h>
 
 #include <string/stdstring.h>
-#include <lists/string_list.h>
 #include <file/file_path.h>
 #include <retro_dirent.h>
 #include <net/net_http.h>
@@ -93,7 +92,8 @@ typedef struct core_updater_list_handle
     * nothing reading core_list ever sees it half-built */
    core_updater_list_t* parse_list;
    retro_task_t *http_task;
-   http_transfer_data_t *http_data;
+   char *http_body;
+   size_t http_len;
    enum core_updater_list_status status;
    /* One reference for the task, one for the HTTP callback while a
     * transfer is pushed: a task cancelled mid-transfer retires before
@@ -107,7 +107,7 @@ typedef struct core_updater_list_handle
     * read core info for those alone */
    bool installed_only;
    /* Set by the HTTP callback on the main thread, polled by the
-    * worker: a release store after the payload (http_data,
+    * worker: a release store after the payload (http_body, http_len,
     * http_task_success) and an acquire load before reading it. */
    retro_atomic_int_t http_task_complete;
    bool http_task_success;
@@ -616,18 +616,7 @@ static void cb_task_core_updater_backup(
 static void free_core_updater_list_handle(
       core_updater_list_handle_t *list_handle)
 {
-   if (list_handle->http_data)
-   {
-      /* since we took ownership, we have to destroy it ourself */
-      if (list_handle->http_data->data)
-         free(list_handle->http_data->data);
-      /* the headers list task_http.c attaches is part of that
-       * ownership */
-      free(list_handle->http_data->headers);
-
-      free(list_handle->http_data);
-   }
-
+   free(list_handle->http_body);
    core_updater_list_free(list_handle->parse_list);
 
    free(list_handle);
@@ -646,35 +635,43 @@ static void cb_http_task_core_updater_get_list(
       retro_task_t *task, void *task_data,
       void *user_data, const char *err)
 {
-   file_transfer_t *transf    = (file_transfer_t*)user_data;
+   core_updater_list_handle_t *list_handle =
+         (core_updater_list_handle_t*)user_data;
    http_transfer_data_t *data = (http_transfer_data_t*)task_data;
-   core_updater_list_handle_t *list_handle = NULL;
    bool ret                   = data && (!err || !*err);
+   (void)task;
 
-   if (transf)
+   /* Take only the successful body. The HTTP task retains
+    * its response and headers through cleanup. */
+   if (ret)
    {
-      if ((list_handle = (core_updater_list_handle_t*)transf->user_data))
-      {
-         task_set_data(task, NULL); /* going to pass ownership to list_handle */
-
-         list_handle->http_data         = data;
-         list_handle->http_task_success = ret;
-         retro_atomic_store_release_int(&list_handle->http_task_complete, 1);
-         task_queue_wake(list_handle->ident);
-      }
+      list_handle->http_body = data->data;
+      list_handle->http_len  = data->len;
+      data->data             = NULL;
    }
+   list_handle->http_task_success = ret;
+   retro_atomic_store_release_int(&list_handle->http_task_complete, 1);
+   task_queue_wake(list_handle->ident);
 
-   /* Log any error messages */
    if (!ret)
-      RARCH_ERR("[Core Updater] Download of core list \"%s\" failed: %s.\n",
-            (transf ? transf->path: "unknown"),
-            (err ? err : "unknown"));
-
-   if (transf)
-      free(transf);
+      RARCH_ERR("[Core Updater] Download of .index-extended from \"%s\" failed: %s.\n",
+            list_handle->network_buildbot_url, err ? err : "unknown");
 
    /* Last: the list task may have retired already */
    core_updater_list_handle_release(list_handle);
+}
+
+/* Keep the unencoded path off the handler's stack frame. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
+static void core_updater_list_url(char *url, size_t size, const char *base)
+{
+   char path[PATH_MAX_LENGTH];
+   fill_pathname_join_special(path, base, ".index-extended", sizeof(path));
+   net_http_urlencode_full(url, path, size);
 }
 
 static void task_core_updater_get_list_handler(retro_task_t *task)
@@ -696,56 +693,23 @@ static void task_core_updater_get_list_handler(retro_task_t *task)
       case CORE_UPDATER_LIST_BEGIN:
          {
             char buildbot_url[PATH_MAX_LENGTH];
-            file_transfer_t *transf = NULL;
-            const char *net_buildbot_url;
 
-            /* Get core listing URL from the push-time capture */
-            net_buildbot_url = list_handle->network_buildbot_url;
-
-            if (!net_buildbot_url || !*net_buildbot_url)
+            if (!*list_handle->network_buildbot_url)
                goto task_finished;
 
-            fill_pathname_join_special(
-                  buildbot_url,
-                  net_buildbot_url,
-                  ".index-extended",
-                  sizeof(buildbot_url));
-
-            /* URL-encode in place using a stack buffer
-             * instead of heap-allocating a copy */
-            {
-               char tmp_url[PATH_MAX_LENGTH];
-               strlcpy(tmp_url, buildbot_url, sizeof(tmp_url));
-               buildbot_url[0] = '\0';
-               net_http_urlencode_full(
-                     buildbot_url, tmp_url, sizeof(buildbot_url));
-            }
-
+            core_updater_list_url(buildbot_url, sizeof(buildbot_url),
+                  list_handle->network_buildbot_url);
             if (!*buildbot_url)
                goto task_finished;
 
-            /* Configure file transfer object */
-            if (!(transf = (file_transfer_t*)calloc(1,
-                        sizeof(file_transfer_t))))
-               goto task_finished;
-
-            strlcpy(transf->path, buildbot_url, sizeof(transf->path));
-            transf->user_data = (void*)list_handle;
-
-            /* Push HTTP transfer task
-             * > The callback's reference is taken before the
-             *   push, which it may outrun; a failed push runs no
-             *   callback, so it is dropped again here along with
-             *   the transfer object */
+            /* The muted GET needs no download title. Give the callback
+             * its own reference before pushing since it may run before
+             * the push returns. A failed push runs no callback. */
             retro_atomic_fetch_add_int(&list_handle->refs, 1);
             if (!(list_handle->http_task = (retro_task_t*)
-                     task_push_http_transfer_file(
-                        buildbot_url, true, NULL,
-                        cb_http_task_core_updater_get_list, transf)))
-            {
-               free(transf);
+                     task_push_http_transfer(buildbot_url, true, NULL,
+                        cb_http_task_core_updater_get_list, list_handle)))
                retro_atomic_fetch_sub_int(&list_handle->refs, 1);
-            }
 
             /* Start waiting for HTTP transfer to complete */
             list_handle->status = CORE_UPDATER_LIST_WAIT;
@@ -762,7 +726,7 @@ static void task_core_updater_get_list_handler(retro_task_t *task)
                retro_atomic_store_release_int(
                      &list_handle->http_task_complete, 1);
 
-            /* Wait for task_push_http_transfer_file()
+            /* Wait for task_push_http_transfer()
              * callback to trigger */
             if (retro_atomic_load_acquire_int(
                      &list_handle->http_task_complete))
@@ -771,11 +735,10 @@ static void task_core_updater_get_list_handler(retro_task_t *task)
                 * parse in place; a failed transfer, or one with
                 * nothing in it, publishes an empty list */
                if (     list_handle->http_task_success
-                     && list_handle->http_data
                      && core_updater_list_parse_network_take(
                            list_handle->parse_list,
-                           (char*)list_handle->http_data->data,
-                           list_handle->http_data->len,
+                           list_handle->http_body,
+                           list_handle->http_len,
                            list_handle->installed_only
                               ? CORE_UPDATER_LIST_PARSE_INSTALLED_ONLY
                               : 0))
@@ -783,8 +746,8 @@ static void task_core_updater_get_list_handler(retro_task_t *task)
                else
                   list_handle->status = CORE_UPDATER_LIST_END;
 
-               if (list_handle->http_data)
-                  list_handle->http_data->data = NULL; /* taken */
+               /* The parser consumes its input even on failure. */
+               list_handle->http_body = NULL;
 
                if (!list_handle->http_task_success)
                {
@@ -967,7 +930,6 @@ static void *task_push_get_core_updater_list_captured(
    list_handle->http_task          = NULL;
    retro_atomic_store_release_int(&list_handle->http_task_complete, 0);
    list_handle->http_task_success  = false;
-   list_handle->http_data          = NULL;
    strlcpy(list_handle->dir_libretro, dir_libretro,
          sizeof(list_handle->dir_libretro));
    strlcpy(list_handle->path_libretro_info, path_libretro_info,
@@ -3978,7 +3940,7 @@ static void task_play_feature_delivery_switch_cores_handler(
              * detailed checking - just report any problems
              * to the user as a generic 'failed to retrieve
              * core list' error */
-            struct string_list *available_cores =
+            char **available_cores =
                   play_feature_delivery_available_cores();
             bool ret                        = false;
 
@@ -3996,7 +3958,7 @@ static void task_play_feature_delivery_switch_cores_handler(
                   pfd_switch_cores_handle->path_libretro_info,
                   available_cores);
 
-            string_list_free(available_cores);
+            play_feature_delivery_free_cores(available_cores);
 
             /* Cache list size */
             if (ret)

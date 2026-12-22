@@ -21,6 +21,8 @@
 #define ealsa_close(fd)             ealsa_mock_close((fd))
 #define ealsa_poll(fds, n, timeout) ealsa_mock_poll((void*)(fds), (n), (timeout))
 
+#include "../ealsa/device_dir_test.h"
+#include "../../../configuration.h"
 #include "../../../audio/drivers/alsa.c"
 
 static unsigned failures = 0;
@@ -96,7 +98,14 @@ int main(void)
    ealsa_mock_caps_t c;
    size_t i;
 
+   config_get_ptr()->uints.audio_format_negotiation = AUDIO_FORMAT_NEGOTIATION_FLOAT;
+
    printf("embedded alsa:\n");
+
+   CHECK(alsa_ready_timeout_ms(UINT64_MAX, 48000, 20, 200) == 200,
+         "oversized period did not saturate");
+   CHECK(alsa_ready_timeout_ms(768, 0, 20, 200) == 32,
+         "unknown rate did not use 48 kHz");
 
    {
       static const struct { unsigned rate, latency; int timeout; } cases[] = {
@@ -114,6 +123,50 @@ int main(void)
       }
    }
 
+   caps_default(&c);
+   c.period_max = 2000000;
+   ealsa_mock_reset(&c);
+   h = drv->init("0,0", 192000, 22400, &new_rate);
+   CHECK(h && ealsa_mock_period() == 1075200 && ealsa_mock_buffer() == 4300800,
+         "large rate-latency product wrapped during negotiation");
+   if (h)
+      drv->free(h);
+
+   caps_default(&c);
+   ealsa_mock_reset(&c);
+   config_get_ptr()->uints.audio_format_negotiation = AUDIO_FORMAT_NEGOTIATION_INT16;
+   h = drv->init("0,0", 48000, 64, &new_rate);
+   CHECK(h && !drv->use_float(h) && ealsa_mock_format() == EALSA_FMT_S16_LE,
+         "explicit Int16 request did not open an S16 PCM");
+   if (h)
+      drv->free(h);
+   config_get_ptr()->uints.audio_format_negotiation = AUDIO_FORMAT_NEGOTIATION_FLOAT;
+
+   {
+      static const char *const rejected[] = {
+         ",1", "0,bad", "0,0extra", "0,0,1", "4294967296,0", "bogus"
+      };
+      static const char *const accepted[] = {
+         NULL, "", "default", "0", "0,", ",0", "0,0"
+      };
+      caps_default(&c);
+      ealsa_mock_reset(&c);
+      for (i = 0; i < sizeof(rejected) / sizeof(rejected[0]); i++)
+      {
+         h = drv->init(rejected[i], 48000, 64, &new_rate);
+         CHECK(!h, "selector '%s' opened the mock 0,0 device", rejected[i]);
+         if (h)
+            drv->free(h);
+      }
+      for (i = 0; i < sizeof(accepted) / sizeof(accepted[0]); i++)
+      {
+         h = drv->init(accepted[i], 48000, 64, &new_rate);
+         CHECK(h, "valid default-device selector failed");
+         if (h)
+            drv->free(h);
+      }
+   }
+
    printf("   a cooperative card: the asked-for rate, float, stereo\n");
    caps_default(&c);
    ealsa_mock_reset(&c);
@@ -126,6 +179,7 @@ int main(void)
          ealsa_mock_period(), ealsa_mock_buffer());
    CHECK(ealsa_mock_rate() == 48000, "the device was set to %u Hz", ealsa_mock_rate());
    CHECK(new_rate == 48000, "new_rate is %u", new_rate);
+   CHECK(ealsa_mock_opened_nonblocking(), "PCM descriptor can block before the bounded poll");
    CHECK(drv->use_float(h), "float was available and not taken");
    CHECK(drv->layout(h) == AUDIO_LAYOUT_STEREO, "layout is 0x%x", drv->layout(h));
    CHECK(ealsa_mock_channels() == 2, "%u channels opened", ealsa_mock_channels());
@@ -251,6 +305,12 @@ int main(void)
       static const float same6[6]  = { 1, 2, 3, 4, 5, 6 };
 
       caps_default(&c);
+      c.channels_min = c.channels_max = 6;
+      c.allow_s16 = 0;
+      check_order("a float-only six-channel PCM with no stereo mode", drv, &c,
+            AUDIO_LAYOUT_7POINT1, 6, AUDIO_LAYOUT_5POINT1, alsa51);
+
+      caps_default(&c);
       c.channels_max = 6;
       check_order("a 5.1 card with 7.1 asked for: 5.1, in ALSA's order", drv, &c,
             AUDIO_LAYOUT_7POINT1, 6, AUDIO_LAYOUT_5POINT1, alsa51);
@@ -335,6 +395,27 @@ int main(void)
                "frames_consumed %u, device played %u",
                (unsigned)played, (unsigned)(ealsa_mock_written() - ealsa_mock_queued()));
          CHECK(played <= ealsa_mock_written(), "frames_consumed is ahead of what was written");
+
+         CHECK(drv->write(h, frame, chunk) == (ssize_t)chunk, "queue position test frames");
+         ealsa_mock_delay_error(EINTR, 1);
+         CHECK(drv->frames_consumed(h) == played, "failed delay advanced playback position");
+         ealsa_mock_negative_delay_once();
+         CHECK(drv->frames_consumed(h) == played, "negative delay advanced position");
+         ealsa_mock_drain(32);
+         ealsa_mock_delay_error(0, 0);
+         CHECK(drv->frames_consumed(h) == played + 32, "position did not resume at the device");
+      }
+
+      {
+         size_t room = drv->write_avail(h);
+         CHECK(room >= chunk, "insufficient room for interrupted readiness test");
+         ealsa_mock_delay_error(EINTR, 1);
+         CHECK(drv->write_avail(h) == room, "interrupted query hid writable frames");
+         ealsa_mock_delay_error(EINTR, 2);
+         CHECK(drv->wait_writable(h, chunk) == room, "interrupted wait missed available room");
+         ealsa_mock_delay_error(EINTR, 64);
+         CHECK(drv->wait_writable(h, chunk) == 0, "readiness retried past its signal budget");
+         ealsa_mock_delay_error(0, 0);
       }
 
       printf("   a full device: non-blocking comes back short, blocking waits\n");
@@ -444,23 +525,25 @@ int main(void)
       drv->free(h);
    }
 
+   device_dir_fixture(1);
    printf("   the device list is what the kernel exposes\n");
    caps_default(&c);
    ealsa_mock_reset(&c);
    {
-      struct string_list *list = (struct string_list*)drv->device_list_new(NULL);
+      struct audio_device_list *list = (struct audio_device_list*)drv->device_list_new(NULL);
       CHECK(list != NULL, "no device list");
       if (list)
       {
          printf("      %u device(s): %s\n", (unsigned)list->size,
-               list->size ? list->elems[0].data : "none");
-         CHECK(list->size == 1, "%u devices for one card", (unsigned)list->size);
-         CHECK(list->size && string_is_equal(list->elems[0].data, "0,0"),
-               "the device is named %s", list->size ? list->elems[0].data : "?");
+               list->size ? list->entries[0].name : "none");
+         CHECK(list->size == 4 && !strcmp(list->entries[0].name, "0,0")
+               && !strcmp(list->entries[1].name, "0,2") && !strcmp(list->entries[2].name, "0,12")
+               && !strcmp(list->entries[3].name, "10,9"), "incorrect playback device list");
          drv->device_list_free(NULL, list);
       }
       CHECK(ealsa_mock_open_fds() == 0, "the listing left %d descriptor(s) open", ealsa_mock_open_fds());
    }
+   device_dir_fixture(0);
 
    /* The write and wait loops in the states no real card gives on
     * demand. These cases came from tinyalsa_write_test, which drove
@@ -505,6 +588,13 @@ int main(void)
       /* wait_writable at the same device: nothing, within its bound. */
       CHECK(drv->wait_writable(h, chunk) == 0,
             "wait_writable found room at a device taking nothing");
+
+      ealsa_mock_delay_error(ENODEV, 2);
+      before = ealsa_mock_polls();
+      CHECK(drv->write_avail(h) == 0, "disconnected PCM advertised space");
+      CHECK(drv->wait_writable(h, chunk) == 0, "disconnected PCM reported ready");
+      CHECK(ealsa_mock_polls() == before, "polled after device loss");
+      ealsa_mock_delay_error(0, 0);
 
       /* A poll cut short by a signal is not a refusal. The device is
        * still full, so the write comes back short either way; what
@@ -560,9 +650,15 @@ int main(void)
       {
          drv->set_nonblock_state(h, false);
          drv->start(h, false);
+         ealsa_mock_start_error(EIO, 1);
+         CHECK(drv->write(h, frame, chunk) < 0, "failed START reported playable frames");
+         CHECK(!ealsa_mock_queued(), "failed START left the opening audio queued");
+         ealsa_mock_start_error(EINTR, 2);
          w = drv->write(h, frame, chunk);
          printf("      the first write reported %ld of %u bytes\n", (long)w, (unsigned)chunk);
          CHECK(w == (ssize_t)chunk, "the first write reported %ld of %u bytes", (long)w, (unsigned)chunk);
+         CHECK(ealsa_mock_started() && ealsa_mock_queued() == chunk / (2 * sizeof(float)),
+               "interrupted START did not play exactly one opening chunk");
          drv->free(h);
       }
    }

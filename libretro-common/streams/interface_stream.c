@@ -834,7 +834,7 @@ int intfstream_getc(intfstream_internal_t *intf)
       case INTFSTREAM_FILE:
          return filestream_getc(intf->u.file);
       case INTFSTREAM_MEMORY:
-         return memstream_getc(&intf->u.memory);
+         return memstream_getc_internal(&intf->u.memory);
       case INTFSTREAM_CHD:
 #ifdef HAVE_CHD
          return chdstream_getc(intf->u.chd.fp);
@@ -959,7 +959,7 @@ void intfstream_putc(intfstream_internal_t *intf, int c)
          filestream_putc(intf->u.file, c);
          break;
       case INTFSTREAM_MEMORY:
-         memstream_putc(&intf->u.memory, c);
+         memstream_putc_internal(&intf->u.memory, c);
          break;
       case INTFSTREAM_CHD:
          break;

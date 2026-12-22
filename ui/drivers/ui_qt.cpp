@@ -2190,7 +2190,7 @@ MainWindow::~MainWindow()
    if (m_playlistSearchCancel)
       m_playlistSearchCancel->storeRelease(1);
 #ifdef QT_ONLINE_UPDATER
-   file_list_free(m_updaterList);
+   menu_rows_free(m_updaterList);
 #endif
    /* the Quick Menu windows are top-level windows of their own */
    delete m_coreOptionsDialog;
@@ -3276,13 +3276,13 @@ QVector<QHash<QString, QString> > MainWindow::getCoreInfo()
    QVector<QHash<QString, QString> > infoList;
    QByteArray currentCorePathArray     = getSelectedCorePath().toUtf8();
    const char *current_core_path_data  = currentCorePathArray.constData();
-   struct string_list *keys            = string_list_new();
-   struct string_list *values          = string_list_new();
+   struct companion_rows *keys            = companion_rows_new();
+   struct companion_rows *values          = companion_rows_new();
 
    if (!keys || !values)
    {
-      string_list_free(keys);
-      string_list_free(values);
+      companion_rows_free(keys);
+      companion_rows_free(values);
       return infoList;
    }
 
@@ -3292,10 +3292,10 @@ QVector<QHash<QString, QString> > MainWindow::getCoreInfo()
    {
       QHash<QString, QString> hash;
       enum companion_core_info_row_status status =
-         (enum companion_core_info_row_status)values->elems[i].attr.i;
+         (enum companion_core_info_row_status)values->rows[i].type;
 
-      hash["key"]   = keys->elems[i].data;
-      hash["value"] = values->elems[i].data;
+      hash["key"]   = keys->rows[i].text;
+      hash["value"] = values->rows[i].text;
 
       if (    status == COMPANION_CORE_INFO_ROW_FIRMWARE_PRESENT
            || status == COMPANION_CORE_INFO_ROW_FIRMWARE_MISSING)
@@ -3317,8 +3317,8 @@ QVector<QHash<QString, QString> > MainWindow::getCoreInfo()
       infoList.append(hash);
    }
 
-   string_list_free(keys);
-   string_list_free(values);
+   companion_rows_free(keys);
+   companion_rows_free(values);
 
    return infoList;
 }
@@ -5084,16 +5084,16 @@ static const enum msg_hash_enums qt_updater_entries[] = {
    MENU_ENUM_LABEL_UPDATE_SLANG_SHADERS
 };
 
-static file_list_t *qt_updater_list_build(void)
+static menu_rows_t *qt_updater_list_build(void)
 {
    settings_t *settings = config_get_ptr();
-   file_list_t *list    = (file_list_t*)calloc(1, sizeof(*list));
+   menu_rows_t *list    = (menu_rows_t*)calloc(1, sizeof(*list));
    if (list && menu_displaylist_online_updater_shown(settings))
       menu_displaylist_parse_online_updater(list, settings);
    return list;
 }
 
-static enum msg_hash_enums qt_updater_entry_at(const file_list_t *list,
+static enum msg_hash_enums qt_updater_entry_at(const menu_rows_t *list,
       size_t i)
 {
    size_t j;
@@ -5126,10 +5126,10 @@ void MainWindow::rebuildUpdaterButtons()
    }
 
    /* kept: a button runs its entry from this list */
-   file_list_free(m_updaterList);
+   menu_rows_free(m_updaterList);
    if ((m_updaterList = qt_updater_list_build()))
    {
-      file_list_t *list = m_updaterList;
+      menu_rows_t *list = m_updaterList;
       for (i = 0; i < list->size; i++)
       {
          enum msg_hash_enums entry = qt_updater_entry_at(list, i);
@@ -7660,7 +7660,7 @@ ui_companion_driver_t ui_companion_qt = {
    NULL,
    ui_companion_qt_log_msg,
    ui_companion_qt_is_active,
-   NULL, /* get_app_icons */
+   NULL, /* has_app_icons */
    NULL, /* set_app_icon */
    NULL, /* get_app_icon_texture */
    &ui_browser_window_qt,

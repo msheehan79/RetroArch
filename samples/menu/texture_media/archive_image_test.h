@@ -41,9 +41,10 @@ static bool media_archive_wait(struct menu_state *menu_st,
 static bool media_archive_images(struct menu_state *menu_st, const char *path,
       void (*draw)(struct menu_state*), uint32_t (*picture)(struct menu_state*))
 {
-   struct string_list *names = file_archive_get_file_list(path, "jpg|jpeg|png|bmp|tga|webp|gif");
-   file_list_t *list = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
-   file_list_t *stack = MENU_LIST_GET(menu_st->entries.list, 0);
+   const char *member;
+   struct file_archive_paths *names = file_archive_read_paths(path, "jpg|jpeg|png|bmp|tga|webp|gif");
+   menu_rows_t *list = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
+   menu_rows_t *stack = MENU_LIST_GET(menu_st->entries.list, 0);
    menu_entry_t entry;
    size_t i;
    uint32_t first = 0, second = 0, again = 0;
@@ -67,15 +68,15 @@ static bool media_archive_images(struct menu_state *menu_st, const char *path,
    if (gfx_thumbnail_set_content_image(menu_st->thumbnail_path_data, path, "movie.mp4")
          || gfx_thumbnail_set_content_image(menu_st->thumbnail_path_data, path, "music.flac"))
    { printf("FAIL: archived streams must retain their content load path\n"); goto done; }
-   menu_dirwalk_cancel(); file_list_clear(list); file_list_clear(stack);
+   menu_dirwalk_cancel(); menu_rows_clear(list); menu_rows_clear(stack);
    if (!menu_entries_append(stack, "", MENU_ENUM_LABEL_LOAD_CONTENT_LIST_STR,
             MENU_ENUM_LABEL_LOAD_CONTENT_LIST, FILE_TYPE_DIRECTORY, 0, 0, NULL)
          || !menu_entries_append(stack, path, MENU_ENUM_LABEL_DEFERRED_ARCHIVE_OPEN_STR,
             MENU_ENUM_LABEL_DEFERRED_ARCHIVE_OPEN, FILE_TYPE_DIRECTORY, 0, 0, NULL)) goto done;
    /* Model a mixed browser list around two real, decodable members. */
-   for (i = 0; i < 2; i++)
+   for (i = 0, member = names->names; i < 2; i++, member += strlen(member) + 1)
    {
-      if (!menu_entries_append(list, names->elems[i].data, "", MENU_ENUM_LABEL_FILE_BROWSER_IMAGE_OPEN_WITH_VIEWER,
+      if (!menu_entries_append(list, member, "", MENU_ENUM_LABEL_FILE_BROWSER_IMAGE_OPEN_WITH_VIEWER,
                FILE_TYPE_IMAGEVIEWER, 0, 0, NULL)) goto done;
       if (!menu_entries_append(list, i ? "broken.jpg" : "clip.webm", "",
                MSG_UNKNOWN, i ? FILE_TYPE_PLAIN : FILE_TYPE_MOVIE, 0, 0, NULL)) goto done;
@@ -131,7 +132,11 @@ static bool media_archive_images(struct menu_state *menu_st, const char *path,
     * neighbor, let decoding settle, then require the exact good pixels. */
    if (getenv("MEDIA_TEST_DAMAGED_IMAGE"))
    {
-      if (!string_list_find_elem(names, "broken.jpg"))
+      for (i = 0, member = names->names; i < names->size;
+            i++, member += strlen(member) + 1)
+         if (string_is_equal_noncase(member, "broken.jpg"))
+            break;
+      if (i == names->size)
       { printf("FAIL: missing damaged JPEG fixture\n"); goto done; }
       list->list[3].type = FILE_TYPE_IMAGEVIEWER;
       for (i = 0; i < 2; i++)
@@ -188,7 +193,7 @@ static bool media_archive_images(struct menu_state *menu_st, const char *path,
    ok = true;
 done:
    config_get_ptr()->bools.menu_navigation_wraparound_enable = old_wrap;
-   string_list_free(names);
+   free(names);
    return ok;
 }
 #endif

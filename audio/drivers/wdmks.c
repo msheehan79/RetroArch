@@ -61,7 +61,7 @@
 #include <boolean.h>
 #include <features/features_cpu.h>
 #include <retro_miscellaneous.h>
-#include <lists/string_list.h>
+#include "../device_list.h"
 #include <string/stdstring.h>
 
 #include <formats/rac3.h>
@@ -73,7 +73,7 @@
 #include <rthreads/retro_eventcount.h>
 #endif
 
-#include <queues/fifo_queue.h>
+#include "audio/common/capture_ring.h"
 #include <audio/conversion/float_to_s32.h>
 
 #include "../audio_upmix.h"
@@ -1131,23 +1131,21 @@ static void wdmks_devices_free(wdmks_device_t *devices, unsigned count)
 
 static void *wdmks_device_list_new(void *data)
 {
-   union string_list_elem_attr attr;
-   struct string_list *list;
+   struct audio_device_list *list;
    wdmks_device_t     *devices;
    unsigned            count = 0;
    unsigned            i;
 
    (void)data;
-   if (!(list = string_list_new()))
+   if (!(list = audio_device_list_new()))
       return NULL;
 
-   attr.i  = 0;
    devices = wdmks_devices_scan(&count, false);
 
    for (i = 0; i < count; i++)
    {
       const char *name = devices[i].name ? devices[i].name : "WDM-KS device";
-      string_list_append(list, name, attr);
+      audio_device_list_append(list, name, 0);
    }
 
    wdmks_devices_free(devices, count);
@@ -1156,10 +1154,10 @@ static void *wdmks_device_list_new(void *data)
 
 static void wdmks_device_list_free(void *data, void *array_list_data)
 {
-   struct string_list *s = (struct string_list*)array_list_data;
+   struct audio_device_list *s = (struct audio_device_list*)array_list_data;
    (void)data;
    if (s)
-      string_list_free(s);
+      audio_device_list_free(s);
 }
 
 /* ---- ksuser, for the one call that is not an ioctl ---------------- */
@@ -4391,7 +4389,7 @@ typedef struct
 {
    wdmks_stream_t   stream;
    HANDLE           filter;
-   fifo_buffer_t   *fifo;          /* mono, in the frontend's format */
+   capture_ring_t  fifo;          /* mono, in the frontend's format */
    wdmks_packet_t   packets[WDMKS_PACKETS];
    /* WaveRT: the loop the hardware fills and the register that says
     * how far it has got; rt_read is where this side reads on from. */
@@ -4436,33 +4434,31 @@ static void wdmks_mic_free(void *driver_context)
    free(driver_context);
 }
 
-static struct string_list *wdmks_mic_device_list_new(const void *driver_context)
+static struct audio_device_list *wdmks_mic_device_list_new(const void *driver_context)
 {
-   union string_list_elem_attr attr;
-   struct string_list *list;
+   struct audio_device_list *list;
    wdmks_device_t     *devices;
    unsigned            count = 0;
    unsigned            i;
 
    (void)driver_context;
-   if (!(list = string_list_new()))
+   if (!(list = audio_device_list_new()))
       return NULL;
 
-   attr.i  = 0;
    devices = wdmks_devices_scan(&count, true);
    for (i = 0; i < count; i++)
-      string_list_append(list,
-            devices[i].name ? devices[i].name : "WDM-KS device", attr);
+      audio_device_list_append(list,
+            devices[i].name ? devices[i].name : "WDM-KS device", 0);
    wdmks_devices_free(devices, count);
    return list;
 }
 
 static void wdmks_mic_device_list_free(const void *driver_context,
-      struct string_list *devices)
+      struct audio_device_list *devices)
 {
    (void)driver_context;
    if (devices)
-      string_list_free(devices);
+      audio_device_list_free(devices);
 }
 
 /* Moves captured frames into the fifo in the frontend's shape: the
@@ -4471,7 +4467,7 @@ static void wdmks_mic_device_list_free(const void *driver_context,
 static size_t wdmks_mic_fold(wdmks_mic_t *m, const unsigned char *src,
       size_t bytes)
 {
-   size_t room = FIFO_WRITE_AVAIL(m->fifo);
+   size_t room = (m->fifo.size - m->fifo.used);
    size_t frames, at;
 
    if (m->frame_bytes == m->out_bytes && !m->pin_s32)
@@ -4480,7 +4476,7 @@ static size_t wdmks_mic_fold(wdmks_mic_t *m, const unsigned char *src,
          bytes = room;
       bytes -= bytes % m->out_bytes;
       if (bytes)
-         fifo_write(m->fifo, src, bytes);
+         capture_ring_write(&m->fifo, src, bytes);
       return bytes;
    }
 
@@ -4535,7 +4531,7 @@ static size_t wdmks_mic_fold(wdmks_mic_t *m, const unsigned char *src,
             batch.s16[i] = (int16_t)(((int)pair[0] + (int)pair[1]) / 2);
          }
       }
-      fifo_write(m->fifo, &batch, count * m->out_bytes);
+      capture_ring_write(&m->fifo, &batch, count * m->out_bytes);
       at += count;
    }
    return frames * m->frame_bytes;
@@ -4629,7 +4625,7 @@ static bool wdmks_mic_packets_drain(wdmks_mic_t *m)
       p->pending = false;
       if (!wdmks_mic_requeue(m))
          return false;
-      if (!FIFO_WRITE_AVAIL(m->fifo))
+      if (!(m->fifo.size - m->fifo.used))
          break;
    }
    return true;
@@ -4770,17 +4766,17 @@ static size_t wdmks_mic_wait_readable(void *driver_context,
       return 0;
 
    /* Only a read can make space once the capture FIFO is full. */
-   if (len > m->fifo->size - 1)
-      len = m->fifo->size - 1;
+   if (len > m->fifo.size)
+      len = m->fifo.size;
 
-   avail = FIFO_READ_AVAIL(m->fifo);
+   avail = m->fifo.used;
    if (avail && avail >= len)
       return avail;
 
    for (;;)
    {
       bool drained = wdmks_mic_drain(m);
-      avail = FIFO_READ_AVAIL(m->fifo);
+      avail = m->fifo.used;
       if (!drained || avail >= len)
          return avail;
       if (!laps--)
@@ -4804,11 +4800,11 @@ static int wdmks_mic_read(void *driver_context, void *mic_context,
    len -= len % m->out_bytes;
    while (done < len)
    {
-      size_t avail = FIFO_READ_AVAIL(m->fifo);
+      size_t avail = m->fifo.used;
       if (!avail)
       {
          bool drained = wdmks_mic_drain(m);
-         avail = FIFO_READ_AVAIL(m->fifo);
+         avail = m->fifo.used;
          if (!avail && !drained)
             return done ? (int)done : -1;
       }
@@ -4818,7 +4814,7 @@ static int wdmks_mic_read(void *driver_context, void *mic_context,
          if (take > avail)
             take = avail;
          /* Both the request and buffered capture contain whole samples. */
-         fifo_read(m->fifo, dst + done, take);
+         capture_ring_read(&m->fifo, dst + done, take);
          done += take;
          continue;
       }
@@ -4915,8 +4911,7 @@ static void wdmks_mic_close(void *driver_context, void *mic_context)
    }
 
    all_returned = wdmks_packets_release(m->packets);
-   if (m->fifo)
-      fifo_free(m->fifo);
+   free(m->fifo.buffer);
    if (m->filter != INVALID_HANDLE_VALUE)
       CloseHandle(m->filter);
    if (all_returned)
@@ -5053,7 +5048,7 @@ static void *wdmks_mic_open(void *driver_context, const char *device,
    /* The fifo holds several latencies' worth so a late reader loses
     * nothing the device still has to deliver. */
    if (!wdmks_mic_geometry(m, latency, &fifo_bytes, &pin_bytes)
-         || !(m->fifo = fifo_new(fifo_bytes)))
+         || !capture_ring_init(&m->fifo, fifo_bytes))
    {
       wdmks_mic_close(NULL, m);
       return NULL;

@@ -54,7 +54,6 @@
 
 #include <retro_miscellaneous.h>
 
-#include <array/rbuf.h>
 
 #include "gfx/gfx_animation.h"
 
@@ -413,6 +412,62 @@ static void push_one(float *subject, bool widget, int *count)
    }
 }
 
+static void cancel_during_update(void *userdata)
+{
+   gfx_animation_ctx_entry_t entry = {0};
+   uintptr_t tag = 7;
+   unsigned i;
+   entry.duration = 100;
+   entry.easing_enum = EASING_LINEAR;
+   entry.target_value = 1;
+   for (i = 0; i < 4; i++)
+   {
+      entry.tag = i & 1 ? 8 : tag;
+      entry.subject = (float*)userdata + i;
+      CHECK(gfx_animation_push(&entry), "queue tween during update");
+   }
+   gfx_animation_kill_by_tag(&tag);
+}
+
+static void test_batch_removal(void)
+{
+   gfx_animation_t *anim = anim_get_ptr();
+   gfx_animation_ctx_entry_t entry = {0};
+   float subjects[12] = {0};
+   uintptr_t tag = 9;
+   unsigned i;
+   unsigned dims = VIDEO_SCALE_PACK(640, 480);
+
+   gfx_animation_deinit();
+   gfx_animation_update(1000000, false, 1, dims);
+   entry.easing_enum = EASING_LINEAR;
+   entry.target_value = 1;
+   for (i = 0; i < 8; i++)
+   {
+      entry.tag = i % 3 == 0 ? tag : i == 2 || i == 5 ? 7 : 8;
+      entry.subject = subjects + i;
+      entry.duration = i == 1 ? 10 : 100;
+      entry.cb = i == 1 ? cancel_during_update : NULL;
+      entry.userdata = subjects + 8;
+      CHECK(gfx_animation_push(&entry), "push interleaved tween");
+   }
+   gfx_animation_kill_by_tag(&tag);
+   CHECK(anim->list_size.count == 5, "remove interleaved tag");
+   gfx_animation_update(1020000, false, 1, dims);
+   CHECK(anim->list_size.count == 4 && !anim->pending_size.count
+         && anim->list[0].subject == subjects + 4
+         && anim->list[1].subject == subjects + 7
+         && anim->list[2].subject == subjects + 9
+         && anim->list[3].subject == subjects + 11,
+         "keep active survivors in order ahead of pending survivors");
+   gfx_animation_update(1200000, false, 1, dims);
+   CHECK(!anim->list_size.count, "all surviving tweens complete together");
+   for (i = 0; i < 12; i++)
+      CHECK(subjects[i] == (i == 1 || i == 4 || i == 7 || i == 9 || i == 11),
+            "cancelled subjects remain untouched");
+   gfx_animation_deinit();
+}
+
 static void test_widget_handover(void)
 {
    float menu_subject, widget_subject, late_subject, timer;
@@ -431,16 +486,16 @@ static void test_widget_handover(void)
    push_one(&widget_subject, true, &n);
    CHECK(n == 2, "handover: both pushes taken");
    gfx_animation_update(1000000, false, 1.0f, VIDEO_SCALE_PACK(640, 480));
-   CHECK(RBUF_LEN(anim_get_ptr()->list) == 2,
+   CHECK(anim_get_ptr()->list_size.count == 2,
          "handover: both tweens in the main list while unowned");
 
    /* To the worker: only the widget tween moves */
    gfx_animation_widgets_own(true);
    CHECK(anim_widgets_get_ptr() != anim_get_ptr(),
          "handover: worker owns an instance of its own");
-   CHECK(RBUF_LEN(anim_get_ptr()->list) == 1,
+   CHECK(anim_get_ptr()->list_size.count == 1,
          "handover: menu tween stays in the main list");
-   CHECK(RBUF_LEN(anim_widgets_get_ptr()->list) == 1,
+   CHECK(anim_widgets_get_ptr()->list_size.count == 1,
          "handover: widget tween moved to the worker");
 
    /* Each instance ticks only its own */
@@ -455,17 +510,17 @@ static void test_widget_handover(void)
 
    /* Pushes, kills and timers go to the owner */
    push_one(&late_subject, true, &n);
-   CHECK(RBUF_LEN(anim_widgets_get_ptr()->list) == 2,
+   CHECK(anim_widgets_get_ptr()->list_size.count == 2,
          "handover: widget push lands with the worker");
    timer_entry.cb       = NULL;
    timer_entry.userdata = NULL;
    timer_entry.duration = 100.0f;
    gfx_animation_timer_start_widget(&timer, &timer_entry);
-   CHECK(RBUF_LEN(anim_widgets_get_ptr()->list) == 3,
+   CHECK(anim_widgets_get_ptr()->list_size.count == 3,
          "handover: widget timer lands with the worker");
    late_tag = (uintptr_t)&late_subject;
    gfx_animation_kill_widget_by_tag(&late_tag);
-   CHECK(RBUF_LEN(anim_widgets_get_ptr()->list) == 2,
+   CHECK(anim_widgets_get_ptr()->list_size.count == 2,
          "handover: widget kill finds the worker's tween");
 
    /* The ticker flag is the instance's own */
@@ -489,7 +544,7 @@ static void test_widget_handover(void)
    gfx_animation_widgets_own(false);
    CHECK(anim_widgets_get_ptr() == anim_get_ptr(),
          "handover: widgets back on the main list");
-   CHECK(RBUF_LEN(anim_get_ptr()->list) == 3,
+   CHECK(anim_get_ptr()->list_size.count == 3,
          "handover: widget tween and timer rejoin the menu tween");
    cb_start = cb_calls;
    gfx_animation_update(3000000, false, 1.0f, VIDEO_SCALE_PACK(640, 480));
@@ -497,7 +552,7 @@ static void test_widget_handover(void)
          "handover: both tweens complete on the main tick");
    CHECK(cb_calls - cb_start == 2,
          "handover: both completion callbacks ran once");
-   CHECK(RBUF_LEN(anim_get_ptr()->list) == 0,
+   CHECK(anim_get_ptr()->list_size.count == 0,
          "handover: nothing left behind");
 
    /* Update bookkeeping outlives a deinit, as the statics did */
@@ -907,6 +962,7 @@ int main(void)
    test_ticker_smooth();
    test_line_ticker();
    test_line_ticker_smooth();
+   test_batch_removal();
    test_widget_handover();
    test_line_layout_cache();
    test_width_cache();

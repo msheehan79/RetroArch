@@ -55,7 +55,7 @@ typedef struct menu_media_controls
    bool statusbars_auto_hidden; /* idle bars that a touch can reveal */
    unsigned resume_audio_track; /* demux index + 1; zero automatic */
    bool subtitle_seeking, context_reset; /* main thread */
-   bool settings_open, settings_returning; /* main thread */
+   bool settings_open, settings_returning, settings_shaders; /* main thread */
 } menu_media_controls_t;
 
 bool menu_media_copy_image(menu_media_controls_t *media, struct rpdf *pdf,
@@ -100,6 +100,7 @@ bool menu_media_controls_action(menu_media_controls_t *media,
 /* The menu toggle in a viewer: opens the shader options of what is
  * shown, or from a page the viewer opened returns to it. False where
  * there is neither. */
+bool menu_media_controls_preset_applied(menu_media_controls_t *media);
 bool menu_media_controls_toggle_shaders(menu_media_controls_t *media);
 bool menu_media_controls_release(menu_media_controls_t *media,
       unsigned x, unsigned y, int64_t now);
@@ -115,7 +116,7 @@ bool menu_media_timeline_thumb(const gfx_media_view_t *view, int progress,
 void menu_media_controls_time(char *out, size_t size, int64_t us,
       int64_t duration_us);
 /* Render-thread snapshot only: no session queries or commands. */
-void menu_media_controls_frame(menu_media_controls_t *media);
+void menu_media_controls_frame(menu_media_controls_t *media, bool retained_picture);
 /* Return true when the driver supplied the icon in place of the label. */
 typedef bool (*menu_media_button_t)(void *driver, gfx_display_t *display,
       void *userdata, unsigned dims, const gfx_media_rect_t *button,

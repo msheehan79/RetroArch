@@ -177,13 +177,14 @@ static bool menu_media_controls_open_settings(void *user, bool shaders)
    struct menu_state *menu_st = menu_state_get_ptr();
    void (*hide)(void *) = media->settings_hide;
    void *hide_user = media->settings_user;
-   file_list_t *stack = menu_st->entries.list
+   menu_rows_t *stack = menu_st->entries.list
       ? MENU_LIST_GET(menu_st->entries.list, 0) : NULL;
    if (!stack || !stack->size || !media->settings_show)
       return false;
    media->settings_depth = stack->size;
    media->settings_selection = menu_st->selection_ptr;
    media->settings_parent = (uintptr_t)stack->list[stack->size - 1].path;
+   media->settings_shaders = shaders;
    media->settings_open = true;
    if (generic_action_ok_displaylist_push(NULL, NULL,
             shaders ? msg_hash_to_str(MENU_ENUM_LABEL_SHADER_OPTIONS) : "", 0,
@@ -259,7 +260,7 @@ bool menu_media_controls_settings_active(const menu_media_controls_t *media)
 void menu_media_controls_settings_iterate(menu_media_controls_t *media)
 {
    struct menu_state *menu_st = menu_state_get_ptr();
-   file_list_t *stack;
+   menu_rows_t *stack;
    if (!media->settings_open) return;
    stack = menu_st->entries.list ? MENU_LIST_GET(menu_st->entries.list, 0) : NULL;
    if (!stack || stack->size < media->settings_depth)
@@ -507,20 +508,8 @@ void menu_media_draw_thumbnail(const gfx_media_view_t *view, bool opaque,
       void *userdata, unsigned video_dims, gfx_thumbnail_t *thumbnail,
       float x, float y, unsigned dims, float alpha, gfx_thumbnail_shadow_t *shadow)
 {
-   float scale = gfx_media_image_scale(view);
-   if (view->pan_x || view->pan_y)
-   {
-      float w, h;
-      gfx_thumbnail_get_draw_dimensions(thumbnail, dims, scale, &w, &h);
-      if (w > VIDEO_SCALE_W(dims)) x += view->pan_x * (w - VIDEO_SCALE_W(dims)) * 0.5f;
-      if (h > VIDEO_SCALE_H(dims)) y += view->pan_y * (h - VIDEO_SCALE_H(dims)) * 0.5f;
-   }
-   if (opaque)
-      gfx_thumbnail_draw_shader_opaque(userdata, video_dims, thumbnail, x, y, dims,
-            GFX_THUMBNAIL_ALIGN_CENTRE, scale);
-   else
-      gfx_thumbnail_draw_shader(userdata, video_dims, thumbnail, x, y, dims,
-            GFX_THUMBNAIL_ALIGN_CENTRE, alpha, scale, shadow);
+   gfx_thumbnail_draw_media(view, opaque, userdata, video_dims, thumbnail,
+         x, y, dims, alpha, shadow);
 }
 
 void menu_media_controls_thumbnail(menu_media_controls_t *media,
@@ -777,13 +766,21 @@ bool menu_media_controls_action(
    return true;
 }
 
+/* Only unwind a picker opened from the viewer's Shaders button.
+ * Ordinary preset loads must never toggle a viewer into settings. */
+bool menu_media_controls_preset_applied(menu_media_controls_t *media)
+{
+   return media->settings_open && media->settings_shaders
+      && menu_media_controls_toggle_shaders(media);
+}
+
 bool menu_media_controls_toggle_shaders(menu_media_controls_t *media)
 {
    const gfx_media_target_t *target = &media->controls.target;
    if (media->settings_open)
    {
       struct menu_state *menu_st = menu_state_get_ptr();
-      file_list_t *stack         = menu_st->entries.list
+      menu_rows_t *stack         = menu_st->entries.list
          ? MENU_LIST_GET(menu_st->entries.list, 0) : NULL;
       if (!stack || stack->size <= media->settings_depth)
          return false;
@@ -1085,8 +1082,13 @@ static void menu_media_subtitle_draw(menu_media_controls_t *media,
    }
 }
 
-void menu_media_controls_frame(menu_media_controls_t *media)
+void menu_media_controls_frame(menu_media_controls_t *media, bool retained_picture)
 {
+   /* Keep the toolbar and zoom with the outgoing texture. The mailbox
+    * replaces pending snapshots, so the first replacement frame gets
+    * the latest layout without retaining any input callbacks. */
+   if (retained_picture && media->view.image)
+      return;
    gfx_media_controls_consume(&media->mailbox, &media->view);
 }
 

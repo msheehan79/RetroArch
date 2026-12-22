@@ -40,10 +40,12 @@
 
 #include <retro_inline.h>
 #include <retro_atomic.h>
+#include <compat/intrinsics.h>
 #include <compat/strl.h>
 #include <string/stdstring.h>
 
 #include "../input_driver.h"
+#include "../include/input_pad_view.h"
 #include "../common/linux_not_joystick.h"
 #include "../common/output_writer.h"
 #include "../common/linux_pad_members.h"
@@ -69,10 +71,6 @@
 #define UDEV_NUM_BUTTONS 64
 #define NUM_AXES 32
 
-#ifndef NUM_HATS
-#define NUM_HATS 4
-#endif
-
 #define test_bit(nr, addr) \
    (((1UL << ((nr) % (sizeof(long) * CHAR_BIT))) & ((addr)[(nr) / (sizeof(long) * CHAR_BIT)])) != 0)
 #define NBITS(x) ((((x) - 1) / (sizeof(long) * CHAR_BIT)) + 1)
@@ -86,56 +84,54 @@
 #define SENSOR_AXES 6 /* ABS_X..ABS_RZ on sensor node, maps 1:1 to RETRO_SENSOR_* 0-5 */
 #define DEG_TO_RAD_F 0.017453293f
 
+enum udev_trigger_mode
+{
+   UDEV_TRIGGER_NONE,
+   UDEV_TRIGGER_PENDING,
+   UDEV_TRIGGER_CONFIRMED
+};
+
+struct udev_axis_map
+{
+   int32_t minimum;
+   uint32_t range; /* zero for an unmapped evdev code */
+   uint8_t index;
+   uint8_t trigger;
+};
+
 struct udev_joypad
 {
-   /* Everything the per-frame poll and the per-query button and axis
-    * reads touch comes first, so a connected pad's live state sits in
-    * the leading two cache lines of its slot: the descriptor, the
-    * button bitmask, the hats, the axes and the trigger-range flags.
-    * The absinfo table is next (read on every axis event), and the
-    * identification strings, the keycode maps and the sensor state -
-    * touched at hotplug and on the rare sensor read - trail behind. */
+   /* Readers borrow the first axes, buttons and hats directly. Only
+    * axes beyond the view need separate storage. */
    int fd;
-   /* the buttons, the hats' directions and the first axes as the reads
-    * answer them, kept with each event: lent to the frontend's readers
-    * between two polls, nothing copied */
    input_pad_view_t view;
-   int8_t hats[NUM_HATS][2];
-   int16_t axes[NUM_AXES];
-   /* Deal with analog triggers that report -32767 to 32767 */
-   bool neg_trigger[NUM_AXES];
+   int16_t extra_axes[NUM_AXES - INPUT_PAD_VIEW_AXES];
+   struct udev_axis_map axis_map[ABS_MISC];
 
-   struct input_absinfo absinfo[NUM_AXES]; /* TODO/FIXME - unsure of alignment */
-   bool axis_reported[NUM_AXES];
    dev_t device;  /* TODO/FIXME - unsure of alignment */
-
-   char *path;
 
    int num_effects;
    int32_t vid;
    int32_t pid;
-   /* Maps keycodes -> button/axes */
+   /* Maps keycodes to buttons. */
    uint8_t button_bind[KEY_MAX];
-   uint8_t axes_bind[ABS_MAX];
    /* what the frontend last asked for; what has been written is the
     * writer's to know (udev_rumble_out) */
    uint16_t strength[2];
    unsigned rumble_gain;
 
    char ident[NAME_MAX_LENGTH];
-   char phys[NAME_MAX_LENGTH];
-   /* the pad's HID device, which its other nodes share */
-   char hid_syspath[256];
-   /* the device its lights are under: the HID device, or an Xbox 360
-    * pad's USB device (xpad) */
+   /* The HID parent shared by the lights, sensors and touchpad,
+    * or the USB parent for xpad lights only. */
    char led_scope[256];
+   bool led_scope_is_hid;
    uint8_t led_count;   /* lights found for the writer */
    uint8_t led_tries;   /* looks for them while there are none */
 
    /* Sensor (IMU) support: sibling evdev node for accelerometer/gyroscope */
    int sensor_fd;
-   char *sensor_path;
-   struct input_absinfo sensor_absinfo[SENSOR_AXES];
+   dev_t sensor_device;
+   float sensor_divisor[SENSOR_AXES];
    float sensor_data[SENSOR_AXES]; /* indexed by RETRO_SENSOR_* ID */
    bool sensor_accel_enabled;
    bool sensor_gyro_enabled;
@@ -154,7 +150,7 @@ struct udev_joypad
    /* A DualShock 4's or DualSense's touchpad: a sibling evdev node of
     * its own, its first two multitouch slots read into the view */
    int touch_fd;
-   char *touch_path;
+   dev_t touch_device;
    int32_t touch_min[2];
    int32_t touch_span[2];
    uint8_t touch_slot;
@@ -176,11 +172,27 @@ static struct udev_joypad udev_pads[MAX_USERS];
 static uint32_t udev_pads_active;
 /* Active pads the event set could not take */
 static uint32_t udev_pads_unwatched;
+static uint32_t udev_touch_unwatched;
+static uint32_t udev_pressure_unwatched;
+static uint32_t udev_sensor_unwatched;
 #if defined(__linux__)
-/* The pads' event nodes and the monitor, which is entry MAX_USERS: a
- * poll reads only the pads with something to read */
+/* Main nodes use the slot index, the monitor uses MAX_USERS,
+ * then touch, pressure and sensor nodes each have a range in slot order. */
+#define UDEV_TOUCH_BASE (MAX_USERS + 1)
+#define UDEV_PRESSURE_BASE (UDEV_TOUCH_BASE + MAX_USERS)
+#define UDEV_SENSOR_BASE (UDEV_PRESSURE_BASE + MAX_USERS)
+#define UDEV_EPOLL_CAPACITY (UDEV_SENSOR_BASE + MAX_USERS)
 static int udev_joypad_ep = -1;
 static bool udev_joypad_mon_watched;
+
+static bool udev_joypad_watch(int fd, unsigned tag)
+{
+   struct epoll_event event;
+   event.events   = EPOLLIN;
+   event.data.u64 = 0;
+   event.data.u32 = tag;
+   return epoll_ctl(udev_joypad_ep, EPOLL_CTL_ADD, fd, &event) == 0;
+}
 #endif
 
 static void udev_pad_set_fd(unsigned p, int fd)
@@ -189,16 +201,8 @@ static void udev_pad_set_fd(unsigned p, int fd)
    if (fd >= 0)
    {
 #if defined(__linux__)
-      if (udev_joypad_ep >= 0)
-      {
-         struct epoll_event event;
-         event.events   = EPOLLIN;
-         event.data.u64 = 0;
-         event.data.u32 = p;
-         /* Unwatched, it is read every poll */
-         if (epoll_ctl(udev_joypad_ep, EPOLL_CTL_ADD, fd, &event) < 0)
-            udev_pads_unwatched |= (1u << p);
-      }
+      if (udev_joypad_ep >= 0 && !udev_joypad_watch(fd, p))
+         udev_pads_unwatched |= (1u << p);
 #endif
       udev_pads_active |=  (1u << p);
    }
@@ -214,7 +218,9 @@ static void udev_pad_unwatch(unsigned p)
    if (udev_joypad_ep >= 0 && udev_pads[p].fd >= 0)
       epoll_ctl(udev_joypad_ep, EPOLL_CTL_DEL, udev_pads[p].fd, &event);
 #endif
-   udev_pads_unwatched &= ~(1u << p);
+   udev_pads_unwatched     &= ~(1u << p);
+   udev_pressure_unwatched &= ~(1u << p);
+   udev_sensor_unwatched   &= ~(1u << p);
 }
 
 /* Rumble is written off the frontend's thread.
@@ -821,16 +827,63 @@ static void udev_joypad_set_player(unsigned pad, unsigned player)
       udev_led_write(pad);
 }
 
-static INLINE int16_t udev_compute_axis(const struct input_absinfo *info, int value)
+static INLINE int16_t udev_compute_axis(const struct udev_axis_map *map, int value)
 {
-   int range = info->maximum - info->minimum;
-   int axis  = (value - info->minimum) * 0xffffll / range - 0x7fffll;
-
+   int64_t axis = ((int64_t)value - map->minimum) * 0xffff / map->range - 0x7fff;
    if (axis > 0x7fff)
       return 0x7fff;
-   else if (axis < -0x7fff)
+   if (axis < -0x7fff)
       return -0x7fff;
-   return axis;
+   return (int16_t)axis;
+}
+
+static INLINE void udev_joypad_store_axis(struct udev_joypad *pad,
+      unsigned i, int16_t value)
+{
+   if (i < INPUT_PAD_VIEW_AXES)
+      pad->view.axes[i] = value;
+   else
+      pad->extra_axes[i - INPUT_PAD_VIEW_AXES] = value;
+}
+
+static void udev_joypad_bind_axis(struct udev_joypad *pad, unsigned code,
+      unsigned index, const struct input_absinfo *info)
+{
+   struct udev_axis_map *map = &pad->axis_map[code];
+   int16_t value;
+   map->minimum = info->minimum;
+   map->range   = (uint32_t)info->maximum - (uint32_t)info->minimum;
+   map->index   = (uint8_t)index;
+   map->trigger = UDEV_TRIGGER_NONE;
+   value = udev_compute_axis(map, info->value);
+   /* A negative initial Z or RZ may be a released analog trigger. */
+   if ((code == ABS_Z || code == ABS_RZ) && value < -1300)
+   {
+      map->trigger = UDEV_TRIGGER_PENDING;
+      value = (value + 0x7fff) / 2;
+   }
+   udev_joypad_store_axis(pad, index, value);
+}
+
+static INLINE void udev_joypad_axis_event(struct udev_joypad *pad,
+      unsigned code, int value)
+{
+   struct udev_axis_map *map = &pad->axis_map[code];
+   int16_t scaled;
+   if (!map->range)
+      return;
+   scaled = udev_compute_axis(map, value);
+   if (map->trigger)
+   {
+      /* A centred first report identifies a stick opened before
+       * its first sample, when every axis read at minimum. */
+      if (map->trigger == UDEV_TRIGGER_PENDING)
+         map->trigger = abs(scaled) < 0x2000
+               ? UDEV_TRIGGER_NONE : UDEV_TRIGGER_CONFIRMED;
+      if (map->trigger)
+         scaled = (scaled + 0x7fff) / 2;
+   }
+   udev_joypad_store_axis(pad, map->index, scaled);
 }
 
 static int udev_find_vacant_pad(void)
@@ -894,16 +947,13 @@ static bool udev_set_rumble_gain(unsigned i, unsigned gain)
 #endif
 
 static void udev_open_sensor_node(struct udev_joypad *pad,
-      const char *devnode, unsigned p)
+      const char *devnode, dev_t device, unsigned p)
 {
-   unsigned long propbit[NBITS(INPUT_PROP_MAX)] = {0};
    unsigned long absbit[NBITS(ABS_MAX)]         = {0};
    int fd = open(devnode, O_RDONLY | O_NONBLOCK);
 
    if (fd < 0)
       return;
-
-   ioctl(fd, EVIOCGPROP(sizeof(propbit)), propbit);
 
    if (ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(absbit)), absbit) >= 0)
    {
@@ -922,44 +972,28 @@ static void udev_open_sensor_node(struct udev_joypad *pad,
          return;
       }
 
-      /* Standard layout: ABS_X/Y/Z = accel, ABS_RX/Y/Z = gyro.
-       * Wiimote layout:  ABS_RX/Y/Z = accel only (no gyro, no ABS_X/Y/Z). */
-      if (!has_xyz && has_rxyz)
+      /* Standard nodes use XYZ for acceleration and RX/RY/RZ for
+       * rotation. A Wiimote exposes only RX/RY/RZ, as acceleration. */
+      pad->sensor_accel_on_rxyz_codes = !has_xyz;
+      pad->sensor_has_accel           = true;
+      pad->sensor_has_gyro            = has_xyz && has_rxyz;
+      for (a = 0; a < (has_xyz ? SENSOR_AXES : 3); a++)
       {
-         /* Rotational-axis accelerometer (Wiimote).
-          * Read absinfo from ABS_RX/Y/Z into sensor_absinfo 0/1/2 */
-         pad->sensor_accel_on_rxyz_codes = true;
-         pad->sensor_has_accel           = true;
-         pad->sensor_has_gyro            = false;
-
-         for (a = 0; a < 3; a++)
+         struct input_absinfo info;
+         int code = has_xyz ? a : ABS_RX + a;
+         int divisor = 1;
+         if (test_bit(code, absbit) && ioctl(fd, EVIOCGABS(code), &info) >= 0)
          {
-            struct input_absinfo *ai = &pad->sensor_absinfo[a];
-            if (ioctl(fd, EVIOCGABS(ABS_RX + a), ai) < 0)
-            {
-               ai->value      = 0;
-               ai->minimum    = 0;
-               ai->maximum    = 0;
-               ai->fuzz       = 0;
-               ai->flat       = 0;
-               ai->resolution = 0;
-            }
-            if (ai->resolution == 0)
-               ai->resolution = 88;
+            if (info.resolution > 0)
+               divisor = info.resolution;
+            else if (!has_xyz && !info.resolution)
+               divisor = 88;
+            else if (info.maximum > 0)
+               divisor = info.maximum;
          }
-      }
-      else
-      {
-         /* Standard layout. */
-         pad->sensor_accel_on_rxyz_codes = false;
-         pad->sensor_has_accel           = has_xyz;
-         pad->sensor_has_gyro            = has_rxyz;
-
-         for (a = 0; a < SENSOR_AXES; a++)
-         {
-            if (test_bit(a, absbit))
-               ioctl(fd, EVIOCGABS(a), &pad->sensor_absinfo[a]);
-         }
+         else if (!has_xyz)
+            divisor = 88;
+         pad->sensor_divisor[a] = (float)divisor;
       }
    }
    else
@@ -969,8 +1003,8 @@ static void udev_open_sensor_node(struct udev_joypad *pad,
       return;
    }
 
-   pad->sensor_fd   = fd;
-   pad->sensor_path = strdup(devnode);
+   pad->sensor_fd     = fd;
+   pad->sensor_device = device;
 
    RARCH_LOG("[udev] Pad #%u: found sensor at %s "
          "(accel=%s%s, gyro=%s).\n",
@@ -1034,8 +1068,17 @@ static void udev_touch_event(struct udev_joypad *pad,
    }
 }
 
+static void udev_touch_set_fd(unsigned p, int fd)
+{
+   udev_pads[p].touch_fd = fd;
+#if defined(__linux__)
+   if (udev_joypad_ep >= 0 && !udev_joypad_watch(fd, UDEV_TOUCH_BASE + p))
+      udev_touch_unwatched |= 1u << p;
+#endif
+}
+
 static void udev_open_touch_node(struct udev_joypad *pad, const char *path,
-      unsigned p)
+      dev_t device, unsigned p)
 {
    struct input_absinfo info;
    int fd;
@@ -1054,8 +1097,8 @@ static void udev_open_touch_node(struct udev_joypad *pad, const char *path,
       pad->touch_min[a]  = info.minimum;
       pad->touch_span[a] = info.maximum - info.minimum;
    }
-   pad->touch_fd          = fd;
-   pad->touch_path        = strdup(path);
+   udev_touch_set_fd(p, fd);
+   pad->touch_device      = device;
    pad->touch_slot        = 0;
    pad->view.touch_down   = 0;
    pad->view.touchpad     = true;
@@ -1066,10 +1109,9 @@ static void udev_close_touch_node(struct udev_joypad *pad)
 {
    if (pad->touch_fd >= 0)
       close(pad->touch_fd);
-   if (pad->touch_path)
-      free(pad->touch_path);
    pad->touch_fd        = -1;
-   pad->touch_path      = NULL;
+   udev_touch_unwatched &= ~(1u << (pad - udev_pads));
+   pad->touch_device    = 0;
    pad->view.touchpad   = false;
    pad->view.touch_down = 0;
 }
@@ -1081,37 +1123,24 @@ static const uint8_t udev_ds3_pressure_byte[UDEV_DS3_PRESSURES] = {
    24, 23, 25, 22, 20, 21, 14, 16, 17, 15
 };
 
-/* Axis @i's value in the lent state, as axis() answers it. */
-static void udev_joypad_view_axis(struct udev_joypad *pad, unsigned i)
+/* The view packs up/down then left/right. Update only the reported
+ * pair, retaining the perpendicular direction of a diagonal. */
+static INLINE void udev_joypad_hat_event(struct udev_joypad *pad,
+      unsigned component, int value)
 {
-   int16_t val;
-   if (i >= INPUT_PAD_VIEW_AXES)
-      return;
-   val = pad->axes[i];
-   /* Deal with analog triggers that report -32767 to 32767 */
-   if (pad->neg_trigger[i])
-      val = (val + 0x7fff) / 2;
-   pad->view.axes[i] = val;
+   unsigned shift = (component ^ 1u) * 2;
+   unsigned bits = value < 0 ? 1u : value > 0 ? 2u : 0u;
+   pad->view.hats = (uint16_t)((pad->view.hats & ~(3u << shift))
+         | (bits << shift));
 }
 
-/* Hat @h's four directions in the lent state, as button() answers
- * them: up, down, left, right from the low bit. */
-static void udev_joypad_view_hat(struct udev_joypad *pad, unsigned h)
+static void udev_pressure_attach(unsigned p, int fd, unsigned *axes)
 {
-   unsigned bits = 0;
-   if (h >= INPUT_PAD_VIEW_HATS)
-      return;
-   if (pad->hats[h][1] < 0) bits |= 1;
-   if (pad->hats[h][1] > 0) bits |= 2;
-   if (pad->hats[h][0] < 0) bits |= 4;
-   if (pad->hats[h][0] > 0) bits |= 8;
-   pad->view.hats = (uint16_t)((pad->view.hats & ~(0xf << (h * 4)))
-         | (bits << (h * 4)));
-}
-
-static void udev_pressure_attach(struct udev_joypad *pad, int fd,
-      unsigned *axes)
-{
+   struct udev_joypad *pad = &udev_pads[p];
+#if defined(__linux__)
+   if (udev_joypad_ep >= 0 && !udev_joypad_watch(fd, UDEV_PRESSURE_BASE + p))
+      udev_pressure_unwatched |= 1u << p;
+#endif
    pad->pressure      = true;
    pad->pressure_fd   = fd;
    pad->pressure_axis = (uint8_t)*axes;
@@ -1142,8 +1171,8 @@ static void udev_pressure_read(struct udev_joypad *pad)
       for (n = 0; n < UDEV_DS3_PRESSURES; n++)
       {
          unsigned b = report[newest][udev_ds3_pressure_byte[n]];
-         pad->axes[pad->pressure_axis + n] = (int16_t)((b << 7) | (b >> 1));
-         udev_joypad_view_axis(pad, pad->pressure_axis + n);
+         udev_joypad_store_axis(pad, pad->pressure_axis + n,
+               (int16_t)((b << 7) | (b >> 1)));
       }
    }
    /* gone, or no longer ours: the buttons go on without */
@@ -1151,11 +1180,9 @@ static void udev_pressure_read(struct udev_joypad *pad)
    {
       close(pad->pressure_fd);
       pad->pressure = false;
+      udev_pressure_unwatched &= ~(1u << (pad - udev_pads));
       for (n = 0; n < UDEV_DS3_PRESSURES; n++)
-      {
-         pad->axes[pad->pressure_axis + n] = 0;
-         udev_joypad_view_axis(pad, pad->pressure_axis + n);
-      }
+         udev_joypad_store_axis(pad, pad->pressure_axis + n, 0);
    }
 }
 
@@ -1180,9 +1207,10 @@ static void udev_find_members(struct udev_device *gamepad_dev,
    bool want_reports = pad->vid == 0x054c && pad->pid == 0x0268;
    const char *syspath = hid_parent ? udev_device_get_syspath(hid_parent) : NULL;
 
-   pad->hid_syspath[0] = '\0';
-   if (syspath)
-      strlcpy(pad->hid_syspath, syspath, sizeof(pad->hid_syspath));
+   pad->led_scope[0]     = '\0';
+   pad->led_scope_is_hid = syspath && *syspath;
+   if (pad->led_scope_is_hid)
+      strlcpy(pad->led_scope, syspath, sizeof(pad->led_scope));
    if (hid_parent && (enumerate = udev_enumerate_new(udev_joypad_fd)))
    {
       udev_enumerate_add_match_parent(enumerate, hid_parent);
@@ -1228,8 +1256,8 @@ static void udev_find_members(struct udev_device *gamepad_dev,
 }
 
 /* The DualShock 3's pressures, from its hidraw node */
-static void udev_open_reports(struct udev_joypad *pad,
-      const udev_pad_nodes_t *n, unsigned p, unsigned *axes)
+static void udev_open_reports(const udev_pad_nodes_t *n, unsigned p,
+      unsigned *axes)
 {
    const char *devnode;
    int fd;
@@ -1238,7 +1266,7 @@ static void udev_open_reports(struct udev_joypad *pad,
    devnode = n->path[n->members.reports];
    if ((fd = open(devnode, O_RDONLY | O_NONBLOCK | O_CLOEXEC)) >= 0)
    {
-      udev_pressure_attach(pad, fd, axes);
+      udev_pressure_attach(p, fd, axes);
       RARCH_LOG("[udev] Pad #%u: button pressures from %s.\n", p, devnode);
    }
    else
@@ -1252,9 +1280,15 @@ static void udev_open_members(struct udev_joypad *pad,
 {
    unsigned i;
    for (i = 0; n->members.sensors[i] >= 0 && pad->sensor_fd < 0; i++)
-      udev_open_sensor_node(pad, n->path[n->members.sensors[i]], p);
+   {
+      int idx = n->members.sensors[i];
+      udev_open_sensor_node(pad, n->path[idx], (dev_t)n->node[idx].rdev, p);
+   }
    if (n->members.touchpad >= 0)
-      udev_open_touch_node(pad, n->path[n->members.touchpad], p);
+   {
+      int idx = n->members.touchpad;
+      udev_open_touch_node(pad, n->path[idx], (dev_t)n->node[idx].rdev, p);
+   }
 }
 
 static int udev_add_pad(struct udev_device *dev, unsigned p, int fd, const char *path)
@@ -1272,17 +1306,11 @@ static int udev_add_pad(struct udev_device *dev, unsigned p, int fd, const char 
    unsigned long keybit[NBITS(KEY_MAX)] = {0};
    unsigned long absbit[NBITS(ABS_MAX)] = {0};
    unsigned long ffbit[NBITS(FF_MAX)]   = {0};
-   const char *device_name              = input_config_get_device_name(p);
-   size_t physlen                       = 0;
 
-   if (!device_name || !*device_name)
-      pad->ident[0] = '\0';
-   else
-      strlcpy(pad->ident, device_name, sizeof(pad->ident));
-
-   /* Failed to get pad name */
+   pad->ident[0] = '\0';
    if (ioctl(fd, EVIOCGNAME(sizeof(pad->ident)), pad->ident) < 0)
       return -1;
+   pad->ident[sizeof(pad->ident) - 1] = '\0';
 
    pad->vid = pad->pid = 0;
 
@@ -1313,16 +1341,6 @@ static int udev_add_pad(struct udev_device *dev, unsigned p, int fd, const char 
       pad->vid      = pad->pid = 0;
       return -2;
    }
-   if (ioctl(fd, EVIOCGPHYS(sizeof(pad->phys)), pad->phys) < 0)
-      pad->phys[0] = '\0';  /* Clear if unavailable */
-   else
-      physlen = strlen(pad->phys);
-
-   if (ioctl(fd, EVIOCGUNIQ(sizeof(pad->phys)-physlen), pad->phys+physlen) < 0)
-       pad->phys[physlen] = '\0';  /* Clear if unavailable */
-   /* a string cut short comes back unterminated */
-   pad->phys[sizeof(pad->phys) - 1] = '\0';
-
    if (fstat(fd, &st) < 0)
       return -1;
 
@@ -1359,45 +1377,25 @@ static int udev_add_pad(struct udev_device *dev, unsigned p, int fd, const char 
 
       if (test_bit(i, absbit))
       {
-         struct input_absinfo *abs = &pad->absinfo[axes];
-
-         if (ioctl(fd, EVIOCGABS(i), abs) < 0)
-            continue;
-         if (abs->maximum > abs->minimum)
-         {
-            pad->axes[axes]   = udev_compute_axis(abs, abs->value);
-            /* Deal with analog triggers that report -32767 to 32767
-               by testing if the axis initial value is negative, allowing for
-               for some slop (1300 =~ 4%) in an axis centred around 0.
-               The actual work is done in udev_joypad_axis.
-               All bets are off if you're sitting on it. Reinitialise it by unpluging
-               and plugging back in. */
-            if (     (i == ABS_Z || i == ABS_RZ)
-                  && udev_compute_axis(abs, abs->value) < -1300)
-              pad->neg_trigger[axes] = true;
-            udev_joypad_view_axis(pad, axes);
-            pad->axes_bind[i] = axes++;
-         }
+         struct input_absinfo info;
+         if (ioctl(fd, EVIOCGABS(i), &info) >= 0 && info.maximum > info.minimum)
+            udev_joypad_bind_axis(pad, i, axes++, &info);
       }
    }
 
    udev_find_members(dev, pad, (uint64_t)st.st_rdev, &nodes);
-   udev_open_reports(pad, &nodes, p, &axes);
+   udev_open_reports(&nodes, p, &axes);
 
    pad->device = st.st_rdev;
    udev_pad_set_fd(p, fd);
-   pad->path   = strdup(path);
 
    udev_open_members(pad, &nodes, p);
 
    /* its lights: under its HID device, or an Xbox 360 pad's under its
     * USB device */
-   pad->led_scope[0] = '\0';
-   pad->led_count    = 0;
-   pad->led_tries    = 0;
-   if (*pad->hid_syspath)
-      strlcpy(pad->led_scope, pad->hid_syspath, sizeof(pad->led_scope));
-   else
+   pad->led_count = 0;
+   pad->led_tries = 0;
+   if (!pad->led_scope_is_hid)
    {
       struct udev_device *usb = udev_device_get_parent_with_subsystem_devtype(
             dev, "usb", "usb_device");
@@ -1409,12 +1407,26 @@ static int udev_add_pad(struct udev_device *dev, unsigned p, int fd, const char 
 
    if (*pad->ident)
    {
+      char phys[NAME_MAX_LENGTH];
+      size_t physlen = 0;
+
+      /* A string cut short by evdev comes back unterminated. */
+      phys[0] = '\0';
+      if (ioctl(fd, EVIOCGPHYS(sizeof(phys)), phys) >= 0)
+      {
+         phys[sizeof(phys) - 1] = '\0';
+         physlen = strlen(phys);
+      }
+      if (ioctl(fd, EVIOCGUNIQ(sizeof(phys) - physlen), phys + physlen) < 0)
+         phys[physlen] = '\0';
+      phys[sizeof(phys) - 1] = '\0';
+
       /* its own serial or Bluetooth address is what follows the port */
       input_autoconfigure_connect_uniq(
                pad->ident,
                NULL,
-               pad->phys,
-               pad->phys + physlen,
+               phys,
+               phys + physlen,
                udev_joypad.ident,
                p,
                pad->vid,
@@ -1502,11 +1514,6 @@ static void udev_free_pad(unsigned pad)
    if (udev_pads[pad].pressure)
       close(udev_pads[pad].pressure_fd);
 
-   if (udev_pads[pad].path)
-      free(udev_pads[pad].path);
-   if (udev_pads[pad].sensor_path)
-      free(udev_pads[pad].sensor_path);
-   udev_pads[pad].path = NULL;
    if (*udev_pads[pad].ident)
       udev_pads[pad].ident[0] = '\0';
 
@@ -1517,14 +1524,13 @@ static void udev_free_pad(unsigned pad)
    udev_pads[pad].touch_fd  = -1;
 }
 
-static void udev_joypad_remove_device(const char *path)
+static void udev_joypad_remove_device(dev_t device)
 {
    int i;
 
    for (i = 0; i < MAX_USERS; i++)
    {
-      if (     (udev_pads[i].path && *udev_pads[i].path)
-            &&  string_is_equal(udev_pads[i].path, path))
+      if (device && udev_pads[i].device == device)
       {
          input_autoconfigure_disconnect(i, udev_pads[i].ident);
          udev_free_pad(i);
@@ -1546,19 +1552,20 @@ static void udev_hotplug_member(struct udev_device *dev, const char *devnode,
 
    if (!add)
    {
+      dev_t device = udev_device_get_devnum(dev);
+      if (!device)
+         return;
       for (i = 0; i < MAX_USERS; i++)
       {
          struct udev_joypad *pad = &udev_pads[i];
-         if (     pad->touch_fd >= 0 && pad->touch_path
-               && string_is_equal(pad->touch_path, devnode))
+         if (pad->touch_fd >= 0 && pad->touch_device == device)
             udev_close_touch_node(pad);
-         else if (pad->sensor_fd >= 0 && pad->sensor_path
-               && string_is_equal(pad->sensor_path, devnode))
+         else if (pad->sensor_fd >= 0 && pad->sensor_device == device)
          {
             close(pad->sensor_fd);
             pad->sensor_fd = -1;
-            free(pad->sensor_path);
-            pad->sensor_path          = NULL;
+            pad->sensor_device        = 0;
+            udev_sensor_unwatched &= ~(1u << i);
             pad->sensor_accel_enabled = false;
             pad->sensor_gyro_enabled  = false;
             pad->sensor_has_accel     = false;
@@ -1589,17 +1596,17 @@ static void udev_hotplug_member(struct udev_device *dev, const char *devnode,
    for (i = 0; i < MAX_USERS; i++)
    {
       struct udev_joypad *pad = &udev_pads[i];
-      if (     pad->fd < 0 || !*pad->hid_syspath
-            || !string_is_equal(pad->hid_syspath, syspath))
+      if (     pad->fd < 0 || !pad->led_scope_is_hid
+            || !string_is_equal(pad->led_scope, syspath))
          continue;
       linux_pad_members_choose(&node, 1, (uint64_t)pad->device, false, &m);
       if (m.touchpad == 0)
       {
          if (pad->touch_fd < 0)
-            udev_open_touch_node(pad, devnode, i);
+            udev_open_touch_node(pad, devnode, (dev_t)node.rdev, i);
       }
       else if (m.sensors[0] == 0 && pad->sensor_fd < 0)
-         udev_open_sensor_node(pad, devnode, i);
+         udev_open_sensor_node(pad, devnode, (dev_t)node.rdev, i);
       return;
    }
 }
@@ -1686,11 +1693,11 @@ static void udev_joypad_hotplug(void)
                udev_check_device(dev, devnode);
             /* Hotplug removal */
             else if (string_is_equal(action, "remove"))
-               udev_joypad_remove_device(devnode);
+               udev_joypad_remove_device(udev_device_get_devnum(dev));
             /* Device change */
             else if  (string_is_equal(action, "change"))
             {
-               udev_joypad_remove_device(devnode);
+               udev_joypad_remove_device(udev_device_get_devnum(dev));
                udev_check_device(dev, devnode);
             }
          }
@@ -1710,39 +1717,58 @@ static void udev_joypad_hotplug(void)
 
 static void udev_joypad_poll(void)
 {
-   unsigned p;
+   uint32_t active;
    static unsigned led_tick;
    /* Pads whose event node is read this poll */
    uint32_t ready = udev_pads_active;
+   uint32_t touch_ready = ~0u;
+   uint32_t pressure_ready = ~0u;
+   uint32_t sensor_ready = ~0u;
 
    udev_rumble_poll();
 
    /* lights a driver adds just after a pad's input nodes */
    if (!(++led_tick & 63))
-      for (p = 0; p < MAX_USERS; p++)
-         if (     (udev_pads_active & (1u << p))
-               && !udev_pads[p].led_count && udev_pads[p].led_tries < 4)
+      for (active = udev_pads_active; active; active &= active - 1)
+      {
+         unsigned p = (unsigned)compat_ctz(active);
+         if (!udev_pads[p].led_count && udev_pads[p].led_tries < 4)
             udev_led_attach(p);
+      }
 
 #if defined(__linux__)
    if (udev_joypad_ep >= 0)
    {
       int i, n;
       bool hotplug = false;
-      struct epoll_event events[MAX_USERS + 1];
+      struct epoll_event events[UDEV_EPOLL_CAPACITY];
       ready = udev_pads_unwatched;
-      n     = epoll_wait(udev_joypad_ep, events, MAX_USERS + 1, 0);
+      n     = epoll_wait(udev_joypad_ep, events, UDEV_EPOLL_CAPACITY, 0);
+      if (n >= 0)
+      {
+         touch_ready    = udev_touch_unwatched;
+         pressure_ready = udev_pressure_unwatched;
+         sensor_ready   = udev_sensor_unwatched;
+      }
       for (i = 0; i < n; i++)
       {
          if (events[i].data.u32 < MAX_USERS)
             ready  |= 1u << events[i].data.u32;
-         else
+         else if (events[i].data.u32 == MAX_USERS)
             hotplug = true;
+         else if (events[i].data.u32 < UDEV_PRESSURE_BASE)
+            touch_ready |= 1u << (events[i].data.u32 - UDEV_TOUCH_BASE);
+         else if (events[i].data.u32 < UDEV_SENSOR_BASE)
+            pressure_ready |= 1u << (events[i].data.u32 - UDEV_PRESSURE_BASE);
+         else
+            sensor_ready |= 1u << (events[i].data.u32 - UDEV_SENSOR_BASE);
       }
       if (hotplug || (udev_joypad_mon && !udev_joypad_mon_watched))
+      {
          udev_joypad_hotplug();
-      /* A slot the hotplug emptied is not read */
-      ready &= udev_pads_active;
+         /* A sibling node opened after the wait may already have events. */
+         touch_ready = pressure_ready = sensor_ready = ~0u;
+      }
    }
    else
 #endif
@@ -1752,15 +1778,15 @@ static void udev_joypad_poll(void)
       ready = udev_pads_active;
    }
 
-   for (p = 0; p < MAX_USERS; p++)
+   /* Hotplug may have replaced the set of active pads. */
+   active = udev_pads_active & (ready | touch_ready | pressure_ready | sensor_ready);
+   for (; active; active &= active - 1)
    {
       int i;
       ssize_t _len;
       struct input_event events[32];
+      unsigned p = (unsigned)compat_ctz(active);
       struct udev_joypad *pad = &udev_pads[p];
-
-      if (!(udev_pads_active & (1u << p)))
-         continue;
 
       while (     (ready & (1u << p))
                && (_len = read(pad->fd, events, sizeof(events))) > 0)
@@ -1788,37 +1814,10 @@ static void udev_joypad_poll(void)
                   if (code >= ABS_MISC)
                      break;
 
-                  switch (code)
-                  {
-                     case ABS_HAT0X:
-                     case ABS_HAT0Y:
-                     case ABS_HAT1X:
-                     case ABS_HAT1Y:
-                     case ABS_HAT2X:
-                     case ABS_HAT2Y:
-                     case ABS_HAT3X:
-                     case ABS_HAT3Y:
-                        code                           -= ABS_HAT0X;
-                        pad->hats[code >> 1][code & 1]  = value;
-                        udev_joypad_view_hat(pad, code >> 1);
-                        break;
-                     default:
-                        {
-                           unsigned axis   = pad->axes_bind[code];
-                           pad->axes[axis] = udev_compute_axis(
-                                 &pad->absinfo[axis], value);
-                           /* A pad opened before its first report reads
-                            * every axis at minimum; a centred first
-                            * report means a stick, not a trigger. */
-                           if (     pad->neg_trigger[axis]
-                                 && !pad->axis_reported[axis]
-                                 && abs(pad->axes[axis]) < 0x2000)
-                              pad->neg_trigger[axis] = false;
-                           pad->axis_reported[axis] = true;
-                           udev_joypad_view_axis(pad, axis);
-                           break;
-                        }
-                  }
+                  if (code >= ABS_HAT0X && code <= ABS_HAT3Y)
+                     udev_joypad_hat_event(pad, code - ABS_HAT0X, value);
+                  else
+                     udev_joypad_axis_event(pad, code, value);
                   break;
 
                default:
@@ -1827,41 +1826,39 @@ static void udev_joypad_poll(void)
          }
       }
 
-      if (pad->pressure)
+      if ((pressure_ready & (1u << p)) && pad->pressure)
          udev_pressure_read(pad);
 
-      if (pad->touch_fd >= 0)
+      if ((touch_ready & (1u << p)) && pad->touch_fd >= 0)
       {
-         struct input_event tevents[32];
          ssize_t tlen;
-         while ((tlen = read(pad->touch_fd, tevents, sizeof(tevents))) > 0)
+         while ((tlen = read(pad->touch_fd, events, sizeof(events))) > 0)
          {
-            tlen /= sizeof(*tevents);
+            tlen /= sizeof(*events);
             for (i = 0; i < tlen; i++)
-               udev_touch_event(pad, tevents[i].type, tevents[i].code,
-                     tevents[i].value);
+               udev_touch_event(pad, events[i].type, events[i].code,
+                     events[i].value);
          }
       }
 
       /* Read sensor events from sibling IMU node */
-      if (  pad->sensor_fd >= 0
-         && (pad->sensor_accel_enabled || pad->sensor_gyro_enabled))
+      if (     (sensor_ready & (1u << p))
+            && pad->sensor_fd >= 0
+            && (pad->sensor_accel_enabled || pad->sensor_gyro_enabled))
       {
-         struct input_event sevents[32];
          ssize_t slen;
-         while ((slen = read(pad->sensor_fd, sevents, sizeof(sevents))) > 0)
+         while ((slen = read(pad->sensor_fd, events, sizeof(events))) > 0)
          {
             int si;
-            slen /= sizeof(*sevents);
+            slen /= sizeof(*events);
             for (si = 0; si < slen; si++)
             {
                uint16_t code;
-               int res;
 
-               if (sevents[si].type != EV_ABS)
+               if (events[si].type != EV_ABS)
                   continue;
 
-               code = sevents[si].code;
+               code = events[si].code;
 
                /* Wiimote / rotational-axis accel:
                 * ABS_RX(3)->ACCEL_X(0), ABS_RY(4)->ACCEL_Y(1), ABS_RZ(5)->ACCEL_Z(2).
@@ -1876,25 +1873,8 @@ static void udev_joypad_poll(void)
                else if (code >= SENSOR_AXES)
                   continue;
 
-               /* Normalise raw value to SI units.
-                * resolution field = units per g (accel) or units per deg/s (gyro).
-                * When resolution == 0 (hid-wiimote doesn't set it), fall back to
-                * using absinfo.maximum as the full-scale value so that
-                * sensor_data ends up in g (± 1.0 at maximum deflection). */
-               res = pad->sensor_absinfo[code].resolution;
-               if (res > 0)
-                  pad->sensor_data[code] =
-                        (float)sevents[si].value / (float)res;
-               else
-               {
-                  int maxval = pad->sensor_absinfo[code].maximum;
-                  if (maxval > 0)
-                     pad->sensor_data[code] =
-                           (float)sevents[si].value / (float)maxval;
-                  else
-                     pad->sensor_data[sevents[si].code] =
-                           (float)sevents[si].value;
-               }
+               pad->sensor_data[code] = (float)events[si].value
+                     / pad->sensor_divisor[code];
             }
          }
       }
@@ -1929,15 +1909,9 @@ static void *udev_joypad_init(void *data)
    }
 
 #if defined(__linux__)
-   if ((udev_joypad_ep = epoll_create(MAX_USERS + 1)) >= 0 && udev_joypad_mon)
-   {
-      struct epoll_event event;
-      event.events            = EPOLLIN;
-      event.data.u64          = 0;
-      event.data.u32          = MAX_USERS;
-      udev_joypad_mon_watched = epoll_ctl(udev_joypad_ep, EPOLL_CTL_ADD,
-            udev_monitor_get_fd(udev_joypad_mon), &event) == 0;
-   }
+   if ((udev_joypad_ep = epoll_create(UDEV_EPOLL_CAPACITY)) >= 0 && udev_joypad_mon)
+      udev_joypad_mon_watched = udev_joypad_watch(
+            udev_monitor_get_fd(udev_joypad_mon), MAX_USERS);
 #endif
 
    if (!(enumerate = udev_enumerate_new(udev_joypad_fd)))
@@ -1981,32 +1955,9 @@ static int32_t udev_joypad_button_state(
       const struct udev_joypad *pad,
       unsigned port, uint16_t joykey)
 {
-   unsigned hat_dir = GET_HAT_DIR(joykey);
-
-   if (hat_dir)
-   {
-      unsigned h = GET_HAT(joykey);
-      if (h < NUM_HATS)
-      {
-         switch (hat_dir)
-         {
-            case HAT_LEFT_MASK:
-               return (pad->hats[h][0] < 0);
-            case HAT_RIGHT_MASK:
-               return (pad->hats[h][0] > 0);
-            case HAT_UP_MASK:
-               return (pad->hats[h][1] < 0);
-            case HAT_DOWN_MASK:
-               return (pad->hats[h][1] > 0);
-            default:
-               break;
-         }
-      }
-      /* hat requested and no hat button down */
-   }
-   else if (joykey < UDEV_NUM_BUTTONS)
-      return BIT256_GET(pad->view.buttons, joykey) ? 1 : 0;
-   return 0;
+   if (joykey >= UDEV_NUM_BUTTONS && !GET_HAT_DIR(joykey))
+      return 0;
+   return input_pad_view_button(&pad->view, joykey);
 }
 
 static int32_t udev_joypad_button(unsigned port, uint16_t joykey)
@@ -2035,25 +1986,14 @@ static int16_t udev_joypad_axis_state(
       const struct udev_joypad *pad,
       unsigned port, uint32_t joyaxis)
 {
-   if (AXIS_NEG_GET(joyaxis) < NUM_AXES)
-   {
-      int16_t val = pad->axes[AXIS_NEG_GET(joyaxis)];
-      /* Deal with analog triggers that report -32767 to 32767 */
-      if (pad->neg_trigger[AXIS_NEG_GET(joyaxis)])
-         val = (val + 0x7fff) / 2;
-      if (val < 0)
-         return val;
-   }
-   else if (AXIS_POS_GET(joyaxis) < NUM_AXES)
-   {
-      int16_t val = pad->axes[AXIS_POS_GET(joyaxis)];
-      /* Deal with analog triggers that report -32767 to 32767 */
-      if (pad->neg_trigger[AXIS_POS_GET(joyaxis)])
-         val = (val + 0x7fff) / 2;
-      if (val > 0)
-         return val;
-   }
-   return 0;
+   bool negative = AXIS_NEG_GET(joyaxis) < NUM_AXES;
+   unsigned i = negative ? AXIS_NEG_GET(joyaxis) : AXIS_POS_GET(joyaxis);
+   int16_t value;
+   if (i >= NUM_AXES)
+      return 0;
+   value = i < INPUT_PAD_VIEW_AXES
+         ? pad->view.axes[i] : pad->extra_axes[i - INPUT_PAD_VIEW_AXES];
+   return (negative ? value < 0 : value > 0) ? value : 0;
 }
 
 /* Read in the poll alone: the state is the same until the next. */
@@ -2118,6 +2058,9 @@ static bool udev_joypad_set_sensor_state(unsigned port,
       enum retro_sensor_action action, unsigned rate)
 {
    struct udev_joypad *pad;
+#if defined(__linux__)
+   bool was_enabled;
+#endif
 
    if (port >= MAX_USERS)
       return false;
@@ -2127,28 +2070,51 @@ static bool udev_joypad_set_sensor_state(unsigned port,
    if (pad->sensor_fd < 0)
       return false;
 
+#if defined(__linux__)
+   was_enabled = pad->sensor_accel_enabled || pad->sensor_gyro_enabled;
+#endif
    switch (action)
    {
       case RETRO_SENSOR_ACCELEROMETER_ENABLE:
          if (!pad->sensor_has_accel)
             return false;
          pad->sensor_accel_enabled = true;
-         return true;
+         break;
       case RETRO_SENSOR_ACCELEROMETER_DISABLE:
          pad->sensor_accel_enabled = false;
-         return true;
+         break;
       case RETRO_SENSOR_GYROSCOPE_ENABLE:
          if (!pad->sensor_has_gyro)
             return false;
          pad->sensor_gyro_enabled = true;
-         return true;
+         break;
       case RETRO_SENSOR_GYROSCOPE_DISABLE:
          pad->sensor_gyro_enabled = false;
-         return true;
-      default:
          break;
+      default:
+         return false;
    }
-   return false;
+
+#if defined(__linux__)
+   /* Both sensors share the node. Leave it out of the wait while
+    * neither consumes its events. */
+   if (udev_joypad_ep >= 0)
+   {
+      if (pad->sensor_accel_enabled || pad->sensor_gyro_enabled)
+      {
+         if (!was_enabled && !udev_joypad_watch(pad->sensor_fd,
+                  UDEV_SENSOR_BASE + port))
+            udev_sensor_unwatched |= 1u << port;
+      }
+      else if (was_enabled)
+      {
+         if (!(udev_sensor_unwatched & (1u << port)))
+            epoll_ctl(udev_joypad_ep, EPOLL_CTL_DEL, pad->sensor_fd, NULL);
+         udev_sensor_unwatched &= ~(1u << port);
+      }
+   }
+#endif
+   return true;
 }
 
 static bool udev_joypad_get_sensor_input(unsigned port,

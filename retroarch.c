@@ -19,6 +19,7 @@
 
 #ifdef _WIN32
 #ifdef _XBOX
+#include <array/array_storage.h>
 #include <xtl.h>
 #else
 #define WIN32_LEAN_AND_MEAN
@@ -65,7 +66,6 @@
 #include <string/stdstring.h>
 #include <dynamic/dylib.h>
 #include <file/config_file.h>
-#include <lists/string_list.h>
 #include <memalign.h>
 #include <retro_math.h>
 #include <retro_timers.h>
@@ -91,7 +91,6 @@
 #include <file/file_path.h>
 #include <streams/rzip_stream.h>
 #include <retro_miscellaneous.h>
-#include <lists/dir_list.h>
 #ifdef __MACH__
 #include <TargetConditionals.h>
 #endif
@@ -181,6 +180,9 @@
 #endif
 
 #include "input/input_remapping.h"
+#if defined(HAVE_MENU) && defined(HAVE_OVERLAY)
+#include "input/overlay_editor.h"
+#endif
 #include "input/drivers_hid/winusb_bind.h"
 #ifdef HAVE_OPENXR
 #include "input/common/input_openxr.h"
@@ -263,7 +265,7 @@
 #include "version_git.h"
 
 #include "retroarch.h"
-#ifdef HAVE_FFMPEG
+#ifdef HAVE_FFMPEG_CORE
 #include "cores/internal_cores.h"
 #endif
 
@@ -707,8 +709,8 @@ static void uninit_location(void *data, location_driver_state_t *location_st)
 }
 
 static void *rarch_midi_drv_data;
-static struct string_list *rarch_midi_drv_inputs;
-static struct string_list *rarch_midi_drv_outputs;
+static struct midi_device_names rarch_midi_drv_inputs;
+static struct midi_device_names rarch_midi_drv_outputs;
 static uint8_t *rarch_midi_drv_input_buffer;
 static uint8_t *rarch_midi_drv_output_buffer;
 
@@ -723,8 +725,51 @@ static bool rarch_midi_drv_requested;
 
 static void null_midi_free(void *p) { }
 static void *null_midi_init(const char *input, const char *output) { return (void*)-1; }
-static bool null_midi_get_avail_inputs(struct string_list *inputs) { union string_list_elem_attr attr = {0}; return string_list_append_n(inputs, "Null", STRLEN_CONST("Null"), attr); }
-static bool null_midi_get_avail_outputs(struct string_list *outputs) { union string_list_elem_attr attr = {0}; return string_list_append_n(outputs, "Null", STRLEN_CONST("Null"), attr); }
+bool midi_device_names_append(struct midi_device_names *names, const char *name)
+{
+   size_t used = names->text_size.count;
+   size_t len = strlen(name) + 1;
+   if (len > SIZE_MAX - used || RETRO_ARRAY_RESIZE(char, names->text, names->text_size, used + len) != used + len)
+      return false;
+   memcpy(names->text + used, name, len);
+   names->count++;
+   return true;
+}
+
+const char *midi_device_name_at(const struct midi_device_names *names, size_t index)
+{
+   const char *p;
+   if (!names || index >= names->count)
+      return NULL;
+   p = names->text;
+   while (index--)
+      p += strlen(p) + 1;
+   return p;
+}
+
+int midi_device_names_find(const struct midi_device_names *names, const char *name)
+{
+   size_t i;
+   const char *p;
+   if (!names || !name)
+      return -1;
+   p = names->text;
+   for (i = 0; i < names->count; i++, p += strlen(p) + 1)
+      if (string_is_equal_case_insensitive(p, name))
+         return (int)i;
+   return -1;
+}
+
+static bool null_midi_get_avail_inputs(struct midi_device_names *inputs)
+{
+   return midi_device_names_append(inputs, "Null");
+}
+
+static bool null_midi_get_avail_outputs(struct midi_device_names *outputs)
+{
+   return midi_device_names_append(outputs, "Null");
+}
+
 static bool null_midi_set_input(void *p, const char *input) { return input == NULL || string_is_equal(input, "Null"); }
 static bool null_midi_set_output(void *p, const char *output) { return output == NULL || string_is_equal(output, "Null"); }
 static bool null_midi_read(void *p, midi_event_t *event) { return false; }
@@ -782,47 +827,38 @@ static const void *midi_driver_find_handle(int index)
    return midi_drivers[index];
 }
 
+static void midi_driver_free_device_names(void)
+{
+   RETRO_ARRAY_FREE(rarch_midi_drv_inputs.text, rarch_midi_drv_inputs.text_size);
+   RETRO_ARRAY_FREE(rarch_midi_drv_outputs.text, rarch_midi_drv_outputs.text_size);
+   rarch_midi_drv_inputs.count = rarch_midi_drv_outputs.count = 0;
+}
+
 /* Not done at driver init: the first WinMM MIDI call after boot
  * can block for seconds while Windows starts its MIDI service. */
 static bool midi_driver_enum_devices(void)
 {
-   union string_list_elem_attr attr = {0};
-
    if (!rarch_midi_drv_inited)
       return false;
-   if (rarch_midi_drv_inputs)
+   if (rarch_midi_drv_inputs.count)
       return true;
-
-   rarch_midi_drv_inputs  = string_list_new();
-   rarch_midi_drv_outputs = string_list_new();
-
-   if (     rarch_midi_drv_inputs
-         && rarch_midi_drv_outputs
-         && string_list_append_n(rarch_midi_drv_inputs, MIDI_DRIVER_OFF, STRLEN_CONST(MIDI_DRIVER_OFF), attr)
-         && string_list_append_n(rarch_midi_drv_outputs, MIDI_DRIVER_OFF, STRLEN_CONST(MIDI_DRIVER_OFF), attr)
-         && midi_drv->get_avail_inputs(rarch_midi_drv_inputs)
-         && midi_drv->get_avail_outputs(rarch_midi_drv_outputs))
+   if (midi_device_names_append(&rarch_midi_drv_inputs, MIDI_DRIVER_OFF)
+         && midi_device_names_append(&rarch_midi_drv_outputs, MIDI_DRIVER_OFF)
+         && midi_drv->get_avail_inputs(&rarch_midi_drv_inputs)
+         && midi_drv->get_avail_outputs(&rarch_midi_drv_outputs))
       return true;
-
-   if (rarch_midi_drv_inputs)
-      string_list_free(rarch_midi_drv_inputs);
-   if (rarch_midi_drv_outputs)
-      string_list_free(rarch_midi_drv_outputs);
-   rarch_midi_drv_inputs  = NULL;
-   rarch_midi_drv_outputs = NULL;
+   midi_driver_free_device_names();
    return false;
 }
 
-struct string_list *midi_driver_get_avail_inputs(void)
+const struct midi_device_names *midi_driver_get_avail_inputs(void)
 {
-   midi_driver_enum_devices();
-   return rarch_midi_drv_inputs;
+   return midi_driver_enum_devices() ? &rarch_midi_drv_inputs : NULL;
 }
 
-struct string_list *midi_driver_get_avail_outputs(void)
+const struct midi_device_names *midi_driver_get_avail_outputs(void)
 {
-   midi_driver_enum_devices();
-   return rarch_midi_drv_outputs;
+   return midi_driver_enum_devices() ? &rarch_midi_drv_outputs : NULL;
 }
 
 bool midi_driver_set_all_sounds_off(void)
@@ -957,18 +993,7 @@ static void midi_driver_free(void)
 {
    midi_driver_close();
 
-   if (rarch_midi_drv_inputs)
-   {
-      string_list_free(rarch_midi_drv_inputs);
-      rarch_midi_drv_inputs = NULL;
-   }
-
-   if (rarch_midi_drv_outputs)
-   {
-      string_list_free(rarch_midi_drv_outputs);
-      rarch_midi_drv_outputs = NULL;
-   }
-
+   midi_driver_free_device_names();
    rarch_midi_drv_inited         = false;
 }
 
@@ -988,7 +1013,7 @@ static bool midi_driver_open(settings_t *settings)
 
       if (string_is_not_equal(settings->arrays.midi_input, MIDI_DRIVER_OFF))
       {
-         if (string_list_find_elem(rarch_midi_drv_inputs, settings->arrays.midi_input))
+         if (midi_device_names_find(&rarch_midi_drv_inputs, settings->arrays.midi_input) >= 0)
             input = settings->arrays.midi_input;
          else
          {
@@ -1001,7 +1026,7 @@ static bool midi_driver_open(settings_t *settings)
 
       if (string_is_not_equal(settings->arrays.midi_output, MIDI_DRIVER_OFF))
       {
-         if (string_list_find_elem(rarch_midi_drv_outputs, settings->arrays.midi_output))
+         if (midi_device_names_find(&rarch_midi_drv_outputs, settings->arrays.midi_output) >= 0)
             output = settings->arrays.midi_output;
          else
          {
@@ -2144,6 +2169,7 @@ void drivers_init(
                         ? VIDEO_SCALE_H(settings->uints.camera_dims)
                         : camera_st->cb.height));
 
+               camera_st->init_failed = !camera_st->data;
                if (!camera_st->data)
                {
                   RARCH_ERR("Failed to initialize camera driver. Will continue without camera.\n");
@@ -2416,7 +2442,9 @@ void driver_uninit(int flags, enum driver_lifetime_flags lifetime_flags)
             camera_st->driver->free(camera_st->data);
       }
 
-      camera_st->data = NULL;
+      camera_st->data         = NULL;
+      camera_st->running      = false;
+      camera_st->start_failed = false;
       camera_driver_preview_release();
       runloop_frame_work_set(RUNLOOP_WORK_CAMERA, false);
    }
@@ -2760,104 +2788,41 @@ void rarch_perf_register(struct retro_perf_counter *perf)
    perf->registered = true;
 }
 
-struct string_list *dir_list_new_special(const char *input_dir,
-      enum dir_list_type type, const char *filter,
-      bool show_hidden_files)
+/* Build the final, caller-owned option string as identifiers arrive. */
+static bool driver_options_append(char **options, size_t *used, size_t *capacity,
+      const char *name)
 {
-#if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
-   char ext_shaders[NAME_MAX_LENGTH];
-#endif
-   char ext_name[16];
-   const char *exts    = NULL;
-   bool recursive      = false;
-
-   switch (type)
+   size_t len = strlen(name);
+   size_t need;
+   if (*used > SIZE_MAX - 2 || len > SIZE_MAX - *used - 2)
+      return false;
+   need = *used + (*options != NULL) + len + 1;
+   if (need > *capacity)
    {
-      case DIR_LIST_AUTOCONFIG:
-         exts = filter;
-         break;
-      case DIR_LIST_CORES:
-         if (!frontend_driver_get_core_extension(ext_name, sizeof(ext_name)))
-            return NULL;
-         exts = ext_name;
-         break;
-      case DIR_LIST_RECURSIVE:
-         recursive = true;
-         /* fall-through */
-      case DIR_LIST_CORE_INFO:
-         {
-            core_info_list_t *list = NULL;
-            core_info_get_list(&list);
-
-            if (list)
-               exts = list->all_ext;
-         }
-         break;
-      case DIR_LIST_SHADERS:
-#if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
-         {
-            gfx_ctx_flags_t flags;
-            size_t _len          = 0;
-            flags.flags          = 0;
-            ext_shaders[0]       = '\0';
-
-            video_context_driver_get_flags(&flags);
-
-            if (BIT32_GET(flags.flags, GFX_CTX_FLAGS_SHADERS_CG))
-               _len    += strlcpy_lit(ext_shaders + _len, "cgp", sizeof(ext_shaders) - _len);
-
-            if (BIT32_GET(flags.flags, GFX_CTX_FLAGS_SHADERS_GLSL))
-            {
-               if (_len > 0)
-                  _len += strlcpy_lit(ext_shaders + _len, "|",     sizeof(ext_shaders) - _len);
-               _len    += strlcpy_lit(ext_shaders + _len, "glslp", sizeof(ext_shaders) - _len);
-            }
-
-            if (BIT32_GET(flags.flags, GFX_CTX_FLAGS_SHADERS_SLANG))
-            {
-               if (_len > 0)
-                  _len += strlcpy_lit(ext_shaders + _len, "|",      sizeof(ext_shaders) - _len);
-               strlcpy_lit(ext_shaders + _len, "slangp", sizeof(ext_shaders) - _len);
-            }
-
-            exts = ext_shaders;
-         }
-         break;
-#else
-         return NULL;
-#endif
-      case DIR_LIST_COLLECTIONS:
-         exts = "lpl";
-         break;
-      case DIR_LIST_DATABASES:
-         exts = "rdb";
-         break;
-      case DIR_LIST_PLAIN:
-         exts = filter;
-         break;
-      case DIR_LIST_NONE:
-      default:
-         return NULL;
+      size_t cap = *capacity <= SIZE_MAX / 2 ? *capacity * 2 : need;
+      char *buf;
+      if (cap < 64)
+         cap = 64;
+      if (cap < need)
+         cap = need;
+      if (!(buf = (char*)realloc(*options, cap)))
+         return false;
+      *options = buf;
+      *capacity = cap;
    }
-
-   return dir_list_new(input_dir, exts, false,
-         show_hidden_files,
-         type == DIR_LIST_CORE_INFO, recursive);
+   if (need > len + 1)
+      (*options)[(*used)++] = '|';
+   memcpy(*options + *used, name, len + 1);
+   *used += len;
+   return true;
 }
 
-static struct string_list *string_list_new_special(
-      enum string_list_type type, size_t *len)
+const char *char_list_new_special(enum driver_option_type type, void *data)
 {
+   size_t used = 0, capacity = 0;
+   char *options = NULL;
    int i;
-   union string_list_elem_attr attr;
-   struct string_list *s = string_list_new();
-
-   if (!s)
-      return NULL;
-
-   attr.i = 0;
-   *len   = 0;
-
+   bool filtered = false;
    switch (type)
    {
       case STRING_LIST_MENU_DRIVERS:
@@ -2865,12 +2830,15 @@ static struct string_list *string_list_new_special(
          for (i = 0; menu_ctx_drivers[i]; i++)
          {
             const char *opt  = menu_ctx_drivers[i]->ident;
-            *len            += strlen(opt) + 1;
-
             /* Don't allow the user to set menu driver to "null" using the UI.
              * Can prevent the user from locking him/herself out of the program. */
-            if (string_is_not_equal(opt, "null"))
-               string_list_append(s, opt, attr);
+            if (string_is_equal(opt, "null"))
+            {
+               filtered = true;
+               continue;
+            }
+            if (!driver_options_append(&options, &used, &capacity, opt))
+               goto error;
          }
          break;
 #endif
@@ -2878,9 +2846,8 @@ static struct string_list *string_list_new_special(
          for (i = 0; camera_drivers[i]; i++)
          {
             const char *opt  = camera_drivers[i]->ident;
-            *len            += strlen(opt) + 1;
-
-            string_list_append(s, opt, attr);
+            if (!driver_options_append(&options, &used, &capacity, opt))
+               goto error;
          }
          break;
       case STRING_LIST_UI_COMPANION_DRIVERS:
@@ -2889,9 +2856,8 @@ static struct string_list *string_list_new_special(
             const char *opt  = ui_companion_wimp_find_ident(i);
             if (!opt)
                break;
-            *len            += strlen(opt) + 1;
-
-            string_list_append(s, opt, attr);
+            if (!driver_options_append(&options, &used, &capacity, opt))
+               goto error;
          }
          break;
       case STRING_LIST_BLUETOOTH_DRIVERS:
@@ -2899,9 +2865,8 @@ static struct string_list *string_list_new_special(
          for (i = 0; bluetooth_drivers[i]; i++)
          {
             const char *opt  = bluetooth_drivers[i]->ident;
-            *len            += strlen(opt) + 1;
-
-            string_list_append(s, opt, attr);
+            if (!driver_options_append(&options, &used, &capacity, opt))
+               goto error;
          }
          break;
 #endif
@@ -2910,9 +2875,8 @@ static struct string_list *string_list_new_special(
          for (i = 0; wifi_drivers[i]; i++)
          {
             const char *opt  = wifi_drivers[i]->ident;
-            *len            += strlen(opt) + 1;
-
-            string_list_append(s, opt, attr);
+            if (!driver_options_append(&options, &used, &capacity, opt))
+               goto error;
          }
          break;
 #endif
@@ -2920,18 +2884,16 @@ static struct string_list *string_list_new_special(
          for (i = 0; location_drivers[i]; i++)
          {
             const char *opt  = location_drivers[i]->ident;
-            *len            += strlen(opt) + 1;
-
-            string_list_append(s, opt, attr);
+            if (!driver_options_append(&options, &used, &capacity, opt))
+               goto error;
          }
          break;
       case STRING_LIST_AUDIO_DRIVERS:
          for (i = 0; audio_drivers[i]; i++)
          {
             const char *opt  = audio_drivers[i]->ident;
-            *len            += strlen(opt) + 1;
-
-            string_list_append(s, opt, attr);
+            if (!driver_options_append(&options, &used, &capacity, opt))
+               goto error;
          }
          break;
 #ifdef HAVE_MICROPHONE
@@ -2939,9 +2901,8 @@ static struct string_list *string_list_new_special(
          for (i = 0; microphone_drivers[i]; i++)
          {
             const char *opt  = microphone_drivers[i]->ident;
-            *len            += strlen(opt) + 1;
-
-            string_list_append(s, opt, attr);
+            if (!driver_options_append(&options, &used, &capacity, opt))
+               goto error;
          }
          break;
 #endif
@@ -2949,33 +2910,38 @@ static struct string_list *string_list_new_special(
          for (i = 0; audio_resampler_driver_find_handle(i); i++)
          {
             const char *opt  = audio_resampler_driver_find_ident(i);
-            *len            += strlen(opt) + 1;
-
-            string_list_append(s, opt, attr);
+            if (!driver_options_append(&options, &used, &capacity, opt))
+               goto error;
          }
          break;
       case STRING_LIST_VIDEO_DRIVERS:
          for (i = 0; video_drivers[i]; i++)
          {
             const char *opt  = video_drivers[i]->ident;
-            *len            += strlen(opt) + 1;
-
             /* Don't allow the user to set video driver to "null" using the UI.
              * Can prevent the user from locking him/herself out of the program. */
-            if (string_is_not_equal(opt, "null"))
-               string_list_append(s, opt, attr);
+            if (string_is_equal(opt, "null"))
+            {
+               filtered = true;
+               continue;
+            }
+            if (!driver_options_append(&options, &used, &capacity, opt))
+               goto error;
          }
          break;
       case STRING_LIST_INPUT_DRIVERS:
          for (i = 0; input_drivers[i]; i++)
          {
             const char *opt  = input_drivers[i]->ident;
-            *len            += strlen(opt) + 1;
-
             /* Don't allow the user to set input driver to "null" using the UI.
              * Can prevent the user from locking him/herself out of the program. */
-            if (string_is_not_equal(opt, "null"))
-               string_list_append(s, opt, attr);
+            if (string_is_equal(opt, "null"))
+            {
+               filtered = true;
+               continue;
+            }
+            if (!driver_options_append(&options, &used, &capacity, opt))
+               goto error;
          }
          break;
       case STRING_LIST_INPUT_HID_DRIVERS:
@@ -2983,12 +2949,15 @@ static struct string_list *string_list_new_special(
          for (i = 0; hid_drivers[i]; i++)
          {
             const char *opt  = hid_drivers[i]->ident;
-            *len            += strlen(opt) + 1;
-
             /* Don't allow the user to set input HID driver to "null" using the UI.
              * Can prevent the user from locking him/herself out of the program. */
-            if (string_is_not_equal(opt, "null"))
-               string_list_append(s, opt, attr);
+            if (string_is_equal(opt, "null"))
+            {
+               filtered = true;
+               continue;
+            }
+            if (!driver_options_append(&options, &used, &capacity, opt))
+               goto error;
          }
 #endif
          break;
@@ -2996,30 +2965,31 @@ static struct string_list *string_list_new_special(
          for (i = 0; joypad_drivers[i]; i++)
          {
             const char *opt  = joypad_drivers[i]->ident;
-            *len            += strlen(opt) + 1;
-
             /* Don't allow the user to set input joypad driver to "null" using the UI.
              * Can prevent the user from locking him/herself out of the program. */
-            if (string_is_not_equal(opt, "null"))
-               string_list_append(s, opt, attr);
+            if (string_is_equal(opt, "null"))
+            {
+               filtered = true;
+               continue;
+            }
+            if (!driver_options_append(&options, &used, &capacity, opt))
+               goto error;
          }
          break;
       case STRING_LIST_RECORD_DRIVERS:
          for (i = 0; record_drivers[i]; i++)
          {
             const char *opt  = record_drivers[i]->ident;
-            *len            += strlen(opt) + 1;
-
-            string_list_append(s, opt, attr);
+            if (!driver_options_append(&options, &used, &capacity, opt))
+               goto error;
          }
          break;
       case STRING_LIST_MIDI_DRIVERS:
          for (i = 0; midi_driver_find_handle(i); i++)
          {
             const char *opt  = midi_drivers[i]->ident;
-            *len            += strlen(opt) + 1;
-
-            string_list_append(s, opt, attr);
+            if (!driver_options_append(&options, &used, &capacity, opt))
+               goto error;
          }
          break;
       case STRING_LIST_CLOUD_SYNC_DRIVERS:
@@ -3027,20 +2997,21 @@ static struct string_list *string_list_new_special(
          for (i = 0; cloud_sync_drivers[i]; i++)
          {
             const char *opt  = cloud_sync_drivers[i]->ident;
-            *len            += strlen(opt) + 1;
-
-            string_list_append(s, opt, attr);
+            if (!driver_options_append(&options, &used, &capacity, opt))
+               goto error;
          }
 #endif
          break;
 #ifdef HAVE_LAKKA
       case STRING_LIST_TIMEZONES:
          {
+            FILE *zones_file;
             const char *opt  = DEFAULT_TIMEZONE;
-            *len            += STRLEN_CONST(DEFAULT_TIMEZONE) + 1;
-            string_list_append(s, opt, attr);
 
-            FILE *zones_file = popen("grep -v ^# /usr/share/zoneinfo/zone.tab | "
+            if (!driver_options_append(&options, &used, &capacity, opt))
+               goto error;
+
+            zones_file = popen("grep -v ^# /usr/share/zoneinfo/zone.tab | "
                                      "cut -f3 | "
                                      "sort", "r");
 
@@ -3055,11 +3026,10 @@ static struct string_list *string_list_new_special(
                      if (zone_desc[--_len] == '\n')
                         zone_desc[_len] = '\0';
 
-                  if (zone_desc && zone_desc[0] != '\0')
+                  if (*zone_desc && !driver_options_append(&options, &used, &capacity, zone_desc))
                   {
-                     const char *opt  = zone_desc;
-                     *len            += strlen(opt) + 1;
-                     string_list_append(s, opt, attr);
+                     pclose(zones_file);
+                     goto error;
                   }
                }
                pclose(zones_file);
@@ -3069,24 +3039,15 @@ static struct string_list *string_list_new_special(
 #endif
       case STRING_LIST_NONE:
       default:
-         string_list_free(s);
-         s    = NULL;
-         return NULL;
+         break;
    }
-
-   return s;
-}
-
-const char *char_list_new_special(enum string_list_type type, void *data)
-{
-   size_t _len = 0;
-   struct string_list *s = string_list_new_special(type, &_len);
-   char         *opt     = (_len > 0) ? (char*)calloc(_len, sizeof(char)): NULL;
-   if (opt && s)
-      string_list_join_concat(opt, _len, s, "|");
-   string_list_free(s);
-   s = NULL;
-   return opt;
+   /* A registry containing only the hidden null driver has an empty option string. */
+   if (!options && filtered)
+      return strdup("");
+   return options;
+error:
+   free(options);
+   return NULL;
 }
 
 char *path_get_ptr(enum rarch_path_type type)
@@ -3516,7 +3477,7 @@ enum rarch_content_type path_is_media_type_ext(const char *path,
    file_type = msg_hash_to_file_type(ext_lower);
    switch (file_type)
    {
-#if defined(HAVE_WEBMPLAYER) && !defined(HAVE_FFMPEG) && !defined(HAVE_MPV)
+#if defined(HAVE_WEBMPLAYER) && !defined(HAVE_FFMPEG_CORE) && !defined(HAVE_MPV)
 #ifdef HAVE_RAVI
       case FILE_TYPE_AVI:
 #endif
@@ -3535,7 +3496,7 @@ enum rarch_content_type path_is_media_type_ext(const char *path,
 #endif
          return RARCH_CONTENT_MOVIE;
 #endif
-#if defined(HAVE_FFMPEG) || defined(HAVE_MPV)
+#if defined(HAVE_FFMPEG_CORE) || defined(HAVE_MPV)
       case FILE_TYPE_OGM:
       case FILE_TYPE_MKV:
       case FILE_TYPE_AVI:
@@ -3561,7 +3522,7 @@ enum rarch_content_type path_is_media_type_ext(const char *path,
          return RARCH_CONTENT_MOVIE;
       case FILE_TYPE_MOVIE_OTHER:
       case FILE_TYPE_MUSIC_OTHER:
-#ifdef HAVE_FFMPEG
+#ifdef HAVE_FFMPEG_CORE
          /* Only if this build's FFmpeg can open it. */
          if (!libretro_ffmpeg_ffmpeg_core_supports_extension(ext_lower))
             return RARCH_CONTENT_NONE;
@@ -3571,7 +3532,7 @@ enum rarch_content_type path_is_media_type_ext(const char *path,
       case FILE_TYPE_WMA:
       case FILE_TYPE_M4A:
 #endif
-#if defined(HAVE_FFMPEG) || defined(HAVE_MPV) || defined(HAVE_AUDIOMIXER)
+#if defined(HAVE_FFMPEG_CORE) || defined(HAVE_MPV) || defined(HAVE_AUDIOMIXER)
 #if !defined(HAVE_AUDIOMIXER) || defined(HAVE_RVORBIS)
       case FILE_TYPE_OGG:
 #endif
@@ -3590,7 +3551,7 @@ enum rarch_content_type path_is_media_type_ext(const char *path,
       case FILE_TYPE_XM:
 #endif
 #if defined(HAVE_AUDIOMIXER) && defined(HAVE_RAAC) && defined(HAVE_RMP4) \
-      && !defined(HAVE_FFMPEG) && !defined(HAVE_MPV)
+      && !defined(HAVE_FFMPEG_CORE) && !defined(HAVE_MPV)
       /* without FFmpeg/MPV (which claim m4a above), the mixer's AAC
        * path takes it as music */
       case FILE_TYPE_M4A:
@@ -5862,7 +5823,7 @@ bool command_event(enum event_command cmd, void *data)
          break;
       case CMD_EVENT_ADD_TO_FAVORITES:
          {
-            struct string_list *str_list = (struct string_list*)data;
+            const struct command_playlist_add *add = (const struct command_playlist_add*)data;
 
             /* Check whether favourites playlist is at capacity */
             if (     playlist_size(g_defaults.content_favorites)
@@ -5874,41 +5835,30 @@ bool command_event(enum event_command cmd, void *data)
                return true;
             }
 
-            if (str_list)
+            if (add && add->entry)
             {
-               if (str_list->size >= 6)
+               bool playlist_sort_alphabetical = settings->bools.playlist_sort_alphabetical;
+
+               /* Write playlist entry */
+               if (playlist_push(g_defaults.content_favorites, add->entry))
                {
-                  struct playlist_entry entry     = {0};
-                  bool playlist_sort_alphabetical = settings->bools.playlist_sort_alphabetical;
+                  const char *_msg;
+                  enum playlist_sort_mode current_sort_mode =
+                     playlist_get_sort_mode(g_defaults.content_favorites);
 
-                  entry.path      = str_list->elems[0].data; /* content_path */
-                  entry.label     = str_list->elems[1].data; /* content_label */
-                  entry.core_path = str_list->elems[2].data; /* core_path */
-                  entry.core_name = str_list->elems[3].data; /* core_name */
-                  entry.crc32     = str_list->elems[4].data; /* crc32 */
-                  entry.db_name   = str_list->elems[5].data; /* db_name */
+                  /* New addition - need to resort if option is enabled */
+                  if (     (playlist_sort_alphabetical
+                        && (current_sort_mode == PLAYLIST_SORT_MODE_DEFAULT))
+                        || (current_sort_mode == PLAYLIST_SORT_MODE_ALPHABETICAL))
+                     playlist_qsort(g_defaults.content_favorites);
 
-                  /* Write playlist entry */
-                  if (playlist_push(g_defaults.content_favorites, &entry))
-                  {
-                     const char *_msg;
-                     enum playlist_sort_mode current_sort_mode =
-                        playlist_get_sort_mode(g_defaults.content_favorites);
-
-                     /* New addition - need to resort if option is enabled */
-                     if (     (playlist_sort_alphabetical
-                           && (current_sort_mode == PLAYLIST_SORT_MODE_DEFAULT))
-                           || (current_sort_mode == PLAYLIST_SORT_MODE_ALPHABETICAL))
-                        playlist_qsort(g_defaults.content_favorites);
-
-                     playlist_write_file(g_defaults.content_favorites);
-                     _msg = msg_hash_to_str(MSG_ADDED_TO_FAVORITES);
-                     runloop_msg_queue_push(_msg, strlen(_msg), 1, 180, true, NULL,
-                           MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
+                  playlist_write_file(g_defaults.content_favorites);
+                  _msg = msg_hash_to_str(MSG_ADDED_TO_FAVORITES);
+                  runloop_msg_queue_push(_msg, strlen(_msg), 1, 180, true, NULL,
+                        MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
 #if TARGET_OS_TV
-                     update_topshelf();
+                  update_topshelf();
 #endif
-                  }
                }
             }
             break;
@@ -5916,72 +5866,61 @@ bool command_event(enum event_command cmd, void *data)
          case CMD_EVENT_ADD_TO_PLAYLIST:
          {
 #ifdef HAVE_MENU
-            struct string_list *str_list = (struct string_list*)data;
+            const struct command_playlist_add *add = (const struct command_playlist_add*)data;
 
-            if (str_list)
+            if (add && add->entry && add->playlist_path)
             {
-               if (str_list->size >= 7)
+               playlist_t * playlist;
+               playlist_config_t playlist_config;
+
+               bool playlist_sort_alphabetical = settings->bools.playlist_sort_alphabetical;
+
+               /* load the playlist */
+               playlist_config.capacity            = COLLECTION_SIZE;
+               playlist_config.old_format          = settings->bools.playlist_use_old_format;
+               playlist_config.compress            = settings->bools.playlist_compression;
+               playlist_config.fuzzy_archive_match = settings->bools.playlist_fuzzy_archive_match;
+               playlist_config_set_base_content_directory(&playlist_config,
+                     settings->bools.playlist_portable_paths
+                     ? settings->paths.directory_menu_content
+                     : NULL);
+               playlist_config_set_path(&playlist_config, add->playlist_path);
+               playlist = playlist_init(&playlist_config);
+
+               /* Check whether favourites playlist is at capacity */
+               if (     playlist_size(playlist)
+                     >= playlist_capacity(playlist))
                {
-                  playlist_t * playlist;
-                  playlist_config_t playlist_config;
-
-                  struct playlist_entry entry     = {0};
-                  bool playlist_sort_alphabetical = settings->bools.playlist_sort_alphabetical;
-
-                  entry.path      = str_list->elems[0].data; /* content_path */
-                  entry.label     = str_list->elems[1].data; /* content_label */
-                  entry.core_path = str_list->elems[2].data; /* core_path */
-                  entry.core_name = str_list->elems[3].data; /* core_name */
-                  entry.crc32     = str_list->elems[4].data; /* crc32 */
-                  entry.db_name   = str_list->elems[5].data; /* db_name */
-
-                  /* load the playlist */
-                  playlist_config.capacity            = COLLECTION_SIZE;
-                  playlist_config.old_format          = settings->bools.playlist_use_old_format;
-                  playlist_config.compress            = settings->bools.playlist_compression;
-                  playlist_config.fuzzy_archive_match = settings->bools.playlist_fuzzy_archive_match;
-                  playlist_config_set_base_content_directory(&playlist_config,
-                        settings->bools.playlist_portable_paths
-                        ? settings->paths.directory_menu_content
-                        : NULL);
-                  playlist_config_set_path(&playlist_config, str_list->elems[6].data);
-                  playlist = playlist_init(&playlist_config);
-
-                  /* Check whether favourites playlist is at capacity */
-                  if (     playlist_size(playlist)
-                        >= playlist_capacity(playlist))
-                  {
-                     const char *_msg = msg_hash_to_str(MSG_ADD_TO_PLAYLIST_FAILED);
-                     runloop_msg_queue_push(_msg, strlen(_msg), 1, 180, true, NULL,
-                           MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_ERROR);
-                     playlist_free(playlist);
-                     return true;
-                  }
-
-                  /* Write playlist entry */
-                  if (playlist_push(playlist, &entry))
-                  {
-                     const char *_msg = NULL;
-                     enum playlist_sort_mode current_sort_mode =
-                        playlist_get_sort_mode(playlist);
-
-                     /* New addition - need to resort if option is enabled */
-                     if (     (playlist_sort_alphabetical
-                           && (current_sort_mode == PLAYLIST_SORT_MODE_DEFAULT))
-                           || (current_sort_mode == PLAYLIST_SORT_MODE_ALPHABETICAL))
-                        playlist_qsort(playlist);
-
-                     playlist_write_file(playlist);
-                     _msg = msg_hash_to_str(MSG_ADDED_TO_PLAYLIST);
-                     runloop_msg_queue_push(_msg, strlen(_msg), 1, 180, true, NULL,
-                           MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
-                  }
+                  const char *_msg = msg_hash_to_str(MSG_ADD_TO_PLAYLIST_FAILED);
+                  runloop_msg_queue_push(_msg, strlen(_msg), 1, 180, true, NULL,
+                        MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_ERROR);
                   playlist_free(playlist);
-                  menu_st->flags                  |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
-                  if (menu_st->driver_ctx->environ_cb)
-                     menu_st->driver_ctx->environ_cb(MENU_ENVIRON_RESET_HORIZONTAL_LIST,
-                           NULL, menu_st->userdata);
+                  return true;
                }
+
+               /* Write playlist entry */
+               if (playlist_push(playlist, add->entry))
+               {
+                  const char *_msg = NULL;
+                  enum playlist_sort_mode current_sort_mode =
+                     playlist_get_sort_mode(playlist);
+
+                  /* New addition - need to resort if option is enabled */
+                  if (     (playlist_sort_alphabetical
+                        && (current_sort_mode == PLAYLIST_SORT_MODE_DEFAULT))
+                        || (current_sort_mode == PLAYLIST_SORT_MODE_ALPHABETICAL))
+                     playlist_qsort(playlist);
+
+                  playlist_write_file(playlist);
+                  _msg = msg_hash_to_str(MSG_ADDED_TO_PLAYLIST);
+                  runloop_msg_queue_push(_msg, strlen(_msg), 1, 180, true, NULL,
+                        MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
+               }
+               playlist_free(playlist);
+               menu_st->flags                  |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
+               if (menu_st->driver_ctx->environ_cb)
+                  menu_st->driver_ctx->environ_cb(MENU_ENVIRON_RESET_HORIZONTAL_LIST,
+                        NULL, menu_st->userdata);
             }
 #endif
             break;
@@ -7507,6 +7446,9 @@ void main_exit(void *args)
    settings_t     *settings     = config_get_ptr();
 
    retroarch_drain_tasks_for_exit();
+#if defined(HAVE_MENU) && defined(HAVE_OVERLAY)
+   overlay_editor_close();
+#endif
 #ifdef HAVE_CLOUDSYNC
    /* A blocking cloud sync driver's worker: one bounded wait on the
     * way out, so no driver call runs into the teardown below. */
@@ -8758,12 +8700,14 @@ static void retroarch_parse_input_libretro_path(
       if (find_last_slash(path))
          goto end;
       /* First check for built-in cores */
+#ifdef HAVE_FFMPEG_CORE
       if (!memcmp(path, "ffmpeg", STRLEN_CONST("ffmpeg")))
       {
          runloop_set_current_core_type(CORE_TYPE_FFMPEG, true);
          return;
       }
-      else if (!memcmp(path, "mpv", STRLEN_CONST("mpv")))
+#endif
+      if (!memcmp(path, "mpv", STRLEN_CONST("mpv")))
       {
          runloop_set_current_core_type(CORE_TYPE_MPV, true);
          return;
@@ -8773,11 +8717,13 @@ static void retroarch_parse_input_libretro_path(
          runloop_set_current_core_type(CORE_TYPE_WEBM, true);
          return;
       }
-      else if (!memcmp(path, "imageviewer", STRLEN_CONST("imageviewer")))
+#ifdef HAVE_IMAGEVIEWER
+      if (!memcmp(path, "imageviewer", STRLEN_CONST("imageviewer")))
       {
          runloop_set_current_core_type(CORE_TYPE_IMAGEVIEWER, true);
          return;
       }
+#endif
       if (!memcmp(path, "netretropad", STRLEN_CONST("netretropad")))
       {
          runloop_set_current_core_type(CORE_TYPE_NETRETROPAD, true);
@@ -10326,7 +10272,7 @@ enum rarch_core_type retroarch_builtin_core_type(const char *fullpath)
              * switch between FFmpeg and MPV at runtime */
 #if defined(HAVE_MPV)
             return CORE_TYPE_MPV;
-#elif defined(HAVE_FFMPEG)
+#elif defined(HAVE_FFMPEG_CORE)
             return CORE_TYPE_FFMPEG;
 #elif defined(HAVE_WEBMPLAYER)
             if (cont_type == RARCH_CONTENT_MOVIE

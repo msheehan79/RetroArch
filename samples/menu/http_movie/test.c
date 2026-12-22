@@ -16,10 +16,8 @@
 #define string_is_equal(a,b) (!strcmp(a,b))
 #define menu_driver_media_can_open(s) true
 #define menu_paste_viewer_active() false
+#define menu_content_target(row,label) false
 #define menu_load_content_row(i) ((i) == 7)
-#define menu_http_directory_page() NULL
-#define MENU_LIST_GET_SELECTION(a,b) NULL
-#define net_http_url_join(...) (-1)
 #define path_is_empty(a) true
 #define fill_pathname_basedir(...) abort()
 #define path_is_directory(a) true
@@ -35,12 +33,21 @@
 
 typedef int retro_task_t;
 typedef struct { int status; } http_transfer_data_t;
-struct item_file { const char *path, *label; };
-typedef struct { size_t size; struct item_file *list; } file_list_t;
+struct menu_row { const char *path, *label; unsigned type; };
+typedef struct { size_t size; struct menu_row *list; } menu_rows_t;
 struct driver { int (*environ_cb)(int, void *, void *); };
-struct menu_state { struct driver *driver_ctx; void *userdata; };
-static struct { struct { const char *directory_cache; } paths; } settings = {{"cache"}};
-#define config_get_ptr() (&settings)
+struct menu_state {
+   struct driver *driver_ctx;
+   void *userdata;
+   size_t selection_ptr;
+   struct { menu_rows_t *list; } entries;
+};
+typedef struct { struct { const char *directory_cache; } paths;
+   struct { unsigned menu_file_browser_remote_video, video_hw_decode; } uints;
+   struct { bool menu_thumbnail_preview_audio; } bools;
+} settings_t;
+static settings_t settings = {{"cache"}, {0}, {true}};
+static settings_t *config_get_ptr(void) { return &settings; }
 static retro_task_t task_id, *menu_content_download;
 static size_t menu_content_download_row;
 static bool menu_content_download_viewer;
@@ -49,13 +56,47 @@ static unsigned synchronous, queued, opened;
 static void *pending;
 static void (*finish)(retro_task_t *, void *, void *, const char *);
 
+static const char *stream_url = "https://example.org/a%20b.mp4?x=1";
+static int stream_result;
+#ifdef MENU_ASYNC_MOVIE
+/* The test explicitly completes each worker to control ordering. */
+#define MENU_ENVIRON_HAS_HTTP_MOVIE 2
+#define VIDEO_HW_DECODE_OFF 0
+typedef int retro_atomic_int_t;
+#define retro_atomic_store_release_int(p,v) (*(p) = (v))
+#define retro_atomic_load_acquire_int(p) (*(p))
+static int menu_media_startup, menu_movie_loading;
+static unsigned menu_media_launch_serial;
+#define menu_driver_media_startup_token() menu_media_startup
+typedef void sthread_t;
+#define sthread_create(fn,data) (data)
+#define sthread_join(thread) ((void)0)
+typedef struct gfx_anim_preview { bool primed; } gfx_anim_preview_t;
+#define gfx_anim_preview_open_viewer(...) calloc(1, sizeof(gfx_anim_preview_t))
+#define gfx_anim_preview_prime_audio(p) ((p)->primed = true)
+#define gfx_anim_preview_close(p) free(p)
+static bool live;
+struct gfx_anim_preview *menu_driver_take_http_preview(const char *url);
+#endif
 static int open_now(int type, void *url, void *user)
 {
+#ifdef MENU_ASYNC_MOVIE
+   if (type == MENU_ENVIRON_HAS_HTTP_MOVIE)
+      return live ? 0 : -1;
+   if (!live)
+   {
+      gfx_anim_preview_t *p = menu_driver_take_http_preview(url);
+      assert(p && p->primed && !menu_driver_take_http_preview(url));
+      free(p);
+   }
+#endif
+   assert(type == MENU_ENVIRON_OPEN_HTTP_MOVIE);
+   assert(!strcmp(url, stream_url));
    synchronous++;
-   return 0;
+   return stream_result;
 }
 static struct driver driver = {open_now};
-static struct menu_state menu_driver_state = {&driver, NULL};
+static struct menu_state menu_driver_state = {&driver, NULL, 0, {NULL}};
 
 static bool menu_driver_media_open(const char *file)
 {
@@ -77,6 +118,25 @@ static void *task_push_http_download_file(const char *url, const char *file,
    return &task_id;
 }
 
+#define FILE_TYPE_MOVIE 1
+typedef struct { bool http_movie; const char *url; } gfx_thumbnail_t;
+#define FILE_TYPE_HTTP_DIRECTORY_PAGE 2
+#define FILE_TYPE_PARENT_DIRECTORY 3
+#define MENU_ENUM_LABEL_FAVORITES_STR "favorites"
+#define menu_browser_archive_label(s) false
+#define menu_state_get_ptr() (&menu_driver_state)
+#define menu_input_dialog_get_display_kb() false
+#define MENU_LIST_GET(a,b) (a)
+static struct menu_row test_page = {"https://example.org/", "url", FILE_TYPE_HTTP_DIRECTORY_PAGE};
+static menu_rows_t stack = {1, &test_page};
+static struct menu_row movie = {"a b.mp4", "a%20b.mp4", FILE_TYPE_MOVIE};
+static menu_rows_t browser = {1, &movie};
+static bool browsing;
+#define menu_http_directory_page() (browsing ? &test_page : NULL)
+#define MENU_LIST_GET_SELECTION(a,b) (&browser)
+#define net_http_url_join(dst,n,base,href) snprintf(dst,n,"%s%s",base,href)
+#define gfx_thumbnail_has_file(t,path) (!strcmp((t)->url,path))
+
 #include "movie.inc"
 
 int main(void)
@@ -92,7 +152,32 @@ int main(void)
    assert(!synchronous && opened == 2 && queued == 1);
    menu_request_content_url("https://example.org/2vuy.MOV?x=1#t=0", false, 7);
    assert(!synchronous && opened == 2 && queued == 2);
-   menu_content_download = NULL;
+   settings.uints.menu_file_browser_remote_video = 1;
+   assert(menu_http_movie_open(stream_url, "a b.mp4", 3, false) == 0);
+#ifdef MENU_ASYNC_MOVIE
+   menu_movie_poll(false);
+   assert(!synchronous && menu_movie_loading == 1);
+   menu_movie_cancel();
+   assert(!menu_movie_loading);
+   menu_request_content_url(stream_url, false, 7);
+   menu_movie_poll(false);
+   assert(!synchronous && menu_movie_jobs->next);
+   menu_movie_worker(menu_movie_current);
+   menu_movie_poll(false);
+   assert(menu_movie_loading == menu_media_startup && (menu_media_startup & 1));
+   menu_movie_worker(menu_movie_jobs);
+   menu_movie_poll(false);
+   assert(!menu_movie_jobs);
+   live = true;
+#endif
+   assert(!menu_content_download && synchronous == 1 && queued == 2);
+   menu_request_content_url(stream_url, false, 7);
+   assert(synchronous == 2 && queued == 2);
+   stream_result = -1;
+   assert(menu_http_movie_open(stream_url, "a b.mp4", 3, false) == -1);
+   assert(synchronous == 3 && queued == 2);
+   settings.uints.menu_file_browser_remote_video = 0;
+   synchronous = 0;
    finish(&task_id, &response, pending, NULL);
    assert(opened == 2);
    /* The HTTP directory shares the policy. A failed transfer must
@@ -126,7 +211,33 @@ int main(void)
          assert(opened == 4 + i && !menu_content_download);
       }
    }
+   {
+      gfx_thumbnail_t thumb = {true, "https://example.org/a%20b.mp4"};
+      assert(!menu_driver_http_movie_selected(&thumb));
+      assert(!menu_driver_http_movie_row(NULL));
+      {
+         menu_rows_t *rows;
+         const char *path;
+         menu_driver_state.entries.list = &stack;
+         /* Remote listings start with a file, without a parent row. */
+         assert(menu_tiles_context(&rows, &path));
+         assert(rows == &browser && path == test_page.path);
+         test_page.type = 0;
+         assert(!menu_tiles_context(&rows, &path));
+         test_page.type = FILE_TYPE_HTTP_DIRECTORY_PAGE;
+      }
+      browsing = true;
+      assert(menu_driver_http_movie_row(NULL));
+      assert(menu_driver_http_movie_row(thumb.url));
+      assert(!menu_driver_http_movie_row("https://example.org/a b.mp4"));
+      assert(menu_driver_http_movie_selected(&thumb));
+      menu_driver_state.selection_ptr++;
+      assert(!menu_driver_http_movie_selected(&thumb));
+      menu_driver_state.selection_ptr = 0;
+      test_page.path = "https://example.org/other/";
+      assert(!menu_driver_http_movie_selected(&thumb));
+   }
    menu_http_movie_free(menu_cached_movie);
-   puts("PASS: movie paste defers opening, reuses cache and ignores stale completion");
+   puts("PASS: remote movie dispatch, streaming, cache reuse and stale completion");
    return 0;
 }

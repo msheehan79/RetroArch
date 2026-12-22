@@ -6,6 +6,8 @@
 #define gfx_animation_ticker xmb_test_basic_ticker
 #define font_driver_get_message_width xmb_test_text_width
 #define gfx_display_draw_text_hp xmb_test_draw_text
+#define gfx_display_draw_text xmb_test_draw_text_legacy
+#define gfx_display_blend_begin xmb_test_blend_begin
 #define gfx_display_draw_quad xmb_test_draw_quad
 #define gfx_display_mesh_stream_draw xmb_test_hint_stream
 #define gfx_surface_submit_path_capped xmb_test_wallpaper_submit
@@ -18,6 +20,8 @@
 #undef gfx_animation_ticker
 #undef font_driver_get_message_width
 #undef gfx_display_draw_text_hp
+#undef gfx_display_draw_text
+#undef gfx_display_blend_begin
 #undef gfx_display_draw_quad
 #undef gfx_display_mesh_stream_draw
 #undef gfx_surface_submit_path_capped
@@ -53,11 +57,21 @@ static bool wallpaper_rgba, wallpaper_submit_ok;
 static unsigned hint_vertices;
 static const char *hint_name;
 static float hint_scale;
+static float hint_ink_center;
 static unsigned context_action_calls;
 static unsigned description_lines;
 static bool description_audit, description_tail;
 static bool dialog_audit;
+static bool dialog_legend_size_audit;
+static bool dialog_legend_draw_state;
 static unsigned dialog_rules, dialog_panels;
+static unsigned dialog_quads;
+static float dialog_rule_top, dialog_rule_bottom, dialog_prompt_scale;
+static float dialog_prompt_x, dialog_prompt_y;
+static const font_data_t *dialog_bloom_font;
+static unsigned dialog_bloom_draws;
+static uint32_t dialog_bloom_color;
+static float dialog_cancel_x, dialog_cancel_y;
 static uint32_t dialog_ink;
 static unsigned sublabel_draws;
 static bool sublabel_unicode;
@@ -112,6 +126,14 @@ void xmb_test_hint_stream(gfx_display_t *display, void *data, unsigned dims,
    (void)dims;
    (void)draw;
    hint_vertices = stream->vertex_count;
+   if (hint_ink_center && hint_vertices > 6)
+   {
+      const xmb_options_hint_mesh_t *hint = (const xmb_options_hint_mesh_t*)stream->user;
+      CHECK(hint->glyph.size <= 18,
+            "Options symbols match caption ink height");
+      CHECK(fabsf(hint->glyph.y + hint->glyph.size * 0.5f - hint_ink_center) < 0.01f,
+            "Options symbols share the caption vertical center");
+   }
    CHECK(hint_vertices <= 6 + 255u * MENU_BUTTON_STROKE_VERTICES,
          "hint exceeds the shared glyph stroke limit");
    if (hint_vertices > 6 + 255u * MENU_BUTTON_STROKE_VERTICES)
@@ -181,11 +203,17 @@ void xmb_test_draw_quad(gfx_display_t *display, void *data, unsigned video_dims,
    }
    if (dialog_audit)
    {
+      dialog_quads++;
       CHECK(x >= 0 && y >= 0 && x + (int)VIDEO_SCALE_W(dims) <= (int)VIDEO_SCALE_W(video_dims)
             && y + (int)VIDEO_SCALE_H(dims) <= (int)VIDEO_SCALE_H(video_dims),
             "dialog geometry stays on screen");
       if (VIDEO_SCALE_H(dims) <= 2)
+      {
+         if (!dialog_rules)
+            dialog_rule_top = y;
+         dialog_rule_bottom = y;
          dialog_rules++;
+      }
       else if (VIDEO_SCALE_H(dims) > 40)
          dialog_panels++;
    }
@@ -255,6 +283,27 @@ bool xmb_test_basic_ticker_view(gfx_animation_ctx_ticker_t *ticker, const char *
    return active;
 }
 
+void xmb_test_blend_begin(gfx_display_ctx_driver_t *backend, void *userdata)
+{
+   dialog_legend_draw_state = true;
+   gfx_display_blend_begin(backend, userdata);
+}
+
+void xmb_test_draw_text_legacy(const font_data_t *font, const char *text,
+      float x, float y, unsigned dims, uint32_t color,
+      enum text_alignment align, float scale, bool shadows,
+      float shadow_offset, bool outside)
+{
+   float rgba[4];
+   dialog_legend_draw_state = false;
+   rgba[0] = FONT_COLOR_GET_RED(color) / 255.0f;
+   rgba[1] = FONT_COLOR_GET_GREEN(color) / 255.0f;
+   rgba[2] = FONT_COLOR_GET_BLUE(color) / 255.0f;
+   rgba[3] = FONT_COLOR_GET_ALPHA(color) / 255.0f;
+   xmb_test_draw_text(font, text, x, y, dims, color, rgba,
+         align, scale, shadows, shadow_offset, outside);
+}
+
 void xmb_test_draw_text(const font_data_t *font, const char *text,
       float x, float y, unsigned dims, uint32_t color, const float *rgba,
       enum text_alignment align, float scale, bool shadows,
@@ -263,7 +312,27 @@ void xmb_test_draw_text(const font_data_t *font, const char *text,
    if (string_is_equal(text, "Back"))
       bar_text_alpha = rgba[3];
    if (dialog_audit && *text)
-      CHECK(color == dialog_ink, "dialog body and labels use contrasting ink");
+   {
+      if (font == dialog_bloom_font)
+      {
+         dialog_bloom_draws++;
+         dialog_bloom_color = color;
+      }
+      else
+         CHECK(color == dialog_ink, "dialog body and labels use contrasting ink");
+      if (string_is_equal(text, "Press again to quit..."))
+      {
+         dialog_prompt_scale = scale;
+         dialog_prompt_x = x;
+         dialog_prompt_y = y;
+      }
+      if (font != dialog_bloom_font && string_is_equal(text,
+               msg_hash_to_str(MENU_ENUM_LABEL_VALUE_BASIC_MENU_CONTROLS_CANCEL)))
+      {
+         dialog_cancel_x = x;
+         dialog_cancel_y = y;
+      }
+   }
    if (text == glow_title)
    {
       glow_total++;
@@ -469,7 +538,7 @@ static int xmb_test_reset(const char *path, const char *label,
    return 0;
 }
 
-static size_t xmb_test_value(file_list_t *list, unsigned *spacing,
+static size_t xmb_test_value(menu_rows_t *list, unsigned *spacing,
       unsigned type, unsigned index, const char *label, char *value,
       size_t value_length, const char *path, char *newpath, size_t path_length)
 {
@@ -483,10 +552,10 @@ static size_t xmb_test_value(file_list_t *list, unsigned *spacing,
    return strlcpy(value, test_value, value_length);
 }
 
-static void xmb_test_memory(xmb_handle_t *xmb, file_list_t *list)
+static void xmb_test_memory(xmb_handle_t *xmb, menu_rows_t *list)
 {
    struct menu_state *menu_st = menu_state_get_ptr();
-   struct item_file moved;
+   struct menu_row moved;
 
    xmb_tab_remember_selection(xmb, list, 0);
    moved = list->list[0];
@@ -505,8 +574,8 @@ static void xmb_test_memory(xmb_handle_t *xmb, file_list_t *list)
    CHECK(menu_st->selection_ptr == 1, "system tab identity must survive reordering");
 
    xmb->categories_selection_ptr = 2;
-   file_list_append(&xmb->horizontal_list, "a.lpl", "", 0, 0, 0);
-   file_list_append(&xmb->horizontal_list, "b.lpl", "", 0, 0, 0);
+   menu_rows_append(&xmb->horizontal_list, "a.lpl", "", 0, 0, 0);
+   menu_rows_append(&xmb->horizontal_list, "b.lpl", "", 0, 0, 0);
    xmb_tab_remember_selection(xmb, list, 0);
    moved = xmb->horizontal_list.list[0];
    xmb->horizontal_list.list[0] = xmb->horizontal_list.list[1];
@@ -527,10 +596,10 @@ static void xmb_test_browser_preview(xmb_handle_t *xmb, menu_list_t *lists)
 {
    struct menu_state *menu = menu_state_get_ptr();
    gfx_thumbnail_path_data_t *saved = menu->thumbnail_path_data;
-   file_list_t *old = lists->selection_buf[0];
+   menu_rows_t *old = lists->selection_buf[0];
    size_t selection = menu->selection_ptr;
-   file_list_t list = {0};
-   struct item_file row = {0};
+   menu_rows_t list = {0};
+   struct menu_row row = {0};
    xmb_node_t node = {0};
    menu_file_list_cbs_t cbs = {0};
    menu->thumbnail_path_data = gfx_thumbnail_path_init();
@@ -568,28 +637,28 @@ static void xmb_test_browser_preview(xmb_handle_t *xmb, menu_list_t *lists)
 
 static void xmb_test_horizontal_names(void)
 {
-   file_list_t list = {0};
-   CHECK(file_list_set_strings(&list, 0), "horizontal string store");
-   file_list_append(&list, "Vue: Test", "Test.lvw",
+   menu_rows_t list = {0};
+   CHECK(menu_rows_set_strings(&list, 0), "horizontal string store");
+   menu_rows_append(&list, "Vue: Test", "Test.lvw",
          MENU_EXPLORE_TAB, 0, 0);
    xmb_set_view_name(&list, 0);
    CHECK(list.list[0].alt == list.list[0].path + 5,
          "saved view borrows the title from list storage");
-   file_list_deinitialize(&list);
+   menu_rows_deinitialize(&list);
    memset(&list, 0, sizeof(list));
-   file_list_append(&list, "Vue: Games: Vol. 2", "Games: Vol. 2.lvw",
+   menu_rows_append(&list, "Vue: Games: Vol. 2", "Games: Vol. 2.lvw",
          MENU_EXPLORE_TAB, 0, 0);
-   file_list_append(&list, "Vendor - System.lpl", "",
+   menu_rows_append(&list, "Vendor - System.lpl", "",
          FILE_TYPE_PLAYLIST_COLLECTION, 0, 0);
-   file_list_set_alt_at_offset(&list, 0, "Vue: Games: Vol");
-   file_list_set_alt_at_offset(&list, 1, "System");
-   file_list_sort_on_alt(&list);
+   menu_rows_set_alt_at_offset(&list, 0, "Vue: Games: Vol");
+   menu_rows_set_alt_at_offset(&list, 1, "System");
+   menu_rows_sort_on_alt(&list);
    xmb_set_view_name(&list, 1);
    CHECK(string_is_equal(list.list[1].alt, "Games: Vol. 2"),
          "saved view keeps dots and separators after sorting");
    CHECK(string_is_equal(list.list[0].alt, "System"),
          "saved view caption leaves playlist truncation intact");
-   file_list_deinitialize(&list);
+   menu_rows_deinitialize(&list);
 }
 
 static void xmb_test_borrowed_paths(void)
@@ -620,18 +689,18 @@ static void xmb_test_borrowed_paths(void)
 
 static void xmb_test_snapshot_storage(xmb_handle_t *xmb)
 {
-   file_list_t list;
+   menu_rows_t list;
    xmb_tab_selection_t *saved;
    char *unchanged;
    memset(&list, 0, sizeof(list));
-   file_list_append(&list, "game-a", "title-a", FILE_TYPE_PLAIN, 0, 0);
+   menu_rows_append(&list, "game-a", "title-a", FILE_TYPE_PLAIN, 0, 0);
    xmb_tab_remember_selection(xmb, &list, 0);
    saved = xmb_tab_selection_get(xmb, false);
    CHECK(saved != NULL, "selection snapshot exists");
    if (saved)
    {
       unchanged = saved->path;
-      file_list_set_label_at_offset(&list, 0, "title-b");
+      menu_rows_set_label_at_offset(&list, 0, "title-b");
       CHECK(string_is_equal(saved->label, "title-a"), "snapshot must outlive a replaced list label");
       xmb_tab_remember_selection(xmb, &list, 0);
       CHECK(saved->path == unchanged && string_is_equal(saved->label, "title-b"),
@@ -643,19 +712,19 @@ static void xmb_test_snapshot_storage(xmb_handle_t *xmb)
       xmb_tab_remember_selection(xmb, &list, 0);
       CHECK(saved->label == unchanged && string_is_equal(saved->path, "game-b"),
             "path-only updates must keep the owned label allocation");
-      file_list_deinitialize(&list);
+      menu_rows_deinitialize(&list);
       CHECK(string_is_equal(saved->path, "game-b") && string_is_equal(saved->label, "title-b"),
             "selection snapshot must retain ownership after list destruction");
    }
    else
-      file_list_deinitialize(&list);
+      menu_rows_deinitialize(&list);
 }
 
-static int xmb_test_parent_sublabel(file_list_t *list,
+static int xmb_test_parent_sublabel(menu_rows_t *list,
       unsigned type, unsigned i, const char *label, const char *path,
       char *s, size_t len);
 
-static void xmb_test_render(xmb_handle_t *xmb, file_list_t *list)
+static void xmb_test_render(xmb_handle_t *xmb, menu_rows_t *list)
 {
    xmb_node_t node;
    xmb_draw_ctx_t ctx;
@@ -675,7 +744,7 @@ static void xmb_test_render(xmb_handle_t *xmb, file_list_t *list)
    list->list[1].userdata = &node;
    list->list[1].actiondata = &cbs;
    cbs.action_get_value = xmb_test_value;
-   file_list_set_label_at_offset(list, 1, "internal-render-label");
+   menu_rows_set_label_at_offset(list, 1, "internal-render-label");
    expected_label_source = xmb->draw_entry.path;
    expected_value_source = xmb->draw_entry.value;
    ctx.xmb = xmb;
@@ -980,7 +1049,7 @@ static void xmb_test_controls_setting(const char *path)
    menu_setting_free(settings);
 }
 
-static void xmb_test_actions(xmb_handle_t *xmb, file_list_t *list)
+static void xmb_test_actions(xmb_handle_t *xmb, menu_rows_t *list)
 {
    xmb_action_bar_t bar;
    static menu_entry_t entry;
@@ -1192,6 +1261,8 @@ static void xmb_test_sparkle_mesh(void)
 static void xmb_test_context_icons(xmb_handle_t *xmb)
 {
    static gfx_surface_t file_surface, disc_surface, console_surface;
+   struct menu_row row = {0};
+   menu_rows_t saved_rows = xmb->horizontal_list;
    xmb_node_t db_node;
    video_frame_info_t video;
    xmb_context_row_t disc, file;
@@ -1206,7 +1277,12 @@ static void xmb_test_context_icons(xmb_handle_t *xmb)
    xmb->textures.list[XMB_TEXTURE_FILE] = &file_surface;
    db_node.content_icon = &disc_surface;
    db_node.icon = &console_surface;
-   RHMAP_SET_STR(xmb->playlist_db_node_map, "Sega - Dreamcast.lpl", &db_node);
+   row.path = "Sega - Dreamcast.lpl";
+   row.userdata = &db_node;
+   xmb->horizontal_list.list = &row;
+   xmb->horizontal_list.size = 1;
+   menu_playlist_index_begin(&xmb->playlist_node_index, 1);
+   menu_playlist_index_add(&xmb->playlist_node_index, &xmb->horizontal_list, 0);
    disc.type = file.type = FILE_TYPE_RPL_ENTRY;
    disc.enum_idx = file.enum_idx = MSG_UNKNOWN;
    disc.db_name = "Sega - Dreamcast.lpl";
@@ -1227,14 +1303,15 @@ static void xmb_test_context_icons(xmb_handle_t *xmb)
    disc_surface.handle = 104;
    CHECK(xmb_context_row_icon(xmb, &video, &disc, true) == 104,
          "Favorites resolve the current surface after graphics recreation");
-   RHMAP_FREE(xmb->playlist_db_node_map);
+   menu_playlist_index_free(&xmb->playlist_node_index);
+   xmb->horizontal_list = saved_rows;
    CHECK(xmb_context_row_icon(xmb, &video, &disc, true) == 101,
          "retired database nodes are never borrowed by the snapshot");
    xmb->textures.list[XMB_TEXTURE_FILE] = NULL;
    xmb->tabs[0] = saved_tab;
 }
 
-static int xmb_test_parent_sublabel(file_list_t *list,
+static int xmb_test_parent_sublabel(menu_rows_t *list,
       unsigned type, unsigned i, const char *label, const char *path,
       char *s, size_t len)
 {
@@ -1255,8 +1332,8 @@ static void xmb_test_context(xmb_handle_t *xmb)
    struct menu_state *menu_st = menu_state_get_ptr();
    const menu_ctx_driver_t *saved_driver = menu_st->driver_ctx;
    menu_ctx_driver_t driver;
-   file_list_t source;
-   file_list_t *stack = MENU_LIST_GET(menu_st->entries.list, 0);
+   menu_rows_t source;
+   menu_rows_t *stack = MENU_LIST_GET(menu_st->entries.list, 0);
    video_frame_info_t video;
    xmb_context_layout_t layout;
    math_matrix_4x4 matrix;
@@ -1327,7 +1404,7 @@ static void xmb_test_context(xmb_handle_t *xmb)
       playlist_entry.db_name = i == 99 - 47 ? "Sega - Dreamcast.lpl" : "unmapped.lpl";
       CHECK(playlist_push_unchecked(playlist_get_cached(), &playlist_entry),
             "append context playlist fixture entry");
-      file_list_append(&source, "parent-title", "", FILE_TYPE_RPL_ENTRY, 0, i);
+      menu_rows_append(&source, "parent-title", "", FILE_TYPE_RPL_ENTRY, 0, i);
    }
    source.list[47].actiondata = calloc(1, sizeof(menu_file_list_cbs_t));
    CHECK(source.list[47].actiondata != NULL, "allocate selected sublabel callback");
@@ -1349,7 +1426,7 @@ static void xmb_test_context(xmb_handle_t *xmb)
    CHECK(value_requests == 1, "playlist snapshots skip redundant copies while other rows keep path representation");
    CHECK(xmb->context_count <= 32 && xmb->context_selection < xmb->context_count,
          "parent snapshot is bounded and retains the selected row");
-   file_list_deinitialize(&source);
+   menu_rows_deinitialize(&source);
    playlist_free_cached();
    CHECK(xmb->context_selection > 0
          && string_is_equal(xmb->context_rows[xmb->context_selection - 1].label, long_title),
@@ -1362,8 +1439,8 @@ static void xmb_test_context(xmb_handle_t *xmb)
    CHECK(strstr(xmb->context_rows[xmb->context_selection].sublabel, "Runtime: 05:56:11")
          && strstr(xmb->context_rows[xmb->context_selection].sublabel, "Last Played:"),
          "snapshot owns the full selected sublabel after source destruction");
-   file_list_append(stack, "", MENU_ENUM_LABEL_MAIN_MENU_STR, MENU_SETTINGS, 0, 0);
-   file_list_append(stack, "", MENU_ENUM_LABEL_DEFERRED_RPL_ENTRY_ACTIONS_STR, 0, 47, 0);
+   menu_rows_append(stack, "", MENU_ENUM_LABEL_MAIN_MENU_STR, MENU_SETTINGS, 0, 0);
+   menu_rows_append(stack, "", MENU_ENUM_LABEL_DEFERRED_RPL_ENTRY_ACTIONS_STR, 0, 47, 0);
    xmb_context_sync(xmb, MENU_ENUM_LABEL_DEFERRED_RPL_ENTRY_ACTIONS_STR, 2);
    CHECK(xmb->context_active && xmb->x == 0, "options preserve the category cross position");
    expected_caption = xmb->context_rows[xmb->context_selection].label;
@@ -1434,11 +1511,11 @@ static void xmb_test_context(xmb_handle_t *xmb)
    xmb->alpha_list = 1.0f;
    CHECK(xmb_parse_menu_entry_action(xmb, MENU_ACTION_RIGHT) == MENU_ACTION_NOOP,
          "Right cannot switch categories behind the panel");
-   file_list_append(stack, "", "chooser", 0, 3, 0);
+   menu_rows_append(stack, "", "chooser", 0, 3, 0);
    xmb_context_sync(xmb, "chooser", 3);
    CHECK(!xmb->context_active && xmb->context_rows,
          "nested action screens retain their parent snapshot");
-   file_list_pop(stack, NULL);
+   menu_rows_pop(stack, NULL);
    xmb_context_sync(xmb, MENU_ENUM_LABEL_DEFERRED_RPL_ENTRY_ACTIONS_STR, 2);
    strlcpy(xmb->title_name, "chooser", sizeof(xmb->title_name));
    xmb_set_title(xmb);
@@ -1469,13 +1546,13 @@ static void xmb_test_context(xmb_handle_t *xmb)
    xmb_context_sync(xmb, MENU_ENUM_LABEL_MAIN_MENU_STR, 1);
    CHECK(!xmb->context_active && !xmb->context_rows && !xmb->context_title,
          "dismissing the panel retires all parent snapshot ownership");
-   file_list_pop(stack, NULL);
+   menu_rows_pop(stack, NULL);
    menu_st->selection_ptr = 0;
-   file_list_append(&source, "pending-parent", "", FILE_TYPE_RPL_ENTRY, 0, 0);
+   menu_rows_append(&source, "pending-parent", "", FILE_TYPE_RPL_ENTRY, 0, 0);
    xmb->depth = 1;
    CHECK(xmb_context_capture(xmb, &source, 0), "capture pending context action");
-   file_list_append(stack, "", MENU_ENUM_LABEL_MAIN_MENU_STR, MENU_SETTINGS, 0, 0);
-   file_list_append(stack, "", MENU_ENUM_LABEL_DEFERRED_RPL_ENTRY_ACTIONS_STR, 0, 0, 0);
+   menu_rows_append(stack, "", MENU_ENUM_LABEL_MAIN_MENU_STR, MENU_SETTINGS, 0, 0);
+   menu_rows_append(stack, "", MENU_ENUM_LABEL_DEFERRED_RPL_ENTRY_ACTIONS_STR, 0, 0, 0);
    xmb->allow_horizontal_animation = true;
    config_get_ptr()->bools.menu_horizontal_animation = true;
    xmb_context_sync(xmb, MENU_ENUM_LABEL_DEFERRED_RPL_ENTRY_ACTIONS_STR, 2);
@@ -1487,14 +1564,14 @@ static void xmb_test_context(xmb_handle_t *xmb)
    xmb_context_clear(xmb);
    gfx_animation_update(2000000, false, 1, video.dims);
    CHECK(xmb->context_progress == 0, "retired context state has no surviving animation writer");
-   file_list_pop(stack, NULL);
-   file_list_pop(stack, NULL);
+   menu_rows_pop(stack, NULL);
+   menu_rows_pop(stack, NULL);
    xmb->allow_horizontal_animation = false;
    CHECK(xmb_context_capture(xmb, &source, 0), "recapture pending action after animation cancellation");
    MENU_ENTRY_INITIALIZE(xmb->render_entry);
    xmb_menu_entry_action(xmb, &xmb->render_entry, 0, MENU_ACTION_NOOP);
    CHECK(!xmb->context_rows, "an action that opens no menu retires its pending snapshot");
-   file_list_deinitialize(&source);
+   menu_rows_deinitialize(&source);
    menu_st->driver_ctx = saved_driver;
    menu_st->selection_ptr = 0;
    xmb->depth = 1;
@@ -1506,8 +1583,8 @@ static void xmb_test_selection_motion(void)
    static xmb_node_t nodes[2];
    xmb_handle_t *xmb = (xmb_handle_t*)calloc(1, sizeof(*xmb));
    struct menu_state *menu = menu_state_get_ptr();
-   file_list_t *saved = menu->entries.list->selection_buf[0];
-   file_list_t list = {0};
+   menu_rows_t *saved = menu->entries.list->selection_buf[0];
+   menu_rows_t list = {0};
    size_t saved_selection = menu->selection_ptr;
    unsigned saved_mode = config_get_ptr()->uints.menu_xmb_animation_move_up_down;
    unsigned dims = VIDEO_SCALE_PACK(1280,720);
@@ -1519,8 +1596,8 @@ static void xmb_test_selection_motion(void)
    if (!xmb)
       return;
    memset(nodes, 0, sizeof(nodes));
-   file_list_append(&list, "first", "", FILE_TYPE_PLAIN, 0, 0);
-   file_list_append(&list, "second", "", FILE_TYPE_PLAIN, 0, 1);
+   menu_rows_append(&list, "first", "", FILE_TYPE_PLAIN, 0, 0);
+   menu_rows_append(&list, "second", "", FILE_TYPE_PLAIN, 0, 1);
    list.list[0].userdata = &nodes[0];
    list.list[1].userdata = &nodes[1];
    menu->entries.list->selection_buf[0] = &list;
@@ -1532,6 +1609,16 @@ static void xmb_test_selection_motion(void)
    xmb->active_item_factor = 1;
    xmb->under_item_offset = 3;
    xmb->above_subitem_offset = -1;
+   {
+      unsigned first, last;
+      xmb_calculate_visible_range(xmb, 700, 40, 10, &first, &last);
+      CHECK(first == 7 && last == 22, "visible range includes the bottom boundary");
+      xmb_calculate_visible_range(xmb, 0, 40, 10, &first, NULL);
+      xmb_calculate_visible_range(xmb, 699, 40, 10, NULL, &last);
+      CHECK(first == 7 && last == 21, "independent cache and swipe bounds");
+      xmb_calculate_visible_range(xmb, 200, 40, 10, NULL, &last);
+      CHECK(last == 39, "keep list end when the next row is clipped");
+   }
    xmb->items_active_zoom = xmb->items_active_alpha = 1;
    xmb->items_passive_zoom = xmb->items_passive_alpha = 0.5f;
    xmb->skip_thumbnail_reset = true;
@@ -1579,9 +1666,34 @@ static void xmb_test_selection_motion(void)
    gfx_animation_update(now += 1000000, false, 1, dims);
    CHECK(nodes[0].x == 0 && nodes[1].y == xmb_item_y(xmb, 1, 1),
          "retargeted list and selection settle at their final anchors");
+   /* A long jump must settle offscreen rows even on a sparse list.
+    * Reversing immediately starts from those settled positions. */
+   {
+      xmb_node_t far_node = {0};
+      unsigned i;
+      for (i = 2; i <= 256; i++)
+         menu_rows_append(&list, "row", "", FILE_TYPE_PLAIN, 0, i);
+      if (list.size == 257)
+      {
+         list.list[256].userdata = &far_node;
+         menu->selection_ptr = 128;
+         xmb_selection_pointer_changed(xmb, true);
+         CHECK(nodes[1].y == xmb_item_y(xmb, 1, 128)
+               && nodes[1].zoom == xmb->items_passive_zoom
+               && far_node.y == xmb_item_y(xmb, 256, 128)
+               && far_node.alpha == xmb->items_passive_alpha,
+               "a long jump settles both sides of the animation window");
+         menu->selection_ptr = 1;
+         xmb_selection_pointer_changed(xmb, true);
+         CHECK(nodes[1].y == xmb_item_y(xmb, 1, 128)
+               && far_node.y == xmb_item_y(xmb, 256, 1),
+               "reversal starts at the settled position and updates distant rows");
+         list.list[256].userdata = NULL;
+      }
+   }
    gfx_animation_kill_by_tag(&tag);
    list.list[0].userdata = list.list[1].userdata = NULL;
-   file_list_deinitialize(&list);
+   menu_rows_deinitialize(&list);
    menu->entries.list->selection_buf[0] = saved;
    menu->selection_ptr = saved_selection;
    config_get_ptr()->uints.menu_xmb_animation_move_up_down = saved_mode;
@@ -1614,7 +1726,7 @@ static void xmb_test_category_motion(void)
       free(xmb);
       return;
    }
-   file_list_append(&xmb->horizontal_list, "fixture.lpl", "", FILE_TYPE_PLAIN, 0, 0);
+   menu_rows_append(&xmb->horizontal_list, "fixture.lpl", "", FILE_TYPE_PLAIN, 0, 0);
    xmb->horizontal_list.list[0].userdata = playlist;
    xmb->horizontal_list.userdata_free = xmb_free_node_cb;
    gfx_animation_update(now, false, 1, dims);
@@ -1826,8 +1938,8 @@ static int xmb_test_context_action(const char *path, const char *label,
 static void xmb_test_context_touch(xmb_handle_t *xmb)
 {
    struct menu_state *menu = menu_state_get_ptr();
-   file_list_t options = {0};
-   file_list_t *saved = menu->entries.list->selection_buf[0];
+   menu_rows_t options = {0};
+   menu_rows_t *saved = menu->entries.list->selection_buf[0];
    xmb_context_layout_t layout;
    menu_entry_t entry;
    size_t selection = menu->selection_ptr;
@@ -1842,7 +1954,7 @@ static void xmb_test_context_touch(xmb_handle_t *xmb)
       if (!cbs)
          break;
       cbs->action_ok = xmb_test_context_action;
-      file_list_append(&options, "fixture-option", "", FILE_TYPE_PLAIN, 0, i);
+      menu_rows_append(&options, "fixture-option", "", FILE_TYPE_PLAIN, 0, i);
       options.list[i].actiondata = cbs;
    }
    menu->entries.list->selection_buf[0] = &options;
@@ -1906,7 +2018,7 @@ static void xmb_test_context_touch(xmb_handle_t *xmb)
          && menu->input_state.select_inhibit,
          "pointer activation cannot change selection while dismissal owns the panel");
    xmb_context_clear(xmb);
-   file_list_deinitialize(&options);
+   menu_rows_deinitialize(&options);
    menu->entries.list->selection_buf[0] = saved;
    menu->selection_ptr = saved_selection;
    menu->input_state.select_inhibit = saved_inhibit;
@@ -1999,6 +2111,17 @@ static void xmb_test_dialog_icon_draw(gfx_display_ctx_draw_t *draw,
    bool visible = true;
    (void)dims;
    audit->calls++;
+   if (dialog_legend_size_audit)
+   {
+      float center_y = VIDEO_SCALE_H(dims) - VIDEO_POS_Y(draw->pos)
+            - VIDEO_SCALE_H(draw->dims) * 0.5f;
+      CHECK(VIDEO_SCALE_H(draw->dims) <= 15,
+            "PS3 footer symbols stay within the scaled label em");
+      CHECK(dialog_legend_draw_state,
+            "each footer symbol restores display state after the preceding font draw");
+      CHECK(fabsf(center_y - (VIDEO_SCALE_H(dims) * 0.865f - 5.25f)) <= 2,
+            "PS3 footer symbols align with the label ink rather than the rule");
+   }
    for (i = 0; i < 16; i++)
       if (fabsf(draw->coords->color[i] - (i % 4 == 3 && audit->calls == 1
                   ? 1.0f : audit->expected[i % 4])) > 0.00001f)
@@ -2078,27 +2201,84 @@ static void xmb_test_dialog_contrast(void)
          audit.expected[i] = layout ? 1 : 68.0f / 255.0f;
       menu->dialog_st.button_count = named ? 2 : 0;
       menu->dialog_st.button_highlight = named ? 0 : 1;
-      audit.expected[3] = named ? 0.75f : 1;
+      audit.expected[3] = named && !layout ? 0.75f : 1;
       video.xmb_color_theme = theme;
       video.menu.flags = plastic ? VIDEO_MENU_FLAG_XMB_PLASTIC_EFFECT_ENABLE : 0;
       for (i = 0; i < 16; i++)
          xmb->item_color_base[i] = i % 4 == 3 ? 1 : inverted ? 0 : 1;
-      audit.calls = dialog_rules = dialog_panels = 0;
+      audit.calls = dialog_rules = dialog_panels = dialog_quads = 0;
+      dialog_legend_size_audit = layout != 0;
       dialog_audit = true;
       xmb_render_messagebox_internal(&audit, &video, display, &backend,
             video.dims, xmb, "Press again to quit...", false, &matrix);
       dialog_audit = false;
+      dialog_legend_size_audit = false;
       CHECK(dialog_rules == (layout ? 2U : 0U) && dialog_panels == (layout ? 0U : 1U),
             "PS3 uses thin rules and PSP retains its panel");
       CHECK(audit.calls == 2, "Quit renders both guides without extra material passes");
+      if (layout)
+      {
+         CHECK(dialog_quads == 2,
+               "PS3 confirmation choices have no filled focus or hover boxes");
+         CHECK(dialog_rule_top == 101 && dialog_rule_bottom == 445,
+               "PS3 confirmation rules frame the screen instead of the buttons");
+         CHECK(dialog_prompt_scale == 0.75f && dialog_prompt_x == 480
+               && dialog_prompt_y > 240 && dialog_prompt_y < 270,
+               "PS3 confirmation uses a smaller centered prompt");
+      }
       for (i = 0; i < 16; i++)
          CHECK(xmb->item_color_base[i] == (i % 4 == 3 ? 1 : inverted ? 0 : 1),
                "dialog rendering leaves menu icon colors untouched");
+   }
+   {
+      font_data_t bloom = {0};
+      uint32_t peak;
+      xmb->font_bloom = &bloom;
+      dialog_bloom_font = &bloom;
+      dialog_bloom_draws = 0;
+      dialog_audit = true;
+      video.frame_time = 0;
+      xmb_render_messagebox_internal(&audit, &video, display, &backend,
+            video.dims, xmb, "Press again to quit...", false, &matrix);
+      peak = dialog_bloom_color;
+      video.frame_time = 600000;
+      xmb_render_messagebox_internal(&audit, &video, display, &backend,
+            video.dims, xmb, "Press again to quit...", false, &matrix);
+      CHECK((dialog_bloom_color & 255) < (peak & 255),
+            "PS3 confirmation focuses its choice with a pulsing halo");
+      video.frame_time = 1200000;
+      xmb_render_messagebox_internal(&audit, &video, display, &backend,
+            video.dims, xmb, "Press again to quit...", false, &matrix);
+      CHECK(dialog_bloom_draws == 3 && dialog_bloom_color == peak,
+            "PS3 confirmation choice glow repeats without restarting");
+      xmb->pointer.pos = VIDEO_POS_PACK((int)dialog_cancel_x, (int)dialog_cancel_y);
+      xmb_render_messagebox_internal(&audit, &video, display, &backend,
+            video.dims, xmb, "Press again to quit...", false, &matrix);
+      CHECK(menu->dialog_st.button_hover == 0,
+            "plain PS3 choices retain pointer hit areas at their rendered positions");
+      xmb->pointer.pos = VIDEO_POS_PACK(0, 0);
+      xmb_render_messagebox_internal(&audit, &video, display, &backend,
+            video.dims, xmb, "Press again to quit...", false, &matrix);
+      CHECK(menu->dialog_st.button_hover == -1,
+            "moving away clears PS3 confirmation hover");
+      for (i = 0; i < 3; i++)
+      {
+         video.dims = i == 0 ? VIDEO_SCALE_PACK(320,240)
+            : i == 1 ? VIDEO_SCALE_PACK(320,480) : VIDEO_SCALE_PACK(1920,1080);
+         dialog_quads = 0;
+         xmb_render_messagebox_internal(&audit, &video, display, &backend,
+               video.dims, xmb, "Press again to quit...", false, &matrix);
+         CHECK(dialog_quads == 2, "PS3 confirmation rules fit compact and portrait views");
+      }
+      dialog_audit = false;
+      dialog_bloom_font = NULL;
+      xmb->font_bloom = NULL;
    }
    dialog_ink = 0x444444ff;
    for (i = 0; i < 3; i++)
       audit.expected[i] = 68.0f / 255.0f;
    audit.calls = dialog_rules = dialog_panels = 0;
+   audit.expected[3] = 0.75f;
    dialog_audit = true;
    xmb_render_messagebox_internal(&audit, &video, display, &backend,
          video.dims, xmb, "Name\nvalue", true, &matrix);
@@ -2388,7 +2568,7 @@ static void xmb_test_context_artwork(xmb_handle_t *xmb)
 }
 
 static float xmb_test_options_hint_alpha(const xmb_handle_t *xmb,
-      const file_list_t *list, size_t selection, retro_time_t now)
+      const menu_rows_t *list, size_t selection, retro_time_t now)
 {
    struct menu_state *menu = menu_state_get_ptr();
    retro_time_t saved = menu->current_time_us;
@@ -2399,7 +2579,7 @@ static float xmb_test_options_hint_alpha(const xmb_handle_t *xmb,
    return alpha;
 }
 
-static void xmb_test_options_hint(xmb_handle_t *xmb, file_list_t *list)
+static void xmb_test_options_hint(xmb_handle_t *xmb, menu_rows_t *list)
 {
    gfx_display_mesh_vertex_t vertices[7 + 3 * MENU_BUTTON_STROKE_VERTICES];
    xmb_options_hint_mesh_t triangle;
@@ -2582,7 +2762,7 @@ static void xmb_test_context_ticker(xmb_handle_t *xmb)
    xmb_context_clear(xmb);
 }
 
-static int xmb_test_context_caption_label(file_list_t *list,
+static int xmb_test_context_caption_label(menu_rows_t *list,
       unsigned type, unsigned i, const char *label, const char *path,
       char *text, size_t length)
 {
@@ -2598,8 +2778,8 @@ static int xmb_test_context_caption_label(file_list_t *list,
 static void xmb_test_context_captions(xmb_handle_t *xmb)
 {
    video_frame_info_t video = {0};
-   file_list_t list = {0};
-   struct item_file row = {0};
+   menu_rows_t list = {0};
+   struct menu_row row = {0};
    menu_file_list_cbs_t cbs = {0};
    xmb_context_clear(xmb);
    video.dims = VIDEO_SCALE_PACK(1280,720);
@@ -2838,8 +3018,8 @@ static void xmb_test_settings_parent(void)
 {
    static xmb_handle_t handle;
    static menu_file_list_cbs_t cbs[2];
-   static struct item_file rows[2];
-   file_list_t list = {0};
+   static struct menu_row rows[2];
+   menu_rows_t list = {0};
    video_frame_info_t video = {0};
    gfx_display_ctx_driver_t backend = {0};
    gfx_display_t *display = disp_get_ptr();
@@ -3058,8 +3238,8 @@ static void xmb_test_submenu_motion(void)
    struct menu_state *menu = menu_state_get_ptr();
    menu_list_t *saved_list = menu->entries.list;
    size_t saved_selection = menu->selection_ptr, saved_begin = menu->entries.begin;
-   file_list_t stack = {0}, list = {0};
-   file_list_t *stacks[] = {&stack}, *selections[] = {&list};
+   menu_rows_t stack = {0}, list = {0};
+   menu_rows_t *stacks[] = {&stack}, *selections[] = {&list};
    menu_list_t lists = {0};
    retro_time_t now = MAX((retro_time_t)1000000, anim_get_ptr()->cur_time);
    uintptr_t tag;
@@ -3157,8 +3337,8 @@ static void xmb_test_submenu_reversal(void)
    struct menu_state *menu = menu_state_get_ptr();
    menu_list_t *saved_list = menu->entries.list;
    size_t saved_selection = menu->selection_ptr, saved_begin = menu->entries.begin;
-   file_list_t stack = {0}, list = {0};
-   file_list_t *stacks[] = {&stack}, *selections[] = {&list};
+   menu_rows_t stack = {0}, list = {0};
+   menu_rows_t *stacks[] = {&stack}, *selections[] = {&list};
    menu_list_t lists = {0};
    video_frame_info_t video = {0};
    gfx_display_ctx_driver_t backend = {0};
@@ -3260,8 +3440,8 @@ static void xmb_test_root_parent_reversal(void)
    struct menu_state *menu = menu_state_get_ptr();
    menu_list_t *saved_list = menu->entries.list;
    size_t saved_selection = menu->selection_ptr, saved_begin = menu->entries.begin;
-   file_list_t stack = {0}, list = {0};
-   file_list_t *stacks[] = {&stack}, *selections[] = {&list};
+   menu_rows_t stack = {0}, list = {0};
+   menu_rows_t *stacks[] = {&stack}, *selections[] = {&list};
    menu_list_t lists = {0};
    gfx_display_ctx_driver_t backend = {0};
    gfx_display_t *display = disp_get_ptr();
@@ -3346,12 +3526,12 @@ static void xmb_test_root_parent_reversal(void)
 static void xmb_test_context_parent_retirement(void)
 {
    static xmb_handle_t handle;
-   static struct item_file rows[4];
+   static struct menu_row rows[4];
    struct menu_state *menu = menu_state_get_ptr();
    menu_list_t *saved_list = menu->entries.list;
    menu_list_t lists = {0};
-   file_list_t stack = {0};
-   file_list_t *stacks[] = {&stack};
+   menu_rows_t stack = {0};
+   menu_rows_t *stacks[] = {&stack};
    gfx_animation_ctx_entry_t entry = {0};
    retro_time_t now = MAX((retro_time_t)1000000, anim_get_ptr()->cur_time);
    bool saved_animation = config_get_ptr()->bools.menu_horizontal_animation;
@@ -3431,8 +3611,8 @@ static void xmb_test_parent_chain(void)
    struct menu_state *menu = menu_state_get_ptr();
    menu_list_t *saved_list = menu->entries.list;
    size_t saved_selection = menu->selection_ptr, saved_begin = menu->entries.begin;
-   file_list_t stack = {0}, list = {0};
-   file_list_t *stacks[] = {&stack}, *selections[] = {&list};
+   menu_rows_t stack = {0}, list = {0};
+   menu_rows_t *stacks[] = {&stack}, *selections[] = {&list};
    menu_list_t lists = {0};
    video_frame_info_t video = {0};
    gfx_display_ctx_driver_t backend = {0};
@@ -3572,9 +3752,9 @@ static void xmb_test_parent_reflow(void)
 {
    static xmb_handle_t handle;
    static gfx_surface_t surfaces[3];
-   static struct item_file rows[3];
+   static struct menu_row rows[3];
    static menu_file_list_cbs_t cbs;
-   file_list_t list = {0};
+   menu_rows_t list = {0};
    gfx_display_ctx_driver_t backend = {0};
    gfx_display_t *display = disp_get_ptr();
    gfx_display_ctx_driver_t *saved = display->dispctx;
@@ -3636,8 +3816,8 @@ static void xmb_test_parent_invalidation(void)
    struct menu_state *menu = menu_state_get_ptr();
    menu_list_t *saved_list = menu->entries.list;
    size_t saved_selection = menu->selection_ptr;
-   file_list_t stack = {0}, list = {0};
-   file_list_t *stacks[] = {&stack}, *selections[] = {&list};
+   menu_rows_t stack = {0}, list = {0};
+   menu_rows_t *stacks[] = {&stack}, *selections[] = {&list};
    menu_list_t lists = {0};
    gfx_animation_ctx_entry_t animation = {0};
    retro_time_t now = MAX((retro_time_t)1000000, anim_get_ptr()->cur_time);
@@ -3962,8 +4142,8 @@ static int xmb_test_edit(unsigned type, const char *label, bool wrap)
    return 0;
 }
 
-static void xmb_test_settings_pointer(xmb_handle_t *xmb, file_list_t *list,
-      file_list_t *stack)
+static void xmb_test_settings_pointer(xmb_handle_t *xmb, menu_rows_t *list,
+      menu_rows_t *stack)
 {
    struct menu_state *menu = menu_state_get_ptr();
    const menu_ctx_driver_t *saved = menu->driver_ctx;
@@ -3973,7 +4153,7 @@ static void xmb_test_settings_pointer(xmb_handle_t *xmb, file_list_t *list,
 
    menu->driver_ctx = &menu_ctx_xmb;
    menu->selection_ptr = 0;
-   file_list_append(stack, "Settings", MENU_ENUM_LABEL_SETTINGS_TAB_STR, 0, 0, 0);
+   menu_rows_append(stack, "Settings", MENU_ENUM_LABEL_SETTINGS_TAB_STR, 0, 0, 0);
    stack->list[0].actiondata = &frame;
    frame.data.search = &search;
    search.settings_scope = true;
@@ -4045,7 +4225,7 @@ static void xmb_test_settings_pointer(xmb_handle_t *xmb, file_list_t *list,
    list->list[1].actiondata = NULL;
    list->list[0].actiondata = NULL;
    stack->list[0].actiondata = NULL;
-   file_list_deinitialize(stack);
+   menu_rows_deinitialize(stack);
    menu->driver_ctx = saved;
 }
 
@@ -4060,7 +4240,7 @@ static void xmb_test_hint_quad(gfx_display_ctx_draw_t *draw,
    (*runs)++;
 }
 
-static void xmb_test_hint_remaps(xmb_handle_t *xmb, file_list_t *list)
+static void xmb_test_hint_remaps(xmb_handle_t *xmb, menu_rows_t *list)
 {
    static const unsigned faces[] = {
       RETRO_DEVICE_ID_JOYPAD_X, RETRO_DEVICE_ID_JOYPAD_Y,
@@ -4076,6 +4256,7 @@ static void xmb_test_hint_remaps(xmb_handle_t *xmb, file_list_t *list)
    menu_button_glyph_t expected;
    struct retro_keybind *bind = input_config_bind_edit(0, RETRO_DEVICE_ID_JOYPAD_X);
    font_data_t *saved = xmb->font;
+   static font_data_t hint_font;
    static gfx_display_ctx_driver_t quad_ctx;
    unsigned runs = 0;
    unsigned before;
@@ -4090,10 +4271,14 @@ static void xmb_test_hint_remaps(xmb_handle_t *xmb, file_list_t *list)
    xmb->is_playlist = true;
    xmb->context_active = false;
    xmb->show_fullscreen_thumbnails = false;
-   xmb->font = (font_data_t*)xmb;
+   hint_font.size = 32;
+   hint_font.metrics.ascender = 24;
+   hint_font.metrics.descender = 8;
+   xmb->font = &hint_font;
    xmb->font_size = 32;
    xmb->alpha = 1;
    video.dims = VIDEO_SCALE_PACK(540, 480);
+   hint_ink_center = 480 - MAX(32 * 2.2f, xmb->margins_title_bottom + 32) - 6;
    list->list[0].type = FILE_TYPE_RPL_ENTRY;
    for (i = 0; i < ARRAY_SIZE(faces); i++)
    {
@@ -4131,6 +4316,7 @@ static void xmb_test_hint_remaps(xmb_handle_t *xmb, file_list_t *list)
    hint_name = NULL;
    input_autoconf_bind_names_free(0);
    bind->joykey = NO_BTN;
+   hint_ink_center = 0;
    xmb->font = saved;
 }
 
@@ -4337,10 +4523,10 @@ int main(int argc, char **argv)
 {
    static menu_handle_t driver;
    static menu_list_t lists;
-   static file_list_t list;
-   static file_list_t stack;
-   static file_list_t *selection[] = {&list};
-   static file_list_t *stacks[] = {&stack};
+   static menu_rows_t list;
+   static menu_rows_t stack;
+   static menu_rows_t *selection[] = {&list};
+   static menu_rows_t *stacks[] = {&stack};
    xmb_handle_t *xmb = (xmb_handle_t*)calloc(1, sizeof(*xmb));
    struct menu_state *menu_st = menu_state_get_ptr();
 
@@ -4360,8 +4546,8 @@ int main(int argc, char **argv)
    xmb->system_tab_end = 1;
    xmb->tabs[0] = XMB_SYSTEM_TAB_MAIN;
    xmb->tabs[1] = XMB_SYSTEM_TAB_SETTINGS;
-   file_list_append(&list, "selected-title", "", FILE_TYPE_PLAIN, 0, 0);
-   file_list_append(&list, "other-title", "", FILE_TYPE_PLAIN, 0, 0);
+   menu_rows_append(&list, "selected-title", "", FILE_TYPE_PLAIN, 0, 0);
+   menu_rows_append(&list, "other-title", "", FILE_TYPE_PLAIN, 0, 0);
    xmb_test_description_spacing();
    xmb_test_browser_preview(xmb, &lists);
    xmb_test_settings_parent();
@@ -4441,7 +4627,7 @@ int main(int argc, char **argv)
    xmb_test_parent_invalidation();
    xmb_free(xmb);
    free(xmb);
-   file_list_deinitialize(&list);
+   menu_rows_deinitialize(&list);
    menu_st->entries.list = NULL;
    menu_st->driver_data = NULL;
    menu_st->userdata = NULL;

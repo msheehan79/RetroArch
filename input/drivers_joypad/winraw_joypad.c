@@ -212,9 +212,6 @@ typedef struct winraw_joypad_joypad_data
 } winraw_joypad_joypad_data_t;
 
 #define WINRAW_BUTTON(pad, i)        BIT256_GET((pad)->view.buttons, (i))
-#define WINRAW_SET_BUTTON(pad, i, on) do { if (on) \
-   BIT256_SET((pad)->view.buttons, (i)); \
-   else BIT256_CLEAR((pad)->view.buttons, (i)); } while (0)
 /* hat @h's four bits: up, down, left, right from the low one */
 #define WINRAW_HAT(pad, h)  (((pad)->view.hats >> ((h) * 4)) & 0xf)
 #define WINRAW_SET_HAT(pad, h, bits) ((pad)->view.hats = (uint16_t)( \
@@ -583,11 +580,9 @@ static bool winraw_xinput_load(void)
  * A B X Y, the shoulders, Back and Start, the sticks. */
 static int winraw_xinput_buttons(WORD b)
 {
-   return  ((b & 0x1000) ? 0x001 : 0) | ((b & 0x2000) ? 0x002 : 0)
-         | ((b & 0x4000) ? 0x004 : 0) | ((b & 0x8000) ? 0x008 : 0)
-         | ((b & 0x0100) ? 0x010 : 0) | ((b & 0x0200) ? 0x020 : 0)
-         | ((b & 0x0020) ? 0x040 : 0) | ((b & 0x0010) ? 0x080 : 0)
-         | ((b & 0x0040) ? 0x100 : 0) | ((b & 0x0080) ? 0x200 : 0);
+   return ((b & 0xf000) >> 12) | ((b & 0x0300) >> 4)
+         | ((b & 0x0020) << 1) | ((b & 0x0010) << 3)
+         | ((b & 0x00c0) << 2);
 }
 
 /* The thread's: which of XInput's pads the pad in @slot is, worked
@@ -1280,18 +1275,13 @@ static void winraw_joypad_xinput_load(void)
 static void winraw_joypad_xinput_fill(winraw_joypad_joypad_data_t *pad,
       const winraw_xinput_state_t *st)
 {
-   /* the XInput driver's order: A B X Y LB RB Start Back L3 R3 */
-   static const WORD bits[10] = { 0x1000, 0x2000, 0x4000, 0x8000,
-      0x0100, 0x0200, 0x0010, 0x0020, 0x0040, 0x0080 };
-   unsigned i;
-
-   for (i = 0; i < 10; i++)
-      WINRAW_SET_BUTTON(pad, i, (st->buttons & bits[i]) != 0);
-   WINRAW_SET_HAT(pad, 0,
-           ((st->buttons & 0x0001) ? (1 << 0) : 0)
-         | ((st->buttons & 0x0002) ? (1 << 1) : 0)
-         | ((st->buttons & 0x0004) ? (1 << 2) : 0)
-         | ((st->buttons & 0x0008) ? (1 << 3) : 0));
+   /* XInput exposes Start before Back, the reverse of the raw HID
+    * layout used for rumble matching in winraw_xinput_buttons(). */
+   unsigned buttons = st->buttons;
+   pad->view.buttons.data[0] = (pad->view.buttons.data[0] & ~0x3ffu)
+         | ((buttons & 0xf000) >> 12) | ((buttons & 0x0300) >> 4)
+         | ((buttons & 0x00f0) << 2);
+   WINRAW_SET_HAT(pad, 0, buttons);
    pad->view.axes[0] = st->lx == -32768 ? -32767 : st->lx;
    pad->view.axes[1] = st->ly == -32768 ? -32767 : st->ly;
    pad->view.axes[2] = st->rx == -32768 ? -32767 : st->rx;
@@ -1300,12 +1290,10 @@ static void winraw_joypad_xinput_fill(winraw_joypad_joypad_data_t *pad,
    pad->view.axes[5] = (int16_t)(st->right_trigger * 32767 / 255);
 }
 
-/* XInput's four pads are looked at: one that has come is given a
- * slot, one that has gone gives its slot up. Called when the driver
- * starts and when raw input reports a device coming or going - asking
- * XInput about a pad that is not there is slow, and is not done on
- * every poll. */
-static void winraw_joypad_xinput_rescan(void)
+/* A removal detected by polling needs a second look at the missing
+ * user and any vacant slots. Keep successful reads from this poll.
+ * Startup and device notifications always check all four users. */
+static void winraw_joypad_xinput_rescan(unsigned read_users)
 {
    unsigned u, i;
 
@@ -1315,16 +1303,18 @@ static void winraw_joypad_xinput_rescan(void)
    {
       winraw_xinput_state_t st;
       winraw_joypad_joypad_data_t *pad = NULL;
-      bool there;
+      DWORD status;
 
-      memset(&st, 0, sizeof(st));
-      there = winraw_joypad_xi_get_state(u, &st) == ERROR_SUCCESS;
+      if (read_users & (1u << u))
+         continue;
+      status = winraw_joypad_xi_get_state(u, &st);
+
       for (i = 0; i < winraw_joypad_pad_count; i++)
          if (     winraw_joypad_pads[i].connected
                && winraw_joypad_pads[i].xuser == (int8_t)u)
             pad = &winraw_joypad_pads[i];
 
-      if (there && !pad)
+      if (status == ERROR_SUCCESS && !pad)
       {
          int slot = winraw_joypad_find_free_slot();
          if (slot < 0)
@@ -1345,7 +1335,7 @@ static void winraw_joypad_xinput_rescan(void)
                (unsigned)slot, 0, 0);
          winraw_joypad_out_open_xinput((unsigned)slot, (int)u);
       }
-      else if (!there && pad)
+      else if (status == ERROR_DEVICE_NOT_CONNECTED && pad)
       {
          unsigned slot = (unsigned)(pad - winraw_joypad_pads);
          RARCH_LOG("[RawInput Joypad] XInput pad %u removed from slot %u.\n",
@@ -1355,13 +1345,20 @@ static void winraw_joypad_xinput_rescan(void)
          memset(pad, 0, sizeof(*pad));
          winraw_joypad_recount();
       }
+      else if (pad)
+      {
+         if (status == ERROR_SUCCESS)
+            winraw_joypad_xinput_fill(pad, &st);
+         else
+            memset(&pad->view, 0, sizeof(pad->view));
+      }
    }
 }
 
 /* Once a poll: the state of each XInput pad that is there. */
 static void winraw_joypad_xinput_poll(void)
 {
-   unsigned i;
+   unsigned i, read_users = 0;
    bool gone = false;
 
    if (!winraw_joypad_xinput_own)
@@ -1370,15 +1367,23 @@ static void winraw_joypad_xinput_poll(void)
    {
       winraw_xinput_state_t st;
       winraw_joypad_joypad_data_t *pad = &winraw_joypad_pads[i];
+      DWORD status;
       if (!pad->connected || pad->xuser < 0)
          continue;
-      if (winraw_joypad_xi_get_state((DWORD)pad->xuser, &st) == ERROR_SUCCESS)
+      status = winraw_joypad_xi_get_state((DWORD)pad->xuser, &st);
+      if (status == ERROR_SUCCESS)
+      {
+         read_users |= 1u << pad->xuser;
          winraw_joypad_xinput_fill(pad, &st);
-      else
+      }
+      else if (status == ERROR_DEVICE_NOT_CONNECTED)
          gone = true;
+      else
+         /* A transient read error is not a hotplug event. */
+         memset(&pad->view, 0, sizeof(pad->view));
    }
    if (gone)
-      winraw_joypad_xinput_rescan();
+      winraw_joypad_xinput_rescan(read_users);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1517,7 +1522,8 @@ static void winraw_joypad_init_values(winraw_joypad_joypad_data_t *pad,
       free(buffer);
 }
 
-static bool winraw_joypad_add_device(HANDLE hDevice)
+static bool winraw_joypad_add_device_internal(HANDLE hDevice,
+      bool *xinput_scanned)
 {
    int slot;
    unsigned t;
@@ -1578,13 +1584,18 @@ static bool winraw_joypad_add_device(HANDLE hDevice)
          device_path[0] = '\0';
    }
 
-   /* XInput's to read, not raw input's: XInput's pads are looked at
-    * again, this one among them. */
+   /* The first XInput interface discovers all users. Keep that point
+    * in the startup walk so mixed controllers retain their slot order. */
    if (win_pad_owner(winraw_joypad_xinput_own
             ? WIN_PAD_DRV_WINRAW_XINPUT : WIN_PAD_DRV_WINRAW,
             device_path, true, false) == WIN_PAD_VIEW_XINPUT)
    {
-      winraw_joypad_xinput_rescan();
+      if (!xinput_scanned || !*xinput_scanned)
+      {
+         winraw_joypad_xinput_rescan(0);
+         if (xinput_scanned)
+            *xinput_scanned = true;
+      }
       return false;
    }
 
@@ -1834,6 +1845,11 @@ static bool winraw_joypad_add_device(HANDLE hDevice)
    return true;
 }
 
+static bool winraw_joypad_add_device(HANDLE hDevice)
+{
+   return winraw_joypad_add_device_internal(hDevice, NULL);
+}
+
 static void winraw_joypad_remove_device(HANDLE hDevice)
 {
    HANDLE twin;
@@ -1848,7 +1864,7 @@ static void winraw_joypad_remove_device(HANDLE hDevice)
             return;
          }
       /* not one of raw input's pads: it may have been XInput's */
-      winraw_joypad_xinput_rescan();
+      winraw_joypad_xinput_rescan(0);
       return;
    }
 
@@ -1894,15 +1910,14 @@ static void winraw_joypad_remove_device(HANDLE hDevice)
 static void winraw_joypad_out_publish_buttons(
       const winraw_joypad_joypad_data_t *pad)
 {
-   unsigned b;
-   int mask      = 0;
+   unsigned count;
+   int mask;
    unsigned slot = (unsigned)(pad - winraw_joypad_pads);
 
    if (slot >= MAX_USERS || !winraw_joypad_out[slot].xinput)
       return;
-   for (b = 0; b < 10 && b < pad->num_buttons; b++)
-      if (WINRAW_BUTTON(pad, b))
-         mask |= 1 << b;
+   count = pad->num_buttons < 10 ? pad->num_buttons : 10;
+   mask  = (int)(pad->view.buttons.data[0] & ((1u << count) - 1));
    retro_atomic_store_release_int(&winraw_joypad_out[slot].buttons, mask);
 }
 
@@ -1929,15 +1944,14 @@ static void winraw_joypad_sixaxis_init(void)
 static void winraw_joypad_parse_sixaxis(winraw_joypad_joypad_data_t *pad,
       const uint8_t *feature)
 {
-   unsigned i;
    const uint8_t *r = feature + 1;
    uint32_t b       = r[2] | ((uint32_t)r[3] << 8) | ((uint32_t)r[4] << 16);
 
    pad->num_buttons = 19;
    pad->num_axes    = 6;
    pad->num_hats    = 0;
-   for (i = 0; i < 19; i++)
-      WINRAW_SET_BUTTON(pad, i, (b >> i) & 1);
+   pad->view.buttons.data[0] = (pad->view.buttons.data[0] & ~0x7ffffu)
+         | (b & 0x7ffffu);
    pad->view.axes[0] = winraw_joypad_scale_axis(r[6], 0, 255);
    pad->view.axes[1] = winraw_joypad_scale_axis(r[7], 0, 255);
    pad->view.axes[2] = winraw_joypad_scale_axis(r[8], 0, 255);
@@ -2175,18 +2189,30 @@ static INLINE bool winraw_joypad_owns_id(const winraw_joypad_held_t *held,
    return false;
 }
 
-/* A held ID or an earlier occurrence in this packet already has
- * a slot. Callers inspect at most WINRAW_JOYPAD_HELD_IDS reports. */
-static INLINE bool winraw_joypad_known_id(const winraw_joypad_held_t *held,
-      unsigned owned, const RAWHID *following, const BYTE *data)
+/* Only first occurrences can consume a slot or replace a held ID.
+ * Keep at most four IDs, never pointers into the next raw input record.
+ * A fifth distinct ID would flush every remaining candidate. Limit
+ * speculative work to 16 reports even for long runs of a single ID. */
+#define WINRAW_JOYPAD_LOOKAHEAD 16
+static INLINE bool winraw_joypad_next_id(const RAWHID *following,
+      DWORD *offset, BYTE *seen, unsigned *used)
 {
-   const BYTE *prior;
-   if (winraw_joypad_owns_id(held, owned, data[0]))
-      return true;
-   for (prior = following->bRawData; prior != data;
-         prior += following->dwSizeHid)
-      if (prior[0] == data[0])
+   if (*used == WINRAW_JOYPAD_HELD_IDS)
+      return false;
+   while (*offset < following->dwCount && *offset < WINRAW_JOYPAD_LOOKAHEAD)
+   {
+      unsigned i;
+      BYTE id = following->bRawData[*offset * following->dwSizeHid];
+      (*offset)++;
+      for (i = 0; i < *used; i++)
+         if (seen[i] == id)
+            break;
+      if (i == *used)
+      {
+         seen[(*used)++] = id;
          return true;
+      }
+   }
    return false;
 }
 
@@ -2196,28 +2222,28 @@ static INLINE bool winraw_joypad_known_id(const winraw_joypad_held_t *held,
 static void winraw_joypad_drop_replaced(winraw_joypad_held_t *held,
       const winraw_joypad_pending_t *pending, const RAWHID *following)
 {
-   const BYTE *data = following->bRawData;
+   BYTE seen[WINRAW_JOYPAD_HELD_IDS];
+   unsigned used    = 0;
+   DWORD offset     = 0;
    unsigned spare   = WINRAW_JOYPAD_HELD_IDS - held->count;
-   DWORD count      = following->dwCount;
 
-   if (count > WINRAW_JOYPAD_HELD_IDS)
-      count = WINRAW_JOYPAD_HELD_IDS;
-   for (; count && held->count > pending->owned;
-         count--, data += following->dwSizeHid)
+   while (held->count > pending->owned &&
+         winraw_joypad_next_id(following, &offset, seen, &used))
    {
+      BYTE id = seen[used - 1];
       unsigned i = held->count;
       unsigned k;
       for (;;)
       {
          k = held->order[--i];
-         if (pending->data[k][0] == data[0] || i == pending->owned)
+         if (pending->data[k][0] == id || i == pending->owned)
             break;
       }
-      if (pending->data[k][0] != data[0])
+      if (pending->data[k][0] != id)
       {
-         if (count == 1)
+         if (offset == following->dwCount)
             return;
-         if (!winraw_joypad_known_id(held, pending->owned, following, data))
+         if (!winraw_joypad_owns_id(held, pending->owned, id))
          {
             if (!spare)
                return;
@@ -2268,28 +2294,28 @@ void winraw_joypad_take_hid(HANDLE device, const BYTE *data,
    }
    if (count == 1)
    {
-      if (following)
+      if (following && following->bRawData[0] == data[0])
+         return;
+      if (following && following->dwCount > 1)
       {
-         const BYTE *next = following->bRawData;
+         BYTE seen[WINRAW_JOYPAD_HELD_IDS];
+         unsigned used = 0;
+         DWORD offset = 0;
          unsigned room;
-         if (next[0] == data[0])
-            return;
          held = &winraw_joypad_held[slot];
          room = WINRAW_JOYPAD_HELD_IDS - held->count;
-         /* Count the current slot as available for an update.
-          * Only search when the free slots alone may not suffice. */
-         if (following->dwCount > 1 && following->dwCount > room
+         /* Count the current slot as available for an update. */
+         if (following->dwCount > room
                && winraw_joypad_owns_id(held, held->count, data[0]))
             room++;
-         for (i = 1; room && i < WINRAW_JOYPAD_HELD_IDS
-               && i < following->dwCount; i++, next += following->dwSizeHid)
+         while (room && winraw_joypad_next_id(following, &offset, seen, &used))
          {
-            if (following->dwCount > room
-                  && !winraw_joypad_known_id(held, held->count, following, next)
-                  && --room == 0)
-               break;
-            if (next[following->dwSizeHid] == data[0])
+            BYTE id = seen[used - 1];
+            if (id == data[0])
                return;
+            if (following->dwCount > room
+                  && !winraw_joypad_owns_id(held, held->count, id))
+               room--;
          }
       }
       winraw_joypad_hold_report(slot, data, report_size, NULL, false);
@@ -2471,24 +2497,26 @@ static bool winraw_joypad_register_devices(void)
 }
 
 /* Enumerate devices already connected at init time */
-static void winraw_joypad_enumerate_devices(void)
+static bool winraw_joypad_enumerate_devices(void)
 {
+   bool xinput_scanned = false;
    RAWINPUTDEVICELIST local_raw[32];
    UINT i, num_devices;
    RAWINPUTDEVICELIST *dev_list = win_raw_device_list_read(local_raw,
          ARRAY_SIZE(local_raw), &num_devices);
 
    if (!dev_list)
-      return;
+      return false;
 
    for (i = 0; i < num_devices; i++)
    {
       if (dev_list[i].dwType == RIM_TYPEHID)
-         winraw_joypad_add_device(dev_list[i].hDevice);
+         winraw_joypad_add_device_internal(dev_list[i].hDevice, &xinput_scanned);
    }
 
    if (dev_list != local_raw)
       free(dev_list);
+   return xinput_scanned;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2530,8 +2558,8 @@ static void *winraw_joypad_joypad_init(void *data)
    if (winraw_joypad_xinput_own)
       winraw_joypad_xinput_load();
 
-   winraw_joypad_enumerate_devices();
-   winraw_joypad_xinput_rescan();
+   if (!winraw_joypad_enumerate_devices())
+      winraw_joypad_xinput_rescan(0);
    winraw_joypad_initialised = true;
 
    RARCH_LOG("[RawInput Joypad] Initialised, %u device(s) found.\n",

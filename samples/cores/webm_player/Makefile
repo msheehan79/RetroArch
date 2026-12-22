@@ -47,8 +47,8 @@ else
 LDLIBS += -lwinmm
 endif
 ifeq ($(MP4),1)
-CFLAGS += -DHAVE_RMP4 -DHAVE_RH264 -DHAVE_RH265
-SOURCES += $(COMMON)/formats/mp4/rmp4.c \
+CFLAGS += -DHAVE_RMP4 -DHAVE_RWMV3 -DHAVE_RH264 -DHAVE_RH265
+SOURCES += $(COMMON)/formats/mp4/rmp4.c $(COMMON)/formats/mp4/rmp4_wmv.c \
  $(COMMON)/formats/mp4/rmp4_video.c
 endif
 ifeq ($(DTS),1)
@@ -56,7 +56,8 @@ CFLAGS += -DHAVE_RDTS_DECODER
 SOURCES += $(COMMON)/formats/dts/rdts.c $(COMMON)/formats/dts/rdts_decode.c
 endif
 ifeq ($(AUDIO),1)
-CFLAGS += -DHAVE_RAAC -DHAVE_ROPUS -DHAVE_RVORBIS
+CFLAGS += -DHAVE_RAAC -DHAVE_ROPUS -DHAVE_RVORBIS -DHAVE_RLPCM
+SOURCES += $(COMMON)/formats/lpcm/rlpcm.c
 SOURCES += $(COMMON)/formats/aac/raac.c \
  $(COMMON)/formats/opus/ropus.c $(COMMON)/formats/vorbis/rvorbis.c
 ifeq ($(WMA),1)

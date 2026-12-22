@@ -4230,8 +4230,8 @@ static uint32_t rslc_p_primary(struct rslc_parser *p)
       if (     sym->decl && sym->decl->kind == RSLC_DK_VAR
             && ((struct rslc_var*)sym->decl->ptr)->storage == RSLC_ST_BUILTIN
             && ((struct rslc_var*)sym->decl->ptr)->builtin == RSLC_BI_FRAGSTENCILREF
-            && !p->c->prog.spirv_only)
-         p->c->prog.spirv_only = "gl_FragStencilRefARB";
+            && !p->c->prog.binary_only)
+         p->c->prog.binary_only = "gl_FragStencilRefARB";
 #endif
       if (sym->decl && sym->decl->kind == RSLC_DK_VAR)
          return rslc_p_var_ref(p, (struct rslc_var*)sym->decl->ptr, line);
@@ -5891,7 +5891,7 @@ static bool rslc_p_block_make(struct rslc_parser *p, const struct rslc_quals *q,
     * buffer std430 unless it says otherwise.  Only a block's last member
     * may be an array of unstated length: a storage buffer's, or a
     * uniform block's (GL_EXT_uniform_buffer_unsized_array), which only
-    * the SPIR-V destination takes. */
+    * the SPIR-V and Direct3D bytecode destinations take. */
    b->buffer   = q->is_buffer;
    b->readonly = q->readonly;
    b->coherent = q->coherent;
@@ -5906,8 +5906,8 @@ static bool rslc_p_block_make(struct rslc_parser *p, const struct rslc_quals *q,
             return rslc_p_fail(p, "only a block's last member may be unsized", NULL);
          if (idx == 1)
             return rslc_p_fail(p, "a push constant block's member may not be unsized", NULL);
-         if (!q->is_buffer && !p->c->prog.spirv_only)
-            p->c->prog.spirv_only = "an unsized array in a uniform block";
+         if (!q->is_buffer && !p->c->prog.binary_only)
+            p->c->prog.binary_only = "an unsized array in a uniform block";
       }
 #endif
    pr->has_block[idx] = true;
@@ -5994,12 +5994,12 @@ static bool rslc_p_block_decl(struct rslc_parser *p, struct rslc_quals *q,
          /* layout(offset = n) on a member: it is placed there and the
           * rest follow, as a fragment stage's half of a push block shared
           * with the vertex stage starts past the vertex stage's.  SPIR-V
-          * only: nothing printed says it. */
+          * and Direct3D bytecode only: nothing printed says it. */
          if (fq.offset != RSLC_UNSET)
          {
             fields[nfields].offset_p1 = fq.offset + 1;
-            if (!p->c->prog.spirv_only)
-               p->c->prog.spirv_only = "a block member's layout(offset)";
+            if (!p->c->prog.binary_only)
+               p->c->prog.binary_only = "a block member's layout(offset)";
          }
 #endif
          nfields++;
@@ -6587,7 +6587,7 @@ static struct rslc_var *rslc_p_var_make(struct rslc_parser *p, const struct rslc
 #ifdef RSLC_EXTENDED
       if (vt->kind == RSLC_TY_SAMPLERX
             || (vt->kind == RSLC_TY_ARRAY && vt->elem->kind == RSLC_TY_SAMPLERX))
-         p->c->prog.spirv_only = "a sampler other than 2D, 2D array, 2D multisample array or buffer";
+         p->c->prog.binary_only = "a sampler other than 2D, 2D array, 2D multisample array or buffer";
 #endif
    }
    else if (q->is_uniform)
@@ -6683,7 +6683,8 @@ static uint32_t rslc_p_declaration(struct rslc_parser *p, bool global)
          if (v->storage != RSLC_ST_OUT && v->storage != RSLC_ST_BUILTIN)
             return rslc_p_fail(p, "only an output can be made invariant", NULL);
          v->quals |= RSLC_VQ_INVARIANT;
-         p->c->prog.spirv_only = "invariant on a declared variable";
+         if (!p->c->prog.binary_only)
+            p->c->prog.binary_only = "invariant on a declared variable";
          rslc_p_next(p);
          if (!rslc_p_accept(p, RSLC_P_COMMA))
             break;

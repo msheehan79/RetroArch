@@ -6508,19 +6508,25 @@ static bool input_overlay_poll(
 static void input_overlay_update_desc_geom(input_overlay_t *ol,
       struct overlay_desc *desc)
 {
-   if (!(desc->flags & OVERLAY_DESC_HAS_IMAGE) || !(desc->flags & OVERLAY_DESC_MOVABLE))
+   struct overlay_v2_motion *m = ol->active->motions
+      ? &ol->active->motions[desc - ol->active->descs] : NULL;
+   float scale = (m && m->duration_ms) ? m->visual_scale : 1.0f;
+   if (!(desc->flags & OVERLAY_DESC_HAS_IMAGE)
+         || (!(desc->flags & OVERLAY_DESC_MOVABLE) && !(m && m->duration_ms)))
       return;
-
-   /* unchanged: a D3D driver would map and rewrite its vertex buffer,
-    * threaded video would queue a packet, for the same rectangle */
-   if (     ol->iface->vertex_geom
-         && (desc->delta_x != desc->sent_dx || desc->delta_y != desc->sent_dy))
+   if (ol->iface->vertex_geom && (desc->delta_x != desc->sent_dx
+            || desc->delta_y != desc->sent_dy
+            || (m && m->duration_ms && scale != m->sent_scale)))
    {
+      float w = desc->mod_w * scale;
+      float h = desc->mod_h * scale;
       ol->iface->vertex_geom(ol->iface_data, desc->image_index,
-            desc->mod_x + desc->delta_x, desc->mod_y + desc->delta_y,
-            desc->mod_w, desc->mod_h);
+            desc->mod_x + desc->delta_x + (desc->mod_w - w) * 0.5f,
+            desc->mod_y + desc->delta_y + (desc->mod_h - h) * 0.5f, w, h);
       desc->sent_dx = desc->delta_x;
       desc->sent_dy = desc->delta_y;
+      if (m)
+         m->sent_scale = scale;
    }
 
    desc->delta_x = 0.0f;
@@ -6789,8 +6795,8 @@ static void input_overlay_scale(struct overlay *ol,
 
       desc->y_shift     = desc->y + y_shift_offset;
 
-      scale_w           = ol->mod_w * desc->range_x;
-      scale_h           = ol->mod_h * desc->range_y;
+      scale_w           = ol->mod_w * desc->visual_range_x;
+      scale_h           = ol->mod_h * desc->visual_range_y;
       adj_center_x      = ol->mod_x + desc->x_shift * ol->mod_w;
       adj_center_y      = ol->mod_y + desc->y_shift * ol->mod_h;
 
@@ -6939,6 +6945,8 @@ static void input_overlay_set_vertex_geom(input_overlay_t *ol)
       if (desc->flags & OVERLAY_DESC_HAS_IMAGE)
          ol->iface->vertex_geom(ol->iface_data, desc->image_index,
                desc->mod_x, desc->mod_y, desc->mod_w, desc->mod_h);
+      if (ol->active->motions)
+         ol->active->motions[i].sent_scale = 1.0f;
       desc->sent_dx = 0.0f;
       desc->sent_dy = 0.0f;
    }
@@ -7008,6 +7016,9 @@ static void input_overlay_load_active_geom(
    input_overlay_set_alpha_mod(ol, opacity);
    input_overlay_set_vertex_geom(ol);
 
+   if (ol->iface->secondary_display)
+      ol->iface->secondary_display(ol->iface_data,
+            (ol->active->flags & OVERLAY_SECONDARY_DISPLAY) != 0);
    if (ol->iface->full_screen)
       ol->iface->full_screen(ol->iface_data,
             (ol->active->flags & OVERLAY_FULL_SCREEN));
@@ -7150,6 +7161,8 @@ void input_overlay_free_overlay(struct overlay *overlay)
       overlay->descs[i].eightway_config = NULL;
    }
 
+   free(overlay->motions);
+   overlay->motions = NULL;
    if (overlay->load_images)
       free(overlay->load_images);
    overlay->load_images = NULL;
@@ -7170,6 +7183,7 @@ static void input_overlay_free_memory(input_overlay_t *ol)
 {
    input_overlay_free_images(ol);
 
+   config_file_free(ol->editable_conf);
    input_overlay_free_overlays(ol);
 
    if (ol->path)
@@ -8067,6 +8081,14 @@ INPUT_NOINLINE static void input_poll_overlay(
       }
    }
 
+   if (ol->active->motions)
+   {
+      size_t d;
+      retro_time_t now = cpu_features_get_time_usec();
+      for (d = 0; d < ol->active->size; d++)
+         overlay_v2_motion_sample(&ol->active->motions[d], now,
+               ol->active->descs[d].touch_mask != 0);
+   }
    if (button_pressed || ol_state->touch_count)
       input_overlay_post_poll(ol,
             button_pressed, opacity);
@@ -14300,6 +14322,8 @@ void input_game_focus_free(void)
 }
 
 #ifdef HAVE_OVERLAY
+static bool overlay_editor_suspended;
+
 static void input_overlay_enable_(bool enable)
 {
    settings_t *settings           = config_get_ptr();
@@ -14315,7 +14339,7 @@ static void input_overlay_enable_(bool enable)
    if (!ol)
       return;
 
-   if (enable)
+   if (enable && !overlay_editor_suspended)
    {
       /* Set video interface */
       if (     !video_driver_get_overlay_interface(&ol->iface, &ol->iface_data)
@@ -14489,6 +14513,8 @@ static bool input_overlay_want_hidden(void)
 {
    settings_t *settings = config_get_ptr();
    bool hide            = false;
+   if (overlay_editor_suspended)
+      return true;
 
 #ifdef HAVE_MENU
    if (settings->bools.input_overlay_hide_in_menu)
@@ -14499,6 +14525,23 @@ static bool input_overlay_want_hidden(void)
       hide = hide || (input_config_get_device_name(0) != NULL);
 
    return hide;
+}
+
+void input_overlay_editor_suspend(bool suspend)
+{
+   if (suspend == overlay_editor_suspended)
+      return;
+   overlay_editor_suspended = suspend;
+   if (suspend)
+   {
+      /* Polling and viewport publication both consume overlay_ptr.
+       * Park the pack with its textures kept, as for hiding in the menu. */
+      if (input_driver_st.overlay_ptr)
+         input_overlay_move_to_cache();
+   }
+   else if (!(runloop_state_get_ptr()->flags & RUNLOOP_FLAG_SHUTDOWN_INITIATED)
+         && config_get_ptr()->bools.input_overlay_enable && !input_overlay_want_hidden())
+      input_overlay_init();
 }
 
 /* The RetroPad buttons of @bits that only the overlay holds, when the
@@ -14546,10 +14589,11 @@ void input_overlay_check_mouse_cursor(void)
 }
 
 static void input_overlay_loaded_move_images(input_overlay_t *ol,
-      struct string_list *image_list)
+      struct overlay_loaded_image *image_list)
 {
    size_t i;
 #ifdef HAVE_RPNG
+   size_t image_count = ol->num_images;
    bool animated = false;
 #endif
 
@@ -14558,16 +14602,16 @@ static void input_overlay_loaded_move_images(input_overlay_t *ol,
    if (!ol->images)
    {
       for (i = 0; i < ol->num_images; i++)
-         image_texture_free((struct texture_image*)image_list->elems[i].attr.p);
+         image_texture_free(image_list[i].image);
       ol->num_images = 0;
       RARCH_ERR("[Overlay] Couldn't allocate images array.\n");
    }
 
    for (i = 0; i < ol->num_images; i++)
    {
-      ol->images[i] = (struct texture_image*)image_list->elems[i].attr.p;
+      ol->images[i] = image_list[i].image;
 #ifdef HAVE_RPNG
-      if (image_list->elems[i].userdata)
+      if (image_list[i].anim.data)
          animated = true;
 #endif
    }
@@ -14596,8 +14640,8 @@ static void input_overlay_loaded_move_images(input_overlay_t *ol,
          for (i = 0; i < ol->num_images; i++)
          {
             overlay_anim_src_t *src =
-               (overlay_anim_src_t*)image_list->elems[i].userdata;
-            if (!src)
+               &image_list[i].anim;
+            if (!src->data)
                continue;
             ol->anim_data[i]   = src->data;
             src->data          = NULL;
@@ -14678,13 +14722,36 @@ static void input_overlay_loaded_move_images(input_overlay_t *ol,
    }
 
    /* Allocation failed before the file bytes could transfer. */
-   for (i = 0; i < image_list->size; i++)
+   for (i = 0; i < image_count; i++)
    {
-      overlay_anim_src_t *src = (overlay_anim_src_t*)image_list->elems[i].userdata;
-      if (src)
-         free(src->data);
+      free(image_list[i].anim.data);
    }
 #endif
+}
+
+/* A second save or reset can supersede an in-flight load of the same
+ * path. A load started before that reload cannot install its textures. */
+static uintptr_t input_overlay_load_generation;
+
+static void input_overlay_discard_load(overlay_task_data_t *data)
+{
+   size_t i;
+   if (data->image_list)
+   {
+      for (i = 0; i < data->image_count; i++)
+      {
+         image_texture_free(data->image_list[i].image);
+         free(data->image_list[i].anim.data);
+      }
+      free(data->image_list);
+      data->image_list = NULL;
+   }
+   for (i = 0; i < data->size; i++)
+      input_overlay_free_overlay(&data->overlays[i]);
+   free(data->overlays);
+   free(data->overlay_path);
+   config_file_free(data->editable_conf);
+   free(data);
 }
 
 /* task_data = overlay_task_data_t* */
@@ -14693,6 +14760,7 @@ static void input_overlay_loaded(retro_task_t *task,
 {
 #ifdef HAVE_MENU
    uint16_t overlay_types;
+   bool is_osk;
 #endif
    overlay_task_data_t  *data     = (overlay_task_data_t*)task_data;
    input_overlay_t      *ol       = NULL;
@@ -14700,50 +14768,20 @@ static void input_overlay_loaded(retro_task_t *task,
    bool enable_overlay            = !input_overlay_want_hidden()
          && config_get_ptr()->bools.input_overlay_enable;
 
-   if (err)
-      return;
-
-   /* NULL-check task_data: the task producer (task_overlay_handler
-    * in tasks/task_overlay.c) can legitimately fail its data
-    * alloc under OOM and pass NULL here; data->overlays below
-    * would NULL-deref.  Nothing useful to do with a NULL payload
-    * so bail cleanly. */
    if (!data)
       return;
-
-   ol              = (input_overlay_t*)calloc(1, sizeof(*ol));
-   /* NULL-check the ol calloc: the field writes below NULL-deref
-    * on OOM.  Task_data ownership transferred to us by the
-    * retro_task framework via task_set_data - we must tear it
-    * down cleanly.  image_list entries each have a heap
-    * texture_image* in elems[i].attr.p that move_images would
-    * normally transfer into ol->images; since ol doesn't exist,
-    * free each texture explicitly before string_list_free
-    * (string_list_free only frees the list struct and its
-    * entries' .data strings, not their .attr.p attachments). */
-   if (!ol)
+   if (err || (uintptr_t)user_data != input_overlay_load_generation
+         || !(ol = (input_overlay_t*)calloc(1, sizeof(*ol))))
    {
-      if (data->image_list)
-      {
-         size_t i;
-         for (i = 0; i < data->image_list->size; i++)
-         {
-            struct string_list_elem *elem = &data->image_list->elems[i];
-            overlay_anim_src_t *src = (overlay_anim_src_t*)elem->userdata;
-            image_texture_free((struct texture_image*)elem->attr.p);
-            if (src)
-               free(src->data);
-         }
-         string_list_free(data->image_list);
-      }
-      free(data);
+      input_overlay_discard_load(data);
       return;
    }
    ol->overlays    = data->overlays;
    ol->size        = data->size;
    ol->active      = data->active;
    ol->path        = data->overlay_path;
-   ol->num_images  = data->image_list->size;
+   ol->editable_conf = data->editable_conf;
+   ol->num_images  = data->image_count;
    ol->next_index  = (unsigned)((ol->index + 1) % ol->size);
    ol->flags      |= INPUT_OVERLAY_ALIVE;
    if (data->flags & OVERLAY_LOADER_IS_OSK)
@@ -14770,11 +14808,13 @@ static void input_overlay_loaded(retro_task_t *task,
    }
 #ifdef HAVE_MENU
    overlay_types   = data->overlay_types;
+   is_osk          = (ol->flags & INPUT_OVERLAY_IS_OSK) != 0;
 #endif
 
    if (ol->num_images > 0)
       input_overlay_loaded_move_images(ol, data->image_list);
-   string_list_free(data->image_list);
+   free(data->image_list);
+   data->image_list = NULL;
 
    free(data);
 
@@ -14819,7 +14859,7 @@ static void input_overlay_loaded(retro_task_t *task,
 
 #ifdef HAVE_MENU
    /* Update menu entries if this is the main overlay */
-   if (!(ol->flags & INPUT_OVERLAY_IS_OSK))
+   if (!is_osk)
    {
       struct menu_state *menu_st = menu_state_get_ptr();
 
@@ -14887,11 +14927,16 @@ static const char *input_overlay_path(bool want_osk)
    core_info_get_current_core(&core_info);
    if (core_info)
    {
-      if (core_info->databases_list && core_info->databases_list->size == 1)
+      size_t name_len;
+      const char *name = core_info_first_database(core_info, true, &name_len);
+      if (name)
       {
-         fill_pathname_join_special_ext(system_overlay_path,
-               overlay_directory, SYSTEM_OVERLAY_DIR, core_info->databases_list->elems[0].data, ".cfg",
+         size_t used = fill_pathname_join_special_ext(system_overlay_path,
+               overlay_directory, SYSTEM_OVERLAY_DIR, "", "",
                sizeof(system_overlay_path));
+         core_info_copy_token(system_overlay_path + used,
+               sizeof(system_overlay_path) - used, name, name_len);
+         strlcat(system_overlay_path, ".cfg", sizeof(system_overlay_path));
          if (path_is_valid(system_overlay_path))
             return system_overlay_path;
       }
@@ -14977,11 +15022,19 @@ void input_overlay_init(void)
    else
       input_overlay_deinit();
 
-   /* Start task */
    task_push_overlay_load_default(input_overlay_loaded, path_overlay,
-           (want_osk ? OVERLAY_LOADER_IS_OSK : 0)
-         | (no_anim  ? OVERLAY_LOADER_NO_ANIM : 0), NULL);
+            (want_osk ? OVERLAY_LOADER_IS_OSK : 0)
+          | (no_anim  ? OVERLAY_LOADER_NO_ANIM : 0),
+            (void*)input_overlay_load_generation);
 }
+
+void input_overlay_reload_preset(void)
+{
+   input_overlay_deinit();
+   input_overlay_load_generation++;
+   input_overlay_init();
+}
+
 #endif
 
 void input_pad_connect(unsigned port, input_device_driver_t *driver)
@@ -18809,6 +18862,14 @@ bool input_driver_overlay_shown(void)
            && ol->active;
 }
 
+bool input_driver_overlay_target_secondary(bool prefer_touch, bool *any_display)
+{
+   uint16_t flags = input_driver_overlay_shown()
+      ? input_driver_st.overlay_ptr->active->flags : OVERLAY_PRIMARY_DISPLAY;
+   *any_display = (flags & OVERLAY_SECONDARY_DISPLAY) != 0;
+   return *any_display || (prefer_touch && !(flags & OVERLAY_PRIMARY_DISPLAY));
+}
+
 /* An overlay is up whose page takes input. */
 bool input_driver_overlay_takes_input(void)
 {
@@ -21816,7 +21877,7 @@ void input_driver_collect_system_input(input_driver_state_t *input_st,
                   {
                      /* the list's first entry says what list it is */
                      struct menu_state *menu_st = menu_state_get_ptr();
-                     file_list_t *list          =
+                     menu_rows_t *list          =
                         MENU_ENTRIES_GET_SELECTION_BUF_PTR_INTERNAL(menu_st, 0);
 
                      switch ((list && list->size) ? list->list[0].type : 0)
@@ -22728,6 +22789,12 @@ static void input_keyboard_event_now_act(bool down, unsigned code,
    else
    {
 #ifdef HAVE_MENU
+#ifdef HAVE_OVERLAY
+      if ((code == RETROK_c || code == RETROK_v)
+            && menu_overlay_canvas_clip_key(down, code == RETROK_v,
+               !(mod & RETROKMOD_SHIFT) && input_keyboard_command_modifier(mod)))
+         return;
+#endif
       if (down && (code == RETROK_c || code == RETROK_v)
             && input_keyboard_command_modifier(mod))
       {

@@ -35,8 +35,9 @@
 #include <libdrm/drm.h>
 #include <gbm.h>
 
-#include <lists/dir_list.h>
-#include <lists/string_list.h>
+#include <compat/strl.h>
+#include <retro_dirent.h>
+#include "../gpu_names.h"
 #include <string/stdstring.h>
 
 #ifdef HAVE_CONFIG_H
@@ -91,6 +92,9 @@ typedef struct gfx_ctx_drm_data
    struct gbm_bo *bo;
    struct gbm_bo *next_bo;
    struct gbm_surface *gbm_surface;
+   /* Size the GBM surface was made at, VIDEO_SCALE_PACK'd: a mode
+    * switch to the same framebuffer size keeps the surface */
+   uint32_t gbm_surface_dims;
    struct gbm_device  *gbm_dev;
    int fd;
    int interval;
@@ -108,7 +112,7 @@ typedef struct gfx_ctx_drm_data
    /* The vsync setting, latched where the main thread waits */
    bool video_vsync;
    /* The GPUs the GL GPU index chooses from, as published to the menu */
-   struct string_list *gl_gpu_list;
+   struct gfx_gpu_names *gl_gpu_list;
    /* HDR10: what the sink takes, and the connector properties changed
     * for it with the values they had, put back on the way out */
    drm_hdr_sink_t hdr_sink;
@@ -127,12 +131,6 @@ typedef struct gfx_ctx_drm_data
    bool display_lost;
 #endif
 } gfx_ctx_drm_data_t;
-
-struct drm_fb
-{
-   struct gbm_bo *bo;
-   uint32_t fb_id;
-};
 
 
 static enum gfx_ctx_api drm_api           = GFX_CTX_NONE;
@@ -365,23 +363,27 @@ error:
 #endif
 
 
+/* A scanout buffer's DRM framebuffer id rides in the buffer's GBM user
+ * data itself (0 is never a valid id): no allocation per buffer, no
+ * pointer to chase on every flip, and it dies with the buffer */
 static void drm_fb_destroy_callback(struct gbm_bo *bo, void *data)
 {
-   struct drm_fb *fb = (struct drm_fb*)data;
+   uint32_t drm_fb_id = (uint32_t)(uintptr_t)data;
 
-   if (fb && fb->fb_id)
-      drmModeRmFB(g_drm_fd, fb->fb_id);
-
-   free(fb);
+   if (drm_fb_id)
+      drmModeRmFB(g_drm_fd, drm_fb_id);
 }
 
-static struct drm_fb *drm_fb_get_from_bo(struct gbm_bo *bo)
+/* The buffer's framebuffer id, added the first time it is scanned out;
+ * 0 when the kernel refused it */
+static uint32_t drm_fb_id_from_bo(struct gbm_bo *bo)
 {
    int ret;
    unsigned width, height, stride, handle;
-   struct drm_fb *fb = (struct drm_fb*)calloc(1, sizeof(*fb));
+   uint32_t drm_fb_id = (uint32_t)(uintptr_t)gbm_bo_get_user_data(bo);
 
-   fb->bo = bo;
+   if (drm_fb_id)
+      return drm_fb_id;
 
    width  = gbm_bo_get_width(bo);
    height = gbm_bo_get_height(bo);
@@ -393,17 +395,16 @@ static struct drm_fb *drm_fb_get_from_bo(struct gbm_bo *bo)
 
    /* Depth 30 is XRGB2101010, the HDR10 scanout */
    ret = drmModeAddFB(g_drm_fd, width, height, drm_fb_depth, 32,
-         stride, handle, &fb->fb_id);
-   if (ret < 0)
-      goto error;
+         stride, handle, &drm_fb_id);
+   if (ret < 0 || !drm_fb_id)
+   {
+      RARCH_ERR("[KMS] Failed to create FB.\n");
+      return 0;
+   }
 
-   gbm_bo_set_user_data(bo, fb, drm_fb_destroy_callback);
-   return fb;
-
-error:
-   RARCH_ERR("[KMS] Failed to create FB.\n");
-   free(fb);
-   return NULL;
+   gbm_bo_set_user_data(bo, (void*)(uintptr_t)drm_fb_id,
+         drm_fb_destroy_callback);
+   return drm_fb_id;
 }
 
 static void gfx_ctx_drm_swap_interval(void *data, int interval)
@@ -539,17 +540,21 @@ static bool gfx_ctx_drm_wait_flip(gfx_ctx_drm_data_t *drm, bool block)
 
    /* Page flip has taken place. */
 
-   /* This buffer is not on-screen anymore. Release it to GBM. */
-   gbm_surface_release_buffer(drm->gbm_surface, drm->bo);
-   /* This buffer is being shown now. */
-   drm->bo = drm->next_bo;
+   /* This buffer is not on-screen anymore. Release it to GBM.
+    * None after a mode switch: the old surface's were released there. */
+   if (drm->bo)
+      gbm_surface_release_buffer(drm->gbm_surface, drm->bo);
+   /* This buffer is being shown now. One owner per locked buffer:
+    * left in next_bo as well, it was released twice on a mode switch */
+   drm->bo      = drm->next_bo;
+   drm->next_bo = NULL;
 
    return false;
 }
 
 static bool gfx_ctx_drm_queue_flip(gfx_ctx_drm_data_t *drm)
 {
-   struct drm_fb *fb     = NULL;
+   uint32_t drm_fb_id;
    struct gbm_bo *next_bo = gbm_surface_lock_front_buffer(drm->gbm_surface);
 
    if (!next_bo)
@@ -566,12 +571,8 @@ static bool gfx_ctx_drm_queue_flip(gfx_ctx_drm_data_t *drm)
    }
 
    drm->next_bo = next_bo;
-   fb           = (struct drm_fb*)gbm_bo_get_user_data(drm->next_bo);
 
-   if (!fb)
-      fb        = (struct drm_fb*)drm_fb_get_from_bo(drm->next_bo);
-
-   if (!fb)
+   if (!(drm_fb_id = drm_fb_id_from_bo(drm->next_bo)))
    {
       /* No framebuffer could be associated with the buffer object;
        * release it and drop the frame rather than dereferencing NULL. */
@@ -585,7 +586,7 @@ static bool gfx_ctx_drm_queue_flip(gfx_ctx_drm_data_t *drm)
    {
       int ret;
       RARCH_DBG("[KMS] modeswitch detected, creating the new CRTC.\n");
-      ret = drmModeSetCrtc(g_drm_fd, g_crtc_id, fb->fb_id, 0, 0, &g_connector_id, 1, g_drm_mode);
+      ret = drmModeSetCrtc(g_drm_fd, g_crtc_id, drm_fb_id, 0, 0, &g_connector_id, 1, g_drm_mode);
       if (ret != 0)
       {
          RARCH_ERR(
@@ -619,7 +620,7 @@ static bool gfx_ctx_drm_queue_flip(gfx_ctx_drm_data_t *drm)
          && drm->async_flip
          && !drm->video_vsync)
    {
-      if (drmModePageFlip(g_drm_fd, g_crtc_id, fb->fb_id,
+      if (drmModePageFlip(g_drm_fd, g_crtc_id, drm_fb_id,
             DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_PAGE_FLIP_ASYNC,
             &drm->waiting_for_flip) == 0)
          return true;
@@ -631,7 +632,7 @@ static bool gfx_ctx_drm_queue_flip(gfx_ctx_drm_data_t *drm)
       }
    }
 
-   if (drmModePageFlip(g_drm_fd, g_crtc_id, fb->fb_id,
+   if (drmModePageFlip(g_drm_fd, g_crtc_id, drm_fb_id,
          DRM_MODE_PAGE_FLIP_EVENT, &drm->waiting_for_flip) == 0)
       return true;
 
@@ -654,16 +655,36 @@ static void gfx_ctx_drm_swap_buffers(void *data)
    gfx_ctx_drm_data_t        *drm = (gfx_ctx_drm_data_t*)data;
    unsigned max_swapchain_images  = drm->max_swapchain_images;
 
-   /* Recreate the surface */
-   if (switch_mode)
+   /* Recreate the surface, unless the new mode keeps the framebuffer
+    * size (only the timings, interlace or refresh changed): then the
+    * scanout buffers and their DRM framebuffers are reused as they are,
+    * and the queued flip sets the new mode on the next one (no VRAM
+    * freed and allocated again, no framebuffers removed and re-added) */
+   if (     switch_mode
+         && !(   drm->gbm_surface
+              && drm->gbm_surface_dims == VIDEO_SCALE_PACK(
+                    drm->fb_width, drm->fb_height)))
    {
       RARCH_DBG("[KMS] modeswitch detected, doing GBM and EGL stuff.\n");
       if (drm->gbm_surface)
       {
+         /* A flip still queued (triple buffering, or vsync off) would
+          * scan out a buffer of the surface about to be destroyed and
+          * deliver its event after the switch; with vsync off the early
+          * return below also left switch_mode set, so the surface was
+          * rebuilt again every frame until the flip landed. Retire it on
+          * its page flip event first: next_bo is then empty and only the
+          * buffer on screen is left to release. */
+         gfx_ctx_drm_wait_flip(drm, true);
          if (drm->bo)
             gbm_surface_release_buffer(drm->gbm_surface, drm->bo);
-         if (drm->next_bo)
-            gbm_surface_release_buffer(drm->gbm_surface, drm->next_bo);
+         /* It dies with the surface. Released again into the new one
+          * (gfx_ctx_drm_wait_flip), a stale pointer unlocked whichever new
+          * buffer took its address, often the one on screen, and later
+          * frames were drawn into the buffer being scanned out: a band
+          * across the picture, on some mode switches and not others. */
+         drm->bo      = NULL;
+         drm->next_bo = NULL;
          egl_destroy_surface(&drm->egl);
 
          gbm_surface_destroy(drm->gbm_surface);
@@ -677,6 +698,7 @@ static void gfx_ctx_drm_swap_buffers(void *data)
 
       if (!drm->gbm_surface)
          RARCH_ERR("[KMS] Couldn't create GBM surface.\n");
+      drm->gbm_surface_dims = VIDEO_SCALE_PACK(drm->fb_width, drm->fb_height);
 
       /* Creates an EGL surface and make it current */
       egl_create_surface(&drm->egl, (EGLNativeWindowType)drm->gbm_surface);
@@ -763,6 +785,7 @@ static void free_drm_resources(gfx_ctx_drm_data_t *drm)
 
    drm->fd            = -1;
    drm->gbm_surface   = NULL;
+   drm->gbm_surface_dims = 0;
    drm->gbm_dev       = NULL;
    g_drm_fd           = -1;
 }
@@ -944,20 +967,41 @@ static void gfx_ctx_drm_destroy_resources(gfx_ctx_drm_data_t *drm)
    if (drm->gl_gpu_list)
    {
       video_driver_set_gpu_api_devices(drm_api, NULL);
-      string_list_free(drm->gl_gpu_list);
+      free(drm->gl_gpu_list);
       drm->gl_gpu_list = NULL;
    }
 }
 
+/* Keep directory order for the fallback devices, including render nodes. */
+static const char *gfx_ctx_drm_next_node(struct RDIR *dir, char *path)
+{
+   static const char prefix[] = "/dev/dri/";
+   while (retro_readdir(dir))
+   {
+      const char *name = retro_dirent_get_name(dir);
+      size_t room = PATH_MAX_LENGTH - (sizeof(prefix) - 1);
+      if (string_is_empty(name))
+         continue;
+      if ((name[0] == '.' || name[0] == '$') &&
+            (!name[1] || (name[1] == '.' && !name[2])))
+         continue;
+      if (retro_dirent_is_dir(dir, NULL))
+         continue;
+      memcpy(path, prefix, sizeof(prefix) - 1);
+      if (strlcpy(path + sizeof(prefix) - 1, name, room) < room)
+         return path;
+   }
+   return NULL;
+}
+
 static void *gfx_ctx_drm_init(void *video_driver)
 {
-   int fd, i;
-   unsigned monitor_index;
-   unsigned gpu_index                   = 0;
+   int fd;
+   char node_path[PATH_MAX_LENGTH];
    const char *gpu                      = NULL;
    const char *preferred                = NULL;
    bool was_preferred                   = false;
-   struct string_list *gpu_descriptors  = NULL;
+   struct RDIR *nodes                   = NULL;
    settings_t *settings                 = config_get_ptr();
    gfx_ctx_drm_data_t *drm              = (gfx_ctx_drm_data_t*)
       calloc(1, sizeof(gfx_ctx_drm_data_t));
@@ -970,8 +1014,6 @@ static void *gfx_ctx_drm_init(void *video_driver)
    drm->hotplug_fd           = -1;
 #endif
    drm->max_swapchain_images = settings->uints.video_max_swapchain_images;
-
-   gpu_descriptors = dir_list_new("/dev/dri", NULL, false, true, false, false);
 
 #ifdef HAVE_WAYLAND
    /* A Wayland compositor holds DRM master, so a card opened here
@@ -1011,7 +1053,7 @@ static void *gfx_ctx_drm_init(void *video_driver)
       if ((preferred = egl_gpu_device_file(settings->ints.gl_gpu_index)))
          RARCH_LOG("[KMS] Using GPU #%d: \"%s\".\n",
                settings->ints.gl_gpu_index,
-               drm->gl_gpu_list->elems[settings->ints.gl_gpu_index].data);
+               gfx_gpu_name_at(drm->gl_gpu_list, settings->ints.gl_gpu_index));
       else
          RARCH_WARN("[KMS] GPU #%d not found; using the first suitable card.\n",
                settings->ints.gl_gpu_index);
@@ -1035,12 +1077,13 @@ nextgpu:
    }
    else
    {
-      if (!gpu_descriptors || gpu_index == gpu_descriptors->size)
+      if (!nodes)
+         nodes = retro_opendir_include_hidden("/dev/dri", true);
+      if (!nodes || !(gpu = gfx_ctx_drm_next_node(nodes, node_path)))
       {
          RARCH_ERR("[KMS] Couldn't find a suitable DRM device.\n");
          goto error;
       }
-      gpu = gpu_descriptors->elems[gpu_index++].data;
    }
 
    drm->fd    = open(gpu, O_RDWR);
@@ -1109,7 +1152,8 @@ have_device:
       goto nextgpu;
    }
 
-   dir_list_free(gpu_descriptors);
+   if (nodes)
+      retro_closedir(nodes);
 
    /* Setup the flip handler. */
    g_drm_fds.fd                   = fd;
@@ -1136,7 +1180,8 @@ have_device:
    return drm;
 
 error:
-   dir_list_free(gpu_descriptors);
+   if (nodes)
+      retro_closedir(nodes);
 
    gfx_ctx_drm_destroy_resources(drm);
 
@@ -1154,7 +1199,7 @@ static bool gfx_ctx_drm_set_video_mode(void *data,
    unsigned height = VIDEO_SCALE_H(dims);
    float refresh_mod;
    int ret                         = 0;
-   struct drm_fb *fb               = NULL;
+   uint32_t drm_fb_id              = 0;
    struct gbm_bo *bo               = NULL;
    gfx_ctx_drm_data_t *drm         = (gfx_ctx_drm_data_t*)data;
    settings_t *settings            = config_get_ptr();
@@ -1287,16 +1332,19 @@ static bool gfx_ctx_drm_set_video_mode(void *data,
    }
 #endif
 
+   drm->gbm_surface_dims = VIDEO_SCALE_PACK(drm->fb_width, drm->fb_height);
+
    bo = gbm_surface_lock_front_buffer(drm->gbm_surface);
    if (!bo)
       goto error;
    drm->bo   = bo;
 
-   if (!(fb = (struct drm_fb*)gbm_bo_get_user_data(drm->bo)))
-      fb     = drm_fb_get_from_bo(drm->bo);
+   /* A refused framebuffer was dereferenced here as a NULL drm_fb */
+   if (!(drm_fb_id = drm_fb_id_from_bo(drm->bo)))
+      goto error;
 
    if ((ret  = drmModeSetCrtc(g_drm_fd,
-         g_crtc_id, fb->fb_id, 0, 0, &g_connector_id, 1, g_drm_mode)) < 0)
+         g_crtc_id, drm_fb_id, 0, 0, &g_connector_id, 1, g_drm_mode)) < 0)
       goto error;
 
    video_driver_set_hdr_output_mode(drm->hdr10 ? 1 : 0);

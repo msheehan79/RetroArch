@@ -17,8 +17,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <compat/strl.h>
-#include <string/stdstring.h> /* for string_replace_substring */
 #include <libretro.h>
 #include <retro_miscellaneous.h> /* ARRAY_SIZE */
 
@@ -43,15 +41,50 @@ static unsigned msg_hash_generation = 1;
 int msg_hash_get_help_enum(enum msg_hash_enums msg, char *s, size_t len)
 {
    int ret = msg_hash_get_help_us_enum(msg, s, len);
-   /* Replace line-breaks with "empty line-breaks" for readability */
-   const char *temp = string_replace_substring(s, strlen(s),
-         "\n",    (sizeof("\n")-1),
-         "\n \n", (sizeof("\n \n")-1));
+   size_t read = 0;
+   size_t write;
+   size_t limit;
 
-   if (temp)
+   if (!len)
+      return ret;
+   limit = len - 1;
+   while (read < limit && s[read] && s[read] != '\n')
+      read++;
+   if (read == limit || !s[read])
    {
-      strlcpy(s, temp, len);
-      free((void*)temp);
+      s[read] = '\0';
+      return ret;
+   }
+
+   /* Find the input prefix whose expanded text fits. A final newline
+    * may leave room for only the first one or two replacement bytes. */
+   write = read;
+   while (write < limit && s[read])
+   {
+      size_t width = s[read] == '\n' ? 3 : 1;
+      if (width > limit - write)
+         break;
+      write += width;
+      read++;
+   }
+   if (write < limit && s[read])
+   {
+      memcpy(s + write, "\n ", limit - write);
+      s[limit] = '\0';
+   }
+   else
+      s[write] = '\0';
+
+   /* Fill backwards so unread bytes stay intact. */
+   while (write > read)
+   {
+      char c = s[--read];
+      s[--write] = c;
+      if (c == '\n')
+      {
+         s[--write] = ' ';
+         s[--write] = '\n';
+      }
    }
    return ret;
 }
@@ -610,7 +643,7 @@ enum msg_file_type msg_hash_to_file_type(const char *value)
       { "crc",       FILE_TYPE_CRC },
       { "sha1",      FILE_TYPE_SHA1 },
       { "md5",       FILE_TYPE_MD5 },
-#if defined(HAVE_WEBMPLAYER) && !defined(HAVE_FFMPEG) && !defined(HAVE_MPV)
+#if defined(HAVE_WEBMPLAYER) && !defined(HAVE_FFMPEG_CORE) && !defined(HAVE_MPV)
 #ifdef HAVE_RAVI
       { "avi",       FILE_TYPE_AVI },
 #endif
@@ -629,7 +662,7 @@ enum msg_file_type msg_hash_to_file_type(const char *value)
 #endif
 #endif
 #endif
-#if defined(HAVE_FFMPEG) || defined(HAVE_MPV)
+#if defined(HAVE_FFMPEG_CORE) || defined(HAVE_MPV)
       /* video containers */
       { "ogm",       FILE_TYPE_OGM },
       { "mkv",       FILE_TYPE_MKV },
@@ -659,14 +692,14 @@ enum msg_file_type msg_hash_to_file_type(const char *value)
 #ifdef HAVE_RDVDPLAYER
       { "ifo",       FILE_TYPE_VOB },
 #endif
-#if defined(HAVE_FFMPEG) || defined(HAVE_MPV) || defined(HAVE_RWMA)
+#if defined(HAVE_FFMPEG_CORE) || defined(HAVE_MPV) || defined(HAVE_RWMA)
       { "wma",       FILE_TYPE_WMA },
 #endif
 #ifdef HAVE_RWMA
       { "xwma",      FILE_TYPE_WMA },
       { "xma",       FILE_TYPE_WMA },
 #endif
-#if defined(HAVE_FFMPEG) || defined(HAVE_MPV) || defined(HAVE_AUDIOMIXER)
+#if defined(HAVE_FFMPEG_CORE) || defined(HAVE_MPV) || defined(HAVE_AUDIOMIXER)
 #if !defined(HAVE_AUDIOMIXER) || defined(HAVE_RMP3)
       { "mp3",       FILE_TYPE_MP3 },
 #endif
@@ -708,7 +741,7 @@ enum msg_file_type msg_hash_to_file_type(const char *value)
       { "weba",      FILE_TYPE_WEBA },
 #endif
 #endif
-#if defined(HAVE_FFMPEG) || defined(HAVE_MPV)
+#if defined(HAVE_FFMPEG_CORE) || defined(HAVE_MPV)
       /* Further media formats; with FFmpeg, only routed to the player
        * if its build can open them. Extensions claimed above win. */
       { "ogv",       FILE_TYPE_MOVIE_OTHER },

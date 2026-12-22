@@ -18,6 +18,13 @@
  * The menu thread hit-tests queued payloads. */
 #include <ole2.h>
 
+#include <vfs/vfs_mtp.h>
+#ifdef VFS_HAVE_MTP
+static FORMATETC win32_shell_format = {
+   0, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL
+};
+#endif
+
 static HWND win32_text_drop_window;
 static bool win32_text_drop_offered;
 
@@ -44,7 +51,11 @@ static FORMATETC win32_contents_format = {
 static FORMATETC *win32_drop_format(IDataObject *data)
 {
    FORMATETC *formats[] = { &win32_png_format, &win32_file_format,
-      &win32_contents_format, &win32_dib_format, &win32_url_format, &win32_text_format };
+      &win32_contents_format, &win32_dib_format, &win32_url_format, &win32_text_format
+#ifdef VFS_HAVE_MTP
+      , &win32_shell_format
+#endif
+   };
    unsigned i;
    if (!data)
       return NULL;
@@ -86,8 +97,7 @@ static bool win32_copy_dib(char *dst, const void *src, size_t size)
 
 static bool win32_drop_image(STGMEDIUM *medium, POINT point, bool dib)
 {
-   union string_list_elem_attr attr = {0};
-   struct string_list *files;
+   struct menu_file_drop *drop;
    STATSTG stat;
    size_t size;
    char *dst;
@@ -103,40 +113,37 @@ static bool win32_drop_image(STGMEDIUM *medium, POINT point, bool dib)
       return false;
    if (!size || size > 64 * 1024 * 1024)
       return false;
-   files = menu_driver_drop_new(point.x, point.y);
-   if (!files)
+   drop = menu_driver_drop_image_new(size + prefix, point.x, point.y, &dst);
+   if (!drop)
       return false;
-   if ((dst = string_list_append_alloc(files, size + prefix, attr)))
+   if (medium->tymed == TYMED_ISTREAM)
    {
-      if (medium->tymed == TYMED_ISTREAM)
+      ULONG read = 0;
+      LARGE_INTEGER start;
+      start.QuadPart = 0;
+      if (SUCCEEDED(medium->pstm->lpVtbl->Seek(medium->pstm, start,
+                  STREAM_SEEK_SET, NULL)))
+         copied = SUCCEEDED(medium->pstm->lpVtbl->Read(medium->pstm, dst,
+                  (ULONG)size, &read)) && read == size;
+   }
+   else
+   {
+      const void *src = GlobalLock(medium->hGlobal);
+      if (src)
       {
-         ULONG read = 0;
-         LARGE_INTEGER start;
-         start.QuadPart = 0;
-         if (SUCCEEDED(medium->pstm->lpVtbl->Seek(medium->pstm, start,
-                     STREAM_SEEK_SET, NULL)))
-            copied = SUCCEEDED(medium->pstm->lpVtbl->Read(medium->pstm, dst,
-                     (ULONG)size, &read)) && read == size;
-      }
-      else
-      {
-         const void *src = GlobalLock(medium->hGlobal);
-         if (src)
+         if (dib)
+            copied = win32_copy_dib(dst, src, size);
+         else
          {
-            if (dib)
-               copied = win32_copy_dib(dst, src, size);
-            else
-            {
-               memcpy(dst, src, size);
-               copied = true;
-            }
-            GlobalUnlock(medium->hGlobal);
+            memcpy(dst, src, size);
+            copied = true;
          }
+         GlobalUnlock(medium->hGlobal);
       }
    }
    if (!copied)
    {
-      string_list_free(files);
+      free(drop);
       return false;
    }
    if (!dib && size >= 18 && !memcmp(dst, "[InternetShortcut]", 18))
@@ -144,11 +151,10 @@ static bool win32_drop_image(STGMEDIUM *medium, POINT point, bool dib)
       char *line = strstr(dst, "\nURL=");
       bool queued = line && menu_driver_drop_text(line + 5,
             strcspn(line + 5, "\r\n"), point.x, point.y);
-      string_list_free(files);
+      free(drop);
       return queued;
    }
-   ((struct menu_file_drop*)files)->image_size = size + prefix;
-   return menu_driver_drop(files);
+   return menu_driver_drop_files(drop);
 }
 
 static HRESULT STDMETHODCALLTYPE win32_drop_query(IDropTarget *self,
@@ -202,6 +208,16 @@ static HRESULT STDMETHODCALLTYPE win32_drop_receive(IDropTarget *self,
          || !ScreenToClient(win32_text_drop_window, &client)
          || FAILED(data->lpVtbl->GetData(data, format, &medium)))
       return S_OK;
+#ifdef VFS_HAVE_MTP
+   if (format == &win32_shell_format)
+   {
+      char *path = vfs_mtp_shell_folder(medium.hGlobal);
+      if (path && menu_driver_drop_text(path, strlen(path), client.x, client.y))
+         *effect = DROPEFFECT_COPY;
+      free(path);
+   }
+   else
+#endif
    if (format == &win32_file_format)
    {
       if (medium.tymed == TYMED_HGLOBAL && medium.hGlobal
@@ -250,6 +266,10 @@ static void win32_text_drop_sync(HWND hwnd, bool enable)
 {
    if (enable && !win32_text_drop_window && SUCCEEDED(OleInitialize(NULL)))
    {
+#ifdef VFS_HAVE_MTP
+      if (vfs_mtp_available())
+         win32_shell_format.cfFormat = RegisterClipboardFormatA("Shell IDList Array");
+#endif
       win32_url_format.cfFormat = RegisterClipboardFormatA("UniformResourceLocatorW");
       win32_png_format.cfFormat = RegisterClipboardFormatA("PNG");
       win32_contents_format.cfFormat = RegisterClipboardFormatA("FileContents");

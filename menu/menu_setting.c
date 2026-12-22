@@ -25,11 +25,10 @@
 #include <string.h>
 
 #include <libretro.h>
-#include <lists/file_list.h>
+#include "menu_rows.h"
 #include <file/file_path.h>
 #include <string/stdstring.h>
 #include <string/rstrtod.h>
-#include <lists/string_list.h>
 #include <streams/file_stream.h>
 #include <audio/audio_resampler.h>
 
@@ -99,6 +98,7 @@
 #include "../driver.h"
 #include "../paths.h"
 #include "../file_path_special.h"
+#include "../input/overlay_v2_builtin.h"
 #include "../dynamic.h"
 #include "../list_special.h"
 #include "../msg_hash_lbl_str.h"
@@ -311,7 +311,8 @@ void win32_menubar_rebuild(void);
 #define SETTINGS_DATA_LIST_CURRENT_ADD_FLAGS(a, b, c) \
 { \
    (*a)[b->index - 1].flags |= c; \
-   setting_add_special_callbacks(a, b, c); \
+   if ((c) & SD_FLAG_ALLOW_INPUT) \
+      setting_allow_input(&(*a)[b->index - 1]); \
 }
 
 /* Mark the row just appended as one half of a packed word. Reads and
@@ -329,9 +330,8 @@ void win32_menubar_rebuild(void);
 
 /* Action-tuple interning: entries share pointers into this pool
  * instead of carrying five handlers each. Content-addressed, so
- * repeated builds reuse blocks; sized over three times the 150
- * full combinations measured live, failing loud if a config ever
- * outgrows it. */
+ * repeated builds reuse blocks. Keep spare capacity for builds
+ * with additional drivers and platform settings. */
 static const setting_actions_t settings_actions_none;
 static setting_actions_t settings_actions_pool[512];
 static unsigned settings_actions_pool_n;
@@ -403,29 +403,33 @@ static INLINE size_t setting_copy_message(enum msg_hash_enums id,
 static VIDEO_NOINLINE const setting_actions_t *settings_actions_intern(
       const setting_actions_t *t)
 {
-   static uint16_t slots[2 * ARRAY_SIZE(settings_actions_pool)];
-   const unsigned mask = ARRAY_SIZE(slots) - 1;
+   static uint16_t slots[ARRAY_SIZE(settings_actions_pool) * 3 / 2];
    uintptr_t hash = 2166136261u;
+   uintptr_t other = 0;
    unsigned i, slot;
 
-   /* Mix one native word at a time without aliasing pointer types.
-    * A full comparison below resolves collisions. */
-   for (i = 0; i + sizeof(uintptr_t) <= sizeof(*t); i += sizeof(uintptr_t))
+   /* Mix pairs of words independently. The final comparison covers
+    * the whole tuple, including any bytes outside complete pairs. */
+   for (i = 0; i + 2 * sizeof(uintptr_t) <= sizeof(*t); i += 2 * sizeof(uintptr_t))
    {
-      uintptr_t word;
-      memcpy(&word, (const uint8_t*)t + i, sizeof(word));
-      hash = (hash ^ word) * 16777619u;
+      uintptr_t pair[2];
+      memcpy(pair, (const uint8_t*)t + i, sizeof(pair));
+      hash  = (hash ^ pair[0]) * 16777619u;
+      other = (other ^ pair[1]) * 16777619u;
    }
+   hash += other * 33u;
 #if UINTPTR_MAX > UINT32_MAX
    hash ^= hash >> 32;
 #endif
-   slot = (hash ^ (hash >> 16)) & mask;
+   /* Scale the folded hash into the table without division. */
+   slot = ((uint16_t)(hash ^ (hash >> 16)) * ARRAY_SIZE(slots)) >> 16;
    while (slots[slot])
    {
       i = slots[slot] - 1;
       if (!memcmp(&settings_actions_pool[i], t, sizeof(*t)))
          return &settings_actions_pool[i];
-      slot = (slot + 1) & mask;
+      if (++slot == ARRAY_SIZE(slots))
+         slot = 0;
    }
    /* A configuration outgrowing the pool is a build-time defect;
     * fail loud rather than deref past the array. */
@@ -449,7 +453,6 @@ static VIDEO_NOINLINE void settings_action_set_##field(rarch_setting_t *s, type 
 }
 SETTINGS_ACTION_SETTER(ok, action_ok_handler_t)
 SETTINGS_ACTION_SETTER(start, action_start_handler_t)
-SETTINGS_ACTION_SETTER(sel, action_select_handler_t)
 SETTINGS_ACTION_SETTER(change, change_handler_t)
 #ifdef ANDROID
 SETTINGS_ACTION_SETTER(read, change_handler_t)
@@ -1181,32 +1184,14 @@ uint32_t menu_setting_entries_refresh(void)
    return present;
 }
 
-static void setting_add_special_callbacks(
-      rarch_setting_t **list,
-      rarch_setting_info_t *list_info,
-      unsigned values)
+static VIDEO_NOINLINE void setting_allow_input(rarch_setting_t *setting)
 {
-   unsigned idx = list_info->index - 1;
-
-   if (values & SD_FLAG_ALLOW_INPUT)
-   {
-      SETTINGS_ACTION_SET(ok, &(*list)[idx], setting_generic_action_ok_linefeed)
-      SETTINGS_ACTION_SET(sel, &(*list)[idx], setting_generic_action_ok_linefeed)
-
-      switch ((*list)[idx].type)
-      {
-         case ST_STRING:
-            SETTINGS_ACTION_SET(start, &(*list)[idx], setting_string_action_start_generic)
-            /* fall-through */
-         case ST_SIZE:
-         case ST_UINT:
-         case ST_INT:
-         case ST_FLOAT:
-            break;
-         default:
-            break;
-      }
-   }
+   setting_actions_t actions = *setting->actions;
+   actions.ok  = setting_generic_action_ok_linefeed;
+   actions.sel = setting_generic_action_ok_linefeed;
+   if (setting->type == ST_STRING)
+      actions.start = setting_string_action_start_generic;
+   setting->actions = settings_actions_intern(&actions);
 }
 
 static bool SETTINGS_LIST_APPEND_internal(
@@ -1898,17 +1883,15 @@ static size_t setting_get_string_representation_int_gpu_index(
       rarch_setting_t *setting,
       char *s, size_t len)
 {
-   struct string_list *list;
+   const char *name;
    int index;
    if (!setting)
       return 0;
-   list = video_driver_get_gpu_api_devices(video_context_driver_get_api());
    index = *setting->value.target.integer;
-   if (list && index >= 0 && (size_t)index < list->size
-         && list->elems[index].data && *list->elems[index].data)
+   name = video_driver_gpu_device_name(video_context_driver_get_api(), index);
+   if (name && *name)
    {
       size_t n = setting_format_unit(s, len, (unsigned)index, " - ", false);
-      const char *name = list->elems[index].data;
       return n + (n < len ? strlcpy(s + n, name, len - n) : strlen(name));
    }
    return setting_format_int(s, len, index);
@@ -1920,6 +1903,15 @@ static size_t setting_get_string_representation_int(
    if (setting)
       return setting_format_int(s, len, setting_int_get(setting));
    return 0;
+}
+
+bool menu_setting_plain_integer(const rarch_setting_t *setting)
+{
+   if (setting->free_flags & (SD_FREE_FLAG_PACKED_HI | SD_FREE_FLAG_PACKED_LO))
+      return false;
+   return setting->actions->repr == (setting->type == ST_UINT
+         ? setting_get_string_representation_uint
+         : setting_get_string_representation_int);
 }
 
 static int setting_fraction_action_left_default(
@@ -2100,6 +2092,12 @@ static int setting_generic_action_start_default(rarch_setting_t *setting)
    return 0;
 }
 
+bool menu_setting_start_resets(const rarch_setting_t *setting)
+{
+   return setting && setting->actions
+         && setting->actions->start == setting_generic_action_start_default;
+}
+
 static size_t setting_get_string_representation_default(rarch_setting_t *setting,
       char *s, size_t len)
 {
@@ -2128,7 +2126,7 @@ static size_t setting_get_string_representation_st_bool(rarch_setting_t *setting
 }
 
 /**
- * setting_get_string_representation_st_float:
+ * menu_setting_float_repr:
  * @setting            : pointer to setting
  * @s                  : string for the type to be represented on-screen as
  *                       a label.
@@ -2136,7 +2134,7 @@ static size_t setting_get_string_representation_st_bool(rarch_setting_t *setting
  *
  * Set a settings' label value. The setting is of type ST_FLOAT.
  **/
-static size_t setting_get_string_representation_st_float(rarch_setting_t *setting,
+size_t menu_setting_float_repr(rarch_setting_t *setting,
       char *s, size_t len)
 {
    if (setting)
@@ -2168,7 +2166,7 @@ static size_t setting_get_string_representation_st_path(rarch_setting_t *setting
    return 0;
 }
 
-static size_t setting_get_string_representation_st_string(rarch_setting_t *setting,
+size_t menu_setting_string_repr(rarch_setting_t *setting,
       char *s, size_t len)
 {
    if (setting && setting->value.target.string)
@@ -2176,10 +2174,38 @@ static size_t setting_get_string_representation_st_string(rarch_setting_t *setti
    return 0;
 }
 
-static size_t setting_get_string_representation_st_bind(rarch_setting_t *setting,
-      char *s, size_t len)
+/* Resolve the physical control, independent of the action being edited.
+ * Match the signed half-axis exactly: profiles can invert either stick. */
+static unsigned menu_setting_axis_symbol(unsigned pad, uint32_t axis)
+{
+   unsigned id, found = 0;
+   if (pad >= MAX_USERS)
+      return MENU_SYMBOL_AXIS_GENERIC;
+   for (id = RETRO_DEVICE_ID_JOYPAD_L2; id < RARCH_ANALOG_BIND_LIST_END; id++)
+   {
+      const struct retro_keybind *profile;
+      if (id == RETRO_DEVICE_ID_JOYPAD_L3 || id == RETRO_DEVICE_ID_JOYPAD_R3)
+         continue;
+      profile = input_autoconf_bind(pad, id);
+      if (profile->joykey != NO_BTN || profile->joyaxis != axis)
+         continue;
+      if (found)
+         return MENU_SYMBOL_AXIS_GENERIC;
+      if (id == RETRO_DEVICE_ID_JOYPAD_L2)
+         found = MENU_SYMBOL_AXIS_L2;
+      else if (id == RETRO_DEVICE_ID_JOYPAD_R2)
+         found = MENU_SYMBOL_AXIS_R2;
+      else
+         found = MENU_SYMBOL_AXIS_L_RIGHT + id - RARCH_ANALOG_LEFT_X_PLUS;
+   }
+   return found ? found : MENU_SYMBOL_AXIS_GENERIC;
+}
+
+static size_t menu_setting_bind_repr(rarch_setting_t *setting,
+      char *s, size_t len, uint32_t *key)
 {
    size_t _len;
+   struct retro_keybind rest;
    unsigned index_offset                 = 0;
    unsigned id                           = 0;
    const struct retro_keybind* keybind   = NULL;
@@ -2191,11 +2217,48 @@ static size_t setting_get_string_representation_st_bind(rarch_setting_t *setting
    index_offset = setting->index_offset;
    id           = setting->bind_type - MENU_SETTINGS_BIND_BEGIN;
    keybind      = input_config_bind(index_offset, id);
+   if (key)
+   {
+      unsigned mouse = 0;
+      unsigned symbol = menu_bind_key_symbol(RETRO_KEYBIND_KEY(keybind));
+      switch (RETRO_KEYBIND_MBUTTON(keybind))
+      {
+         case RETRO_DEVICE_ID_MOUSE_LEFT:     mouse = MENU_SYMBOL_MOUSE_1;     break;
+         case RETRO_DEVICE_ID_MOUSE_RIGHT:    mouse = MENU_SYMBOL_MOUSE_1 + 1; break;
+         case RETRO_DEVICE_ID_MOUSE_MIDDLE:   mouse = MENU_SYMBOL_MOUSE_1 + 2; break;
+         case RETRO_DEVICE_ID_MOUSE_BUTTON_4: mouse = MENU_SYMBOL_MOUSE_1 + 3; break;
+         case RETRO_DEVICE_ID_MOUSE_BUTTON_5: mouse = MENU_SYMBOL_MOUSE_5;     break;
+      }
+      *key = (uint16_t)((mouse << 8) | symbol);
+      if (*key)
+      {
+         rest = *keybind;
+         if (symbol)
+            RETRO_KEYBIND_SET_KEY(&rest, RETROK_UNKNOWN);
+         if (mouse)
+            RETRO_KEYBIND_SET_MBUTTON(&rest, RETRO_KEYBIND_MBUTTON_NONE);
+         keybind = &rest;
+      }
+   }
    auto_bind    = (const struct retro_keybind*)
       input_config_get_bind_auto(index_offset, id);
+   if (key && keybind->joykey == NO_BTN)
+   {
+      /* Mirror the button-before-axis precedence of the text formatter. */
+      const struct retro_keybind *source = keybind->joyaxis != AXIS_NONE
+            ? keybind : auto_bind;
+      if (source && source->joykey == NO_BTN && source->joyaxis != AXIS_NONE)
+         *key |= menu_setting_axis_symbol(settings->uints.input_joypad_index[index_offset],
+               source->joyaxis) << 16;
+   }
    _len         = input_config_get_bind_string(settings, s, keybind,
          auto_bind, input_config_bind_names(index_offset, id),
          input_autoconf_bind_names(index_offset, id), true, len);
+   if (key && *key && string_is_equal(s, RARCH_NO_BIND))
+   {
+      *s = '\0';
+      _len = 0;
+   }
    if (id >= RARCH_FIRST_META_KEY && id < RARCH_BIND_LIST_END
          && BIT_GET(settings->uints.input_hotkey_direct, id) && _len < len)
       _len += snprintf(s + _len, len - _len, " [%s]",
@@ -2205,6 +2268,21 @@ static size_t setting_get_string_representation_st_bind(rarch_setting_t *setting
       _len     += input_config_plays_as_hotkey_string(id, s + _len,
             len - _len);
    return _len;
+}
+
+static size_t setting_get_string_representation_st_bind(rarch_setting_t *setting,
+      char *s, size_t len)
+{
+   return menu_setting_bind_repr(setting, s, len, NULL);
+}
+
+/* Leave accessibility, search and nonstandard value callbacks textual. */
+bool menu_setting_bind_draw(rarch_setting_t *setting, char *s, size_t len, uint32_t *key)
+{
+   if (setting->actions->repr != setting_get_string_representation_st_bind)
+      return false;
+   menu_setting_bind_repr(setting, s, len, key);
+   return true;
 }
 
 static int setting_action_action_ok(
@@ -2263,7 +2341,7 @@ static void setting_init_float(rarch_setting_t *row, const char *name,
       setting_fraction_action_left_default,
       setting_fraction_action_right_default,
       general_write_handler, general_read_handler,
-      setting_get_string_representation_st_float
+      menu_setting_float_repr
    };
 
    memset(row, 0, sizeof(*row));
@@ -2364,6 +2442,19 @@ static int setting_bool_action_ok_default(
    return 0;
 }
 
+static void setting_init_string_value(rarch_setting_t *row,
+      enum setting_type type, const char *name, const char *short_description,
+      char *target, unsigned size, const char *default_value)
+{
+   memset(row, 0, sizeof(*row));
+   row->type                 = type;
+   row->size                 = (uint16_t)size;
+   row->name                 = name;
+   row->short_description    = short_description;
+   row->value.target.string  = target;
+   row->default_value.string = default_value;
+}
+
 static void setting_init_string(rarch_setting_t *row, enum setting_type type,
       const char *name, const char *short_description, char *target,
       unsigned size, const char *default_value,
@@ -2373,7 +2464,7 @@ static void setting_init_string(rarch_setting_t *row, enum setting_type type,
    static const setting_actions_t string_actions = {
       NULL, setting_string_action_start_generic, NULL, NULL, NULL,
       general_write_handler, general_read_handler,
-      setting_get_string_representation_st_string
+      menu_setting_string_repr
    };
    static const setting_actions_t path_actions = {
       NULL, setting_string_action_start_generic, NULL, NULL, NULL,
@@ -2383,17 +2474,12 @@ static void setting_init_string(rarch_setting_t *row, enum setting_type type,
    static const setting_actions_t option_actions = {
       NULL, setting_generic_action_start_default, NULL, NULL, NULL,
       general_write_handler, general_read_handler,
-      setting_get_string_representation_st_string
+      menu_setting_string_repr
    };
    const setting_actions_t *defaults = &string_actions;
 
-   memset(row, 0, sizeof(*row));
-   row->type                 = type;
-   row->size                 = (uint16_t)size;
-   row->name                 = name;
-   row->short_description    = short_description;
-   row->value.target.string  = target;
-   row->default_value.string = default_value;
+   setting_init_string_value(row, type, name, short_description, target,
+         size, default_value);
 
    /* Keep raw strings intact. Path formatting would strip the last
     * component of an address such as "192.168.1.76". */
@@ -3354,6 +3440,12 @@ static int setting_action_ok_uint(
          NULL, NULL, 0, idx, 0,
          ACTION_OK_DL_DROPDOWN_BOX_LIST);
    return 1;
+}
+
+bool menu_setting_opens_choice_list(const rarch_setting_t *setting)
+{
+   return setting && setting->actions && (setting->actions->ok == setting_action_ok_uint
+         || setting->actions->ok == setting_action_ok_uint_special);
 }
 
 static int setting_action_ok_retropad_bind(
@@ -4418,7 +4510,7 @@ unsigned menu_setting_video_screen_page(const char *label)
 
 /* In @rows how many window rows each screen has in @list, from its
  * Fullscreen row on; returns the screens listed, a bit each */
-static unsigned setting_video_screen_rows_find(const file_list_t *list,
+static unsigned setting_video_screen_rows_find(const menu_rows_t *list,
       unsigned char *rows)
 {
    static const char *const names[] = {
@@ -4459,7 +4551,7 @@ void menu_setting_video_screen_windows_moved(void)
    unsigned char rows[RETRO_VIDEO_VIEWS_MAX];
    unsigned sized, listed, s;
    struct menu_state *menu_st     = menu_state_get_ptr();
-   file_list_t *list              = NULL;
+   menu_rows_t *list              = NULL;
    if (!video_driver_window_rows_changed(&sized))
       return;
    disp_get_ptr()->flags         |= GFX_DISP_FLAG_FB_DIRTY;
@@ -8215,6 +8307,9 @@ static size_t setting_get_string_representation_uint_menu_file_browser_tile_dens
       return 0;
    switch (*setting->value.target.unsigned_integer)
    {
+      case MENU_TILE_DENSITY_AUTO:
+         label = MENU_ENUM_LABEL_VALUE_AUTO;
+         break;
       case MENU_TILE_DENSITY_COMPACT:
          label = MENU_ENUM_LABEL_VALUE_MENU_TILE_DENSITY_COMPACT;
          break;
@@ -8223,6 +8318,16 @@ static size_t setting_get_string_representation_uint_menu_file_browser_tile_dens
          break;
    }
    return setting_copy_message( label, s, len);
+}
+
+static size_t setting_get_string_representation_uint_remote_video(
+      rarch_setting_t *setting, char *s, size_t len)
+{
+   if (!setting)
+      return 0;
+   return strlcpy(s, msg_hash_to_str(*setting->value.target.unsigned_integer
+            ? MENU_ENUM_LABEL_VALUE_REMOTE_VIDEO_STREAM
+            : MENU_ENUM_LABEL_VALUE_REMOTE_VIDEO_DOWNLOAD), len);
 }
 
 static size_t setting_get_string_representation_uint_menu_file_browser_view(
@@ -9012,31 +9117,10 @@ static int setting_uint_action_left_custom_vp_height(
 static int setting_string_action_left_audio_device(
       rarch_setting_t *setting, size_t idx, bool wraparound)
 {
-   int audio_device_index;
-   struct string_list *ptr  = NULL;
-
-   if (!audio_driver_get_devices_list((void**)&ptr))
+   const char *name = audio_driver_step_device(setting->value.target.string, false);
+   if (!name)
       return -1;
-
-   if (!ptr)
-      return -1;
-
-   /* Get index in the string list */
-   audio_device_index = string_list_find_elem(
-         ptr, setting->value.target.string) - 1;
-   audio_device_index--;
-
-   /* Reset index if needed */
-   if (audio_device_index < -1)
-      audio_device_index = (int)(ptr->size - 1);
-
-   if (audio_device_index < 0)
-      strlcpy_lit(setting->value.target.string,
-            "", setting->size);
-   else
-      strlcpy(setting->value.target.string,
-            ptr->elems[audio_device_index].data, setting->size);
-
+   strlcpy(setting->value.target.string, name, setting->size);
    command_event(CMD_EVENT_AUDIO_REINIT, NULL);
    return 0;
 }
@@ -9045,31 +9129,10 @@ static int setting_string_action_left_audio_device(
 static int setting_string_action_left_microphone_device(
       rarch_setting_t *setting, size_t idx, bool wraparound)
 {
-   int mic_device_index;
-   struct string_list *ptr  = NULL;
-
-   if (!microphone_driver_get_devices_list((void**)&ptr))
+   const char *name = microphone_driver_step_device(setting->value.target.string, false);
+   if (!name)
       return -1;
-
-   if (!ptr)
-      return -1;
-
-   /* Get index in the string list */
-   mic_device_index = string_list_find_elem(
-         ptr, setting->value.target.string) - 1;
-   mic_device_index--;
-
-   /* Reset index if needed */
-   if (mic_device_index < -1)
-      mic_device_index = (int)(ptr->size - 1);
-
-   if (mic_device_index < 0)
-      strlcpy_lit(setting->value.target.string,
-            "", setting->size);
-   else
-      strlcpy(setting->value.target.string,
-            ptr->elems[mic_device_index].data, setting->size);
-
+   strlcpy(setting->value.target.string, name, setting->size);
    command_event(CMD_EVENT_MICROPHONE_REINIT, NULL);
    return 0;
 }
@@ -9337,30 +9400,10 @@ static int setting_uint_action_right_custom_vp_height(
 static int setting_string_action_right_audio_device(
       rarch_setting_t *setting, size_t idx, bool wraparound)
 {
-   int audio_device_index;
-   struct string_list *ptr  = NULL;
-
-   if (!audio_driver_get_devices_list((void**)&ptr))
+   const char *name = audio_driver_step_device(setting->value.target.string, true);
+   if (!name)
       return -1;
-
-   if (!ptr)
-      return -1;
-
-   /* Get index in the string list */
-   audio_device_index = string_list_find_elem(ptr,setting->value.target.string) - 1;
-   audio_device_index++;
-
-   /* Reset index if needed */
-   if (audio_device_index == (signed)ptr->size)
-      audio_device_index = -1;
-
-   if (audio_device_index < 0)
-      strlcpy_lit(setting->value.target.string,
-            "", setting->size);
-   else
-      strlcpy(setting->value.target.string,
-            ptr->elems[audio_device_index].data, setting->size);
-
+   strlcpy(setting->value.target.string, name, setting->size);
    command_event(CMD_EVENT_AUDIO_REINIT, NULL);
    return 0;
 }
@@ -9369,30 +9412,10 @@ static int setting_string_action_right_audio_device(
 static int setting_string_action_right_microphone_device(
       rarch_setting_t *setting, size_t idx, bool wraparound)
 {
-   int mic_device_index;
-   struct string_list *ptr  = NULL;
-
-   if (!microphone_driver_get_devices_list((void**)&ptr))
+   const char *name = microphone_driver_step_device(setting->value.target.string, true);
+   if (!name)
       return -1;
-
-   if (!ptr)
-      return -1;
-
-   /* Get index in the string list */
-   mic_device_index = string_list_find_elem(ptr,setting->value.target.string) - 1;
-   mic_device_index++;
-
-   /* Reset index if needed */
-   if (mic_device_index == (signed)ptr->size)
-      mic_device_index = -1;
-
-   if (mic_device_index < 0)
-      strlcpy_lit(setting->value.target.string,
-            "", setting->size);
-   else
-      strlcpy(setting->value.target.string,
-            ptr->elems[mic_device_index].data, setting->size);
-
+   strlcpy(setting->value.target.string, name, setting->size);
    command_event(CMD_EVENT_MICROPHONE_REINIT, NULL);
    return 0;
 }
@@ -9463,97 +9486,51 @@ static int setting_string_action_right_driver(
 }
 
 #if !defined(RARCH_CONSOLE)
-static int setting_string_action_left_midi_input(
-      rarch_setting_t *setting, size_t idx, bool wraparound)
+static int setting_step_midi_device(rarch_setting_t *setting,
+      const struct midi_device_names *names, bool next)
 {
-   struct string_list *list = midi_driver_get_avail_inputs();
-
-   if (list && list->size > 1)
+   if (names && names->count > 1)
    {
-      int i = string_list_find_elem(list, setting->value.target.string) - 2;
-
+      int i = midi_device_names_find(names, setting->value.target.string) + (next ? 1 : -1);
+      const char *name;
       if (i == -1)
-         i = (int)list->size - 1;
-      if (i >= 0)
+         i = (int)names->count - 1;
+      else if (i == (int)names->count)
+         i = 0;
+      if (i >= 0 && (name = midi_device_name_at(names, i)))
       {
-         strlcpy(setting->value.target.string,
-               list->elems[i].data, setting->size);
+         strlcpy(setting->value.target.string, name, setting->size);
          return 0;
       }
    }
-
    command_event(CMD_EVENT_AUDIO_REINIT, NULL);
    return -1;
+}
+
+static int setting_string_action_left_midi_input(
+      rarch_setting_t *setting, size_t idx, bool wraparound)
+{
+   return setting_step_midi_device(setting, midi_driver_get_avail_inputs(), false);
 }
 
 static int setting_string_action_right_midi_input(
       rarch_setting_t *setting, size_t idx, bool wraparound)
 {
-   struct string_list *list = midi_driver_get_avail_inputs();
-
-   if (list && list->size > 1)
-   {
-      int i = string_list_find_elem(list, setting->value.target.string);
-
-      if (i == (int)list->size)
-         i = 0;
-      if (i >= 0 && i < (int)list->size)
-      {
-         strlcpy(setting->value.target.string,
-               list->elems[i].data, setting->size);
-         return 0;
-      }
-   }
-
-   command_event(CMD_EVENT_AUDIO_REINIT, NULL);
-   return -1;
+   return setting_step_midi_device(setting, midi_driver_get_avail_inputs(), true);
 }
 
 static int setting_string_action_left_midi_output(
       rarch_setting_t *setting, size_t idx, bool wraparound)
 {
-   struct string_list *list = midi_driver_get_avail_outputs();
-
-   if (list && list->size > 1)
-   {
-      int i = string_list_find_elem(list, setting->value.target.string) - 2;
-
-      if (i == -1)
-         i = (int)list->size - 1;
-      if (i >= 0)
-      {
-         strlcpy(setting->value.target.string,
-               list->elems[i].data, setting->size);
-         return 0;
-      }
-   }
-
-   command_event(CMD_EVENT_AUDIO_REINIT, NULL);
-   return -1;
+   return setting_step_midi_device(setting, midi_driver_get_avail_outputs(), false);
 }
 
 static int setting_string_action_right_midi_output(
       rarch_setting_t *setting, size_t idx, bool wraparound)
 {
-   struct string_list *list = midi_driver_get_avail_outputs();
-
-   if (list && list->size > 1)
-   {
-      int i = string_list_find_elem(list, setting->value.target.string);
-
-      if (i == (int)list->size)
-         i = 0;
-      if (i >= 0 && i < (int)list->size)
-      {
-         strlcpy(setting->value.target.string,
-               list->elems[i].data, setting->size);
-         return 0;
-      }
-   }
-
-   command_event(CMD_EVENT_AUDIO_REINIT, NULL);
-   return -1;
+   return setting_step_midi_device(setting, midi_driver_get_avail_outputs(), true);
 }
+
 #endif
 
 #ifdef HAVE_CHEATS
@@ -9738,7 +9715,7 @@ static size_t setting_get_string_representation_video_frame_delay(
    if (automatic)
    {
       struct menu_state *menu_st = menu_state_get_ptr();
-      file_list_t *stack = MENU_LIST_GET(menu_st->entries.list, 0);
+      menu_rows_t *stack = MENU_LIST_GET(menu_st->entries.list, 0);
       if (!stack || !stack->size || !string_is_equal(
                stack->list[stack->size - 1].label,
                MENU_ENUM_LABEL_DEFERRED_DROPDOWN_BOX_LIST_STR))
@@ -11234,7 +11211,7 @@ int menu_action_handle_setting(rarch_setting_t *setting,
             settings_t *settings          = config_get_ptr();
             struct menu_state *menu_st    = menu_state_get_ptr();
             menu_list_t *menu_list        = menu_st->entries.list;
-            file_list_t *menu_stack       = MENU_LIST_GET(menu_list, 0);
+            menu_rows_t *menu_stack       = MENU_LIST_GET(menu_list, 0);
             const char *name              = setting->name;
             size_t selection              = menu_st->selection_ptr;
 
@@ -11628,10 +11605,10 @@ int menu_setting_set(unsigned type, unsigned action, bool wraparound)
    int ret                    = 0;
    struct menu_state *menu_st = menu_state_get_ptr();
    menu_list_t *menu_list     = menu_st->entries.list;
-   file_list_t *selection_buf = menu_list ? MENU_LIST_GET_SELECTION(menu_list, 0) : NULL;
+   menu_rows_t *selection_buf = menu_list ? MENU_LIST_GET_SELECTION(menu_list, 0) : NULL;
    size_t selection           = menu_st->selection_ptr;
    menu_file_list_cbs_t *cbs  = selection_buf ?
-      (menu_file_list_cbs_t*)file_list_get_actiondata_at_offset(selection_buf, selection) : NULL;
+      (menu_file_list_cbs_t*)menu_rows_get_actiondata_at_offset(selection_buf, selection) : NULL;
 
    if (!cbs)
       return 0;
@@ -12598,17 +12575,17 @@ static int setting_video_screen_edit(rarch_setting_t *setting,
 
 static void general_read_handler(rarch_setting_t *setting)
 {
-   settings_t      *settings = config_get_ptr();
-
    if (!setting || setting->enum_idx == MSG_UNKNOWN)
       return;
 
    switch (setting->enum_idx)
    {
       case MENU_ENUM_LABEL_AUDIO_MAX_TIMING_SKEW:
-         *setting->value.target.fraction = settings->floats.audio_max_timing_skew;
+         *setting->value.target.fraction = config_get_ptr()->floats.audio_max_timing_skew;
          break;
       case MENU_ENUM_LABEL_AUDIO_RATE_CONTROL_DELTA:
+      {
+         settings_t *settings = config_get_ptr();
          if (*setting->value.target.fraction < 0.0005)
          {
             configuration_set_bool(settings, settings->bools.audio_rate_control, false);
@@ -12620,12 +12597,13 @@ static void general_read_handler(rarch_setting_t *setting)
             audio_set_float(AUDIO_ACTION_RATE_CONTROL_DELTA, *setting->value.target.fraction);
          }
          break;
+      }
       case MENU_ENUM_LABEL_VIDEO_REFRESH_RATE_AUTO:
-         *setting->value.target.fraction = settings->floats.video_refresh_rate;
+         *setting->value.target.fraction = config_get_ptr()->floats.video_refresh_rate;
          break;
 #ifdef ANDROID
       case MENU_ENUM_LABEL_INPUT_SELECT_PHYSICAL_KEYBOARD:
-         setting->value.target.string = settings->arrays.input_android_physical_keyboard;
+         setting->value.target.string = config_get_ptr()->arrays.input_android_physical_keyboard;
          break;
 #endif
       default:
@@ -12929,7 +12907,7 @@ static void general_write_handler(rarch_setting_t *setting)
             menu_displaylist_info_t info;
             struct menu_state *menu_st   = menu_state_get_ptr();
             menu_list_t *menu_list       = menu_st->entries.list;
-            file_list_t *menu_stack      = MENU_LIST_GET(menu_list, 0);
+            menu_rows_t *menu_stack      = MENU_LIST_GET(menu_list, 0);
 
             menu_displaylist_info_init(&info);
 
@@ -17260,18 +17238,9 @@ static void settings_build_main_menu(
 #ifdef HAVE_CDROM
       /* TODO/FIXME - add check seeing if CDROM is inserted into tray
        */
+      if (cdrom_visit_available_drives(NULL, NULL))
       {
-         struct string_list *drive_list = cdrom_get_available_drives();
-
-         if (drive_list)
-         {
-            if (drive_list->size)
-            {
             ADD_DESC(mm_desc_4);
-            }
-
-            string_list_free(drive_list);
-         }
       }
 #endif
 
@@ -18828,10 +18797,15 @@ static void settings_build_video(
                   parent_group,
                   general_write_handler,
                   general_read_handler);
-               SETTINGS_ACTION_SET(start, &(*list)[list_info->index - 1], &setting_action_start_video_refresh_rate_polled)
-               SETTINGS_ACTION_SET(ok, &(*list)[list_info->index - 1], &setting_action_ok_video_refresh_rate_polled)
-               SETTINGS_ACTION_SET(sel, &(*list)[list_info->index - 1], &setting_action_ok_video_refresh_rate_polled)
-               SETTINGS_ACTION_SET(repr, &(*list)[list_info->index - 1], &setting_get_string_representation_st_float_video_refresh_rate_polled)
+               {
+                  rarch_setting_t *row = &(*list)[list_info->index - 1];
+                  setting_actions_t actions = *row->actions;
+                  actions.start = setting_action_start_video_refresh_rate_polled;
+                  actions.ok    = setting_action_ok_video_refresh_rate_polled;
+                  actions.sel   = setting_action_ok_video_refresh_rate_polled;
+                  actions.repr  = setting_get_string_representation_st_float_video_refresh_rate_polled;
+                  row->actions  = settings_actions_intern(&actions);
+               }
                SETTINGS_DATA_LIST_CURRENT_ADD_FLAGS(list, list_info, SD_FLAG_LAKKA_ADVANCED);
             }
          }
@@ -19730,27 +19704,28 @@ static void settings_build_input_hotkey(
             unsigned k;
             for (k = 0; k < 2; k++)
             {
-               config_string_alt(
-                     list, list_info,
+               static const setting_actions_t callbacks[2] = {
+                  { setting_generic_action_ok_linefeed, setting_entry_text_start,
+                    setting_generic_action_ok_linefeed,
+                    setting_entry_text_left, setting_entry_text_right,
+                    setting_entry_text_change, NULL, setting_entry_text_repr },
+                  { setting_generic_action_ok_linefeed, setting_entry_text_start,
+                    setting_generic_action_ok_linefeed, NULL, NULL,
+                    setting_macro_text_change, NULL, setting_macro_text_repr }
+               };
+               rarch_setting_t *row;
+               if (!SETTINGS_LIST_APPEND(list, list_info))
+                  break;
+               row = &(*list)[list_info->index++];
+               setting_init_string_value(row, ST_STRING, input_entry_keys[k][i],
+                     k ? menu_entry_labels[i].macro : menu_entry_labels[i].combination,
                      k ? menu_macro_text[i] : menu_entry_text[i],
-                     k ? sizeof(menu_macro_text[i]) : sizeof(menu_entry_text[i]),
-                     input_entry_keys[k][i],
-                     k ? menu_entry_labels[i].macro : menu_entry_labels[i].combination, "",
-                     &group_info, &subgroup_info, parent_group,
-                     k ? setting_macro_text_change : setting_entry_text_change,
-                     NULL, false, NULL);
-               (*list)[list_info->index - 1].index_offset = i + 1;
-               (*list)[list_info->index - 1].ui_type      = ST_UI_TYPE_STRING_LINE_EDIT;
-               SETTINGS_DATA_LIST_CURRENT_ADD_FLAGS(list, list_info, SD_FLAG_ALLOW_INPUT);
-               SETTINGS_ACTION_SET(start, &(*list)[list_info->index - 1], setting_entry_text_start)
-               SETTINGS_ACTION_SET(repr, &(*list)[list_info->index - 1],
-                     k ? setting_macro_text_repr : setting_entry_text_repr)
-               if (!k)
-               {
-                  setting_direction_actions(&(*list)[list_info->index - 1],
-                        setting_entry_text_left, setting_entry_text_right,
-                        NULL, NULL);
-               }
+                     k ? sizeof(menu_macro_text[i]) : sizeof(menu_entry_text[i]), "");
+               row->index_offset         = i + 1;
+               row->ui_type              = ST_UI_TYPE_STRING_LINE_EDIT;
+               row->flags                = SD_FLAG_ALLOW_INPUT
+                     | SD_FLAG_DONT_USE_ENUM_IDX_REPRESENTATION;
+               row->actions              = &callbacks[k];
             }
          }
 
@@ -19945,11 +19920,11 @@ static int setting_overlay_preset_action_start(rarch_setting_t *setting)
       return -1;
    setting->value.target.string[0] = '\0';
 #ifdef RARCH_MOBILE
-   if (*settings->paths.directory_overlay)
+   if (setting->enum_idx == MENU_ENUM_LABEL_OVERLAY_PRESET)
+      strlcpy(setting->value.target.string, OVERLAY_V2_BUILTIN_PATH, setting->size);
+   else if (*settings->paths.directory_overlay)
       fill_pathname_join_special(setting->value.target.string,
-            settings->paths.directory_overlay,
-            (setting->enum_idx == MENU_ENUM_LABEL_OSK_OVERLAY_PRESET)
-            ? FILE_PATH_DEFAULT_OSK_OVERLAY : FILE_PATH_DEFAULT_OVERLAY,
+            settings->paths.directory_overlay, FILE_PATH_DEFAULT_OSK_OVERLAY,
             setting->size);
 #endif
    menu_st->flags |= MENU_ST_FLAG_PREVENT_POPULATE

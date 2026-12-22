@@ -27,7 +27,7 @@
 
 #include <string/stdstring.h>
 #include <memalign.h>
-#include <lists/file_list.h>
+#include "../menu_rows.h"
 #include <compat/intrinsics.h>
 #include <compat/strl.h>
 #include <compat/posix_string.h>
@@ -2059,134 +2059,65 @@ static void rgui_fill_rect(
 {
    unsigned fb_width  = VIDEO_SCALE_W(fb_dims);
    unsigned fb_height = VIDEO_SCALE_H(fb_dims);
-   unsigned x_index, y_index;
-   uint16_t scanline_even[RGUI_MAX_FB_WIDTH]; /* Initial values don't matter here */
-   uint16_t scanline_odd[RGUI_MAX_FB_WIDTH];
-   unsigned x_start = (x <= fb_width)  ? x : fb_width;
-   unsigned y_start = (y <= fb_height) ? y : fb_height;
-   unsigned x_end_i = x + width;
-   unsigned y_end_i = y + height;
-   /* Note: unlike rgui_color_rect() and rgui_draw_particle(),
-    * this function is frequently used to fill large areas.
-    * We therefore gain significant performance benefits
-    * from using memcpy() tricks... */
-   unsigned x_end   = (x_end_i <= fb_width)  ? x_end_i : fb_width;
-   unsigned y_end   = (y_end_i <= fb_height) ? y_end_i : fb_height;
-   size_t x_size    = (x_end - x_start) * sizeof(uint16_t);
+   unsigned i, span;
+   unsigned x_end = MIN(x + width, fb_width);
+   unsigned y_end = MIN(y + height, fb_height);
+   unsigned phase = thickness ? 2 : 1;
+   uint16_t scanline[RGUI_MAX_FB_WIDTH + 4];
+   unsigned offset = x & 3;
+   uint16_t c1 = thickness ? dark_color : light_color;
+   uint16_t c2 = thickness ? light_color : dark_color;
 
-   /* Sanity check */
-   if (x_size == 0)
+   if (x >= x_end || y >= y_end)
       return;
 
-   /* If dark_color and light_color are the same,
-    * perform a solid fill */
-   if (dark_color == light_color)
+   span = x_end - x;
+
+   if (dark_color == light_color && span > 5)
    {
-      uint16_t *src = scanline_even + x_start;
-      uint16_t *dst = data + x_start;
-
-      /* Populate source array */
-      for (x_index = x_start; x_index < x_end; x_index++)
-         *(scanline_even + x_index) = dark_color;
-
-      /* Fill destination array */
-      for (y_index = y_start; y_index < y_end; y_index++)
-         memcpy(dst + (y_index * stride), src, x_size);
+      for (i = 0; i < span; i++)
+         scanline[i] = dark_color;
+      for (i = y; i < y_end; i++)
+         memcpy(data + i * stride + x, scanline, span * sizeof(uint16_t));
+      return;
    }
-   else if (thickness)
+
+   /* Both checker sizes repeat every four pixels. The opposite row
+    * starts one or two pixels into the same scanline. */
+   for (i = 0; i < span + 3; i += 4)
    {
-      uint16_t *src_a      = NULL;
-      uint16_t *src_b      = NULL;
-      uint16_t *src_c      = NULL;
-      uint16_t *src_d      = NULL;
-      uint16_t *dst        = data + x_start;
-
-      /* Determine in which order the source arrays
-       * should be copied */
-      switch (y_start & 0x3)
-      {
-         case 0x1:
-            src_a = scanline_even + x_start;
-            src_b = scanline_odd  + x_start;
-            src_c = src_b;
-            src_d = src_a;
-            break;
-         case 0x2:
-            src_a = scanline_odd  + x_start;
-            src_b = src_a;
-            src_c = scanline_even + x_start;
-            src_d = src_c;
-            break;
-         case 0x3:
-            src_a = scanline_odd  + x_start;
-            src_b = scanline_even + x_start;
-            src_c = src_b;
-            src_d = src_a;
-            break;
-         case 0x0:
-         default:
-            src_a = scanline_even + x_start;
-            src_b = src_a;
-            src_c = scanline_odd  + x_start;
-            src_d = src_c;
-            break;
-      }
-
-      /* Populate source arrays */
-      for (x_index = x_start; x_index < x_end; x_index++)
-      {
-         bool x_is_even = (((x_index >> 1) & 1) == 0);
-         *(scanline_even + x_index) = x_is_even ? dark_color  : light_color;
-         *(scanline_odd  + x_index) = x_is_even ? light_color : dark_color;
-      }
-
-      /* Fill destination array */
-      for (y_index = y_start    ; y_index < y_end; y_index += 4)
-         memcpy(dst + (y_index * stride), src_a, x_size);
-
-      for (y_index = y_start + 1; y_index < y_end; y_index += 4)
-         memcpy(dst + (y_index * stride), src_b, x_size);
-
-      for (y_index = y_start + 2; y_index < y_end; y_index += 4)
-         memcpy(dst + (y_index * stride), src_c, x_size);
-
-      for (y_index = y_start + 3; y_index < y_end; y_index += 4)
-         memcpy(dst + (y_index * stride), src_d, x_size);
+      scanline[i]     = dark_color;
+      scanline[i + 1] = c1;
+      scanline[i + 2] = c2;
+      scanline[i + 3] = light_color;
    }
-   else
+
+   if (span == 1)
    {
-      uint16_t *src_a      = NULL;
-      uint16_t *src_b      = NULL;
-      uint16_t *dst        = data + x_start;
-
-      /* Determine in which order the source arrays
-       * should be copied */
-      if ((y_start & 1) == 0)
-      {
-         src_a = scanline_even + x_start;
-         src_b = scanline_odd  + x_start;
-      }
-      else
-      {
-         src_a = scanline_odd  + x_start;
-         src_b = scanline_even + x_start;
-      }
-
-      /* Populate source arrays */
-      for (x_index = x_start; x_index < x_end; x_index++)
-      {
-         bool x_is_even = ((x_index & 1) == 0);
-         *(scanline_even + x_index) = x_is_even ? dark_color  : light_color;
-         *(scanline_odd  + x_index) = x_is_even ? light_color : dark_color;
-      }
-
-      /* Fill destination array */
-      for (y_index = y_start    ; y_index < y_end; y_index += 2)
-         memcpy(dst + (y_index * stride), src_a, x_size);
-
-      for (y_index = y_start + 1; y_index < y_end; y_index += 2)
-         memcpy(dst + (y_index * stride), src_b, x_size);
+      for (i = y; i < y_end; i++)
+         data[i * stride + x] = scanline[offset ^ (i & phase)];
+      return;
    }
+
+   /* Vertical menu borders always span five pixels. */
+   if (span == 5)
+   {
+      for (i = y; i < y_end; i++)
+      {
+         uint16_t *dst = data + i * stride + x;
+         const uint16_t *src = scanline + (offset ^ (i & phase));
+         dst[0] = src[0];
+         dst[1] = src[1];
+         dst[2] = src[2];
+         dst[3] = src[3];
+         dst[4] = src[0];
+      }
+      return;
+   }
+
+   for (i = y; i < y_end; i++)
+      memcpy(data + i * stride + x, scanline + (offset ^ (i & phase)),
+            span * sizeof(uint16_t));
 }
 
 static void rgui_color_rect(
@@ -3602,6 +3533,10 @@ RGUI_NOINLINE static void rgui_media_update(rgui_t *rgui, unsigned dims)
    int old_hover = controls->hover;
    bool wanted, once;
    menu_media_controls_settings_iterate(&rgui->media);
+   if (rgui->media_gpu.http_movie && !(rgui->flags & RGUI_FLAG_SHOW_FULLSCREEN_THUMBNAIL)
+         && !menu_media_controls_settings_active(&rgui->media)
+         && !menu_driver_http_movie_selected(&rgui->media_gpu))
+      rgui->media_requested_path[0] = 0;
    wanted = *rgui->media_requested_path
       && ((rgui->flags & RGUI_FLAG_SHOW_FULLSCREEN_THUMBNAIL)
             || settings->bools.menu_rgui_inline_thumbnails
@@ -3646,7 +3581,7 @@ RGUI_NOINLINE static void rgui_media_update(rgui_t *rgui, unsigned dims)
          {
             if (gpu)
             {
-#if defined(HAVE_NETWORKING) && !defined(__EMSCRIPTEN__)
+#ifdef HAVE_NETWORKING
                if (string_starts_with_case_insensitive(rgui->media_path, "http://")
                      || string_starts_with_case_insensitive(rgui->media_path, "https://"))
                   gfx_thumbnail_request_http_movie(rgui->media_path, &rgui->media_gpu);
@@ -3655,10 +3590,14 @@ RGUI_NOINLINE static void rgui_media_update(rgui_t *rgui, unsigned dims)
                   gfx_thumbnail_request_file(rgui->media_path, &rgui->media_gpu, 0);
             }
             session = NULL;
-            if (!rgui->media_gpu.anim_sess && !rgui->media_gpu.music_player)
+            if (!GFX_WEB_MOVIE(&rgui->media_gpu) && !rgui->media_gpu.anim_sess && !rgui->media_gpu.music_player)
             {
-               bool audio_only;
-               session = gfx_anim_preview_open_viewer(rgui->media_path, -1, false, &audio_only);
+               bool audio_only = false;
+#ifdef HAVE_NETWORKING
+               session = menu_driver_take_http_preview(rgui->media_path);
+               if (!session)
+#endif
+                  session = gfx_anim_preview_open_viewer(rgui->media_path, -1, false, &audio_only);
 #ifdef HAVE_AUDIOMIXER
                if (audio_only && !gpu)
                   rgui->media_player = gfx_media_cpu_new_music(rgui->media_path,
@@ -3696,7 +3635,7 @@ RGUI_NOINLINE static void rgui_media_update(rgui_t *rgui, unsigned dims)
          }
       }
    }
-   if (rgui->media_gpu.anim_sess || rgui->media_gpu.music_player)
+   if (GFX_WEB_MOVIE(&rgui->media_gpu) || rgui->media_gpu.anim_sess || rgui->media_gpu.music_player)
    {
       gfx_thumbnail_set_repeat(&rgui->media_gpu, !once);
       gfx_thumbnail_animate(&rgui->media_gpu, now);
@@ -3707,7 +3646,7 @@ RGUI_NOINLINE static void rgui_media_update(rgui_t *rgui, unsigned dims)
             && !menu_input_dialog_get_display_kb())
       {
          target.user = rgui;
-         target.identity = rgui->media_gpu.music_player
+         target.identity = GFX_WEB_MOVIE(&rgui->media_gpu) ? (void*)GFX_WEB_MOVIE(&rgui->media_gpu) : rgui->media_gpu.music_player
             ? rgui->media_gpu.music_player : rgui->media_gpu.anim_sess;
          target.state = rgui_media_state; target.pause = rgui_media_pause;
          target.seek = rgui_media_seek;
@@ -3827,7 +3766,7 @@ RGUI_NOINLINE static void rgui_media_update(rgui_t *rgui, unsigned dims)
    {
       rgui_media_gpu_view_t draw;
       memset(&draw, 0, sizeof(draw));
-      draw.visible = wanted && (rgui->media_gpu.anim_sess || rgui->media_gpu.music_player)
+      draw.visible = wanted && (GFX_WEB_MOVIE(&rgui->media_gpu) || rgui->media_gpu.anim_sess || rgui->media_gpu.music_player)
          && !(rgui->flags & RGUI_FLAG_SHOW_SCREENSAVER)
          && !menu_input_dialog_get_display_kb()
          && retro_atomic_load_acquire_int(&rgui->media_gpu.status)
@@ -5428,7 +5367,7 @@ static const uint16_t rgui_symbol_rows[][RGUI_SYMBOL_HEIGHT] = {
    {  0, 12, 30, 18, 18, 30, 30, 30,  0,  0 }, /* battery_60 */
    {  0, 12, 30, 18, 18, 18, 30, 30,  0,  0 }, /* battery_40 */
    {  0, 12, 30, 18, 18, 18, 18, 30,  0,  0 }, /* battery_20 */
-   {  6,  6,  6,  6,  6,  6,  6,  6,  6,  0 }, /* checkmark */
+   {  0,  0, 16, 24, 13,  7,  2,  0,  0,  0 }, /* checkmark */
    {  0,  0,  0, 30, 31, 30,  0,  0,  0,  0 }, /* switch_on_left */
    {  0,  0,  0, 15, 15, 15,  0,  0,  0,  0 }, /* switch_on_centre */
    {  0, 14, 31, 31, 31, 31, 31, 14,  0,  0 }, /* switch_on_right */
@@ -5697,10 +5636,11 @@ static void rgui_render_messagebox(
           * legend, but each caption has its own space limit. */
          if (b < 2)
          {
+            bool keys = menu_button_uses_keyboard(menu_st);
             key = menu_dialog_legend(buttons.icon[b]);
-            pixels = key && !menu_button_uses_keyboard(menu_st)
-                  ? menu_button_pixels(menu_button_symbol_id(key)) : NULL;
-            extra = pixels ? 6 + stride
+            pixels = key ? menu_button_pixels(keys
+                  ? menu_key_symbol_id(key) : menu_button_symbol_id(key)) : NULL;
+            extra = pixels ? (keys ? 10 : 6) + stride
                   : string_is_empty(key) ? 0 : ((int)utf8len(key) + 1) * stride;
          }
          button_pixels[b] = pixels;
@@ -5896,7 +5836,23 @@ static void rgui_render_messagebox(
             if (key_width[b])
             {
                uint16_t color = lit ? rgui->colors.hover_color : rgui->colors.normal_color;
-               if (button_pixels[b])
+               if (button_pixels[b] && menu_button_uses_keyboard(menu_st))
+               {
+                  int top = cursor_y + (cursor_h - 10) / 2;
+                  int row, col;
+                  for (row = 0; row < 10; row++)
+                  {
+                     unsigned bits = menu_key_row(button_pixels[b], row);
+                     if ((unsigned)(top + row) >= fb_height)
+                        continue;
+                     for (col = 0; col < 10; col++)
+                        if ((bits & (0x200u >> col))
+                              && (unsigned)(label_x + col) < fb_width)
+                           frame_buf_data[(top + row) * rgui->frame_buf.stride
+                                 + (label_x + col)] = color;
+                  }
+               }
+               else if (button_pixels[b])
                {
                   int top = cursor_y + (cursor_h - 6) / 2;
                   int row, col;
@@ -7249,18 +7205,18 @@ static void rgui_grid_label(void *ctx, unsigned dims, int x, int y, int height,
    rgui_t *rgui = (rgui_t*)ctx;
    uint16_t color = argb32_to_pixel_platform_format(argb);
    if (height >= (int)rgui->font_height_stride)
-      rgui_blit_line(rgui, x - 7 * (int)rgui->font_width_stride / 2,
+      rgui_blit_line(rgui, x - (int)strlen(hex) * (int)rgui->font_width_stride / 2,
             y - (int)rgui->font_height_stride / 2, hex, color, color);
 }
 
 /* Use the gutter between the cursor and the title. Keep the ends open
  * when only part of a group is visible. */
-static void rgui_settings_brackets(rgui_t *rgui, const file_list_t *stack,
-      const file_list_t *rows, size_t begin, size_t end, size_t selection,
+static void rgui_settings_brackets(rgui_t *rgui, const menu_rows_t *stack,
+      const menu_rows_t *rows, size_t begin, size_t end, size_t selection,
       unsigned dims)
 {
    size_t i = begin;
-   unsigned group;
+   menu_settings_span_t span = {0};
    unsigned stride = rgui->font_height_stride;
    unsigned x = rgui->term_layout.start_x + rgui->font_width_stride + 1;
    unsigned y = rgui->term_layout.start_y;
@@ -7271,28 +7227,16 @@ static void rgui_settings_brackets(rgui_t *rgui, const file_list_t *stack,
          || rgui->font_width_stride < 5 || stride < 5)
       return;
    end = MIN(end, rows->size);
-   if (i >= end)
-      return;
-   group = menu_settings_group(rows, i);
    while (i < end)
    {
-      size_t first = i;
-      bool top = i != begin || !i || menu_settings_group(rows, i - 1) != group;
-      bool bottom, active;
+      bool top, bottom, active;
       unsigned height;
-      /* Carry the first row of the next bracket across the boundary. */
-      while (++i < end)
-      {
-         unsigned next = menu_settings_group(rows, i);
-         if (next != group)
-         {
-            group = next;
-            break;
-         }
-      }
-      bottom = i < end || i == rows->size || menu_settings_group(rows, i) != group;
-      height = (unsigned)(i - first) * stride;
-      active = selection >= first && selection < i;
+      menu_settings_group_span(rows, begin, end, i, &span);
+      top    = !span.above;
+      bottom = !span.below;
+      active = selection >= i && selection < span.end;
+      height = (unsigned)(span.end - i) * stride;
+      i      = span.end;
 
       /* Reserve the bracket shape for focus, even on monochrome themes. */
       rgui_diagram_rect(rgui, dims, x, y + top, active ? 2 : 1,
@@ -7304,6 +7248,16 @@ static void rgui_settings_brackets(rgui_t *rgui, const file_list_t *stack,
          rgui_diagram_rect(rgui, dims, x + 2, y + height - 2, 1, 1, rgui->colors.hover_color);
       y += height;
    }
+}
+
+#include "../menu_overlay_blend.h"
+
+static void rgui_canvas_span(void *ctx, unsigned dims, int x, int y,
+      unsigned w, uint32_t color)
+{
+   rgui_t *rgui = (rgui_t*)ctx;
+   menu_overlay_blend(rgui->frame_buf.data + y * rgui->frame_buf.stride + x,
+         w, color, argb32_to_pixel_platform_format);
 }
 
 static void rgui_grid_rect(void *ctx, unsigned dims, int x, int y,
@@ -7334,7 +7288,7 @@ static void rgui_render(void *data, unsigned dims,
    struct menu_state *menu_st     = menu_state_get_ptr();
    menu_input_t *menu_input       = &menu_st->input_state;
    menu_list_t *menu_list         = menu_st->entries.list;
-   file_list_t *rows;
+   menu_rows_t *rows;
    rgui_t *rgui                   = (rgui_t*)data;
    enum gfx_animation_ticker_type
          menu_ticker_type         = (enum gfx_animation_ticker_type)settings->uints.menu_ticker_type;
@@ -7931,6 +7885,7 @@ static void rgui_render(void *data, unsigned dims,
          unsigned fixed_width;
          const char *meter_sample;
          unsigned value_end_x                        = term_end_x;
+         unsigned check_x                            = x + rgui->font_width_stride;
          size_t entry_title_max_len                  = 0;
          unsigned entry_value_len                    = 0;
          enum rgui_entry_value_type entry_value_type = RGUI_ENTRY_VALUE_NONE;
@@ -8004,6 +7959,31 @@ static void rgui_render(void *data, unsigned dims,
                value_end_x -= thumbnail_width;
          }
 
+         if (entry->bind_key)
+         {
+            uint64_t bits[10];
+            unsigned w = menu_bind_key_pixels(entry->bind_key, bits);
+            unsigned stride = rgui->font_width_stride;
+            unsigned cols = (w + stride - 1) / stride + 1;
+            unsigned row, col;
+            int left = (int)value_end_x - (int)(stride + w);
+            int top = (int)y + ((int)rgui->font_height_stride - 10) / 2;
+            uint16_t color = entry->flags & MENU_ENTRY_FLAG_BASELINE_DIFFERS
+                  ? rgui->colors.changed_color : entry_color;
+            for (row = 0; row < 10; row++)
+            {
+               if ((unsigned)(top + row) >= VIDEO_SCALE_H(p_disp->framebuf_dims))
+                  continue;
+               for (col = 0; col < w; col++)
+                  if ((bits[row] & (UINT64_C(1) << (w - col - 1)))
+                        && (unsigned)(left + col) < VIDEO_SCALE_W(p_disp->framebuf_dims))
+                     rgui->frame_buf.data[(top + row) * rgui->frame_buf.stride
+                           + left + col] = color;
+            }
+            value_end_x -= MIN(value_end_x, cols * stride);
+            entry_title_max_len -= MIN(entry_title_max_len, cols);
+         }
+
          /* Get 'type' of entry value component */
          entry_value_type = rgui_get_entry_value_type(
                entry_value,
@@ -8039,7 +8019,9 @@ static void rgui_render(void *data, unsigned dims,
                if (rgui_full_width_layout)
                   value_chars = fixed_width ? fixed_width : (unsigned)utf8len(entry_value);
                entry_value_len = rgui_full_width_layout ? value_chars : entry->spacing;
-               if (entry_selected && (meter_sample = menu_setting_meter_sample(entry->enum_idx)))
+               if (menu_shader_slider(entry))
+                  entry_value_len = MAX(entry_value_len, entry->spacing);
+               else if (entry_selected && (meter_sample = menu_setting_meter_sample(entry->enum_idx)))
                {
                   unsigned reserve = (unsigned)utf8len(meter_sample);
                   entry_value_len = MAX(entry_value_len, reserve);
@@ -8073,7 +8055,7 @@ static void rgui_render(void *data, unsigned dims,
                /* Reserve a scale only when the label keeps at least
                 * fourteen columns. Fixed diagrams use five columns
                 * and can sit beside a scrolling value. */
-               if ((entry_selected || menu_picker_channel(entry))
+               if ((entry_selected || menu_picker_channel(entry) || menu_shader_slider(entry))
                      && entry_title_max_len >= entry_value_len + 22
                      && menu_setting_has_scale(entry)
                      && entry_value_len && (menu_setting_has_fixed_diagram(entry)
@@ -8105,7 +8087,9 @@ static void rgui_render(void *data, unsigned dims,
                   if (scale_count || input_travel)
                      entry_title_max_len -= 6;
                }
-               entry_title_max_len -= entry_value_len + 2;
+               if (entry->bind_key && entry_title_max_len < entry_value_len + 3)
+                  entry_value_len = entry_title_max_len > 3 ? entry_title_max_len - 3 : 0;
+               entry_title_max_len -= MIN(entry_title_max_len, entry_value_len + 2);
                break;
             case RGUI_ENTRY_VALUE_SWITCH_ON:
             case RGUI_ENTRY_VALUE_SWITCH_OFF:
@@ -8146,6 +8130,9 @@ static void rgui_render(void *data, unsigned dims,
             bool current = entry->enum_idx == MENU_ENUM_LABEL_RGUI_MENU_COLOR_THEME;
             int cx = value_end_x - (6 + (current ? entry_value_len : 0)) * rgui->font_width_stride;
             int cy = y + rgui->font_height_stride / 2;
+            /* Preview rows already reserve the trailing check column. */
+            if (!current)
+               check_x = value_end_x - 2 * rgui->font_width_stride;
             entry_title_max_len -= 7;
             if (current || entry->dropdown_id == MENU_ENUM_LABEL_RGUI_MENU_COLOR_THEME)
             {
@@ -8168,6 +8155,13 @@ static void rgui_render(void *data, unsigned dims,
             else
                menu_dropdown_draw(entry, rgui, p_disp->framebuf_dims,
                      cx, cy, 1, entry_color, entry_color, rgui_diagram_rect);
+         }
+         else if (entry_value_type == RGUI_ENTRY_VALUE_CHECKMARK
+               && menu_entry_is_dropdown(entry) && entry_title_max_len > 3
+               && value_end_x >= 2 * rgui->font_width_stride)
+         {
+            check_x = value_end_x - 2 * rgui->font_width_stride;
+            entry_title_max_len -= 3;
          }
 
          /* The header and each preceding field have already been blitted.
@@ -8324,9 +8318,7 @@ static void rgui_render(void *data, unsigned dims,
                /* Print marker for currently selected
                 * item in drop-down lists */
                rgui_blit_symbol(rgui,
-                     x + rgui->font_width_stride,
-                     y,
-                     RGUI_SYMBOL_CHECKMARK,
+                     check_x, y, RGUI_SYMBOL_CHECKMARK,
                      (entry->flags & MENU_ENTRY_FLAG_BASELINE_DIFFERS)
                            ? rgui->colors.changed_color : entry_color,
                      rgui->colors.shadow_color);
@@ -8463,7 +8455,8 @@ static void rgui_render(void *data, unsigned dims,
       rgui->msgbox_hover     = rgui_msgbox_hover(d);
    }
 
-   menu_grid_draw(rgui, p_disp->framebuf_dims, MENU_GRID_RGUI, rgui_grid_rect, rgui_grid_label);
+   menu_grid_draw(rgui, p_disp->framebuf_dims, MENU_GRID_RGUI, rgui_grid_rect, rgui_grid_label,
+         rgui_canvas_span);
 
    if (rgui->flags & RGUI_FLAG_SHOW_MOUSE)
    {
@@ -9761,7 +9754,7 @@ static void rgui_scan_selected_entry_thumbnail(rgui_t *rgui, bool force_load)
    struct menu_state *menu_st        = menu_state_get_ptr();
    menu_list_t *menu_list            = menu_st->entries.list;
    size_t selection                  = menu_st->selection_ptr;
-   file_list_t *list                 = menu_list ? MENU_LIST_GET_SELECTION(menu_list, 0) : NULL;
+   menu_rows_t *list                 = menu_list ? MENU_LIST_GET_SELECTION(menu_list, 0) : NULL;
    size_t list_size                  = list ? list->size : 0;
    unsigned menu_rgui_thumbnail_delay= settings->uints.menu_rgui_thumbnail_delay;
    bool network_on_demand_thumbnails = settings->bools.network_on_demand_thumbnails;
@@ -9771,6 +9764,11 @@ static void rgui_scan_selected_entry_thumbnail(rgui_t *rgui, bool force_load)
                                        | RGUI_FLAG_ENTRY_HAS_LEFT_THUMBNAIL
                                         );
 
+   /* Back rescans the row. Preserve the resolved stream URL while
+    * the same movie remains selected for inline playback. */
+   if (*rgui->media_requested_path
+         && menu_driver_http_movie_row(rgui->media_requested_path))
+      return;
    rgui->media_requested_path[0] = '\0';
 
    /* Reset savestate thumbnails always */
@@ -9837,9 +9835,9 @@ static void rgui_scan_selected_entry_thumbnail(rgui_t *rgui, bool force_load)
    if (!(rgui->flags & (RGUI_FLAG_IS_PLAYLIST | RGUI_FLAG_IS_EXPLORE_LIST
                | RGUI_FLAG_IS_QUICK_MENU)) && list && selection < list_size)
    {
-      const struct item_file *item = &list->list[selection];
+      const struct menu_row *item = &list->list[selection];
       enum image_type_enum type = image_texture_get_type(item->path);
-      file_list_t *stack = MENU_LIST_GET(menu_list, 0);
+      menu_rows_t *stack = MENU_LIST_GET(menu_list, 0);
       /* Do not decode an invisible preview on selection or Back. */
       if (!(rgui->flags & RGUI_FLAG_SHOW_FULLSCREEN_THUMBNAIL)
             && !settings->bools.menu_rgui_inline_thumbnails
@@ -9851,7 +9849,8 @@ static void rgui_scan_selected_entry_thumbnail(rgui_t *rgui, bool force_load)
             rgui->fs_thumbnail.path[0] = '\0';
          return;
       }
-      if (stack && stack->size && (item->type == FILE_TYPE_IMAGEVIEWER
+      if (stack && stack->size && !menu_driver_http_movie_row(NULL)
+            && (item->type == FILE_TYPE_IMAGEVIEWER
                || item->type == FILE_TYPE_IMAGE || image_type_is_movie(type)
                || menu_media_music_supported(item->path))
             && gfx_thumbnail_set_content_image(menu_st->thumbnail_path_data,
@@ -9934,7 +9933,9 @@ static void rgui_toggle_fs_thumbnail(rgui_t *rgui,
 
    if (!(rgui->flags & RGUI_FLAG_SHOW_FULLSCREEN_THUMBNAIL)
          && (string_starts_with_case_insensitive(rgui->media_requested_path, "http://")
-            || string_starts_with_case_insensitive(rgui->media_requested_path, "https://")))
+            || string_starts_with_case_insensitive(rgui->media_requested_path, "https://"))
+         && (!menu_rgui_inline_thumbnails
+            || !menu_driver_http_movie_row(rgui->media_requested_path)))
       rgui->media_requested_path[0] = 0;
    rgui->opening_file_image = (rgui->flags & RGUI_FLAG_SHOW_FULLSCREEN_THUMBNAIL)
          && !*rgui->media_requested_path
@@ -10080,7 +10081,7 @@ static void rgui_action_switch_thumbnail(rgui_t *rgui)
    rgui_refresh_thumbnail_image(rgui, 0, MENU_THUMBNAIL_REFRESH_TYPE);
 }
 
-static void rgui_update_menu_sublabel(rgui_t *rgui, file_list_t *list,
+static void rgui_update_menu_sublabel(rgui_t *rgui, menu_rows_t *list,
       size_t selection)
 {
    const menu_file_list_cbs_t *cbs;
@@ -10557,8 +10558,13 @@ static int rgui_environ(
             }
             return -1;
          }
-#if defined(HAVE_NETWORKING) && !defined(__EMSCRIPTEN__)
+#ifdef HAVE_NETWORKING
+      case MENU_ENVIRON_HAS_HTTP_MOVIE:
+         return gfx_thumbnail_has_file(&rgui->media_gpu, (const char*)data)
+               && rgui->media_gpu.http_movie ? 0 : -1;
       case MENU_ENVIRON_OPEN_HTTP_MOVIE:
+#endif
+      case MENU_ENVIRON_OPEN_MUSIC:
          if (strlcpy(rgui->media_requested_path, (const char*)data,
                   sizeof(rgui->media_requested_path)) >= sizeof(rgui->media_requested_path))
          {
@@ -10567,12 +10573,12 @@ static int rgui_environ(
          }
          rgui_media_settings_show(rgui);
          rgui_media_update(rgui, disp_get_ptr()->framebuf_dims);
-         if (rgui->media_gpu.anim_sess || rgui->media_player)
+         if (GFX_WEB_MOVIE(&rgui->media_gpu) || rgui->media_gpu.anim_sess
+               || rgui->media_gpu.music_player || rgui->media_player)
             return 0;
          rgui->media_requested_path[0] = 0;
          rgui_media_settings_hide(rgui);
          return -1;
-#endif
       case MENU_ENVIRON_OPEN_CLIPBOARD_IMAGE:
          {
             settings_t *settings = config_get_ptr();
@@ -10595,6 +10601,8 @@ static int rgui_environ(
 #endif
       case MENU_ENVIRON_QUERY_FULLSCREEN_THUMBNAILS:
          return (rgui->flags & RGUI_FLAG_SHOW_FULLSCREEN_THUMBNAIL) ? 0 : -1;
+      case MENU_ENVIRON_FULLSCREEN_PRESET_APPLIED:
+         return menu_media_controls_preset_applied(&rgui->media) ? 0 : -1;
       case MENU_ENVIRON_FULLSCREEN_SHADERS:
          return menu_media_controls_toggle_shaders(&rgui->media) ? 0 : -1;
       case MENU_ENVIRON_ENABLE_MOUSE_CURSOR:
@@ -11182,7 +11190,7 @@ static enum menu_action rgui_parse_menu_entry_action(
    if (!(rgui->flags & (RGUI_FLAG_IS_PLAYLIST | RGUI_FLAG_IS_EXPLORE_LIST
                | RGUI_FLAG_IS_QUICK_MENU)) && menu_st->entries.list)
    {
-      file_list_t *list = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
+      menu_rows_t *list = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
       if (list && menu_st->selection_ptr < list->size
             && (list->list[menu_st->selection_ptr].type == FILE_TYPE_IMAGE
                || list->list[menu_st->selection_ptr].type == FILE_TYPE_IMAGEVIEWER

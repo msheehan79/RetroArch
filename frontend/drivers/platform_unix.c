@@ -57,7 +57,7 @@
 #include <android/native_window_jni.h>
 #include <sys/system_properties.h>
 #include <sys/stat.h>
-#include <lists/string_list.h>
+#include "../../audio/device_list.h"
 #include "../../audio/common/android_audio.h"
 #ifdef HAVE_AAUDIO
 #include "../../audio/audio_driver.h"
@@ -79,7 +79,7 @@
 #include <retro_inline.h>
 #include <compat/strl.h>
 #include <compat/fopen_utf8.h>
-#include <lists/file_list.h>
+#include "../../menu/menu_rows.h"
 #include <file/file_path.h>
 #include <streams/file_stream.h>
 /* Configure builds for desktop systems; a device firmware's bundle can
@@ -1278,10 +1278,9 @@ static const char *android_audio_device_type(jint type)
 }
 
 /* The product name is borrowed until ReleaseStringUTFChars. */
-static void android_audio_append_output(struct string_list *list,
+static void android_audio_append_output(struct audio_device_list *list,
       jint id, jint type, const char *name)
 {
-   union string_list_elem_attr attr;
    const char *kind = android_audio_device_type(type);
    const char *label = name && *name ? name : "Unknown";
    size_t len = strlen(label) + 4; /* first digit, space and parentheses */
@@ -1295,8 +1294,7 @@ static void android_audio_append_output(struct string_list *list,
    if (len > 255)
       len = 255;
 
-   attr.i = 0;
-   if (!(entry = string_list_append_alloc(list, len, attr)))
+   if (!(entry = audio_device_list_append_alloc(list, len, 0)))
       return;
    if (kind)
       snprintf(entry, len + 1, "%d (%s, %s)", (int)id, label, kind);
@@ -1304,7 +1302,7 @@ static void android_audio_append_output(struct string_list *list,
       snprintf(entry, len + 1, "%d (%s)", (int)id, label);
 }
 
-static void android_audio_outputs_list(struct string_list *list)
+static void android_audio_outputs_list(struct audio_device_list *list)
 {
    jobjectArray devices;
    jobject activity;
@@ -1373,9 +1371,9 @@ static void android_audio_outputs_list(struct string_list *list)
    (*env)->DeleteLocalRef(env, devices);
 }
 
-struct string_list *frontend_android_audio_outputs_new(void)
+struct audio_device_list *frontend_android_audio_outputs_new(void)
 {
-   struct string_list *list = string_list_new();
+   struct audio_device_list *list = audio_device_list_new();
    if (list)
       android_audio_outputs_list(list);
    return list;
@@ -3911,7 +3909,7 @@ static bool frontend_unix_root_in_drive_list(void)
 static int frontend_unix_parse_drive_list(void *data, bool load_content)
 {
 #ifdef HAVE_MENU
-   file_list_t *list = (file_list_t*)data;
+   menu_rows_t *list = (menu_rows_t*)data;
    enum msg_hash_enums enum_idx = load_content ?
       MENU_ENUM_LABEL_FILE_DETECT_CORE_LIST_PUSH_DIR :
       MENU_ENUM_LABEL_FILE_BROWSER_DIRECTORY;
@@ -4415,8 +4413,6 @@ void android_apply_device_defaults(settings_t *settings)
 }
 #endif /* ANDROID */
 
-/* To free change_data, call the function again with a NULL 
- * string_list while providing change_data again */
 void android_app_set_window_settings(bool notch_write_over,
       bool auto_mouse_grab)
 {

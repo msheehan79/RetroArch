@@ -153,6 +153,10 @@ void file_list_pop(file_list_t *list, size_t *directory_ptr);
 
 void file_list_clear(file_list_t *list);
 
+/* Release each row's actiondata immediately before its strings.
+ * Destructors must not depend on earlier rows. Userdata is untouched. */
+void file_list_clear_with_actiondata(file_list_t *list);
+
 void file_list_free_userdata(const file_list_t *list, size_t index);
 
 void file_list_free_actiondata(const file_list_t *list, size_t idx);
@@ -228,6 +232,11 @@ bool file_list_add_static_strings(const char *s, size_t len);
  * copies its strings as before.
  */
 bool file_list_set_strings(file_list_t *list, size_t block_size);
+
+/* Let the list borrow strings from a completed, immutable store.
+ * The list's own store holds the reference for as long as its rows
+ * or retained readers need it. Failure leaves normal copying in place. */
+bool file_list_borrow_strings(file_list_t *list, struct file_list_strings *source);
 
 /*
  * The store a list gets from file_list_set_strings(), for any owner of

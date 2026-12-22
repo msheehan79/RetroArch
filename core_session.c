@@ -1464,6 +1464,7 @@ static bool core_session_environment_inst(unsigned console, unsigned cmd,
       case CORE_SESSION_ENV_BASE(
             RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE):
       case CORE_SESSION_ENV_BASE(RETRO_ENVIRONMENT_GET_CAMERA_INTERFACE):
+      case CORE_SESSION_ENV_BASE(RETRO_ENVIRONMENT_GET_CAMERA_INTERFACE_V2):
       case CORE_SESSION_ENV_BASE(RETRO_ENVIRONMENT_GET_LOCATION_INTERFACE):
       case CORE_SESSION_ENV_BASE(RETRO_ENVIRONMENT_GET_MIDI_INTERFACE):
       case CORE_SESSION_ENV_BASE(RETRO_ENVIRONMENT_GET_LED_INTERFACE):
@@ -1517,7 +1518,7 @@ void core_session_options_sync(void)
          continue;
       for (i = 0; i < src->size; i++)
          if (     core_option_manager_get_idx(dst, src->opts[i].key, &j)
-               && src->opts[i].index < dst->opts[j].vals->size
+               && src->opts[i].index < dst->opts[j].num_values
                && src->opts[i].index != dst->opts[j].index)
          {
             dst->opts[j].index = src->opts[i].index;

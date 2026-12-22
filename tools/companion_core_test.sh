@@ -33,13 +33,16 @@ SRCS="ui/companion/companion_core.c \
       ui/companion/companion_dock.c \
       ui/companion/companion_controls.c \
       gfx/gfx_anim_preview.c \
+      $LC/net/net_http.c \
+      $LC/net/net_socket.c \
+      $LC/net/net_compat.c \
+      $LC/encodings/encoding_base64.c \
       $LC/memory/mem_stats.c \
       $LC/formats/tga/rtga.c \
       ui/companion/test/companion_core_stubs.c \
       ui/companion/test/companion_core_test.c \
       playlist.c \
       core_option_manager.c \
-      $LC/lists/nested_list.c \
       $LC/formats/json/rjson.c \
       $LC/formats/image_texture.c $LC/streams/image_texture_file.c \
       $LC/formats/image_texture_scale.c $LC/formats/image/image_yuv_blit.c $LC/gfx/scaler/scaler.c \
@@ -73,7 +76,7 @@ SRCS="ui/companion/companion_core.c \
       $LC/file/retro_dirent.c \
       $LC/lists/dir_list.c \
       $LC/lists/string_list.c \
-      $LC/lists/file_list.c \
+      menu/menu_rows.c \
       $LC/string/stdstring.c \
       $LC/string/rstrtod.c \
       $LC/compat/compat_strl.c \
